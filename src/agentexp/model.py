@@ -1,0 +1,323 @@
+"""Core records: trajectories, experience units E = <g, c, e, r>, relations, and usage events.
+
+Names follow the survey. An experience unit's *form* is fixed by its guidance carrier:
+a precedent is trajectory-level, a lesson semantic-level, and a procedure procedural-level.
+"""
+
+from __future__ import annotations
+
+import uuid
+from datetime import UTC, datetime
+from typing import Annotated, Any, Literal
+
+from pydantic import BaseModel, ConfigDict, Field
+
+Form = Literal["trajectory", "semantic", "procedural"]
+ExperienceType = Literal["success", "failure", "comparative", "corrective"]
+Granularity = Literal["task", "subtask", "step"]
+Status = Literal["candidate", "deferred", "admitted", "rejected", "retired"]
+Origin = Literal["agent_formed", "human_authored", "imported"]
+CheckLevel = Literal["none", "support", "paired", "collection"]
+FeedbackSource = Literal["env", "verifier", "human", "model", "self"]
+Outcome = Literal["success", "failure", "partial", "unknown"]
+EpisodeEnd = Literal["completed", "terminated", "budget_exhausted"]
+ConditionKind = Literal["task", "environment", "tool", "permission", "executor"]
+ApplicationFunction = Literal[
+    "interpretation", "generation", "decision", "procedure_reuse", "evaluation"
+]
+RelationType = Literal[
+    "derived_from",  # unit -> trajectory it is grounded in
+    "implemented_by",  # lesson -> procedure that carries it out
+    "fixed_by",  # failure -> observed correction
+    "contradicts",
+    "similar_to",
+    "part_of",  # step or sub-procedure -> containing procedure
+    "specializes",  # concrete unit -> more general unit
+    "variant_of",  # variant -> shared base
+    "requires",  # unit -> unit it depends on
+    "alternative_to",
+    "conflicts_with",
+    "followed_by",  # operation -> possible continuation
+    "merged_into",  # consolidated unit -> surviving unit
+    "supersedes",  # newer unit -> replaced unit
+]
+RelationCheck = Literal["observed", "llm_judged", "similarity", "declared"]
+StepSpan = tuple[int, int]
+
+# Most to least independent of the executor's own judgment.
+_SOURCE_ORDER: tuple[FeedbackSource, ...] = ("verifier", "env", "human", "model", "self")
+_FORM_OF_KIND: dict[str, Form] = {
+    "precedent": "trajectory",
+    "lesson": "semantic",
+    "procedure": "procedural",
+}
+
+
+def new_id(prefix: str) -> str:
+    return f"{prefix}_{uuid.uuid4().hex[:12]}"
+
+
+def utcnow() -> datetime:
+    return datetime.now(UTC)
+
+
+class _Record(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+
+# --- trajectories ---------------------------------------------------------------------------
+
+
+class Step(_Record):
+    """One action and the observation that followed it."""
+
+    action: str = ""
+    observation: str = ""
+    thought: str | None = None
+    error: str | None = None
+
+
+class Feedback(_Record):
+    source: FeedbackSource
+    value: float | None = None
+    text: str = ""
+
+
+class Executor(_Record):
+    """The agent whose behavior experience is meant to guide."""
+
+    model: str | None = None
+    agent: str | None = None
+    tools: list[str] = Field(default_factory=list)
+
+
+class Trajectory(_Record):
+    """T = (q, h, f): task request, interaction history, and available outcomes and feedback."""
+
+    id: str = Field(default_factory=lambda: new_id("traj"))
+    task: str
+    steps: list[Step] = Field(default_factory=list)
+    output: str | None = None
+    feedback: list[Feedback] = Field(default_factory=list)
+    outcome: Outcome = "unknown"
+    end: EpisodeEnd = "completed"
+    executor: Executor = Field(default_factory=Executor)
+    environment: dict[str, Any] = Field(default_factory=dict)
+    task_family: str | None = None
+    tags: list[str] = Field(default_factory=list)
+    created_at: datetime = Field(default_factory=utcnow)
+
+    def span_exists(self, span: StepSpan) -> bool:
+        start, end = span
+        return 0 <= start <= end < len(self.steps)
+
+    def label_source(self) -> FeedbackSource | None:
+        """The most independent feedback source available for the outcome label."""
+        sources = {f.source for f in self.feedback}
+        return next((s for s in _SOURCE_ORDER if s in sources), None)
+
+    def errors(self) -> list[tuple[int, str]]:
+        return [(i, s.error) for i, s in enumerate(self.steps) if s.error]
+
+    def render(self, span: StepSpan | None = None, max_chars: int = 600) -> str:
+        """Plain-text view of the trajectory, or of one span of it, for prompts and keys."""
+        start, end = span if span else (0, len(self.steps) - 1)
+        lines = [f"Task: {self.task}"]
+        for i in range(max(start, 0), min(end, len(self.steps) - 1) + 1):
+            step = self.steps[i]
+            if step.thought:
+                lines.append(f"[{i}] thought: {_clip(step.thought, max_chars)}")
+            lines.append(f"[{i}] action: {_clip(step.action, max_chars)}")
+            lines.append(f"[{i}] observation: {_clip(step.observation, max_chars)}")
+        if span is None:
+            if self.output:
+                lines.append(f"Output: {_clip(self.output, max_chars)}")
+            lines.append(f"Outcome: {self.outcome}")
+            lines.extend(f"Feedback ({f.source}): {f.text}" for f in self.feedback if f.text)
+        return "\n".join(lines)
+
+
+def _clip(text: str, n: int) -> str:
+    return text if len(text) <= n else text[: n - 3] + "..."
+
+
+# --- experience units -----------------------------------------------------------------------
+
+
+class Precedent(_Record):
+    """Trajectory-level guidance: a trajectory or segment to consult."""
+
+    kind: Literal["precedent"] = "precedent"
+    trajectory_id: str
+    step_span: StepSpan | None = None
+    summary: str
+
+
+class Lesson(_Record):
+    """Semantic-level guidance: a statement readable without replaying the source episode."""
+
+    kind: Literal["lesson"] = "lesson"
+    text: str
+
+
+class Procedure(_Record):
+    """Procedural-level guidance: reusable steps, parameters, and optionally code."""
+
+    kind: Literal["procedure"] = "procedure"
+    name: str
+    description: str = ""
+    steps: list[str] = Field(default_factory=list)
+    params: dict[str, str] = Field(default_factory=dict)
+    preconditions: list[str] = Field(default_factory=list)
+    termination: str | None = None
+    body: str | None = None
+    code: str | None = None
+    language: str | None = None
+
+
+Guidance = Annotated[Precedent | Lesson | Procedure, Field(discriminator="kind")]
+
+
+class Condition(_Record):
+    """One applicability condition. ``key`` makes it machine-checkable against a Context:
+    ``tool:<name>``, ``permission:<name>``, ``fact:<name>``, or ``executor:<substring>``."""
+
+    kind: ConditionKind
+    statement: str
+    essential: bool = True
+    key: str | None = None
+
+
+class Conditions(_Record):
+    when: str
+    items: list[Condition] = Field(default_factory=list)
+
+
+class EvidenceRef(_Record):
+    """Points to the trajectory segment that supports (or contradicts) a unit or relation."""
+
+    trajectory_id: str
+    step_span: StepSpan | None = None
+    role: Literal["supports", "contradicts"] = "supports"
+    derived: bool = False
+    note: str = ""
+
+
+class Reliability(_Record):
+    """Beta(alpha, beta) summary of supporting versus contradicting evidence.
+
+    An estimate with uncertainty, not a calibrated probability, and not utility: whether
+    using the unit pays off for an executor is tracked separately from usage events.
+    """
+
+    alpha: float = 1.0
+    beta: float = 1.0
+    check_level: CheckLevel = "none"
+    label_source: FeedbackSource | None = None
+    notes: str = ""
+
+    @property
+    def mean(self) -> float:
+        return self.alpha / (self.alpha + self.beta)
+
+    @property
+    def variance(self) -> float:
+        n = self.alpha + self.beta
+        return self.alpha * self.beta / (n * n * (n + 1))
+
+    @property
+    def observations(self) -> float:
+        return self.alpha + self.beta - 2.0
+
+    def observe(self, supports: bool, weight: float = 1.0) -> Reliability:
+        if supports:
+            return self.model_copy(update={"alpha": self.alpha + weight})
+        return self.model_copy(update={"beta": self.beta + weight})
+
+
+class ExperienceUnit(_Record):
+    """E = <g, c, e, r>: guidance, applicability conditions, execution evidence, reliability."""
+
+    id: str = Field(default_factory=lambda: new_id("exp"))
+    guidance: Guidance
+    conditions: Conditions
+    evidence: list[EvidenceRef] = Field(default_factory=list)
+    reliability: Reliability = Field(default_factory=Reliability)
+    types: list[ExperienceType] = Field(default_factory=list)
+    granularity: Granularity = "task"
+    application: ApplicationFunction | None = None
+    status: Status = "candidate"
+    origin: Origin = "agent_formed"
+    formed_by: str | None = None
+    task_family: str | None = None
+    tags: list[str] = Field(default_factory=list)
+    flags: list[str] = Field(default_factory=list)
+    version: int = 1
+    lineage: list[str] = Field(default_factory=list)
+    created_at: datetime = Field(default_factory=utcnow)
+    updated_at: datetime = Field(default_factory=utcnow)
+
+    @property
+    def form(self) -> Form:
+        return _FORM_OF_KIND[self.guidance.kind]
+
+    def guidance_text(self) -> str:
+        g = self.guidance
+        if isinstance(g, Lesson):
+            return g.text
+        if isinstance(g, Precedent):
+            return g.summary
+        parts = [g.name.replace("_", " ")]
+        if g.description:
+            parts.append(g.description)
+        parts.extend(f"{i + 1}. {s}" for i, s in enumerate(g.steps))
+        if not g.steps and g.body:
+            parts.append(g.body)
+        return "\n".join(parts)
+
+
+class Relation(_Record):
+    """A typed edge. Read its label together with ``check``: how the relation was established."""
+
+    id: str = Field(default_factory=lambda: new_id("rel"))
+    type: RelationType
+    src: str
+    dst: str
+    weight: float = 1.0
+    check: RelationCheck = "declared"
+    evidence: list[EvidenceRef] = Field(default_factory=list)
+    note: str = ""
+    created_at: datetime = Field(default_factory=utcnow)
+
+
+class UsageEvent(_Record):
+    """One consultation. Retrieved, selected, supplied, and applied are counted separately:
+    retrieval alone never shows use or benefit."""
+
+    id: str = Field(default_factory=lambda: new_id("use"))
+    task: str
+    episode_id: str | None = None
+    step: int | None = None
+    executor: str | None = None
+    task_family: str | None = None
+    trigger: str = "manual"
+    retrieved: list[str] = Field(default_factory=list)
+    selected: list[str] = Field(default_factory=list)
+    supplied: list[str] = Field(default_factory=list)
+    applied: list[str] | None = None
+    outcome: Outcome | None = None
+    trajectory_id: str | None = None
+    reviewed: bool = False
+    created_at: datetime = Field(default_factory=utcnow)
+
+
+class HistoryRecord(_Record):
+    """Append-only record of one change to a unit, with the check that justified it."""
+
+    unit_id: str
+    version: int
+    operation: str
+    check_level: CheckLevel = "none"
+    reason: str = ""
+    snapshot: dict[str, Any]
+    created_at: datetime = Field(default_factory=utcnow)

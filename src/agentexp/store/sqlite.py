@@ -1,0 +1,360 @@
+"""Embedded default backend: one SQLite file, FTS5 for lexical search, exact cosine search
+over key vectors with numpy. Needs no external service."""
+
+from __future__ import annotations
+
+import re
+import sqlite3
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
+from pathlib import Path
+
+import numpy as np
+
+from agentexp.model import (
+    CheckLevel,
+    ExperienceUnit,
+    Form,
+    HistoryRecord,
+    Origin,
+    Relation,
+    RelationType,
+    Status,
+    Trajectory,
+    UsageEvent,
+    utcnow,
+)
+from agentexp.store.base import Direction, IndexKey
+
+SCHEMA_VERSION = "1"
+
+_SCHEMA = """
+CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT);
+CREATE TABLE IF NOT EXISTS units (
+    id TEXT PRIMARY KEY, status TEXT, form TEXT, origin TEXT, version INTEGER, data TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS trajectories (id TEXT PRIMARY KEY, data TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS relations (
+    id TEXT PRIMARY KEY, type TEXT, src TEXT, dst TEXT, data TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS relations_src ON relations (src, type);
+CREATE INDEX IF NOT EXISTS relations_dst ON relations (dst, type);
+CREATE TABLE IF NOT EXISTS history (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT, unit_id TEXT, version INTEGER, data TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS history_unit ON history (unit_id, seq);
+CREATE TABLE IF NOT EXISTS keys (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT, unit_id TEXT, kind TEXT, text TEXT, vector BLOB
+);
+CREATE INDEX IF NOT EXISTS keys_unit ON keys (unit_id);
+CREATE VIRTUAL TABLE IF NOT EXISTS keys_fts USING fts5 (text, unit_id UNINDEXED);
+CREATE TABLE IF NOT EXISTS usage (id TEXT PRIMARY KEY, data TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS usage_units (
+    usage_id TEXT, unit_id TEXT, PRIMARY KEY (usage_id, unit_id)
+);
+CREATE INDEX IF NOT EXISTS usage_units_unit ON usage_units (unit_id);
+"""
+
+_TOKEN = re.compile(r"\w+", re.UNICODE)
+
+
+class SQLiteGraphStore:
+    """``SQLiteGraphStore("exp.db")`` for a file, ``SQLiteGraphStore(":memory:")`` for tests."""
+
+    def __init__(self, path: str | Path = ":memory:") -> None:
+        self.path = str(path)
+        self._conn = sqlite3.connect(self.path, isolation_level=None, check_same_thread=False)
+        self._conn.execute("PRAGMA foreign_keys = ON")
+        if self.path != ":memory:":
+            self._conn.execute("PRAGMA journal_mode = WAL")
+        self._depth = 0
+        self._vector_cache: tuple[list[str], np.ndarray] | None = None
+        self._conn.executescript(_SCHEMA)
+        self._conn.execute(
+            "INSERT OR IGNORE INTO meta (key, value) VALUES ('schema_version', ?)",
+            (SCHEMA_VERSION,),
+        )
+
+    # --- transactions ---------------------------------------------------------------------
+
+    @contextmanager
+    def transaction(self) -> Iterator[None]:
+        """Nestable; only the outermost level commits or rolls back."""
+        if self._depth == 0:
+            self._conn.execute("BEGIN")
+        self._depth += 1
+        try:
+            yield
+        except BaseException:
+            self._depth -= 1
+            if self._depth == 0:
+                self._conn.execute("ROLLBACK")
+                self._vector_cache = None
+            raise
+        else:
+            self._depth -= 1
+            if self._depth == 0:
+                self._conn.execute("COMMIT")
+
+    def close(self) -> None:
+        self._conn.close()
+
+    # --- units ----------------------------------------------------------------------------
+
+    def put_unit(
+        self,
+        unit: ExperienceUnit,
+        *,
+        operation: str = "insert",
+        check_level: CheckLevel = "none",
+        reason: str = "",
+    ) -> ExperienceUnit:
+        with self.transaction():
+            self._conn.execute(
+                """INSERT INTO units (id, status, form, origin, version, data)
+                   VALUES (?, ?, ?, ?, ?, ?)
+                   ON CONFLICT (id) DO UPDATE SET status = excluded.status,
+                     form = excluded.form, origin = excluded.origin,
+                     version = excluded.version, data = excluded.data""",
+                (
+                    unit.id,
+                    unit.status,
+                    unit.form,
+                    unit.origin,
+                    unit.version,
+                    unit.model_dump_json(),
+                ),
+            )
+            record = HistoryRecord(
+                unit_id=unit.id,
+                version=unit.version,
+                operation=operation,
+                check_level=check_level,
+                reason=reason,
+                snapshot=unit.model_dump(mode="json"),
+            )
+            self._conn.execute(
+                "INSERT INTO history (unit_id, version, data) VALUES (?, ?, ?)",
+                (unit.id, unit.version, record.model_dump_json()),
+            )
+        return unit
+
+    def update_unit(
+        self,
+        unit: ExperienceUnit,
+        *,
+        operation: str,
+        check_level: CheckLevel = "none",
+        reason: str = "",
+    ) -> ExperienceUnit:
+        current = self.get_unit(unit.id)
+        version = (current.version if current else unit.version - 1) + 1
+        updated = unit.model_copy(update={"version": version, "updated_at": utcnow()})
+        return self.put_unit(updated, operation=operation, check_level=check_level, reason=reason)
+
+    def get_unit(self, unit_id: str) -> ExperienceUnit | None:
+        row = self._conn.execute("SELECT data FROM units WHERE id = ?", (unit_id,)).fetchone()
+        return ExperienceUnit.model_validate_json(row[0]) if row else None
+
+    def list_units(
+        self,
+        *,
+        status: Status | Sequence[Status] | None = None,
+        form: Form | None = None,
+        origin: Origin | None = None,
+    ) -> list[ExperienceUnit]:
+        clauses, params = [], []
+        if status is not None:
+            statuses = [status] if isinstance(status, str) else list(status)
+            clauses.append(f"status IN ({','.join('?' * len(statuses))})")
+            params.extend(statuses)
+        if form is not None:
+            clauses.append("form = ?")
+            params.append(form)
+        if origin is not None:
+            clauses.append("origin = ?")
+            params.append(origin)
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        rows = self._conn.execute(f"SELECT data FROM units {where} ORDER BY rowid", params)
+        return [ExperienceUnit.model_validate_json(r[0]) for r in rows]
+
+    def history(self, unit_id: str) -> list[HistoryRecord]:
+        rows = self._conn.execute(
+            "SELECT data FROM history WHERE unit_id = ? ORDER BY seq", (unit_id,)
+        )
+        return [HistoryRecord.model_validate_json(r[0]) for r in rows]
+
+    # --- trajectories ---------------------------------------------------------------------
+
+    def put_trajectory(self, trajectory: Trajectory) -> None:
+        with self.transaction():
+            self._conn.execute(
+                """INSERT INTO trajectories (id, data) VALUES (?, ?)
+                   ON CONFLICT (id) DO UPDATE SET data = excluded.data""",
+                (trajectory.id, trajectory.model_dump_json()),
+            )
+
+    def get_trajectory(self, trajectory_id: str) -> Trajectory | None:
+        row = self._conn.execute(
+            "SELECT data FROM trajectories WHERE id = ?", (trajectory_id,)
+        ).fetchone()
+        return Trajectory.model_validate_json(row[0]) if row else None
+
+    def list_trajectories(self) -> list[Trajectory]:
+        rows = self._conn.execute("SELECT data FROM trajectories ORDER BY rowid")
+        return [Trajectory.model_validate_json(r[0]) for r in rows]
+
+    # --- relations ------------------------------------------------------------------------
+
+    def add_relation(self, relation: Relation) -> None:
+        with self.transaction():
+            self._conn.execute(
+                """INSERT INTO relations (id, type, src, dst, data) VALUES (?, ?, ?, ?, ?)
+                   ON CONFLICT (id) DO UPDATE SET data = excluded.data""",
+                (
+                    relation.id,
+                    relation.type,
+                    relation.src,
+                    relation.dst,
+                    relation.model_dump_json(),
+                ),
+            )
+
+    def remove_relation(self, relation_id: str) -> None:
+        with self.transaction():
+            self._conn.execute("DELETE FROM relations WHERE id = ?", (relation_id,))
+
+    def relations(
+        self,
+        node_id: str,
+        *,
+        types: Sequence[RelationType] | None = None,
+        direction: Direction = "out",
+    ) -> list[Relation]:
+        ends = {"out": ["src"], "in": ["dst"], "both": ["src", "dst"]}[direction]
+        where = " OR ".join(f"{end} = ?" for end in ends)
+        params: list[str] = [node_id] * len(ends)
+        sql = f"SELECT data FROM relations WHERE ({where})"
+        if types:
+            sql += f" AND type IN ({','.join('?' * len(types))})"
+            params.extend(types)
+        rows = self._conn.execute(sql + " ORDER BY rowid", params)
+        return [Relation.model_validate_json(r[0]) for r in rows]
+
+    # --- index keys -----------------------------------------------------------------------
+
+    def put_keys(self, unit_id: str, keys: Sequence[IndexKey]) -> None:
+        with self.transaction():
+            self._conn.execute("DELETE FROM keys WHERE unit_id = ?", (unit_id,))
+            self._conn.execute("DELETE FROM keys_fts WHERE unit_id = ?", (unit_id,))
+            for key in keys:
+                blob = (
+                    np.asarray(key.vector, dtype=np.float32).tobytes()
+                    if key.vector is not None
+                    else None
+                )
+                self._conn.execute(
+                    "INSERT INTO keys (unit_id, kind, text, vector) VALUES (?, ?, ?, ?)",
+                    (unit_id, key.kind, key.text, blob),
+                )
+                self._conn.execute(
+                    "INSERT INTO keys_fts (text, unit_id) VALUES (?, ?)", (key.text, unit_id)
+                )
+            self._vector_cache = None
+
+    def keys(self, unit_id: str) -> list[IndexKey]:
+        rows = self._conn.execute(
+            "SELECT kind, text, vector FROM keys WHERE unit_id = ? ORDER BY seq", (unit_id,)
+        )
+        return [
+            IndexKey(
+                kind=kind,
+                text=text,
+                vector=np.frombuffer(blob, dtype=np.float32).tolist() if blob else None,
+            )
+            for kind, text, blob in rows
+        ]
+
+    def search_lexical(self, text: str, *, limit: int = 20) -> list[tuple[str, float]]:
+        tokens = list(dict.fromkeys(t.lower() for t in _TOKEN.findall(text)))
+        if not tokens:
+            return []
+        query = " OR ".join('"' + t.replace('"', '""') + '"' for t in tokens)
+        rows = self._conn.execute(
+            """SELECT unit_id, bm25(keys_fts) FROM keys_fts WHERE keys_fts MATCH ?
+               ORDER BY bm25(keys_fts) LIMIT ?""",
+            (query, limit * 5),
+        )
+        best: dict[str, float] = {}
+        for unit_id, score in rows:
+            best[unit_id] = max(best.get(unit_id, float("-inf")), -score)
+        return sorted(best.items(), key=lambda kv: kv[1], reverse=True)[:limit]
+
+    def search_vectors(
+        self, vector: Sequence[float], *, limit: int = 20
+    ) -> list[tuple[str, float]]:
+        ids, matrix = self._vectors()
+        query = np.asarray(vector, dtype=np.float32)
+        if not ids or matrix.shape[1] != query.shape[0]:
+            return []
+        norm = np.linalg.norm(query)
+        if norm == 0:
+            return []
+        scores = matrix @ (query / norm)
+        best: dict[str, float] = {}
+        for unit_id, score in zip(ids, scores.tolist(), strict=True):
+            best[unit_id] = max(best.get(unit_id, float("-inf")), score)
+        return sorted(best.items(), key=lambda kv: kv[1], reverse=True)[:limit]
+
+    def _vectors(self) -> tuple[list[str], np.ndarray]:
+        if self._vector_cache is None:
+            rows = self._conn.execute(
+                "SELECT unit_id, vector FROM keys WHERE vector IS NOT NULL ORDER BY seq"
+            ).fetchall()
+            ids = [r[0] for r in rows]
+            vecs = [np.frombuffer(r[1], dtype=np.float32) for r in rows]
+            dims = {v.shape[0] for v in vecs}
+            if len(dims) > 1:  # mixed embedders: keep the most recent dimension only
+                dim = vecs[-1].shape[0]
+                keep = [i for i, v in enumerate(vecs) if v.shape[0] == dim]
+                ids, vecs = [ids[i] for i in keep], [vecs[i] for i in keep]
+            if vecs:
+                matrix = np.vstack(vecs)
+                norms = np.linalg.norm(matrix, axis=1, keepdims=True)
+                matrix = matrix / np.where(norms == 0, 1, norms)
+            else:
+                matrix = np.zeros((0, 0), dtype=np.float32)
+            self._vector_cache = (ids, matrix)
+        return self._vector_cache
+
+    # --- usage ----------------------------------------------------------------------------
+
+    def put_usage(self, event: UsageEvent) -> None:
+        unit_ids = set(event.retrieved) | set(event.selected) | set(event.supplied)
+        unit_ids |= set(event.applied or [])
+        with self.transaction():
+            self._conn.execute(
+                """INSERT INTO usage (id, data) VALUES (?, ?)
+                   ON CONFLICT (id) DO UPDATE SET data = excluded.data""",
+                (event.id, event.model_dump_json()),
+            )
+            self._conn.executemany(
+                "INSERT OR IGNORE INTO usage_units (usage_id, unit_id) VALUES (?, ?)",
+                [(event.id, uid) for uid in sorted(unit_ids)],
+            )
+
+    def get_usage(self, usage_id: str) -> UsageEvent | None:
+        row = self._conn.execute("SELECT data FROM usage WHERE id = ?", (usage_id,)).fetchone()
+        return UsageEvent.model_validate_json(row[0]) if row else None
+
+    def usage_for(self, unit_id: str) -> list[UsageEvent]:
+        rows = self._conn.execute(
+            """SELECT u.data FROM usage u JOIN usage_units uu ON uu.usage_id = u.id
+               WHERE uu.unit_id = ? ORDER BY u.rowid""",
+            (unit_id,),
+        )
+        return [UsageEvent.model_validate_json(r[0]) for r in rows]
+
+    def list_usage(self) -> list[UsageEvent]:
+        rows = self._conn.execute("SELECT data FROM usage ORDER BY rowid")
+        return [UsageEvent.model_validate_json(r[0]) for r in rows]

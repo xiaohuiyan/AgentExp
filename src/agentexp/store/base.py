@@ -1,0 +1,112 @@
+"""Storage protocol. One typed property graph holds trajectories, experience units, and the
+relations among them; index keys are the access points that retrieval matches against."""
+
+from __future__ import annotations
+
+from collections.abc import Sequence
+from contextlib import AbstractContextManager
+from typing import Literal, Protocol
+
+from pydantic import BaseModel, Field
+
+from agentexp.model import (
+    CheckLevel,
+    ExperienceUnit,
+    Form,
+    HistoryRecord,
+    Origin,
+    Relation,
+    RelationType,
+    Status,
+    Trajectory,
+    UsageEvent,
+)
+
+KeyKind = Literal["task", "condition", "symptom", "guidance", "tag"]
+Direction = Literal["out", "in", "both"]
+
+
+class IndexKey(BaseModel):
+    """An access point for a unit: a task description, an applicability condition, an observable
+    symptom such as an error signature, or the guidance text itself."""
+
+    kind: KeyKind
+    text: str
+    vector: list[float] | None = Field(default=None, repr=False)
+
+
+class GraphStore(Protocol):
+    # units
+    def put_unit(
+        self,
+        unit: ExperienceUnit,
+        *,
+        operation: str = "insert",
+        check_level: CheckLevel = "none",
+        reason: str = "",
+    ) -> ExperienceUnit: ...
+
+    def update_unit(
+        self,
+        unit: ExperienceUnit,
+        *,
+        operation: str,
+        check_level: CheckLevel = "none",
+        reason: str = "",
+    ) -> ExperienceUnit: ...
+
+    def get_unit(self, unit_id: str) -> ExperienceUnit | None: ...
+
+    def list_units(
+        self,
+        *,
+        status: Status | Sequence[Status] | None = None,
+        form: Form | None = None,
+        origin: Origin | None = None,
+    ) -> list[ExperienceUnit]: ...
+
+    def history(self, unit_id: str) -> list[HistoryRecord]: ...
+
+    # trajectories
+    def put_trajectory(self, trajectory: Trajectory) -> None: ...
+
+    def get_trajectory(self, trajectory_id: str) -> Trajectory | None: ...
+
+    def list_trajectories(self) -> list[Trajectory]: ...
+
+    # relations
+    def add_relation(self, relation: Relation) -> None: ...
+
+    def remove_relation(self, relation_id: str) -> None: ...
+
+    def relations(
+        self,
+        node_id: str,
+        *,
+        types: Sequence[RelationType] | None = None,
+        direction: Direction = "out",
+    ) -> list[Relation]: ...
+
+    # index keys
+    def put_keys(self, unit_id: str, keys: Sequence[IndexKey]) -> None: ...
+
+    def keys(self, unit_id: str) -> list[IndexKey]: ...
+
+    def search_lexical(self, text: str, *, limit: int = 20) -> list[tuple[str, float]]: ...
+
+    def search_vectors(
+        self, vector: Sequence[float], *, limit: int = 20
+    ) -> list[tuple[str, float]]: ...
+
+    # usage
+    def put_usage(self, event: UsageEvent) -> None: ...
+
+    def get_usage(self, usage_id: str) -> UsageEvent | None: ...
+
+    def usage_for(self, unit_id: str) -> list[UsageEvent]: ...
+
+    def list_usage(self) -> list[UsageEvent]: ...
+
+    def transaction(self) -> AbstractContextManager[None]: ...
+
+    def close(self) -> None: ...

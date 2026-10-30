@@ -1,0 +1,133 @@
+from agentexp.model import (
+    Conditions,
+    ExperienceUnit,
+    Lesson,
+    Relation,
+    Trajectory,
+    UsageEvent,
+)
+from agentexp.store import IndexKey, SQLiteGraphStore
+
+
+def unit(text: str = "Check declared dependencies first.", **kw) -> ExperienceUnit:
+    return ExperienceUnit(
+        guidance=Lesson(text=text), conditions=Conditions(when="import failure"), **kw
+    )
+
+
+def test_unit_round_trip_writes_history(store: SQLiteGraphStore):
+    u = unit()
+    store.put_unit(u, operation="insert", reason="formed")
+    assert store.get_unit(u.id) == u
+    history = store.history(u.id)
+    assert [(h.version, h.operation, h.reason) for h in history] == [(1, "insert", "formed")]
+
+
+def test_updating_a_unit_bumps_its_version(store: SQLiteGraphStore):
+    u = unit()
+    store.put_unit(u)
+    stored = store.update_unit(
+        u.model_copy(update={"status": "admitted"}), operation="admit", check_level="support"
+    )
+    assert stored.version == 2
+    assert store.get_unit(u.id).status == "admitted"
+    ops = [(h.version, h.operation, h.check_level) for h in store.history(u.id)]
+    assert ops == [(1, "insert", "none"), (2, "admit", "support")]
+    assert store.history(u.id)[0].snapshot["status"] == "candidate"
+
+
+def test_list_units_filters_by_status_and_form(store: SQLiteGraphStore):
+    a = unit(status="admitted")
+    c = unit("other")
+    store.put_unit(a)
+    store.put_unit(c)
+    assert [u.id for u in store.list_units(status="admitted")] == [a.id]
+    assert {u.id for u in store.list_units(form="semantic")} == {a.id, c.id}
+    assert store.list_units(form="procedural") == []
+
+
+def test_trajectory_round_trip(store: SQLiteGraphStore, repair_trajectory: Trajectory):
+    store.put_trajectory(repair_trajectory)
+    assert store.get_trajectory(repair_trajectory.id) == repair_trajectory
+    assert [t.id for t in store.list_trajectories()] == [repair_trajectory.id]
+
+
+def test_relations_by_type_and_direction(store: SQLiteGraphStore):
+    r1 = Relation(type="fixed_by", src="a", dst="b", check="observed")
+    r2 = Relation(type="requires", src="b", dst="c")
+    store.add_relation(r1)
+    store.add_relation(r2)
+    assert store.relations("a") == [r1]
+    assert store.relations("b", direction="in") == [r1]
+    assert store.relations("b", direction="both", types=["requires"]) == [r2]
+    store.remove_relation(r1.id)
+    assert store.relations("a") == []
+
+
+def test_lexical_search_matches_error_signatures(store: SQLiteGraphStore):
+    u1, u2 = unit(), unit("Pin the flask version.")
+    store.put_unit(u1)
+    store.put_unit(u2)
+    store.put_keys(
+        u1.id, [IndexKey(kind="symptom", text="ModuleNotFoundError: No module named 'requests'")]
+    )
+    store.put_keys(u2.id, [IndexKey(kind="task", text="upgrade flask safely")])
+    hits = store.search_lexical("ModuleNotFoundError: No module named 'numpy'", limit=5)
+    assert hits[0][0] == u1.id
+    assert all(uid != u2.id for uid, _ in hits)
+    assert store.search_lexical("!!! ''", limit=5) == []
+
+
+def test_put_keys_replaces_previous_keys(store: SQLiteGraphStore):
+    u = unit()
+    store.put_unit(u)
+    store.put_keys(u.id, [IndexKey(kind="task", text="alpha beta")])
+    store.put_keys(u.id, [IndexKey(kind="task", text="gamma")])
+    assert store.search_lexical("alpha", limit=5) == []
+    assert [k.text for k in store.keys(u.id)] == ["gamma"]
+
+
+def test_vector_search_returns_nearest_unit(store: SQLiteGraphStore):
+    u1, u2 = unit(), unit("b")
+    store.put_unit(u1)
+    store.put_unit(u2)
+    store.put_keys(u1.id, [IndexKey(kind="task", text="x", vector=[1.0, 0.0, 0.0])])
+    store.put_keys(u2.id, [IndexKey(kind="task", text="y", vector=[0.0, 1.0, 0.0])])
+    hits = store.search_vectors([0.9, 0.1, 0.0], limit=1)
+    assert hits[0][0] == u1.id and hits[0][1] > 0.9
+
+
+def test_usage_events_are_stored_and_updated(store: SQLiteGraphStore):
+    ev = UsageEvent(task="t", retrieved=["a", "b"], selected=["a"], supplied=["a"])
+    store.put_usage(ev)
+    store.put_usage(ev.model_copy(update={"applied": ["a"], "outcome": "success"}))
+    assert store.get_usage(ev.id).applied == ["a"]
+    assert [e.id for e in store.usage_for("a")] == [ev.id]
+    assert [e.id for e in store.usage_for("b")] == [ev.id]
+    assert store.usage_for("z") == []
+
+
+def test_file_store_persists_across_reopen(tmp_path):
+    path = tmp_path / "exp.db"
+    s = SQLiteGraphStore(path)
+    u = unit()
+    s.put_unit(u)
+    s.put_keys(u.id, [IndexKey(kind="task", text="persisted key", vector=[0.0, 1.0])])
+    s.close()
+    s2 = SQLiteGraphStore(path)
+    assert s2.get_unit(u.id) == u
+    assert s2.search_lexical("persisted", limit=1)[0][0] == u.id
+    assert s2.search_vectors([0.0, 1.0], limit=1)[0][0] == u.id
+    s2.close()
+
+
+def test_transaction_rolls_back_on_error(store: SQLiteGraphStore):
+    u = unit()
+    try:
+        with store.transaction():
+            store.put_unit(u)
+            raise RuntimeError("boom")
+    except RuntimeError:
+        pass
+    assert store.get_unit(u.id) is None
+    assert store.history(u.id) == []
