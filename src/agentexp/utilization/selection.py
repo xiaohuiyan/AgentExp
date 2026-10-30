@@ -57,6 +57,8 @@ class Selected(BaseModel):
     source: str
     checks: list[ConditionCheck]
     open_checks: list[str]
+    unmet: list[str] = []
+    """Non-essential conditions that do not hold here."""
     utility: float
 
 
@@ -165,9 +167,7 @@ class Selector:
             if check.status == "contradicted" and check.condition.essential:
                 return f"contradicted: {check.condition.statement}"
         open_checks = [ch.condition.statement for ch in checks if ch.status == "unresolved"]
-        open_checks += [
-            f"not met: {ch.condition.statement}" for ch in checks if ch.status == "contradicted"
-        ]
+        unmet = [ch.condition.statement for ch in checks if ch.status == "contradicted"]
         u = utility(self.store, c.unit.id, executor=context.executor).mean
         score = w_rel * (c.score / top) + w_reliability * c.unit.reliability.mean + w_utility * u
         return Selected(
@@ -176,6 +176,7 @@ class Selector:
             source=c.source,
             checks=checks,
             open_checks=open_checks,
+            unmet=unmet,
             utility=u,
         )
 

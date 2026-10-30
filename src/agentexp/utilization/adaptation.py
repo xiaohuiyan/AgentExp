@@ -28,6 +28,7 @@ class GuidanceItem(BaseModel):
     when: str
     function: ApplicationFunction
     open_checks: list[str] = []
+    unmet: list[str] = []
     source: str = "match"
     reliability: float = 0.5
     code: str | None = None
@@ -59,11 +60,13 @@ class SituatedGuidance(BaseModel):
         ]
         for n, item in enumerate(self.items, 1):
             label = {"trajectory": "precedent", "semantic": "lesson", "procedural": "procedure"}
-            lines.append(f"[{n}] {label[item.form]} · reliability {item.reliability:.2f}")
+            lines.append(f"[{n}] {label[item.form]} (reliability {item.reliability:.2f})")
             lines.extend(f"    {line}" for line in item.text.splitlines())
             lines.append(f"    Applies when: {item.when}")
             if item.open_checks:
                 lines.append(f"    Check first: {'; '.join(item.open_checks)}")
+            if item.unmet:
+                lines.append(f"    Not met here: {'; '.join(item.unmet)}")
             if item.code:
                 lines.append("    Code:")
                 lines.extend(f"      {line}" for line in item.code.splitlines())
@@ -76,7 +79,9 @@ class Adapter(Protocol):
     def adapt(self, selection: Selection, query: Query, context: Context) -> SituatedGuidance: ...
 
 
-def _item(unit: ExperienceUnit, source: str, open_checks: list[str]) -> GuidanceItem:
+def _item(
+    unit: ExperienceUnit, source: str, open_checks: list[str], unmet: list[str]
+) -> GuidanceItem:
     text = unit.guidance_text()
     return GuidanceItem(
         unit_id=unit.id,
@@ -86,6 +91,7 @@ def _item(unit: ExperienceUnit, source: str, open_checks: list[str]) -> Guidance
         when=unit.conditions.when,
         function=unit.application or _DEFAULT_FUNCTION[unit.form],
         open_checks=open_checks,
+        unmet=unmet,
         source=source,
         reliability=unit.reliability.mean,
         code=unit.guidance.code if isinstance(unit.guidance, Procedure) else None,
@@ -101,7 +107,7 @@ class DirectUse:
     def adapt(self, selection: Selection, query: Query, context: Context) -> SituatedGuidance:
         return SituatedGuidance(
             decision=selection.decision,
-            items=[_item(s.unit, s.source, s.open_checks) for s in selection.items],
+            items=[_item(s.unit, s.source, s.open_checks, s.unmet) for s in selection.items],
             reason=selection.reason,
             adapter=self.name,
         )

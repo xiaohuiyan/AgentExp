@@ -34,6 +34,7 @@ from agentexp.model import (
     UsageEvent,
     new_id,
 )
+from agentexp.organization import index_unit
 from agentexp.store.base import GraphStore
 from agentexp.store.sqlite import SQLiteGraphStore
 from agentexp.utilization import (
@@ -67,7 +68,10 @@ class ExperienceLibrary:
         runner: Runner | None = None,
         retriever_options: dict[str, Any] | None = None,
         selector_options: dict[str, Any] | None = None,
+        reindex: bool = False,
     ) -> None:
+        """``reindex=True`` re-embeds the index keys when the library was indexed with a
+        different embedder; vectors from two embedders cannot be compared."""
         self.store = store
         self.llm = llm
         self.embedder = embedder or HashEmbedder()
@@ -84,6 +88,26 @@ class ExperienceLibrary:
             retriever_options=self.retriever_options,
             selector_options=self.selector_options,
         )
+        indexed_with = store.get_meta("embedder")
+        if indexed_with is None:
+            store.set_meta("embedder", self.embedder.name)
+        elif indexed_with != self.embedder.name:
+            if not reindex:
+                raise ValueError(
+                    f"this library was indexed with the {indexed_with!r} embedder; open it with "
+                    f"the same embedder, or pass reindex=True to re-embed with "
+                    f"{self.embedder.name!r}"
+                )
+            self.reindex()
+
+    def reindex(self) -> int:
+        """Rebuild the index keys of admitted units with the current embedder."""
+        units = self.store.list_units(status="admitted")
+        with self.store.transaction():
+            for unit in units:
+                index_unit(self.store, self.embedder, unit)
+            self.store.set_meta("embedder", self.embedder.name)
+        return len(units)
 
     @classmethod
     def open(cls, path: str | Path = "agentexp.db", **kwargs: Any) -> ExperienceLibrary:

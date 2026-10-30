@@ -70,6 +70,31 @@ class ConditionOut(BaseModel):
         return Condition(**self.model_dump())
 
 
+_MODIFYING = re.compile(
+    r"\b(?:pip3?|uv|poetry|conda|npm|yarn|pnpm|apt(?:-get)?|brew|cargo|gem)\s+"
+    r"(?:install|add|remove|uninstall|update|upgrade)\b"
+    r"|^\s*(?:edit|write|create|delete|patch)\s*:"
+    r"|\b(?:rm|mv|chmod|chown)\s"
+    r"|\bgit\s+(?:commit|push|reset|checkout|rebase|merge)\b",
+    re.IGNORECASE,
+)
+
+
+def modifies_environment(action: str) -> bool:
+    """Whether an action changes the environment (installs, edits, deletes) rather than
+    inspecting it. Heuristic: an LLM former states such permissions explicitly."""
+    return bool(_MODIFYING.search(action))
+
+
+def write_permission(essential: bool) -> Condition:
+    return Condition(
+        kind="permission",
+        statement="may modify the environment",
+        key="permission:write_env",
+        essential=essential,
+    )
+
+
 def outcome_types(trajectory: Trajectory) -> list[ExperienceType]:
     return {"success": ["success"], "failure": ["failure"]}.get(trajectory.outcome, [])
 

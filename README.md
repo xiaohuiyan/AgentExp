@@ -2,40 +2,204 @@
 
 **An experience library for LLM agents — from trajectories to experience.**
 
-AgentExp lets an agent keep what it learned in earlier episodes and use it in later ones.
-It forms experience from task trajectories, stores it as a typed graph, supplies situated
+An agent that resolved a problem in one episode often repeats the same diagnostic detour in
+the next. AgentExp keeps what the agent learned and supplies it when it applies: it forms
+experience from task trajectories, stores it as a typed graph, hands the agent situated
 guidance for the current decision, and maintains the library as new evidence arrives.
 
-It is the reference implementation of the survey
+AgentExp is the reference implementation of the survey
 [*From Trajectories to Experience: A Survey of Experience-Driven LLM Agents*](https://www.preprints.org/manuscript/202610.0937)
-([paper list](https://github.com/xiaohuiyan/awesome-experience-driven-agents)).
+([paper list](https://github.com/xiaohuiyan/awesome-experience-driven-agents)). Its data
+model and module boundaries follow the survey's framework, so the library can also serve as a
+testbed for the mechanisms the survey compares.
 
-> Status: pre-release (`0.1.0.dev0`). The API may change.
+> Status: pre-release (`0.1.0.dev0`). The API may change before 0.1.
 
 ## Install
 
 ```bash
-pip install agentexp            # core: SQLite graph store, no external services
+pip install agentexp            # core: embedded SQLite graph store, no external services
 pip install "agentexp[all]"     # + Anthropic, OpenAI-compatible, and MCP integrations
 ```
 
-## Concepts in one minute
+Python 3.11+.
 
-An **experience unit** is `E = <g, c, e, r>`: the *guidance* it gives, the *conditions* under
-which it applies, the *evidence* (trajectory segments) behind it, and an evaluation of its
-*reliability*. Guidance takes one of three forms: a **precedent** (a past trajectory to consult),
-a **lesson** (a conditional statement), or a **procedure** (reusable steps or code).
+## Quickstart
 
-AgentExp separates the four lifecycle functions:
+```python
+from agentexp import Context, ExperienceLibrary, Step
 
-| Function | Call | Result |
+lib = ExperienceLibrary.open("exp.db")
+
+# 1. Formation: propose candidate experience from a finished trajectory.
+lib.form(trajectory)            # a Trajectory, or Trajectory.from_openai_messages(...)
+
+# 2. Maintenance: decide what to admit (and consolidate, refine, retire).
+lib.maintain()
+
+# 3. Utilization: situated guidance for the current decision, or nothing.
+guidance = lib.utilize(
+    "Make the failing tests pass",
+    history=[Step(action="run: pytest", error="ModuleNotFoundError: No module named 'yaml'")],
+    context=Context(permissions=["read_env"]),
+)
+prompt_block = guidance.render()   # put this in the agent's context
+
+# 4. Report what the agent actually followed and how the episode ended.
+lib.record_outcome(guidance.usage_id, outcome="success", applied=guidance.unit_ids()[:1])
+```
+
+[`examples/01_quickstart.py`](examples/01_quickstart.py) runs this end to end, offline, on
+the survey's running example. Because the agent in it may only read the environment, it
+receives the diagnosis but not the installation procedure.
+
+For an agent loop, `Episode` records the steps, links consultations to the outcome, and in
+closed-loop mode forms and maintains experience when the episode ends:
+
+```python
+with lib.episode(task, context, mode="closed_loop") as ep:   # or mode="frozen"
+    g = ep.maybe_consult()                 # fires at task start, after errors, before rm -rf ...
+    ...                                    # run the agent; ep.record(Step(...)) each step
+    ep.mark_applied(g.unit_ids())          # what the agent actually followed
+    ep.finish("success")
+```
+
+## Concepts
+
+An **experience unit** is `E = <g, c, e, r>`:
+
+| Dimension | Field | Question it answers |
 |---|---|---|
-| Formation | `lib.form(trajectory)` | candidate units — never admitted directly |
-| Maintenance | `lib.maintain(candidates)` | admit, consolidate, refine, retire — all versioned |
-| Utilization | `lib.utilize(task, history, context)` | situated guidance for this decision, or nothing |
-| Organization | automatic | index keys and typed relations (`fixed_by`, `requires`, `derived_from`, …) |
+| guidance `g` | `guidance` | What should the agent do, avoid, check, or consult? |
+| applicability conditions `c` | `conditions` | When does it apply? Keyed conditions (`tool:`, `permission:`, `fact:`, `executor:`) are checked automatically. |
+| execution evidence `e` | `evidence` | Which trajectory segments support it, and which contradict it? |
+| reliability evaluation `r` | `reliability` | How strong is that support, and how uncertain? |
 
-See [docs/design.md](docs/design.md) for the full design.
+Guidance takes one of three forms: a **precedent** (a trajectory segment to consult), a
+**lesson** (a conditional statement), or a **procedure** (reusable steps or code).
+Reliability is stored on the unit; **utility** — whether using it pays off for a given
+executor — is estimated separately from usage records.
+
+The library separates the survey's four lifecycle functions:
+
+| Function | Package | Calls |
+|---|---|---|
+| Formation | `agentexp.formation` | `lib.form()`; precedent, corrective, procedure, reflective, contrastive, and generalizing formers |
+| Organization | `agentexp.organization` | automatic: index keys and typed relations |
+| Utilization | `agentexp.utilization` | `lib.utilize()`: triggering, selection, adaptation, application |
+| Maintenance | `agentexp.maintenance` | `lib.maintain()`: admission, consolidation, refinement, retirement |
+
+### What the library guarantees
+
+- **Formation only proposes.** New experience is a candidate until maintenance admits it.
+- **Retrieval is not use.** Each consultation records which units were retrieved, selected,
+  supplied, and — when the agent reports it — applied. Only applied units with an outcome
+  count toward utility.
+- **Adaptation writes nothing.** Situated guidance is for the current decision; turning an
+  in-episode correction into experience goes through formation and maintenance.
+- **Fit is checked, not assumed.** A unit whose essential condition is contradicted (say, an
+  installation procedure in a read-only environment) is excluded; unresolved conditions are
+  passed on as checks for the agent.
+- **Every change is versioned.** Maintenance plans before it writes (`dry_run=True`), records
+  the check behind each decision (support, paired comparison, or collection-level test), and
+  any unit can be rolled back. Human-authored skills are never rewritten.
+
+## Graph storage
+
+One typed property graph holds trajectories, experience units, and relations, each recorded
+with how it was established (`observed`, `llm_judged`, `similarity`, `declared`):
+
+- `derived_from` (unit → source trajectory), `implemented_by` (lesson → procedure)
+- `fixed_by` (failure → observed correction), `contradicts`, `similar_to`
+- `part_of`, `specializes`, `variant_of`
+- `requires`, `alternative_to`, `conflicts_with`, `followed_by`
+- `merged_into`, `supersedes`
+
+Retrieval combines lexical (FTS5) and vector search over index keys — task descriptions,
+applicability conditions, observed error signatures, guidance — and expands along
+`fixed_by`, `requires`, and `implemented_by`, so a matched failure can bring its correction.
+The default backend is a single SQLite file; `GraphStore` is a protocol for other backends.
+
+## LLMs and embeddings
+
+Formation works offline with heuristics (precedents, error→fix lessons, step lists). An LLM
+adds reflective, contrastive, and generalizing lessons, parameterized procedures, LLM-backed
+adaptation, and refinement of units that fail in use.
+
+```python
+from agentexp.llm.anthropic import AnthropicLLM            # pip install "agentexp[anthropic]"
+from agentexp.llm.openai_compat import OpenAICompatLLM, OpenAICompatEmbedder
+
+lib = ExperienceLibrary.open(
+    "exp.db",
+    llm=AnthropicLLM(),                                     # claude-opus-5-5 by default
+    embedder=OpenAICompatEmbedder("text-embedding-3-small"),
+)
+```
+
+`OpenAICompatLLM` works with any OpenAI-compatible endpoint (vLLM, Ollama, hosted gateways).
+The default `HashEmbedder` is offline and deterministic; use a real embedding model for
+paraphrase matching. A library remembers its embedder; switch with `reindex=True`.
+
+## Integrations
+
+**MCP.** `agentexp mcp --db exp.db` serves `exp_consult`, `exp_feedback`,
+`exp_record_trajectory`, `exp_propose`, and `exp_show` to any MCP client:
+
+```bash
+claude mcp add agentexp -- agentexp mcp --db ~/.agentexp/exp.db
+```
+
+See [`examples/03_mcp_claude_code.md`](examples/03_mcp_claude_code.md).
+
+**Agent Skills.** `lib.import_skills("skills/")` imports `SKILL.md` folders as authored
+procedural experience ([`examples/02_import_skills.py`](examples/02_import_skills.py)).
+
+**Transcripts.** `Trajectory.from_openai_messages(...)` and
+`Trajectory.from_anthropic_messages(...)` turn tool-calling transcripts into trajectories.
+
+**Packs.** `lib.export_pack("pack.jsonl")` / `lib.import_pack(...)` share experience between
+libraries; imported units re-enter as candidates.
+
+## Command line
+
+```bash
+agentexp ingest run.json --format openai --outcome success   # form candidates
+agentexp maintain --dry-run                                   # see what maintenance would do
+agentexp maintain
+agentexp search "ModuleNotFoundError: No module named 'yaml'"
+agentexp show exp_1234abcd
+agentexp import-skills ./skills
+agentexp stats
+```
+
+Pass `--llm anthropic` (or `openai:<model>@<base_url>`) and `--embedder` to use models.
+
+## Roadmap
+
+- 0.2: an evaluation harness that maps comparisons to the survey's three improvement claims —
+  fixed experience reuse (with vs. without a frozen library), feedback-driven sustained
+  improvement (closed-loop updates vs. a copy frozen at the start, over a declared task
+  stream), and improvement of the learning mechanism (mechanism variants under matched
+  budgets); adapters for the Claude Agent SDK, OpenAI Agents SDK, and LangGraph; export of
+  procedures as Agent Skills; Neo4j and Kuzu backends.
+
+## Development
+
+```bash
+uv sync --extra all
+uv run pytest
+uv run ruff check
+```
+
+The design and its invariants are in [docs/design.md](docs/design.md).
+
+## Citation
+
+If you use AgentExp, please cite the survey:
+
+> *From Trajectories to Experience: A Survey of Experience-Driven LLM Agents.*
+> Preprints.org, 2026. https://www.preprints.org/manuscript/202610.0937
 
 ## License
 

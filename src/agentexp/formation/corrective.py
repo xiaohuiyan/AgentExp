@@ -11,7 +11,9 @@ from agentexp.formation.base import (
     ConditionOut,
     FormationContext,
     FormationResult,
+    modifies_environment,
     normalize_error,
+    write_permission,
 )
 from agentexp.llm.base import LLM, complete_json
 from agentexp.model import (
@@ -115,7 +117,11 @@ class CorrectiveFormer:
             text += f", after diagnosing with: {'; '.join(diagnosis)}"
         text += f". Confirm by rerunning `{failed}`."
         when = f"an error like: {signature}"
-        conditions: list = []
+        # The lesson still informs a diagnosis where the fix cannot be made, so the
+        # permission it assumes is stated but not essential.
+        conditions: list = (
+            [write_permission(essential=False)] if modifies_environment(fixing) else []
+        )
         derived = False
         confirm = steps[repair.confirm_step].action
         if self.llm is not None:

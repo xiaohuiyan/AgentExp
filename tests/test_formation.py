@@ -238,3 +238,18 @@ def test_procedure_verifier_success_adds_supporting_evidence(repair_trajectory: 
     [unit] = form(repair_trajectory, [ProcedureFormer(verifier=lambda unit: replay)]).units
     assert unit.evidence[-1].role == "supports"
     assert unit.reliability.alpha == 2
+
+
+def test_heuristic_formers_mark_environment_changes(repair_trajectory: Trajectory):
+    result = form(repair_trajectory)
+    procedure = next(u for u in result.units if u.form == "procedural")
+    fix = next(u for u in result.units if u.types == ["corrective"])
+    [proc_cond] = [c for c in procedure.conditions.items if c.kind == "permission"]
+    assert proc_cond.key == "permission:write_env" and proc_cond.essential
+    [fix_cond] = [c for c in fix.conditions.items if c.kind == "permission"]
+    assert fix_cond.key == "permission:write_env" and not fix_cond.essential
+
+
+def test_heuristic_procedure_is_named_after_its_task(repair_trajectory: Trajectory):
+    [unit] = ProcedureFormer().form(repair_trajectory, FormationContext()).units
+    assert unit.guidance_text().splitlines()[0] == repair_trajectory.task

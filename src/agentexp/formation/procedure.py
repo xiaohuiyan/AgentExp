@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import re
 from collections.abc import Callable
 
 from pydantic import BaseModel
@@ -12,6 +11,8 @@ from agentexp.formation.base import (
     ConditionOut,
     FormationContext,
     FormationResult,
+    modifies_environment,
+    write_permission,
 )
 from agentexp.llm.base import LLM, complete_json
 from agentexp.model import (
@@ -88,20 +89,21 @@ class ProcedureFormer:
             if step.action and (not steps or steps[-1] != step.action):
                 steps.append(step.action)
         span = (0, len(trajectory.steps) - 1)
+        conditions = [
+            Condition(kind="tool", statement=f"the {t} tool is available", key=f"tool:{t}")
+            for t in trajectory.executor.tools
+        ]
+        # Following the steps repeats their changes, so permission to make them is essential.
+        if any(modifies_environment(s) for s in steps):
+            conditions.append(write_permission(essential=True))
         return ExperienceUnit(
             guidance=Procedure(
-                name=_slug(trajectory.task),
-                description=f"Steps that completed: {trajectory.task}",
+                name=trajectory.task,
+                description="Steps that completed this task, in order.",
                 steps=steps,
                 termination=trajectory.output,
             ),
-            conditions=Conditions(
-                when=f"Tasks like: {trajectory.task}",
-                items=[
-                    Condition(kind="tool", statement=f"the {t} tool is available", key=f"tool:{t}")
-                    for t in trajectory.executor.tools
-                ],
-            ),
+            conditions=Conditions(when=f"Tasks like: {trajectory.task}", items=conditions),
             evidence=[EvidenceRef(trajectory_id=trajectory.id, step_span=span)],
             reliability=Reliability(label_source=trajectory.label_source()),
             types=["success"],
@@ -134,7 +136,3 @@ class ProcedureFormer:
             formed_by=self.name,
             task_family=trajectory.task_family,
         )
-
-
-def _slug(text: str, words: int = 6) -> str:
-    return "_".join(re.findall(r"[a-z0-9]+", text.lower())[:words]) or "procedure"

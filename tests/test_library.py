@@ -141,3 +141,32 @@ def test_import_skills_and_stats(tmp_path):
 
 def test_trajectory_reexport():
     assert Trajectory.__name__ == "Trajectory"
+
+
+def test_library_refuses_a_different_embedder_until_reindexed(tmp_path, repair_trajectory):
+    from agentexp.llm import HashEmbedder
+
+    path = tmp_path / "exp.db"
+    lib = ExperienceLibrary.open(path)
+    lib.form(repair_trajectory)
+    lib.maintain()
+    lib.close()
+    import pytest
+
+    with pytest.raises(ValueError, match="reindex"):
+        ExperienceLibrary.open(path, embedder=HashEmbedder(dim=64, name="hash64"))
+    lib = ExperienceLibrary.open(path, embedder=HashEmbedder(dim=64, name="hash64"), reindex=True)
+    assert len(lib.store.keys(lib.units(status="admitted")[0].id)[0].vector) == 64
+    assert lib.utilize("Fix the failing tests", NEW_FAILURE).decision == "use"
+
+
+def test_offline_read_only_agent_is_not_given_the_installation_procedure(repair_trajectory):
+    lib = make_library()
+    lib.form(repair_trajectory)
+    lib.maintain()
+    g = lib.utilize("Fix the failing tests of the inventory service", NEW_FAILURE, READ_ONLY)
+    assert g.decision == "use"
+    assert "procedural" not in {item.form for item in g.items}
+    fix = next(i for i in g.items if "pip install" in i.text and i.form == "semantic")
+    assert fix.unmet == ["may modify the environment"]
+    assert "Not met here: may modify the environment" in g.render()
