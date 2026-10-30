@@ -1,0 +1,257 @@
+# AgentExp design
+
+AgentExp is an experience library for LLM agents. It is the reference implementation of the
+framework in *From Trajectories to Experience: A Survey of Experience-Driven LLM Agents*, and
+it is meant to be used directly: `pip install agentexp`, open a library file, and give an agent
+access to experience formed from earlier task trajectories.
+
+This document fixes the concepts, the data model, the module boundaries, and the invariants
+that the code must keep. When code and this document disagree, fix one of them; do not let
+them drift.
+
+## 1. Concepts
+
+**Agent experience** is action-guiding information grounded in one or more task trajectories
+and retained to guide later episodes where it applies. Three requirements follow:
+grounding in trajectories, retention beyond the source episode, and behavioral relevance.
+Correctness and benefit are *not* requirements; they are properties that the library checks
+and records.
+
+An **experience unit** is described along four dimensions, `E_i = <g_i, c_i, e_i, r_i>`:
+
+| Dimension | Field | Meaning |
+|---|---|---|
+| guidance `g` | `guidance` | What the unit tells the agent to do, avoid, check, or consult. |
+| applicability conditions `c` | `conditions` | Task, environment, tool, permission, and executor assumptions under which it applies. |
+| execution evidence `e` | `evidence` | Pointers to the trajectory segments that support it, and to counterexamples. |
+| reliability evaluation `r` | `reliability` | How strong that support is and how uncertain it remains. |
+
+Each unit has one of three **representational forms**:
+
+- **trajectory-level** — a *precedent*: a trajectory or segment kept for comparable situations;
+- **semantic-level** — a *lesson*: guidance stated as a sentence that can be read without the source episode;
+- **procedural-level** — a *procedure*: reusable steps, parameters, dependencies, or code.
+
+Units may also be tagged by **type**, the outcome their guidance draws on: success, failure,
+comparative, corrective. Form and type are independent.
+
+**Reliability is not utility.** Reliability asks whether the guidance is well supported under its
+stated conditions and is stored on the unit. Utility asks whether using it pays off for a given
+executor and task; it depends on context and is stored separately, as usage statistics keyed by
+`(unit, executor, task_family)`.
+
+Where guidance comes from is recorded as `origin`: `agent_formed`, `human_authored`, or
+`imported`. Skills that people write from their own practice are experience grounded in human
+trajectories; they enter the library through import and admission, never through formation,
+and usually carry no recorded evidence.
+
+## 2. Lifecycle
+
+The library implements the four lifecycle functions of the survey as separate packages:
+
+| Function | Package | Question | Output |
+|---|---|---|---|
+| Formation | `agentexp.formation` | What can be learned from a trajectory? | *candidate* units |
+| Organization | `agentexp.organization` | How is experience stored so it can be found and interpreted? | index keys and typed relations |
+| Utilization | `agentexp.utilization` | How should experience guide the current decision? | situated guidance `A_{k,t}` (possibly empty) |
+| Maintenance | `agentexp.maintenance` | What should be admitted, kept, revised, or retired? | repository updates with history |
+
+The closed loop of the survey maps onto the facade:
+
+```
+A_{k,t}   = Utilize(R_k, q_k, h_{k,<=t})     -> ExperienceLibrary.utilize(...)
+(y_k,T_k) = Execute(q_k, R_k)                -> the agent (outside the library)
+E_k       = Form(T_k, R_k, H_<k)             -> ExperienceLibrary.form(trajectory)
+R_{k+1}   = Update(R_k, E_k, T_k)            -> ExperienceLibrary.maintain(candidates)
+```
+
+### Invariants
+
+These follow from the survey's responsibility boundaries. Tests enforce them.
+
+1. **Formation only proposes.** `form()` returns units with `status="candidate"`. Only
+   maintenance moves a unit to `admitted`, `deferred`, `rejected`, or `retired`.
+2. **Retrieval is not use.** Retrieval returns candidates; selection fixes the supplied set;
+   the agent decides whether to apply it. Usage events count *retrieved*, *selected*, *supplied*,
+   and *applied* separately, and only *applied* with an outcome feeds utility estimates.
+3. **Adaptation is ephemeral.** `utilize()` returns `SituatedGuidance` for the current decision.
+   It never writes a new unit. Turning an in-episode correction into a unit goes through
+   `form()` and `maintain()` like any other candidate.
+4. **Grounding is checked at formation.** Every evidence reference must point to a step span
+   that exists in the cited trajectory. Content produced by rewriting is marked `derived=True`;
+   it is not itself an observed result.
+5. **Conditions are required.** A candidate without applicability conditions is rejected by the
+   formation check; over-generalization is the most common formation error.
+6. **Every update is versioned.** Maintenance writes an append-only history record with the
+   operation, the check level that justified it, and the previous version, so any update can be
+   rolled back.
+7. **Authored skills can be protected.** With `protect_authored=True`, maintenance may retire
+   but never rewrite a `human_authored` unit.
+
+## 3. Data model
+
+All records are pydantic v2 models in `agentexp.model`.
+
+### Trajectory
+
+`T = (q, h, f)`: the task request, the interaction history, and the available outcomes and
+feedback.
+
+```
+Trajectory
+  id, task (q), steps: [Step(observation, action, thought?, error?)], output (y)
+  feedback: [Feedback(source = env | verifier | self | model | human, value, text)]
+  outcome = success | failure | partial | unknown
+  end = completed | terminated | budget_exhausted
+  executor: {model, agent, tools}, environment: {...}, tags, task_family, created_at
+```
+
+A self-assessed outcome label (`source="self"`) is kept apart from an independent one; formers
+and maintenance can weigh them differently.
+
+### ExperienceUnit
+
+```
+ExperienceUnit
+  id, form = trajectory | semantic | procedural
+  types ⊆ {success, failure, comparative, corrective}
+  granularity = task | subtask | step
+  guidance  (g): Precedent(trajectory_id, step_span, summary)
+               | Lesson(text)
+               | Procedure(name, steps, params, preconditions, termination, code?)
+  conditions (c): Conditions(when, items: [Condition(kind, statement, essential)])
+                  kind = task | environment | tool | permission | executor
+  evidence  (e): [EvidenceRef(trajectory_id, step_span, role = supports | contradicts, derived)]
+  reliability (r): Reliability(alpha, beta, check_level, label_source, notes)
+                   check_level = none | support | paired | collection
+  status = candidate | deferred | admitted | rejected | retired
+  origin = agent_formed | human_authored | imported
+  version, lineage, tags, task_family, created_at, updated_at
+```
+
+`Reliability` keeps a Beta(alpha, beta) summary of supporting versus contradicting evidence; its
+mean and variance are reported as an estimate with uncertainty, not as a calibrated probability.
+
+### Relation
+
+```
+Relation(id, type, src, dst, weight, evidence: [EvidenceRef],
+         check = observed | llm_judged | similarity | declared)
+```
+
+A relation's label must be read together with how it was checked: an observed correction, an
+embedding neighbor, and an LLM-proposed dependency have different evidential support.
+
+## 4. Organization: one typed property graph
+
+Node kinds: `experience`, `trajectory`, `key` (access points such as task descriptions,
+condition descriptions, and error signatures).
+
+| Group | Relation types | Use |
+|---|---|---|
+| Layered | `indexes` (key → unit), `derived_from` (unit → trajectory), `implemented_by` (lesson → procedure) | reach a unit's source or implementation on demand |
+| Record graph | `fixed_by` (failure → correction), `contradicts`, `similar_to` | reach a correction that does not match the request itself |
+| Content tree / nesting | `part_of`, `specializes`, `variant_of` | reach the step or the routine that contains it |
+| Skill and transition graph | `requires`, `alternative_to`, `conflicts_with`, `followed_by` | dependency closure, substitution, conflict detection |
+| Maintenance lineage | `revises`, `merged_into`, `supersedes` | audit and rollback |
+
+The four organization patterns of the survey — flat, tree, graph, hierarchical graph — are
+retrieval strategies over this one graph, not separate stores.
+
+## 5. Storage
+
+`agentexp.store.base` defines two protocols:
+
+- `GraphStore` — nodes, typed edges, an append-only history table, lexical search, and
+  transactions.
+- `VectorIndex` — `add`, `remove`, `search(vector, k, filter)`.
+
+Default implementations need no external service:
+
+- `SQLiteGraphStore`: one file; `nodes`, `edges`, and `history` tables with JSON payloads;
+  an FTS5 table over index keys for lexical search.
+- `InMemoryGraphStore`: for tests and notebooks.
+- `NumpyVectorIndex`: exact cosine search; vectors persisted in the SQLite file.
+
+Other backends (Neo4j, Kuzu) implement the same protocols.
+
+## 6. Formation
+
+`Former` protocol: `form(trajectory, context: FormationContext) -> list[ExperienceUnit]`.
+
+| Former | Form | Types | Mechanism |
+|---|---|---|---|
+| `PrecedentFormer` | trajectory | success / failure | select, segment, and summarize a trajectory |
+| `ReflectiveLessonFormer` | semantic | failure / success | reflect on one trajectory |
+| `ContrastiveLessonFormer` | semantic | comparative | compare successful and failed attempts at comparable tasks |
+| `GeneralizingLessonFormer` | semantic | any | abstract lessons shared by a group of trajectories |
+| `ProcedureFormer` | procedural | success | extract a parameterized workflow; optional `Verifier` replays it |
+| `CorrectiveFormer` | semantic | corrective | link an error to the change that resolved it; proposes `fixed_by` |
+
+LLM-backed formers ask for structured output and validate it; malformed output yields no
+candidates rather than a guess. `agentexp.formation.checks` enforces invariants 4 and 5.
+
+Import paths do not go through formation: `import_skills()` reads Agent Skills folders
+(`SKILL.md` with YAML front matter) as `human_authored` procedural candidates, and
+`import_pack()` reads JSONL packs exported by another library.
+
+## 7. Utilization
+
+The four runtime questions of the survey are four steps:
+
+1. **Triggering** — `Trigger.decide(state) -> TriggerDecision(consult, gate, reason)`.
+   Built-ins: `TaskStartTrigger`, `ErrorTrigger`, `EveryStepTrigger`,
+   `BeforeIrreversibleTrigger`, `ManualTrigger`, combinable with `AnyTrigger`.
+2. **Selection** — retrieval builds a candidate pool from a `Query` (task, subgoal, observed
+   symptoms, available tools and permissions, executor) by hybrid lexical and vector search
+   over index keys, then expands along typed relations under a *search* budget. Filtering
+   checks each condition against the `Context` as supported, contradicted, or unresolved;
+   a contradicted essential condition excludes the unit, and unresolved conditions travel on
+   as open checks. Ranking combines relevance, reliability, and per-executor utility; the set
+   step removes near-duplicates, flags conflicts, and adds `requires` dependencies under a
+   *delivery* budget. Selection may return nothing.
+3. **Adaptation** — `Adapter.adapt(selection, context) -> SituatedGuidance`. Built-ins:
+   `DirectUse` (default; no rewriting), `ContextualGrounding`, `GuidanceSpecialization`,
+   `ProceduralReconfiguration`, and `FeedbackRevision` for in-episode re-adaptation.
+4. **Application** — `SituatedGuidance` records the intended application function
+   (interpretation, generation, decision, procedure reuse, evaluation), renders a prompt block,
+   lists open checks, and exposes procedures with code as callables. The agent applies it;
+   `record_outcome()` reports what was applied and how the episode ended.
+
+## 8. Maintenance
+
+| Operation | Trigger | Effect |
+|---|---|---|
+| admission | new candidates | accept, defer, or reject |
+| consolidation | repeated or related units | merge while keeping distinct conditions; `merged_into` |
+| refinement | contradicting evidence | narrow conditions or revise guidance; new version |
+| retirement | harm, staleness, or no added benefit | soft-retire; never hard-delete |
+
+Each decision records the check level behind it:
+
+- **support** — content against recorded evidence (cheap; no execution);
+- **paired** — the same task with and without the unit, through a user-supplied `Runner`;
+- **collection** — the unit together with the units it would join.
+
+Safeguards: versioned history and `rollback(unit_id, version)`; `maintain(dry_run=True)` returns
+a `MaintenancePlan` without applying it; `protect_authored`; when a unit is revised or retired,
+units derived from it are flagged for review.
+
+## 9. Integrations
+
+- **Python facade** — `ExperienceLibrary` (see README).
+- **MCP server** — `agentexp mcp --db exp.db` exposes `exp_consult`, `exp_record_trajectory`,
+  `exp_feedback`, `exp_propose`, and `exp_show` to any MCP client.
+- **Planned (v0.2)** — Claude Agent SDK hooks, OpenAI Agents SDK, LangGraph, export of
+  procedures as Agent Skills, and an evaluation harness that maps comparisons to the survey's
+  three improvement claims: fixed experience reuse (with vs. without a frozen library),
+  feedback-driven sustained improvement (closed-loop updates vs. a copy frozen at the start,
+  over a predeclared task stream), and improvement of the learning mechanism (mechanism
+  variants under matched budgets).
+
+## 10. LLM and embedding providers
+
+`LLM` and `Embedder` are small protocols. Shipped implementations: `AnthropicLLM`,
+`OpenAICompatLLM` (OpenAI and any compatible endpoint), `OpenAICompatEmbedder`,
+`SentenceTransformerEmbedder` (optional extra), and the deterministic `ScriptedLLM` and
+`HashEmbedder` used by the tests and the offline quickstart.

@@ -1,0 +1,64 @@
+[build-system]
+requires = ["hatchling>=1.24"]
+build-backend = "hatchling.build"
+
+[project]
+name = "agentexp"
+version = "0.1.0.dev0"
+description = "An experience library for LLM agents: form, organize, utilize, and maintain experience grounded in task trajectories."
+readme = "README.md"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
+requires-python = ">=3.11"
+authors = [{ name = "Xiaohui Yan" }]
+keywords = ["llm", "agents", "agent-memory", "experience", "skills", "mcp"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Science/Research",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
+dependencies = [
+    "pydantic>=2.6",
+    "numpy>=1.26",
+    "typer>=0.12",
+]
+
+[project.optional-dependencies]
+anthropic = ["anthropic>=0.40"]
+openai = ["openai>=1.40"]
+mcp = ["mcp>=1.2"]
+local-embed = ["sentence-transformers>=3.0"]
+all = ["agentexp[anthropic,openai,mcp]"]
+
+[project.scripts]
+agentexp = "agentexp.cli:app"
+
+[project.urls]
+Survey = "https://www.preprints.org/manuscript/202610.0937"
+"Paper list" = "https://github.com/xiaohuiyan/awesome-experience-driven-agents"
+
+[dependency-groups]
+dev = [
+    "pytest>=8.0",
+    "ruff>=0.6",
+    "mcp>=1.2",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/agentexp"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP", "SIM"]
