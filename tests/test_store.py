@@ -139,3 +139,17 @@ def test_lexical_search_ignores_stopwords(store: SQLiteGraphStore):
     store.put_keys(u.id, [IndexKey(kind="task", text="Install the declared package")])
     assert store.search_lexical("translate the poem into a language", limit=5) == []
     assert store.search_lexical("the package", limit=5)[0][0] == u.id
+
+
+def test_nested_transaction_rolls_back_only_its_own_changes(store: SQLiteGraphStore):
+    outer, inner = unit("outer"), unit("inner")
+    with store.transaction():
+        store.put_unit(outer)
+        try:
+            with store.transaction():
+                store.put_unit(inner)
+                raise RuntimeError("discard inner")
+        except RuntimeError:
+            pass
+    assert store.get_unit(outer.id) is not None
+    assert store.get_unit(inner.id) is None

@@ -1,0 +1,395 @@
+"""The facade: one object that forms, maintains, and supplies experience.
+
+lib = ExperienceLibrary.open("exp.db")
+lib.form(trajectory)                    # Form: candidates only
+lib.maintain()                          # Update: admit, consolidate, refine, retire
+g = lib.utilize(task, history, context) # Utilize: situated guidance A_{k,t}, maybe empty
+lib.record_outcome(g.usage_id, outcome="success", applied=[...])
+"""
+
+from __future__ import annotations
+
+from collections.abc import Sequence
+from pathlib import Path
+from typing import Any, Literal
+
+from agentexp.formation import FormationContext, FormationResult, Former, default_formers, form
+from agentexp.io.packs import export_pack, import_pack
+from agentexp.io.skills import import_skills
+from agentexp.llm.base import LLM, Embedder, HashEmbedder, LLMError
+from agentexp.maintenance import Maintainer, MaintenancePlan, MaintenancePolicy, Runner
+from agentexp.model import (
+    EpisodeEnd,
+    Executor,
+    ExperienceUnit,
+    Feedback,
+    Form,
+    Outcome,
+    Relation,
+    RelationCheck,
+    RelationType,
+    Status,
+    Step,
+    Trajectory,
+    UsageEvent,
+    new_id,
+)
+from agentexp.store.base import GraphStore
+from agentexp.store.sqlite import SQLiteGraphStore
+from agentexp.utilization import (
+    Adapter,
+    Candidate,
+    Context,
+    DirectUse,
+    FeedbackRevision,
+    Query,
+    Retriever,
+    Selector,
+    SituatedGuidance,
+    Trigger,
+    TriggerState,
+    UtilityEstimate,
+    default_trigger,
+    utility,
+)
+
+
+class ExperienceLibrary:
+    def __init__(
+        self,
+        store: GraphStore,
+        *,
+        llm: LLM | None = None,
+        embedder: Embedder | None = None,
+        formers: Sequence[Former] | None = None,
+        adapter: Adapter | None = None,
+        policy: MaintenancePolicy | None = None,
+        runner: Runner | None = None,
+        retriever_options: dict[str, Any] | None = None,
+        selector_options: dict[str, Any] | None = None,
+    ) -> None:
+        self.store = store
+        self.llm = llm
+        self.embedder = embedder or HashEmbedder()
+        self.formers = list(formers) if formers is not None else default_formers(llm)
+        self.adapter = adapter or DirectUse()
+        self.retriever_options = retriever_options or {}
+        self.selector_options = selector_options or {}
+        self.maintainer = Maintainer(
+            store,
+            self.embedder,
+            llm=llm,
+            policy=policy,
+            runner=runner,
+            retriever_options=self.retriever_options,
+            selector_options=self.selector_options,
+        )
+
+    @classmethod
+    def open(cls, path: str | Path = "agentexp.db", **kwargs: Any) -> ExperienceLibrary:
+        return cls(SQLiteGraphStore(path), **kwargs)
+
+    def close(self) -> None:
+        self.store.close()
+
+    def __enter__(self) -> ExperienceLibrary:
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self.close()
+
+    # --- trajectories and formation -------------------------------------------------------
+
+    def add_trajectory(self, trajectory: Trajectory) -> Trajectory:
+        self.store.put_trajectory(trajectory)
+        return trajectory
+
+    def form(
+        self, trajectory: Trajectory, *, history: Sequence[Trajectory] | None = None
+    ) -> FormationResult:
+        """Store the trajectory and the candidates formed from it. Nothing is admitted here."""
+        if history is None:
+            history = [
+                t
+                for t in self.store.list_trajectories()
+                if t.id != trajectory.id
+                and (trajectory.task_family is None or t.task_family == trajectory.task_family)
+            ][-20:]
+        result = form(trajectory, self.formers, FormationContext(history=history))
+        with self.store.transaction():
+            self.store.put_trajectory(trajectory)
+            for replay in result.trajectories:
+                self.store.put_trajectory(replay)
+            for unit in result.units:
+                self.store.put_unit(unit, operation="propose", reason=f"formed by {unit.formed_by}")
+            for relation in result.relations:
+                self.store.add_relation(relation)
+        return result
+
+    def import_skills(self, path: str | Path) -> list[ExperienceUnit]:
+        """Authored skills enter as candidates; ``maintain()`` decides on admission."""
+        units = import_skills(path)
+        with self.store.transaction():
+            for unit in units:
+                self.store.put_unit(unit, operation="import", reason="authored skill")
+        return units
+
+    def import_pack(self, path: str | Path) -> dict[str, int]:
+        return import_pack(self.store, path)
+
+    def export_pack(self, path: str | Path, *, status: Status | list[Status] | None = "admitted"):
+        return export_pack(self.store, path, status=status)
+
+    # --- maintenance ----------------------------------------------------------------------
+
+    def maintain(
+        self, candidates: Sequence[ExperienceUnit] | None = None, *, dry_run: bool = False
+    ) -> MaintenancePlan:
+        return self.maintainer.maintain(candidates, dry_run=dry_run)
+
+    def retire(self, unit_id: str, reason: str) -> ExperienceUnit:
+        return self.maintainer.retire(unit_id, reason)
+
+    def rollback(self, unit_id: str, version: int) -> ExperienceUnit:
+        return self.maintainer.rollback(unit_id, version)
+
+    def relate(
+        self,
+        src: str,
+        dst: str,
+        type: RelationType,
+        *,
+        check: RelationCheck = "declared",
+        note: str = "",
+    ) -> Relation:
+        relation = Relation(type=type, src=src, dst=dst, check=check, note=note)
+        self.store.add_relation(relation)
+        return relation
+
+    # --- utilization ----------------------------------------------------------------------
+
+    def utilize(
+        self,
+        task: str,
+        history: Sequence[Step] = (),
+        context: Context | None = None,
+        *,
+        subgoal: str | None = None,
+        trigger: Trigger | None = None,
+        next_action: str | None = None,
+        episode_id: str | None = None,
+        task_family: str | None = None,
+    ) -> SituatedGuidance:
+        """Supply situated guidance for the current decision, or none. Without a ``trigger``
+        the call itself is the (manual) decision to consult."""
+        context = context or Context()
+        trigger_label = "manual"
+        if trigger is not None:
+            decision = trigger.decide(TriggerState(task, history, next_action))
+            if not decision.consult:
+                return SituatedGuidance(
+                    decision="not_triggered", reason=f"{trigger.name} did not fire"
+                )
+            trigger_label = f"{trigger.name}: {decision.reason}"
+        query = Query.from_history(task, history, subgoal=subgoal)
+        selection = Selector(self.store, **self.selector_options).select(
+            self._retriever().retrieve(query), context
+        )
+        guidance = self.adapter.adapt(selection, query, context)
+        event = UsageEvent(
+            task=task,
+            episode_id=episode_id,
+            step=len(history),
+            executor=context.executor,
+            task_family=task_family or context.task_family,
+            trigger=trigger_label,
+            retrieved=selection.retrieved,
+            selected=[s.unit.id for s in selection.items],
+            supplied=guidance.unit_ids(),
+        )
+        self.store.put_usage(event)
+        return guidance.model_copy(update={"usage_id": event.id})
+
+    def revise(
+        self,
+        guidance: SituatedGuidance,
+        feedback: str,
+        task: str,
+        history: Sequence[Step] = (),
+        context: Context | None = None,
+    ) -> SituatedGuidance:
+        """Re-adapt guidance within the episode after feedback. Needs an LLM; writes nothing."""
+        if self.llm is None:
+            raise LLMError("revise() needs an LLM")
+        query = Query.from_history(task, history)
+        return FeedbackRevision(self.llm).revise(guidance, feedback, query, context or Context())
+
+    def record_outcome(
+        self,
+        usage_id: str,
+        *,
+        outcome: Outcome | None = None,
+        applied: Sequence[str] | None = None,
+        trajectory: Trajectory | None = None,
+    ) -> UsageEvent:
+        """Report how the episode ended and which supplied units the agent actually applied.
+        Only applied units with an outcome count toward utility."""
+        event = self.store.get_usage(usage_id)
+        if event is None:
+            raise KeyError(f"no usage event {usage_id}")
+        updates: dict[str, Any] = {}
+        if trajectory is not None:
+            self.store.put_trajectory(trajectory)
+            updates["trajectory_id"] = trajectory.id
+            outcome = outcome or trajectory.outcome
+        if outcome is not None:
+            updates["outcome"] = outcome
+        if applied is not None:
+            updates["applied"] = [u for u in applied if u in event.supplied]
+        event = event.model_copy(update=updates)
+        self.store.put_usage(event)
+        return event
+
+    def search(self, text: str, *, limit: int = 10) -> list[Candidate]:
+        """Raw retrieval for inspection; records no usage."""
+        return self._retriever().retrieve(Query(task=text))[:limit]
+
+    def utility(self, unit_id: str, *, executor: str | None = None) -> UtilityEstimate:
+        return utility(self.store, unit_id, executor=executor)
+
+    def episode(
+        self,
+        task: str,
+        context: Context | None = None,
+        *,
+        mode: Literal["closed_loop", "frozen"] = "closed_loop",
+        trigger: Trigger | None = None,
+        task_family: str | None = None,
+    ) -> Episode:
+        return Episode(self, task, context or Context(), mode, trigger, task_family)
+
+    def _retriever(self) -> Retriever:
+        return Retriever(self.store, self.embedder, **self.retriever_options)
+
+    # --- inspection -----------------------------------------------------------------------
+
+    def get(self, unit_id: str) -> ExperienceUnit | None:
+        return self.store.get_unit(unit_id)
+
+    def units(
+        self, *, status: Status | list[Status] | None = None, form: Form | None = None
+    ) -> list[ExperienceUnit]:
+        return self.store.list_units(status=status, form=form)
+
+    def stats(self) -> dict[str, Any]:
+        units = self.store.list_units()
+        by_status: dict[str, int] = {}
+        by_form: dict[str, int] = {}
+        for u in units:
+            by_status[u.status] = by_status.get(u.status, 0) + 1
+            if u.status == "admitted":
+                by_form[u.form] = by_form.get(u.form, 0) + 1
+        return {
+            "units": by_status,
+            "admitted_by_form": by_form,
+            "trajectories": len(self.store.list_trajectories()),
+            "consultations": len(self.store.list_usage()),
+        }
+
+
+class Episode:
+    """Records one bounded attempt, links its consultations to its outcome, and in
+    ``closed_loop`` mode forms and maintains experience from it when it ends. ``frozen`` mode
+    is fixed-repository reuse: the library's units do not change."""
+
+    def __init__(
+        self,
+        library: ExperienceLibrary,
+        task: str,
+        context: Context,
+        mode: Literal["closed_loop", "frozen"],
+        trigger: Trigger | None,
+        task_family: str | None,
+    ) -> None:
+        self.id = new_id("ep")
+        self.library = library
+        self.task = task
+        self.context = context
+        self.mode = mode
+        self.trigger = trigger or default_trigger()
+        self.task_family = task_family
+        self.steps: list[Step] = []
+        self.usage_ids: list[str] = []
+        self._applied: set[str] | None = None
+        self.trajectory: Trajectory | None = None
+        self.formation: FormationResult | None = None
+        self.plan: MaintenancePlan | None = None
+
+    def __enter__(self) -> Episode:
+        return self
+
+    def __exit__(self, exc_type: object, exc: object, tb: object) -> None:
+        if self.trajectory is None:
+            self.finish("failure" if exc_type else "unknown", end="terminated")
+
+    def record(self, step: Step) -> None:
+        self.steps.append(step)
+
+    def consult(self, *, subgoal: str | None = None) -> SituatedGuidance:
+        """Consult explicitly, regardless of the trigger."""
+        return self._utilize(subgoal=subgoal, trigger=None, next_action=None)
+
+    def maybe_consult(
+        self, *, next_action: str | None = None, subgoal: str | None = None
+    ) -> SituatedGuidance:
+        """Consult if the episode's trigger fires (task start, error, irreversible action)."""
+        return self._utilize(subgoal=subgoal, trigger=self.trigger, next_action=next_action)
+
+    def _utilize(self, **kwargs: Any) -> SituatedGuidance:
+        guidance = self.library.utilize(
+            self.task,
+            self.steps,
+            self.context,
+            episode_id=self.id,
+            task_family=self.task_family,
+            **kwargs,
+        )
+        if guidance.usage_id:
+            self.usage_ids.append(guidance.usage_id)
+        return guidance
+
+    def mark_applied(self, unit_ids: Sequence[str]) -> None:
+        """Report which supplied units the agent actually followed."""
+        self._applied = (self._applied or set()) | set(unit_ids)
+
+    def finish(
+        self,
+        outcome: Outcome,
+        *,
+        feedback: Sequence[Feedback] = (),
+        output: str | None = None,
+        end: EpisodeEnd = "completed",
+    ) -> Trajectory:
+        self.trajectory = Trajectory(
+            task=self.task,
+            steps=self.steps,
+            output=output,
+            feedback=list(feedback),
+            outcome=outcome,
+            end=end,
+            executor=Executor(model=self.context.executor, tools=self.context.tools or []),
+            task_family=self.task_family or self.context.task_family,
+        )
+        self.library.add_trajectory(self.trajectory)
+        for usage_id in self.usage_ids:
+            event = self.library.store.get_usage(usage_id)
+            applied = (
+                None if self._applied is None else [u for u in event.supplied if u in self._applied]
+            )
+            self.library.record_outcome(
+                usage_id, outcome=outcome, applied=applied, trajectory=self.trajectory
+            )
+        if self.mode == "closed_loop":
+            self.formation = self.library.form(self.trajectory)
+            self.plan = self.library.maintain()
+        return self.trajectory

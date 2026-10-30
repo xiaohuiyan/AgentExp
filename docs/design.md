@@ -144,36 +144,36 @@ embedding neighbor, and an LLM-proposed dependency have different evidential sup
 
 ## 4. Organization: one typed property graph
 
-Node kinds: `experience`, `trajectory`, `key` (access points such as task descriptions,
-condition descriptions, and error signatures).
+Node kinds: `experience` and `trajectory`. Access points — task descriptions, condition
+descriptions, observed symptoms (error signatures), and guidance text — are *index keys*
+attached to a unit; they play the role of the survey's access-point layer without being
+separate nodes.
 
 | Group | Relation types | Use |
 |---|---|---|
-| Layered | `indexes` (key → unit), `derived_from` (unit → trajectory), `implemented_by` (lesson → procedure) | reach a unit's source or implementation on demand |
+| Layered | `derived_from` (unit → trajectory), `implemented_by` (lesson → procedure) | reach a unit's source or implementation on demand |
 | Record graph | `fixed_by` (failure → correction), `contradicts`, `similar_to` | reach a correction that does not match the request itself |
 | Content tree / nesting | `part_of`, `specializes`, `variant_of` | reach the step or the routine that contains it |
 | Skill and transition graph | `requires`, `alternative_to`, `conflicts_with`, `followed_by` | dependency closure, substitution, conflict detection |
-| Maintenance lineage | `revises`, `merged_into`, `supersedes` | audit and rollback |
+| Maintenance lineage | `merged_into`, `supersedes` | audit; in-place revisions are versions in the history table |
 
 The four organization patterns of the survey — flat, tree, graph, hierarchical graph — are
 retrieval strategies over this one graph, not separate stores.
 
 ## 5. Storage
 
-`agentexp.store.base` defines two protocols:
+`agentexp.store.base.GraphStore` is the one storage protocol: units with versioned history,
+trajectories, typed relations, index keys with lexical and vector search, usage events, and
+nestable transactions (nested levels are savepoints).
 
-- `GraphStore` — nodes, typed edges, an append-only history table, lexical search, and
-  transactions.
-- `VectorIndex` — `add`, `remove`, `search(vector, k, filter)`.
+The default `SQLiteGraphStore` needs no external service: one file (or `":memory:"` for
+tests), `units` / `trajectories` / `relations` / `history` / `keys` / `usage` tables with JSON
+payloads, an FTS5 table over key text, and exact cosine search over key vectors with numpy.
+Lexical search and the hashing embedder drop function words, which would otherwise match
+nearly every key.
 
-Default implementations need no external service:
-
-- `SQLiteGraphStore`: one file; `nodes`, `edges`, and `history` tables with JSON payloads;
-  an FTS5 table over index keys for lexical search.
-- `InMemoryGraphStore`: for tests and notebooks.
-- `NumpyVectorIndex`: exact cosine search; vectors persisted in the SQLite file.
-
-Other backends (Neo4j, Kuzu) implement the same protocols.
+Other backends (Neo4j, Kuzu, a vector database for large libraries) implement the same
+protocol.
 
 ## 6. Formation
 

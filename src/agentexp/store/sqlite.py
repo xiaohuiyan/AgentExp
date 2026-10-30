@@ -77,22 +77,26 @@ class SQLiteGraphStore:
 
     @contextmanager
     def transaction(self) -> Iterator[None]:
-        """Nestable; only the outermost level commits or rolls back."""
-        if self._depth == 0:
-            self._conn.execute("BEGIN")
+        """Nestable. The outermost level commits; a nested level is a savepoint, so an error
+        inside it discards only that level's changes before propagating."""
+        depth = self._depth
+        savepoint = f"sp_{depth}"
+        self._conn.execute("BEGIN" if depth == 0 else f"SAVEPOINT {savepoint}")
         self._depth += 1
         try:
             yield
         except BaseException:
-            self._depth -= 1
-            if self._depth == 0:
+            self._depth = depth
+            if depth == 0:
                 self._conn.execute("ROLLBACK")
-                self._vector_cache = None
+            else:
+                self._conn.execute(f"ROLLBACK TO {savepoint}")
+                self._conn.execute(f"RELEASE {savepoint}")
+            self._vector_cache = None
             raise
         else:
-            self._depth -= 1
-            if self._depth == 0:
-                self._conn.execute("COMMIT")
+            self._depth = depth
+            self._conn.execute("COMMIT" if depth == 0 else f"RELEASE {savepoint}")
 
     def close(self) -> None:
         self._conn.close()
