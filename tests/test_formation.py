@@ -1,0 +1,240 @@
+import json
+
+from agentexp.formation import (
+    ContrastiveLessonFormer,
+    CorrectiveFormer,
+    FormationContext,
+    PrecedentFormer,
+    ProcedureFormer,
+    ReflectiveLessonFormer,
+    check_candidate,
+    form,
+)
+from agentexp.llm import ScriptedLLM
+from agentexp.model import (
+    Conditions,
+    EvidenceRef,
+    ExperienceUnit,
+    Lesson,
+    Precedent,
+    Procedure,
+    Trajectory,
+)
+
+
+def test_precedent_former_keeps_the_diagnostic_segment(repair_trajectory: Trajectory):
+    result = PrecedentFormer().form(repair_trajectory, FormationContext())
+    [unit] = result.units
+    assert isinstance(unit.guidance, Precedent)
+    assert unit.guidance.trajectory_id == repair_trajectory.id
+    assert unit.guidance.step_span == (0, 4)
+    assert unit.types == ["success"]
+    assert unit.evidence[0].trajectory_id == repair_trajectory.id
+    assert "ModuleNotFoundError" in unit.conditions.when
+    assert unit.status == "candidate"
+
+
+def test_precedent_former_skips_unknown_outcomes(repair_trajectory: Trajectory):
+    unknown = repair_trajectory.model_copy(update={"outcome": "unknown"})
+    assert PrecedentFormer().form(unknown, FormationContext()).units == []
+
+
+def test_corrective_former_links_failure_to_observed_fix(repair_trajectory: Trajectory):
+    result = CorrectiveFormer().form(repair_trajectory, FormationContext())
+    failure, fix = result.units
+    assert failure.types == ["failure"] and fix.types == ["corrective"]
+    assert isinstance(fix.guidance, Lesson)
+    assert "pip install -r requirements.txt" in fix.guidance.text
+    assert fix.evidence[0].step_span == (0, 4)
+    [rel] = result.relations
+    assert (rel.type, rel.src, rel.dst, rel.check) == ("fixed_by", failure.id, fix.id, "observed")
+    assert "<value>" in fix.conditions.when  # error specifics are normalized
+
+
+def test_corrective_former_needs_an_error(repair_trajectory: Trajectory):
+    clean = repair_trajectory.model_copy(update={"steps": repair_trajectory.steps[1:]})
+    assert CorrectiveFormer().form(clean, FormationContext()).units == []
+
+
+def test_procedure_former_extracts_steps_from_success(
+    repair_trajectory: Trajectory, failed_attempt: Trajectory
+):
+    [unit] = ProcedureFormer().form(repair_trajectory, FormationContext()).units
+    assert isinstance(unit.guidance, Procedure)
+    assert unit.guidance.steps[-1] == "run: pytest"
+    assert "run: pip install -r requirements.txt" in unit.guidance.steps
+    assert ProcedureFormer().form(failed_attempt, FormationContext()).units == []
+
+
+def test_procedure_former_uses_llm_to_parameterize(repair_trajectory: Trajectory):
+    llm = ScriptedLLM(
+        [
+            json.dumps(
+                {
+                    "name": "restore_missing_dependency",
+                    "description": "Restore a declared dependency missing from the active environment.",
+                    "steps": [
+                        "Read the import error for {module}",
+                        "Check that {module} is declared",
+                        "Install declared dependencies",
+                        "Rerun the tests",
+                    ],
+                    "params": {"module": "the module named in the import error"},
+                    "preconditions": ["the module is declared in requirements.txt"],
+                    "termination": "the import check passes",
+                    "when": "tests fail at import time with a missing declared module",
+                    "conditions": [
+                        {
+                            "kind": "permission",
+                            "statement": "may modify the environment",
+                            "essential": True,
+                            "key": "permission:write_env",
+                        }
+                    ],
+                    "evidence_span": [0, 4],
+                }
+            )
+        ]
+    )
+    [unit] = ProcedureFormer(llm=llm).form(repair_trajectory, FormationContext()).units
+    assert unit.guidance.name == "restore_missing_dependency"
+    assert unit.guidance.params == {"module": "the module named in the import error"}
+    assert unit.conditions.items[0].key == "permission:write_env"
+    assert unit.evidence[0].step_span == (0, 4)
+    assert unit.evidence[0].derived  # parameterized content is derived, not observed
+
+
+def test_reflective_former_maps_llm_lessons(repair_trajectory: Trajectory):
+    llm = ScriptedLLM(
+        [
+            json.dumps(
+                {
+                    "lessons": [
+                        {
+                            "text": "Check declared dependencies and the active environment before changing application logic.",
+                            "when": "tests fail during import in a comparable setup",
+                            "conditions": [
+                                {
+                                    "kind": "permission",
+                                    "statement": "can inspect the environment",
+                                    "key": "permission:read_env",
+                                }
+                            ],
+                            "evidence_spans": [[0, 2]],
+                            "types": ["success"],
+                        },
+                        {
+                            "text": "A lesson that cites a step that does not exist.",
+                            "when": "never",
+                            "evidence_spans": [[7, 9]],
+                        },
+                    ]
+                }
+            )
+        ]
+    )
+    result = form(repair_trajectory, [ReflectiveLessonFormer(llm=llm)])
+    [unit] = result.units
+    assert unit.guidance.text.startswith("Check declared dependencies")
+    assert unit.evidence == [
+        EvidenceRef(trajectory_id=repair_trajectory.id, step_span=(0, 2), derived=True)
+    ]
+    assert unit.formed_by == "reflective"
+    assert len(result.rejected) == 1 and "step span" in result.rejected[0][1]
+
+
+def test_contrastive_former_compares_with_an_opposite_outcome(
+    repair_trajectory: Trajectory, failed_attempt: Trajectory
+):
+    llm = ScriptedLLM(
+        [
+            json.dumps(
+                {
+                    "lessons": [
+                        {
+                            "text": "Check the environment before changing application code when imports fail.",
+                            "when": "imports fail in a comparable setup",
+                            "evidence": [
+                                {"trajectory": "A", "span": [0, 3]},
+                                {"trajectory": "B", "span": [0, 2]},
+                            ],
+                        }
+                    ]
+                }
+            )
+        ]
+    )
+    ctx = FormationContext(history=[failed_attempt])
+    [unit] = ContrastiveLessonFormer(llm=llm).form(repair_trajectory, ctx).units
+    assert unit.types == ["comparative"]
+    assert {e.trajectory_id for e in unit.evidence} == {repair_trajectory.id, failed_attempt.id}
+    assert ContrastiveLessonFormer(llm=llm).form(repair_trajectory, FormationContext()).units == []
+
+
+def test_check_candidate_flags_ungrounded_or_unconditioned_units(repair_trajectory: Trajectory):
+    trajs = {repair_trajectory.id: repair_trajectory}
+    good = ExperienceUnit(
+        guidance=Lesson(text="x"),
+        conditions=Conditions(when="import failure"),
+        evidence=[EvidenceRef(trajectory_id=repair_trajectory.id, step_span=(0, 1))],
+    )
+    assert check_candidate(good, trajs) == []
+    no_when = good.model_copy(update={"conditions": Conditions(when="  ")})
+    assert any("condition" in p for p in check_candidate(no_when, trajs))
+    no_evidence = good.model_copy(update={"evidence": []})
+    assert any("evidence" in p for p in check_candidate(no_evidence, trajs))
+    unknown = good.model_copy(update={"evidence": [EvidenceRef(trajectory_id="traj_missing")]})
+    assert any("unknown trajectory" in p for p in check_candidate(unknown, trajs))
+    authored = no_evidence.model_copy(update={"origin": "human_authored"})
+    assert check_candidate(authored, trajs) == []
+
+
+def test_form_runs_default_heuristic_formers_offline(repair_trajectory: Trajectory):
+    result = form(repair_trajectory)
+    forms = sorted(u.form for u in result.units)
+    assert forms == ["procedural", "semantic", "trajectory", "trajectory"]
+    assert all(u.status == "candidate" for u in result.units)
+    assert [r.type for r in result.relations] == ["fixed_by"]
+
+
+def test_generalizing_former_waits_for_a_group(
+    repair_trajectory: Trajectory, failed_attempt: Trajectory
+):
+    from agentexp.formation import GeneralizingLessonFormer
+
+    reply = json.dumps(
+        {
+            "lessons": [
+                {
+                    "text": "Read the import error before editing code.",
+                    "when": "Python tests fail at import time",
+                    "evidence": [
+                        {"trajectory": "T1", "span": [0, 0]},
+                        {"trajectory": "T2", "span": [0, 0]},
+                        {"trajectory": "T9", "span": [0, 0]},
+                    ],
+                }
+            ]
+        }
+    )
+    former = GeneralizingLessonFormer(llm=ScriptedLLM([reply]), min_group=2)
+    assert former.form(repair_trajectory, FormationContext()).units == []
+    [unit] = former.form(repair_trajectory, FormationContext(history=[failed_attempt])).units
+    assert [e.trajectory_id for e in unit.evidence] == [repair_trajectory.id, failed_attempt.id]
+
+
+def test_procedure_verifier_failure_rejects_and_records_evidence(repair_trajectory: Trajectory):
+    replay = Trajectory(task="replay", outcome="failure")
+    result = form(repair_trajectory, [ProcedureFormer(verifier=lambda unit: replay)])
+    assert result.units == []
+    unit, reason = result.rejected[0]
+    assert "verification" in reason
+    assert unit.evidence[-1] == EvidenceRef(trajectory_id=replay.id, role="contradicts")
+    assert result.trajectories == [replay]
+
+
+def test_procedure_verifier_success_adds_supporting_evidence(repair_trajectory: Trajectory):
+    replay = Trajectory(task="replay", outcome="success")
+    [unit] = form(repair_trajectory, [ProcedureFormer(verifier=lambda unit: replay)]).units
+    assert unit.evidence[-1].role == "supports"
+    assert unit.reliability.alpha == 2

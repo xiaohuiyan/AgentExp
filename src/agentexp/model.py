@@ -107,6 +107,18 @@ class Trajectory(_Record):
     tags: list[str] = Field(default_factory=list)
     created_at: datetime = Field(default_factory=utcnow)
 
+    @classmethod
+    def from_openai_messages(cls, messages: Any, **kwargs: Any) -> Trajectory:
+        from agentexp.io.trajectories import from_openai_messages
+
+        return from_openai_messages(messages, **kwargs)
+
+    @classmethod
+    def from_anthropic_messages(cls, messages: Any, **kwargs: Any) -> Trajectory:
+        from agentexp.io.trajectories import from_anthropic_messages
+
+        return from_anthropic_messages(messages, **kwargs)
+
     def span_exists(self, span: StepSpan) -> bool:
         start, end = span
         return 0 <= start <= end < len(self.steps)

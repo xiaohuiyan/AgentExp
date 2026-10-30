@@ -1,0 +1,78 @@
+"""OpenAI and any OpenAI-compatible endpoint (vLLM, Ollama, hosted gateways)
+(``pip install "agentexp[openai]"``)."""
+
+from __future__ import annotations
+
+from collections.abc import Sequence
+from typing import Any
+
+
+def _client(client: Any, base_url: str | None, api_key: str | None) -> Any:
+    if client is not None:
+        return client
+    try:
+        import openai
+    except ImportError as exc:  # pragma: no cover - depends on the environment
+        raise ImportError(
+            'OpenAI-compatible providers need: pip install "agentexp[openai]"'
+        ) from exc
+    return openai.OpenAI(base_url=base_url, api_key=api_key)
+
+
+class OpenAICompatLLM:
+    def __init__(
+        self,
+        model: str,
+        *,
+        base_url: str | None = None,
+        api_key: str | None = None,
+        client: Any = None,
+        max_tokens: int = 4096,
+    ) -> None:
+        self.client = _client(client, base_url, api_key)
+        self.model = model
+        self.max_tokens = max_tokens
+        self.name = f"openai-compat:{model}"
+
+    def complete(
+        self, prompt: str, *, system: str | None = None, max_tokens: int | None = None
+    ) -> str:
+        messages = [{"role": "system", "content": system}] if system else []
+        messages.append({"role": "user", "content": prompt})
+        response = self.client.chat.completions.create(
+            model=self.model, messages=messages, max_tokens=max_tokens or self.max_tokens
+        )
+        return response.choices[0].message.content or ""
+
+
+class OpenAICompatEmbedder:
+    def __init__(
+        self,
+        model: str = "text-embedding-3-small",
+        *,
+        base_url: str | None = None,
+        api_key: str | None = None,
+        client: Any = None,
+    ) -> None:
+        self.client = _client(client, base_url, api_key)
+        self.model = model
+        self.name = f"openai-compat:{model}"
+
+    def embed(self, texts: Sequence[str]) -> list[list[float]]:
+        response = self.client.embeddings.create(model=self.model, input=list(texts))
+        return [list(d.embedding) for d in response.data]
+
+
+class SentenceTransformerEmbedder:
+    """Local embeddings (``pip install "agentexp[local-embed]"``)."""
+
+    def __init__(self, model: str = "sentence-transformers/all-MiniLM-L6-v2") -> None:
+        try:
+            from sentence_transformers import SentenceTransformer
+        except ImportError as exc:  # pragma: no cover - depends on the environment
+            raise ImportError('Local embeddings need: pip install "agentexp[local-embed]"') from exc
+        self._model = SentenceTransformer(model)
+        self.name = f"sentence-transformers:{model}"
+
+    def embed(self, texts: Sequence[str]) -> list[list[float]]:  # pragma: no cover
+        return self._model.encode(list(texts), normalize_embeddings=True).tolist()
