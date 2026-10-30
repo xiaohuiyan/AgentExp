@@ -39,6 +39,7 @@ all = ["agentexp[anthropic,openai,mcp]"]
 agentexp = "agentexp.cli:app"
 
 [project.urls]
+Repository = "https://github.com/xiaohuiyan/agentexp"
 Survey = "https://www.preprints.org/manuscript/202610.0937"
 "Paper list" = "https://github.com/xiaohuiyan/awesome-experience-driven-agents"
 
