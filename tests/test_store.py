@@ -131,3 +131,11 @@ def test_transaction_rolls_back_on_error(store: SQLiteGraphStore):
         pass
     assert store.get_unit(u.id) is None
     assert store.history(u.id) == []
+
+
+def test_lexical_search_ignores_stopwords(store: SQLiteGraphStore):
+    u = unit()
+    store.put_unit(u)
+    store.put_keys(u.id, [IndexKey(kind="task", text="Install the declared package")])
+    assert store.search_lexical("translate the poem into a language", limit=5) == []
+    assert store.search_lexical("the package", limit=5)[0][0] == u.id

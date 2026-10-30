@@ -13,6 +13,8 @@ from typing import Protocol, TypeVar
 import numpy as np
 from pydantic import BaseModel, ValidationError
 
+from agentexp.text import content_words
+
 T = TypeVar("T", bound=BaseModel)
 
 
@@ -103,9 +105,6 @@ class ScriptedLLM:
         return self.responses[index]
 
 
-_WORD = re.compile(r"\w+", re.UNICODE)
-
-
 @dataclass
 class HashEmbedder:
     """Feature-hashed bag of words and bigrams. Deterministic and offline; a stand-in for a
@@ -119,7 +118,7 @@ class HashEmbedder:
 
     def _embed_one(self, text: str) -> list[float]:
         vec = np.zeros(self.dim, dtype=np.float64)
-        words = [w.lower() for w in _WORD.findall(text)]
+        words = content_words(text)
         features = [(w, 1.0) for w in words]
         features += [(f"{a} {b}", 0.5) for a, b in zip(words, words[1:], strict=False)]
         for feature, weight in features:

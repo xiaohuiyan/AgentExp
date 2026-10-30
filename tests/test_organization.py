@@ -1,0 +1,53 @@
+from helpers import EMBEDDER, admit, env_check_lesson
+
+from agentexp.formation import form
+from agentexp.model import Conditions, ExperienceUnit, Lesson
+from agentexp.organization import index_unit, link_provenance, link_similar
+
+
+def test_index_unit_creates_task_condition_symptom_and_guidance_keys(store, repair_trajectory):
+    store.put_trajectory(repair_trajectory)
+    fix = next(u for u in form(repair_trajectory).units if u.types == ["corrective"])
+    store.put_unit(fix)
+    index_unit(store, EMBEDDER, fix)
+    keys = {k.kind: k for k in store.keys(fix.id)}
+    assert set(keys) == {"guidance", "condition", "task", "symptom"}
+    assert keys["symptom"].text == "ModuleNotFoundError: No module named 'requests'"
+    assert keys["task"].text == repair_trajectory.task
+    assert all(k.vector for k in keys.values())
+
+
+def test_authored_units_are_indexed_by_guidance_and_conditions(store):
+    unit = ExperienceUnit(
+        guidance=Lesson(text="Run linters before committing."),
+        conditions=Conditions(when="before a commit"),
+        origin="human_authored",
+    )
+    store.put_unit(unit)
+    index_unit(store, EMBEDDER, unit)
+    assert {k.kind for k in store.keys(unit.id)} == {"guidance", "condition"}
+
+
+def test_link_provenance_adds_derived_from_once(store, repair_trajectory):
+    store.put_trajectory(repair_trajectory)
+    unit = admit(store, env_check_lesson(repair_trajectory.id))
+    link_provenance(store, unit)
+    link_provenance(store, unit)
+    [rel] = store.relations(unit.id, types=["derived_from"])
+    assert rel.dst == repair_trajectory.id and rel.check == "observed"
+
+
+def test_link_similar_connects_near_duplicates_only(store, repair_trajectory):
+    a = admit(store, env_check_lesson(repair_trajectory.id))
+    b = env_check_lesson(repair_trajectory.id)
+    store.put_unit(b)
+    index_unit(store, EMBEDDER, b)
+    other = ExperienceUnit(
+        guidance=Lesson(text="Pin the flask version in production deployments."),
+        conditions=Conditions(when="deploying"),
+    )
+    store.put_unit(other)
+    index_unit(store, EMBEDDER, other)
+    assert [r.dst for r in link_similar(store, b)] == [a.id]
+    assert link_similar(store, other) == []
+    assert store.relations(b.id, types=["similar_to"])[0].check == "similarity"

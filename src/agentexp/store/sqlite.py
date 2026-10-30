@@ -3,7 +3,6 @@ over key vectors with numpy. Needs no external service."""
 
 from __future__ import annotations
 
-import re
 import sqlite3
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
@@ -25,6 +24,7 @@ from agentexp.model import (
     utcnow,
 )
 from agentexp.store.base import Direction, IndexKey
+from agentexp.text import content_words
 
 SCHEMA_VERSION = "1"
 
@@ -54,8 +54,6 @@ CREATE TABLE IF NOT EXISTS usage_units (
 );
 CREATE INDEX IF NOT EXISTS usage_units_unit ON usage_units (unit_id);
 """
-
-_TOKEN = re.compile(r"\w+", re.UNICODE)
 
 
 class SQLiteGraphStore:
@@ -276,7 +274,7 @@ class SQLiteGraphStore:
         ]
 
     def search_lexical(self, text: str, *, limit: int = 20) -> list[tuple[str, float]]:
-        tokens = list(dict.fromkeys(t.lower() for t in _TOKEN.findall(text)))
+        tokens = list(dict.fromkeys(content_words(text)))
         if not tokens:
             return []
         query = " OR ".join('"' + t.replace('"', '""') + '"' for t in tokens)
