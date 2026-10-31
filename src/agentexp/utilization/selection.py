@@ -5,15 +5,18 @@ permissions."""
 from __future__ import annotations
 
 from collections.abc import Sequence
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 
 from pydantic import BaseModel, ConfigDict
 
 from agentexp.model import Condition, ExperienceUnit
 from agentexp.store.base import GraphStore
-from agentexp.utilization.context import Context
+from agentexp.utilization.context import Context, Query
 from agentexp.utilization.retrieval import Candidate
 from agentexp.utilization.usage import utility
+
+if TYPE_CHECKING:
+    from agentexp.utilization.judge import Judge
 
 ConditionStatus = Literal["supported", "contradicted", "unresolved"]
 
@@ -49,6 +52,10 @@ class ApplicabilityChecker:
         return ConditionCheck(condition=condition, status=status)
 
 
+class JudgeError(RuntimeError):
+    """The judge's answer could not be used; selection then supplies nothing."""
+
+
 class Selected(BaseModel):
     model_config = ConfigDict(arbitrary_types_allowed=True)
 
@@ -60,6 +67,9 @@ class Selected(BaseModel):
     unmet: list[str] = []
     """Non-essential conditions that do not hold here."""
     utility: float
+    adapted: str | None = None
+    """The judge's restatement for the current request; the unit itself is unchanged."""
+    reminder: str | None = None
 
 
 class Selection(BaseModel):
@@ -74,7 +84,11 @@ class Selection(BaseModel):
 class Selector:
     """Filters by applicability, ranks by relevance, reliability, and per-executor utility,
     then builds the set: drops near-duplicates, flags conflicts, adds required units, and
-    stops at the delivery budget."""
+    stops at the delivery budget.
+
+    With a ``judge``, that set is a candidate pool (size it with ``max_units``): one model
+    call keeps the candidates whose conditions hold for the request and restates them, and a
+    failed call supplies nothing."""
 
     def __init__(
         self,
@@ -85,6 +99,7 @@ class Selector:
         max_chars: int = 4000,
         weights: tuple[float, float, float] = (0.6, 0.2, 0.2),
         add_required: bool = True,
+        judge: Judge | None = None,
     ) -> None:
         self.store = store
         self.checker = checker or ApplicabilityChecker()
@@ -92,8 +107,13 @@ class Selector:
         self.max_chars = max_chars
         self.weights = weights
         self.add_required = add_required
+        self.judge = judge
 
-    def select(self, candidates: Sequence[Candidate], context: Context) -> Selection:
+    def select(
+        self, candidates: Sequence[Candidate], context: Context, query: Query | None = None
+    ) -> Selection:
+        """``query`` is the request the judge checks fit against; without a judge only the
+        keyed conditions in ``context`` are checked."""
         retrieved = [c.unit.id for c in candidates]
         if not candidates:
             return Selection(decision="none", reason="no candidates retrieved")
@@ -145,12 +165,52 @@ class Selector:
                 conflicts=conflicts,
                 reason="every candidate was excluded",
             )
-        return Selection(
+        selection = Selection(
             decision="use",
             items=chosen,
             retrieved=retrieved,
             excluded=excluded,
             conflicts=conflicts,
+        )
+        if self.judge is None:
+            return selection
+        return self._judged(selection, query or Query(task=""), context)
+
+    def _judged(self, selection: Selection, query: Query, context: Context) -> Selection:
+        pool = [s for s in selection.items if not s.source.startswith("required by ")]
+        try:
+            kept = self.judge.choose(pool, query, context)
+        except JudgeError as exc:
+            return selection.model_copy(
+                update={
+                    "decision": "none",
+                    "items": [],
+                    "excluded": selection.excluded
+                    + [(s.unit.id, "judge failed") for s in selection.items],
+                    "reason": str(exc),
+                }
+            )
+        # A kept unit brings the units it requires, as stored.
+        kept_ids = {s.unit.id for s in kept}
+        items: list[Selected] = []
+        for item in kept:
+            items.append(item)
+            for dep in selection.items:
+                if dep.source == f"required by {item.unit.id}" and dep.unit.id not in kept_ids:
+                    items.append(dep)
+                    kept_ids.add(dep.unit.id)
+        dropped = [
+            (s.unit.id, "not chosen by the judge")
+            for s in selection.items
+            if s.unit.id not in kept_ids
+        ]
+        return selection.model_copy(
+            update={
+                "decision": "use" if items else "none",
+                "items": items,
+                "excluded": selection.excluded + dropped,
+                "reason": "" if items else "the judge found no candidate that fits",
+            }
         )
 
     def _assess(

@@ -2,6 +2,22 @@
 
 ## Unreleased (0.1.0)
 
+Lessons carried over from running an experience graph inside a multi-agent research system:
+
+- `Judge`: optional judged selection. One model call keeps the pooled units whose conditions
+  hold for the request (possibly none), keeps the set free of contradictions, and restates
+  each for the request; a failed call supplies nothing.
+- Rewrites by the judge and the LLM adapters may only remove, bind to entities the request
+  names, and reorder; over-long rewrites are discarded rather than cut.
+- `ExperienceUnit.reminder` and `SituatedGuidance.render_reminders()` restate habits at the
+  end of each request; the MCP `exp_consult` result carries them.
+- Retrieval lets the query's focus (subgoal, symptoms) decide and weighs the task every
+  consultation shares at `context_weight`.
+- Usage events record the version of each supplied unit and the adapted text the agent read.
+- `audit()` / `agentexp audit --queries`: long, case-bound, and unreachable units.
+- The rendered block states that the agent's instructions and the task's requirements take
+  precedence over experience.
+
 - Experience unit `E = <g, c, e, r>` with precedent, lesson, and procedure carriers;
   trajectories; typed relations that record how they were established; usage events that
   count retrieved, selected, supplied, and applied units separately.

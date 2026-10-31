@@ -252,7 +252,7 @@ class Maintainer:
             self.store, self.embedder, include=include, exclude=exclude, **self.retriever_options
         )
         selection = Selector(self.store, **self.selector_options).select(
-            retriever.retrieve(query), Context()
+            retriever.retrieve(query), Context(), query
         )
         return DirectUse().adapt(selection, query, Context())
 

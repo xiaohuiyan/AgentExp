@@ -67,6 +67,7 @@ class ExperienceTools:
             "usage_id": g.usage_id,
             "unit_ids": g.unit_ids(),
             "guidance": g.render() or "No applicable experience.",
+            "reminders": g.render_reminders(),
             "reason": g.reason,
         }
 
@@ -177,7 +178,8 @@ def create_server(library: ExperienceLibrary, *, auto_maintain: bool = True):
     @server.tool(
         name="exp_consult",
         description="Get guidance from earlier tasks for the current decision. Returns a "
-        "usage_id to report back with exp_feedback, or no guidance if nothing applies.",
+        "usage_id to report back with exp_feedback, or no guidance if nothing applies. "
+        "Keep any reminders in view at each later step of the task.",
     )
     def exp_consult(
         task: str,

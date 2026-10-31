@@ -21,6 +21,7 @@ from agentexp.utilization import (
     DirectUse,
     ErrorTrigger,
     GuidanceSpecialization,
+    Judge,
     ManualTrigger,
     Query,
     Retriever,
@@ -242,3 +243,167 @@ def test_llm_adapter_rewrites_text_without_storing_new_units(store, repair_traje
         selection, IMPORT_QUERY, Context()
     )
     assert not fallback.items[0].adapted
+
+
+def test_llm_adapter_keeps_the_stored_text_for_an_over_long_rewrite(store, repair_trajectory):
+    check = admit(store, env_check_lesson(repair_trajectory.id))
+    pool = Retriever(store, EMBEDDER).retrieve(IMPORT_QUERY)
+    selection = Selector(store).select(pool, Context(permissions=["read_env"]))
+    llm = ScriptedLLM([json.dumps({"items": [{"unit_id": check.id, "text": "y" * 100}]})])
+    guidance = GuidanceSpecialization(llm, max_chars=50).adapt(selection, IMPORT_QUERY, Context())
+    assert not guidance.items[0].adapted
+    assert "Do not add sources, tools, commands" in llm.calls[0].prompt
+
+
+# --- judged selection -------------------------------------------------------------------------
+
+
+def _judged(store, llm, **judge_options):
+    pool = Retriever(store, EMBEDDER).retrieve(IMPORT_QUERY)
+    selector = Selector(store, max_units=8, judge=Judge(llm, **judge_options))
+    return selector.select(pool, Context(permissions=["read_env"]), IMPORT_QUERY)
+
+
+def _reply(*choices: dict) -> str:
+    return json.dumps({"selected": list(choices)})
+
+
+def test_judge_keeps_what_fits_and_restates_it_for_the_request(store, repair_trajectory):
+    check = admit(store, env_check_lesson(repair_trajectory.id))
+    other = admit(store, lesson("Retry flaky ModuleNotFoundError imports.", "network mounts"))
+    llm = ScriptedLLM(
+        [_reply({"ref": "E1", "guidance": "Check that yaml is declared and installed."})]
+    )
+    selection = _judged(store, llm)
+    assert [s.unit.id for s in selection.items] == [check.id]
+    assert (other.id, "not chosen by the judge") in selection.excluded
+    prompt = llm.calls[0].prompt
+    # Fit is judged on every condition, with what the context already settled.
+    assert "can inspect the environment (holds)" in prompt
+    assert "the tests run in the environment being inspected (unverified)" in prompt
+    assert check.id not in prompt and other.id not in prompt
+
+    guidance = DirectUse().adapt(selection, IMPORT_QUERY, Context())
+    [item] = guidance.items
+    assert item.text == "Check that yaml is declared and installed."
+    assert item.adapted and item.judged and item.original != item.text
+    text = guidance.render()
+    assert "Applies when" not in text and check.id not in text
+    assert store.get_unit(check.id).guidance_text() == item.original
+
+
+def test_judge_may_choose_none(store, repair_trajectory):
+    admit(store, env_check_lesson(repair_trajectory.id))
+    selection = _judged(store, ScriptedLLM([_reply()]))
+    assert selection.decision == "none" and not selection.items
+    assert "no candidate" in selection.reason
+
+
+def test_a_failed_judge_supplies_nothing(store, repair_trajectory):
+    admit(store, env_check_lesson(repair_trajectory.id))
+    invalid = _judged(store, ScriptedLLM(["not json", "still not json"]))
+    assert invalid.decision == "none" and not invalid.items
+    assert "no valid JSON" in invalid.reason
+
+    def down(prompt):
+        raise ConnectionError("provider unavailable")
+
+    failed = _judged(store, ScriptedLLM(down))
+    assert failed.decision == "none" and "provider unavailable" in failed.reason
+    assert all(reason == "judge failed" for _, reason in failed.excluded)
+
+
+def test_judge_drops_unusable_answers_instead_of_cutting_them(store):
+    a = admit(store, lesson("Lesson A on ModuleNotFoundError.", "import failure"))
+    b = admit(store, lesson("Lesson B on ModuleNotFoundError.", "import failure"))
+    c = admit(store, lesson("Lesson C on ModuleNotFoundError.", "import failure"))
+    pool = Retriever(store, EMBEDDER).retrieve(IMPORT_QUERY)
+    refs = {cand.unit.id: f"E{n}" for n, cand in enumerate(pool, 1)}
+    llm = ScriptedLLM(
+        [
+            _reply(
+                {"ref": "E9", "guidance": "unknown ref"},
+                {"ref": refs[a.id], "guidance": "x" * 50},
+                {"ref": refs[b.id], "guidance": "Do B."},
+                {"ref": refs[b.id], "guidance": "Do B again."},
+                {"ref": refs[c.id], "guidance": "Do C."},
+            )
+        ]
+    )
+    selector = Selector(store, max_units=8, judge=Judge(llm, limit=1, max_chars=40))
+    selection = selector.select(pool, Context(), IMPORT_QUERY)
+    assert [(s.unit.id, s.adapted) for s in selection.items] == [(b.id, "Do B.")]
+
+
+def test_a_kept_unit_brings_what_it_requires(store):
+    main = admit(store, lesson("Use the deploy script on ModuleNotFoundError.", "deploying"))
+    helper = admit(store, lesson("Export DEPLOY_ENV first.", "before running the deploy script"))
+    store.add_relation(Relation(type="requires", src=main.id, dst=helper.id))
+    pool = Retriever(store, EMBEDDER, expand_types=()).retrieve(IMPORT_QUERY)
+    llm = ScriptedLLM([_reply({"ref": "E1", "guidance": "Use the deploy script."})])
+    selector = Selector(store, max_units=8, judge=Judge(llm))
+    selection = selector.select(pool, Context(), IMPORT_QUERY)
+    assert [s.unit.id for s in selection.items] == [main.id, helper.id]
+    assert selection.items[1].adapted is None
+
+
+# --- reminders --------------------------------------------------------------------------------
+
+
+def _habit(trajectory_id: str) -> ExperienceUnit:
+    return env_check_lesson(trajectory_id).model_copy(
+        update={"reminder": "Inspect the environment before editing code."}
+    )
+
+
+def test_reminders_restate_habits_of_the_supplied_units(store, repair_trajectory):
+    admit(store, _habit(repair_trajectory.id))
+    admit(store, lesson("Read the traceback on ModuleNotFoundError.", "import failure"))
+    pool = Retriever(store, EMBEDDER).retrieve(IMPORT_QUERY)
+    selection = Selector(store).select(pool, Context(permissions=["read_env"]))
+    guidance = DirectUse().adapt(selection, IMPORT_QUERY, Context())
+    assert guidance.render_reminders() == (
+        "Before you continue, check:\n- Inspect the environment before editing code."
+    )
+    assert "Inspect the environment before editing code" not in guidance.render()
+    empty = DirectUse().adapt(Selector(store).select([], Context()), IMPORT_QUERY, Context())
+    assert empty.render_reminders() == ""
+
+
+def test_the_judge_restates_reminders_for_the_request(store, repair_trajectory):
+    admit(store, _habit(repair_trajectory.id))
+    restated = _judged(
+        store,
+        ScriptedLLM(
+            [_reply({"ref": "E1", "guidance": "Check yaml.", "reminder": "Is yaml installed?"})]
+        ),
+    )
+    assert restated.items[0].reminder == "Is yaml installed?"
+    kept = _judged(store, ScriptedLLM([_reply({"ref": "E1", "guidance": "Check yaml."})]))
+    assert kept.items[0].reminder == "Inspect the environment before editing code."
+
+
+# --- focus over the shared task ---------------------------------------------------------------
+
+
+def test_the_current_focus_outranks_the_task_every_step_shares(store):
+    task_unit = admit(
+        store,
+        lesson(
+            "Run the failing tests of the inventory service in isolation.",
+            "failing tests of the inventory service",
+        ),
+    )
+    focus_unit = admit(
+        store, lesson("Compare the yaml version with the lock file.", "yaml parse error")
+    )
+    query = Query(
+        task="Make the failing tests of the inventory service pass",
+        subgoal="resolve the yaml parse error",
+    )
+    # Searched as one text, the two units tie; the subgoal is what sets this step apart.
+    pool = Retriever(store, EMBEDDER).retrieve(query)
+    assert [c.unit.id for c in pool] == [focus_unit.id, task_unit.id]
+    assert pool[0].score > pool[1].score
+    task_only = [c.unit.id for c in Retriever(store, EMBEDDER).retrieve(Query(task=query.task))]
+    assert task_only[0] == task_unit.id

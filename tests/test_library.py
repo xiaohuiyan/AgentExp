@@ -5,7 +5,7 @@ import json
 from agentexp import Context, ExperienceLibrary, Step, Trajectory
 from agentexp.formation import CorrectiveFormer, PrecedentFormer, ProcedureFormer
 from agentexp.llm import ScriptedLLM
-from agentexp.utilization import ErrorTrigger
+from agentexp.utilization import ErrorTrigger, Judge
 
 NEW_FAILURE = [
     Step(
@@ -70,8 +70,49 @@ def test_read_only_agent_gets_diagnosis_but_not_installation(repair_trajectory):
     event = lib.store.get_usage(guidance.usage_id)
     assert set(event.supplied) <= set(event.selected) <= set(event.retrieved)
     assert event.applied is None
+    assert event.versions == {i.unit_id: lib.get(i.unit_id).version for i in guidance.items}
+    assert event.supplied_text == {}
     install = next(u for u in lib.units() if u.form == "procedural")
     assert install.id in event.retrieved and install.id not in event.supplied
+
+
+def test_judged_consultation_records_what_the_agent_read(repair_trajectory):
+    judge = Judge(
+        ScriptedLLM(
+            lambda prompt: json.dumps(
+                {
+                    "selected": [
+                        {"ref": "E1", "guidance": "Check that yaml is declared and installed."}
+                    ]
+                }
+            )
+        )
+    )
+    lib = make_library(selector_options={"judge": judge, "max_units": 8})
+    lib.form(repair_trajectory)
+    lib.maintain()
+    guidance = lib.utilize("Fix the failing tests of the inventory service", NEW_FAILURE)
+    [item] = guidance.items
+    assert item.text == "Check that yaml is declared and installed." and item.judged
+    event = lib.store.get_usage(guidance.usage_id)
+    assert event.supplied == [item.unit_id]
+    assert event.versions == {item.unit_id: lib.get(item.unit_id).version}
+    assert event.supplied_text == {item.unit_id: item.text}
+    assert len(event.retrieved) > 1  # the rest stays visible as a selection loss
+
+
+def test_audit_reports_without_changing_the_library(repair_trajectory):
+    lib = make_library()
+    lib.form(repair_trajectory)
+    lib.maintain()
+    before = [u.model_dump() for u in lib.units()]
+    findings = lib.audit(["Deploy the flask app to staging"])
+    unreachable = {f.unit_id for f in findings if f.kind == "unreachable"}
+    assert unreachable == {u.id for u in lib.units(status="admitted")}
+    # Without an LLM, the procedure former files a step list under its source task.
+    [bound] = [f for f in findings if f.kind == "bound"]
+    assert lib.get(bound.unit_id).form == "procedural"
+    assert [u.model_dump() for u in lib.units()] == before
 
 
 def test_recorded_outcomes_feed_utility_only_for_applied_units(repair_trajectory):

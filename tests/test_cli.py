@@ -31,6 +31,22 @@ def test_ingest_maintain_search_show(tmp_path, repair_trajectory):
     assert stats["trajectories"] == 1
 
 
+def test_audit_reads_queries_as_lines_or_jsonl(tmp_path, repair_trajectory):
+    db = str(tmp_path / "exp.db")
+    path = tmp_path / "traj.json"
+    path.write_text(repair_trajectory.model_dump_json(), encoding="utf-8")
+    invoke("ingest", str(path), "--db", db)
+    invoke("maintain", "--db", db)
+    assert "unreachable" not in invoke("audit", "--db", db)
+    queries = tmp_path / "queries.jsonl"
+    queries.write_text(
+        'Deploy the flask app to staging\n{"prompt": "Rotate the TLS certificates"}\n',
+        encoding="utf-8",
+    )
+    out = invoke("audit", "--db", db, "--queries", str(queries))
+    assert "unreachable" in out and "over 2 queries" in out
+
+
 def test_ingest_openai_messages(tmp_path):
     db = str(tmp_path / "exp.db")
     messages = [

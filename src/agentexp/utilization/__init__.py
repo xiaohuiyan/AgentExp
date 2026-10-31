@@ -12,10 +12,12 @@ from agentexp.utilization.adaptation import (
     SituatedGuidance,
 )
 from agentexp.utilization.context import Context, Query
+from agentexp.utilization.judge import Judge
 from agentexp.utilization.retrieval import Candidate, Retriever
 from agentexp.utilization.selection import (
     ApplicabilityChecker,
     ConditionCheck,
+    JudgeError,
     Selected,
     Selection,
     Selector,
@@ -49,6 +51,8 @@ __all__ = [
     "FeedbackRevision",
     "GuidanceItem",
     "GuidanceSpecialization",
+    "Judge",
+    "JudgeError",
     "ManualTrigger",
     "ProceduralReconfiguration",
     "Query",

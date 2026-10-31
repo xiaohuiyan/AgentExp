@@ -54,3 +54,10 @@ class Query(BaseModel):
     def text(self) -> str:
         parts = [self.task, self.subgoal or "", *self.symptoms, self.help or ""]
         return "\n".join(p for p in parts if p)
+
+    def focus_text(self) -> str:
+        """What sets this consultation apart from the others of the episode. Every
+        consultation shares the task; on its own, the task would bring every step the same
+        experience."""
+        parts = [self.subgoal or "", *self.symptoms, self.help or ""]
+        return "\n".join(p for p in parts if p)

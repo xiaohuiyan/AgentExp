@@ -99,10 +99,40 @@ The library separates the survey's four lifecycle functions:
   in-episode correction into experience goes through formation and maintenance.
 - **Fit is checked, not assumed.** A unit whose essential condition is contradicted (say, an
   installation procedure in a read-only environment) is excluded; unresolved conditions are
-  passed on as checks for the agent.
+  passed on as checks for the agent, or judged by a model (below).
 - **Every change is versioned.** Maintenance plans before it writes (`dry_run=True`), records
   the check behind each decision (support, paired comparison, or collection-level test), and
   any unit can be rolled back. Human-authored skills are never rewritten.
+
+### Judged selection, adaptation, and reminders
+
+Matching tells what a request is about, not whether a unit holds for it. With a `Judge`, one
+model call reads the retrieved pool against the request, keeps only the units whose
+conditions hold (possibly none), and restates them for it: removing what does not bear on
+the request, binding abstract references to entities the request names, reordering, and
+adding nothing. If the call fails, nothing is supplied.
+
+```python
+from agentexp.llm.anthropic import AnthropicLLM
+from agentexp.utilization import Judge
+
+lib = ExperienceLibrary.open(
+    "exp.db",
+    selector_options={"judge": Judge(AnthropicLLM(), limit=3), "max_units": 8},
+)
+guidance = lib.utilize(task, history, context, subgoal="resolve the yaml parse error")
+system_block = guidance.render()          # once, ahead of the work
+tail = guidance.render_reminders()        # append to the end of every later request
+```
+
+Retrieval lets the subgoal and observed symptoms decide; the task, which every consultation
+of an episode shares, counts at half weight. A unit's optional `reminder` is for habits the
+agent must keep applying turn after turn, which guidance placed ahead of the work does not
+hold. Usage events record each supplied unit's version and the adapted text the agent read.
+
+`lib.audit(queries)` (or `agentexp audit --queries held_out.jsonl`) reports over-long units,
+units bound to their source case or to a held-out query, and units no query brings into the
+candidate pool. Disuse is a reason to check a unit's index keys, not to retire it.
 
 ## Graph storage
 
@@ -168,6 +198,7 @@ agentexp ingest run.json --format openai --outcome success   # form candidates
 agentexp maintain --dry-run                                   # see what maintenance would do
 agentexp maintain
 agentexp search "ModuleNotFoundError: No module named 'yaml'"
+agentexp audit --queries held_out.jsonl                      # long, case-bound, unreachable units
 agentexp show exp_1234abcd
 agentexp import-skills ./skills
 agentexp stats

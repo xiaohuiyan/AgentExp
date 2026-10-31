@@ -26,7 +26,12 @@ class Retriever:
     rank, then expanded along typed relations. Expansion reaches, for example, the correction
     linked to a matched failure even when the correction's own description does not resemble
     the request. ``search_budget`` caps how many units are inspected; the delivery budget is
-    the selector's."""
+    the selector's.
+
+    When the query has a focus (subgoal, symptoms, a request for help), the focus decides and
+    the task counts at ``context_weight``: the task is the same for every consultation of an
+    episode, and at full weight it would hand every step the same units. Without a focus the
+    task counts in full."""
 
     def __init__(
         self,
@@ -38,6 +43,7 @@ class Retriever:
         expand_types: Sequence[RelationType] = ("fixed_by", "requires", "implemented_by"),
         max_hops: int = 1,
         search_budget: int = 40,
+        context_weight: float = 0.5,
         include: Iterable[str] = (),
         exclude: Iterable[str] = (),
     ) -> None:
@@ -48,6 +54,7 @@ class Retriever:
         self.expand_types = list(expand_types)
         self.max_hops = max_hops
         self.search_budget = search_budget
+        self.context_weight = context_weight
         self.include = set(include)
         self.exclude = set(exclude)
 
@@ -57,19 +64,21 @@ class Retriever:
         return unit.status == "admitted" or unit.id in self.include
 
     def retrieve(self, query: Query) -> list[Candidate]:
-        text = query.text()
-        lexical = self.store.search_lexical(text, limit=self.pool_size * 2)
-        vector = [
-            hit
-            for hit in self.store.search_vectors(
-                self.embedder.embed([text])[0], limit=self.pool_size * 2
-            )
-            if hit[1] >= self.min_similarity
-        ]
+        focus = query.focus_text()
+        texts = [(focus, 1.0), (query.task, self.context_weight)] if focus else [(query.task, 1.0)]
+        texts = [(text, weight) for text, weight in texts if text.strip() and weight > 0]
+        vectors = self.embedder.embed([text for text, _ in texts]) if texts else []
         fused: dict[str, float] = {}
-        for ranking in (lexical, vector):
-            for rank, (unit_id, _) in enumerate(ranking):
-                fused[unit_id] = fused.get(unit_id, 0.0) + 1.0 / (RRF_K + rank + 1)
+        for (text, weight), vector in zip(texts, vectors, strict=True):
+            lexical = self.store.search_lexical(text, limit=self.pool_size * 2)
+            similar = [
+                hit
+                for hit in self.store.search_vectors(vector, limit=self.pool_size * 2)
+                if hit[1] >= self.min_similarity
+            ]
+            for ranking in (lexical, similar):
+                for rank, (unit_id, _) in enumerate(ranking):
+                    fused[unit_id] = fused.get(unit_id, 0.0) + weight / (RRF_K + rank + 1)
 
         pool: list[Candidate] = []
         inspected = 0

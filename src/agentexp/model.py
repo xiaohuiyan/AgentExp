@@ -258,6 +258,10 @@ class ExperienceUnit(_Record):
     types: list[ExperienceType] = Field(default_factory=list)
     granularity: Granularity = "task"
     application: ApplicationFunction | None = None
+    reminder: str | None = None
+    """One line restated where the agent makes its next decision, for as long as the unit is
+    in use. Guidance supplied ahead of the work steers one-off choices but does not hold a
+    habit the agent must keep applying turn after turn; a reminder restates that habit."""
     status: Status = "candidate"
     origin: Origin = "agent_formed"
     formed_by: str | None = None
@@ -316,6 +320,10 @@ class UsageEvent(_Record):
     retrieved: list[str] = Field(default_factory=list)
     selected: list[str] = Field(default_factory=list)
     supplied: list[str] = Field(default_factory=list)
+    versions: dict[str, int] = Field(default_factory=dict)
+    """Version of each supplied unit: a revised unit keeps its id."""
+    supplied_text: dict[str, str] = Field(default_factory=dict)
+    """What the agent actually read for each adapted unit; it differs from task to task."""
     applied: list[str] | None = None
     outcome: Outcome | None = None
     trajectory_id: str | None = None

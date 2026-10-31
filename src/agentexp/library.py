@@ -18,6 +18,7 @@ from agentexp.io.packs import export_pack, import_pack
 from agentexp.io.skills import import_skills
 from agentexp.llm.base import LLM, Embedder, HashEmbedder, LLMError
 from agentexp.maintenance import Maintainer, MaintenancePlan, MaintenancePolicy, Runner
+from agentexp.maintenance.audit import Finding, audit
 from agentexp.model import (
     EpisodeEnd,
     Executor,
@@ -171,6 +172,16 @@ class ExperienceLibrary:
     ) -> MaintenancePlan:
         return self.maintainer.maintain(candidates, dry_run=dry_run)
 
+    def audit(self, queries: Sequence[str] = (), **options: Any) -> list[Finding]:
+        """Advisory offline checks: over-long, case-bound, and unreachable units."""
+        return audit(
+            self.store,
+            self.embedder,
+            queries=queries,
+            retriever_options=self.retriever_options,
+            **options,
+        )
+
     def retire(self, unit_id: str, reason: str) -> ExperienceUnit:
         return self.maintainer.retire(unit_id, reason)
 
@@ -217,9 +228,11 @@ class ExperienceLibrary:
             trigger_label = f"{trigger.name}: {decision.reason}"
         query = Query.from_history(task, history, subgoal=subgoal)
         selection = Selector(self.store, **self.selector_options).select(
-            self._retriever().retrieve(query), context
+            self._retriever().retrieve(query), context, query
         )
         guidance = self.adapter.adapt(selection, query, context)
+        # A revised unit keeps its id and an adapted one reads differently in every task, so
+        # the id alone does not say what the agent was given.
         event = UsageEvent(
             task=task,
             episode_id=episode_id,
@@ -230,6 +243,8 @@ class ExperienceLibrary:
             retrieved=selection.retrieved,
             selected=[s.unit.id for s in selection.items],
             supplied=guidance.unit_ids(),
+            versions={i.unit_id: i.version for i in guidance.items},
+            supplied_text={i.unit_id: i.text for i in guidance.items if i.adapted},
         )
         self.store.put_usage(event)
         return guidance.model_copy(update={"usage_id": event.id})

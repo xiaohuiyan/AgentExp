@@ -73,7 +73,9 @@ These follow from the survey's responsibility boundaries. Tests enforce them.
    maintenance moves a unit to `admitted`, `deferred`, `rejected`, or `retired`.
 2. **Retrieval is not use.** Retrieval returns candidates; selection fixes the supplied set;
    the agent decides whether to apply it. Usage events count *retrieved*, *selected*, *supplied*,
-   and *applied* separately, and only *applied* with an outcome feeds utility estimates.
+   and *applied* separately, and only *applied* with an outcome feeds utility estimates. They
+   also record the version of each supplied unit and the adapted text the agent actually read:
+   a revised unit keeps its id, and an adapted one reads differently in every task.
 3. **Adaptation is ephemeral.** `utilize()` returns `SituatedGuidance` for the current decision.
    It never writes a new unit. Turning an in-episode correction into a unit goes through
    `form()` and `maintain()` like any other candidate.
@@ -124,6 +126,7 @@ ExperienceUnit
   evidence  (e): [EvidenceRef(trajectory_id, step_span, role = supports | contradicts, derived)]
   reliability (r): Reliability(alpha, beta, check_level, label_source, notes)
                    check_level = none | support | paired | collection
+  reminder?        one line restated at the end of each request while the unit is in use
   status = candidate | deferred | admitted | rejected | retired
   origin = agent_formed | human_authored | imported
   version, lineage, tags, task_family, created_at, updated_at
@@ -204,19 +207,42 @@ The four runtime questions of the survey are four steps:
    `BeforeIrreversibleTrigger`, `ManualTrigger`, combinable with `AnyTrigger`.
 2. **Selection** — retrieval builds a candidate pool from a `Query` (task, subgoal, observed
    symptoms, available tools and permissions, executor) by hybrid lexical and vector search
-   over index keys, then expands along typed relations under a *search* budget. Filtering
-   checks each condition against the `Context` as supported, contradicted, or unresolved;
-   a contradicted essential condition excludes the unit, and unresolved conditions travel on
-   as open checks. Ranking combines relevance, reliability, and per-executor utility; the set
-   step removes near-duplicates, flags conflicts, and adds `requires` dependencies under a
-   *delivery* budget. Selection may return nothing.
+   over index keys, then expands along typed relations under a *search* budget. The task is
+   shared by every consultation of an episode, so when the query has a focus (subgoal,
+   symptoms) the focus decides and the task counts at `context_weight` (0.5); otherwise every
+   step would receive the same units. Filtering checks each condition against the `Context`
+   as supported, contradicted, or unresolved; a contradicted essential condition excludes the
+   unit, and unresolved conditions travel on as open checks. Ranking combines relevance,
+   reliability, and per-executor utility; the set step removes near-duplicates, flags
+   conflicts, and adds `requires` dependencies under a *delivery* budget. Selection may return
+   nothing.
+
+   Matching says what a request is about, not whether a unit holds for it, and most
+   conditions are prose that `Context` cannot settle. An optional `Judge` therefore reads the
+   pool (sized by `max_units`) against the request in one model call: it keeps only the
+   units whose conditions hold, possibly none, up to its own `limit`, keeps the chosen set
+   free of contradictions, and restates each kept unit for the request (see adaptation). A
+   kept unit brings its `requires` dependencies as stored. **A failed judge supplies
+   nothing**: unjudged guidance is the copy-paste reuse the judge exists to prevent.
 3. **Adaptation** — `Adapter.adapt(selection, context) -> SituatedGuidance`. Built-ins:
-   `DirectUse` (default; no rewriting), `ContextualGrounding`, `GuidanceSpecialization`,
-   `ProceduralReconfiguration`, and `FeedbackRevision` for in-episode re-adaptation.
+   `DirectUse` (default; no rewriting, but it passes on a judge's restatement),
+   `ContextualGrounding`, `GuidanceSpecialization`, `ProceduralReconfiguration`, and
+   `FeedbackRevision` for in-episode re-adaptation. Every rewrite, by the judge or an adapter,
+   is held to three operations: remove what does not bear on the request, bind abstract
+   references to entities the request already names, and reorder. It may not add sources,
+   tools, commands, steps, parameters, entities, numbers, or conclusions, must keep the
+   unit's checks and limits, and does not copy conditions into the text; unconstrained
+   rewrites were observed to add sources and steps of their own. A rewrite over its length
+   limit is discarded, not cut, because a cut can lose a check.
 4. **Application** — `SituatedGuidance` records the intended application function
-   (interpretation, generation, decision, procedure reuse, evaluation), renders a prompt block,
-   lists open checks, and exposes procedures with code as callables. The agent applies it;
-   `record_outcome()` reports what was applied and how the episode ended.
+   (interpretation, generation, decision, procedure reuse, evaluation), renders a prompt block
+   (without unit ids, which would leak into the agent's output), lists open checks, and
+   exposes procedures with code as callables. Guidance placed ahead of the work steers
+   one-off choices but does not hold a habit the agent must repeat every turn, so a unit may
+   carry a one-line `reminder`; `render_reminders()` returns the supplied units' reminders for
+   the end of each request, the last thing read before deciding, which also leaves a cached
+   prompt prefix intact. The agent applies the guidance; `record_outcome()` reports what was
+   applied and how the episode ended.
 
 ## 8. Maintenance
 
@@ -236,6 +262,13 @@ Each decision records the check level behind it:
 Safeguards: versioned history and `rollback(unit_id, version)`; `maintain(dry_run=True)` returns
 a `MaintenancePlan` without applying it; `protect_authored`; when a unit is revised or retired,
 units derived from it are flagged for review.
+
+Retirement rests on reliability or utility with enough observations, never on disuse alone: a
+unit that is never supplied may simply be one that retrieval never offers. `audit(queries)`
+reports such units as `unreachable` over a representative query set, together with `long`
+guidance and `bound` units, whose guidance or conditions copy a long run from their source
+task (not abstracted from it) or from a held-out query (leaked into the library). Findings
+are advisory and change nothing; the first remedy for an unreachable unit is its index keys.
 
 ## 9. Integrations
 

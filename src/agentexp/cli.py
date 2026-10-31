@@ -146,6 +146,28 @@ def maintain(
 
 
 @app.command()
+def audit(
+    db: Db = "agentexp.db",
+    queries: Annotated[
+        Path | None,
+        typer.Option(
+            "--queries",
+            help="Task requests, one per line or JSONL with a task/prompt/query field. "
+            "Use requests held out from formation.",
+        ),
+    ] = None,
+    embedder: EmbedderSpec = "hash",
+) -> None:
+    """List over-long, case-bound, and unreachable units (advisory; changes nothing)."""
+    with _open(db, embedder=embedder) as lib:
+        findings = lib.audit(_read_queries(queries) if queries else ())
+    for f in findings:
+        typer.echo(f"{f.kind:<11} {f.unit_id}  {f.detail}")
+    if not findings:
+        typer.echo("no findings")
+
+
+@app.command()
 def search(
     query: str,
     db: Db = "agentexp.db",
@@ -255,6 +277,21 @@ class _NamedEmbedder:
 
     def embed(self, texts):  # pragma: no cover - never called by these commands
         raise RuntimeError("this command does not embed; pass --embedder to commands that do")
+
+
+def _read_queries(path: Path) -> list[str]:
+    queries = []
+    for line in path.read_text(encoding="utf-8").splitlines():
+        if not line.strip():
+            continue
+        try:
+            row = json.loads(line)
+        except ValueError:
+            row = line
+        if isinstance(row, dict):
+            row = row.get("task") or row.get("prompt") or row.get("query") or ""
+        queries.append(str(row).strip())
+    return [q for q in queries if q]
 
 
 def _first_line(text: str, n: int = 90) -> str:
