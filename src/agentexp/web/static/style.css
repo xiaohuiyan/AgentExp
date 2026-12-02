@@ -263,7 +263,7 @@ h4 { font-size: 12px; font-weight: 600; color: var(--muted); text-transform: upp
 .chip code { background: transparent; padding: 0; font-size: 11px; }
 .bar { height: 5px; background: var(--subtle); border-radius: 99px; overflow: hidden; margin-top: 6px; }
 .bar span { display: block; height: 100%; background: var(--accent); border-radius: 99px; transition: width .3s; }
-.warn { margin-top: 10px; padding: 9px 12px; border-radius: var(--r); background: var(--warn-soft); color: var(--warn); font-size: 13px; }
+div.warn:not(.review) { margin-top: 10px; padding: 9px 12px; border-radius: var(--r); background: var(--warn-soft); color: var(--warn); font-size: 13px; }
 .seg { display: inline-flex; padding: 3px; gap: 2px; margin-bottom: 14px; background: var(--subtle); border-radius: 9px; }
 .seg button { border: 0; background: transparent; color: var(--muted); padding: 5px 14px; border-radius: 7px; }
 .seg button.active { background: var(--surface); color: var(--text); box-shadow: var(--shadow-sm); }
@@ -439,6 +439,29 @@ pre.block, .output pre {
 .xp-group { margin-top: 26px; }
 .xp-group > h3 { font-size: 13px; font-weight: 600; margin: 0 0 10px; display: flex; align-items: center; gap: 8px; }
 .xp-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(330px, 1fr)); gap: 12px; }
+.xp-reviews { margin-bottom: 16px; }
+.xp-reviews-head { display: flex; align-items: baseline; flex-wrap: wrap; gap: 4px 10px; margin-bottom: 10px; }
+.xp-reviews-head h3 { margin: 0; }
+.xp-reviews-body { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.2fr) minmax(0, 1.6fr); gap: 24px; }
+.xp-reviews-col .label { font-size: 12px; color: var(--muted); margin-bottom: 4px; }
+.xp-reviews-score { font-size: 32px; font-weight: 650; letter-spacing: -.02em; font-variant-numeric: tabular-nums; }
+.xp-reviews-score small { font-size: 14px; color: var(--muted); font-weight: 500; margin-left: 2px; }
+.xp-reviews-score.lv-good { color: var(--good); }
+.xp-reviews-score.lv-warn { color: var(--warn); }
+.xp-reviews-score.lv-bad { color: var(--bad); }
+.xp-reviews .bands { display: flex; height: 8px; border-radius: 99px; overflow: hidden; background: var(--subtle); margin-bottom: 4px; }
+.xp-reviews .bands .lv-good, .xp-reviews .bar.lv-good span { background: var(--good); }
+.xp-reviews .bands .lv-warn, .xp-reviews .bar.lv-warn span { background: var(--warn); }
+.xp-reviews .bands .lv-bad, .xp-reviews .bar.lv-bad span { background: var(--bad); }
+.xp-reviews .crit-row { display: grid; grid-template-columns: 7.5em minmax(0, 1fr) 2.5em; align-items: center; gap: 8px; font-size: 12.5px; margin: 5px 0; }
+.xp-reviews .crit-row .bar { margin: 0; }
+.xp-reviews .crit-row .crit { color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.xp-reviews .crit-row .num { font-family: var(--mono); text-align: right; }
+.xp-reviews .crit-row .num.lv-good { color: var(--good); }
+.xp-reviews .crit-row .num.lv-warn { color: var(--warn); }
+.xp-reviews .crit-row .num.lv-bad { color: var(--bad); }
+.xp-reviews .low-item { padding: 6px 8px; border-radius: var(--r); cursor: pointer; font-size: 13px; }
+.xp-reviews .low-item:hover { background: var(--subtle); }
 .xp-card {
   border: 1px solid var(--line); border-radius: var(--r-lg); background: var(--surface); padding: 14px 16px;
   display: flex; flex-direction: column; gap: 10px; box-shadow: var(--shadow-sm); transition: border-color .12s, box-shadow .12s;
@@ -480,6 +503,7 @@ pre.block, .output pre {
 
 @media (max-width: 1100px) {
   .stats, .transitions { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .xp-reviews-body { grid-template-columns: minmax(0, 1fr); }
 }
 @media (max-width: 900px) {
   .app { grid-template-columns: 1fr; }

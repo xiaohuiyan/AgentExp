@@ -396,15 +396,49 @@ function renderExperience() {
     stat(t("xp.sources"), o.trajectories, h("div", { class: "dist" }, badge(t("xp.families", { n: o.families })))),
     stat(t("xp.avgReliability"), fmt(o.reliability), o.reliability !== null
       ? h("div", { class: "bar" }, h("span", { style: `width:${Math.round(o.reliability * 100)}%` })) : ""),
-    stat(t("xp.reviewScore"), o.review === null ? "–" : `${fmt(o.review, 1)}/5`,
-      h("div", { class: "sub muted" }, t("xp.reviewedOf", { n: o.reviewed, total: o.units }))),
     stat(t("xp.applied"), o.applied),
   );
+  renderLibraryReviews(d.reviews);
   const box = $("#xp-groups");
   if (!d.groups.length) return box.replaceChildren(h("div", { class: "card muted" }, t("xp.empty")));
   box.replaceChildren(...d.groups.map((g) => h("div", { class: "xp-group" },
     h("h3", {}, g.family || t("xp.noFamily"), badge(String(g.units.length))),
     h("div", { class: "xp-grid" }, g.units.map(experienceCard)))));
+}
+
+// Review scores over the whole library, whatever the filters below: coverage, the mean and how
+// the scores spread, each criterion's mean, and the lowest-scored units to rewrite first.
+function renderLibraryReviews(r) {
+  const head = h("div", { class: "xp-reviews-head" }, h("h3", {}, t("xp.libReviews")),
+    h("span", { class: "muted" }, t("xp.libReviewsScope", { total: r.units })));
+  if (!r.reviewed) {
+    return $("#xp-reviews").replaceChildren(head, h("div", { class: "muted" }, t("xp.libReviewsNone")));
+  }
+  const share = (n) => `${(n / r.reviewed) * 100}%`;
+  const lv = (score) => `lv-${reviewLevel(score)}`;
+  const summary = h("div", { class: "xp-reviews-col" },
+    h("div", { class: `xp-reviews-score ${lv(r.score)}` }, `${fmt(r.score, 1)}`, h("small", {}, "/5")),
+    h("div", { class: "sub muted" }, t("xp.reviewedOf", { n: r.reviewed, total: r.units })),
+    h("div", { class: "bar" }, h("span", { style: `width:${(r.reviewed / Math.max(r.units, 1)) * 100}%` })),
+    h("div", { class: "label", style: "margin-top:12px" }, t("xp.bands")),
+    h("div", { class: "bands" }, ["good", "warn", "bad"].map((b) =>
+      r.bands[b] ? h("span", { class: `lv-${b}`, style: `width:${share(r.bands[b])}` }) : "")),
+    h("div", { class: "dist" }, ["good", "warn", "bad"].map((b) => badge(`${t(`xp.band.${b}`)} ${r.bands[b]}`, b))),
+    h("div", { class: "label", style: "margin-top:12px" }, t("xp.byStatus")),
+    h("div", { class: "dist" }, Object.entries(r.by_status).map(([status, v]) =>
+      badge(`${label("state", status)} ${fmt(v.score, 1)} · ${v.reviewed}`, status))));
+  const criteria = h("div", { class: "xp-reviews-col" },
+    h("div", { class: "label" }, t("reading.criteria")),
+    Object.entries(r.criteria).map(([name, score]) => h("div", { class: "crit-row" },
+      h("span", { class: "crit" }, label("review", name)),
+      h("div", { class: `bar ${lv(score)}` }, h("span", { style: `width:${(score / 5) * 100}%` })),
+      h("span", { class: `num ${lv(score)}` }, fmt(score, 1)))));
+  const lowest = h("div", { class: "xp-reviews-col" },
+    h("div", { class: "label" }, t("xp.lowest")),
+    r.lowest.map((u) => h("div", { class: "low-item", onclick: () => openUnit(u.id) },
+      h("div", {}, badge(`${fmt(u.score, 1)}/5`, reviewLevel(u.score)), tag("state", u.status), short(u.text, 90)),
+      u.feedback ? h("div", { class: "sub muted" }, short(u.feedback, 140)) : "")));
+  $("#xp-reviews").replaceChildren(head, h("div", { class: "xp-reviews-body" }, summary, criteria, lowest));
 }
 
 function experienceCard(u) {

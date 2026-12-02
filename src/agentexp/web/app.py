@@ -602,6 +602,7 @@ def create_app(
             events = rt.library.store.list_usage()
             trajectories: dict[str, Trajectory | None] = {}
             cards = [_card(rt.library, u, events, trajectories) for u in found]
+            scores = _review_summary(rt.library.units(status=REVIEWABLE))
         key = {
             "reliability": lambda c: -c["reliability"],
             "review": lambda c: -(c["review"]["score"] if c["review"] else 0.0),
@@ -617,6 +618,7 @@ def create_app(
         return respond(
             {
                 "overview": _overview(cards, trajectories),
+                "reviews": scores,
                 "groups": [
                     {"family": family or None, "units": units}
                     for family, units in sorted(groups.items(), key=lambda g: (-len(g[1]), g[0]))
@@ -870,6 +872,47 @@ def _overview(
         "reviewed": len(reviewed),
         "review": sum(c["review"]["score"] for c in reviewed) / len(reviewed) if reviewed else None,
         "applied": sum(c["usage"]["applied"] for c in cards),
+    }
+
+
+def _review_summary(units: list[ExperienceUnit], lowest: int = 3) -> dict[str, Any]:
+    """Review scores over the whole library (every live unit, whatever the page's filters):
+    coverage, the mean, how the scores spread, the mean of each criterion, the mean per
+    status, and the lowest-scored units, which are the first ones worth rewriting."""
+    reviewed = [(u, u.review) for u in units if u.review is not None]
+
+    def mean(values: list[float]) -> float | None:
+        return sum(values) / len(values) if values else None
+
+    bands = {"good": 0, "warn": 0, "bad": 0}  # >= 4, >= 3, below 3: as the page colours them
+    criteria: dict[str, list[float]] = {}
+    by_status: dict[str, list[float]] = {}
+    for u, review in reviewed:
+        bands["good" if review.score >= 4 else "warn" if review.score >= 3 else "bad"] += 1
+        by_status.setdefault(u.status, []).append(review.score)
+        for c in review.criteria:
+            criteria.setdefault(c.criterion, []).append(c.score)
+    worst = sorted(reviewed, key=lambda pair: (pair[1].score, pair[0].id))[:lowest]
+    return {
+        "units": len(units),
+        "reviewed": len(reviewed),
+        "score": mean([review.score for _, review in reviewed]),
+        "bands": bands,
+        "criteria": {name: mean(values) for name, values in criteria.items()},
+        "by_status": {
+            status: {"reviewed": len(values), "score": mean(values)}
+            for status, values in by_status.items()
+        },
+        "lowest": [
+            {
+                "id": u.id,
+                "status": u.status,
+                "text": u.guidance_text(),
+                "score": review.score,
+                "feedback": review.feedback,
+            }
+            for u, review in worst
+        ],
     }
 
 

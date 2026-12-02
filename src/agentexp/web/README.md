@@ -104,8 +104,12 @@ becomes a drawer.
    - Applicability conditions, with the essential ones highlighted.
    - Reliability, supplied/applied counts, and utility gain.
    - The source trajectories and the cited steps each unit was distilled from.
-   - The review score (1-5) with its feedback and per-criterion scores, and the average over
-     the units shown; they can be sorted by it. *Review unscored experience* reviews every
+   - *Library review scores* at the top, over every candidate, deferred, and admitted unit
+     whatever the filters: how many are reviewed, the mean score, how the scores spread
+     (≥4 / 3-4 / <3), the mean of each criterion, the mean per status, and the lowest-scored
+     units with their feedback, which open in the detail drawer.
+   - The review score (1-5) on each card with its feedback and per-criterion scores; cards
+     can be sorted by it. *Review unscored experience* reviews every
      candidate, deferred, and admitted unit without a review (one model call each), or all of
      them again with *Re-review scored units*. Reviews are advisory and stored as a new version.
 3. **All units**: a filterable table of every unit, in any status (deferred, rejected, and

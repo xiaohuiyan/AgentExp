@@ -282,6 +282,10 @@ def test_existing_experience_is_reviewed_from_the_page(reading_client):
     assert not again["reviewed"] and again["skipped"] == 1
     xp = client.get("/api/experience?candidates=true&sort=review").json()
     assert xp["overview"]["reviewed"] == 1 and xp["overview"]["review"] == 4.0
+    reviews = client.get("/api/experience", params={"q": "no such text"}).json()["reviews"]
+    assert reviews["units"] == 1 and reviews["reviewed"] == 1 and reviews["score"] == 4.0
+    assert reviews["bands"] == {"good": 1, "warn": 0, "bad": 0}
+    assert len(reviews["criteria"]) == 5 and reviews["lowest"][0]["feedback"]
     assert xp["groups"][0]["units"][0]["review"]["feedback"]
 
 
