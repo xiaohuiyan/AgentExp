@@ -1,0 +1,83 @@
+# CLAUDE.md
+
+This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+
+## What this is
+
+AgentExp is an experience library for LLM agents and the reference implementation of the survey
+*From Trajectories to Experience* (PDF in `docs/agentExp-paper.pdf`). Module boundaries and
+terminology follow the survey. **`docs/design.md` is the spec**: it fixes the concepts, data
+model, module boundaries, and invariants. When code and design.md disagree, fix one of them in the
+same change — do not let them drift.
+
+## Commands
+
+```bash
+uv sync --extra all                         # install with anthropic/openai/mcp extras + dev group
+uv run pytest                               # full suite (offline, no API keys needed)
+uv run pytest tests/test_utilization.py     # one file
+uv run pytest tests/test_store.py -k rollback   # one test by name
+uv run ruff check                           # lint (line length 100, rules E,F,I,B,UP,SIM)
+uv run python examples/01_quickstart.py     # offline end-to-end run
+uv run agentexp --help                      # CLI (entry point: agentexp.cli:app, Typer)
+```
+
+CI (`.github/workflows/ci.yml`) runs `ruff check` and `pytest` on Ubuntu and Windows, Python
+3.11–3.13 — keep paths and file handling Windows-safe.
+
+## Architecture
+
+`ExperienceLibrary` (`src/agentexp/library.py`) is the facade over a `GraphStore` and four
+lifecycle packages, mapping the survey's closed loop:
+
+- `formation/` — `form(trajectory)` → **candidate** units only (precedent / lesson / procedure /
+  corrective formers; `checks.py` enforces grounding and required conditions).
+- `organization/` — index keys (task, conditions, error symptoms, guidance text) and typed
+  relations. Flat/tree/graph patterns are retrieval strategies over **one** typed property graph,
+  not separate stores.
+- `utilization/` — triggers → retrieval (hybrid lexical+vector, relation expansion) → selection
+  (condition filtering against `Context`, ranking, budgets; optional LLM `Judge`) → adaptation →
+  `SituatedGuidance`. `Episode` (in library.py) wraps an agent loop, `frozen` or `closed_loop`.
+- `maintenance/` — admission, consolidation, refinement, retirement, all versioned; `audit.py`
+  reports long / case-bound / unreachable units (advisory only).
+- `store/` — `GraphStore` protocol; `SQLiteGraphStore` is the default (JSON payloads, FTS5,
+  numpy cosine search, nested transactions via savepoints). `":memory:"` in tests.
+- `model.py` — all pydantic v2 records: `Trajectory`, `ExperienceUnit` (`E = <guidance,
+  conditions, evidence, reliability>`), `Relation`, etc.
+- `llm/` — small `LLM` / `Embedder` protocols with Anthropic and OpenAI-compatible
+  implementations, plus deterministic `ScriptedLLM` and `HashEmbedder` used by tests and the
+  offline quickstart.
+- `cost.py` — `meter()` scopes; all LLM calls must go through `llm.base.complete` /
+  `complete_json` and embeddings through `llm.base.embed`, or they escape cost accounting.
+- `io/` — Agent Skills (`SKILL.md`) import, JSONL packs, OpenAI/Anthropic transcript →
+  `Trajectory`. Imports bypass formation but still enter as candidates.
+- `integrations/mcp_server.py` — `agentexp mcp` serving `exp_consult`, `exp_feedback`,
+  `exp_record_trajectory`, `exp_propose`, `exp_show`.
+- `evaluation/` — survey §7.2 intrinsic experience-quality metrics (`IntrinsicQualityEvaluator`,
+  unit- and repository-level); not covered by design.md.
+
+### Invariants (enforced by tests; see design.md §2)
+
+1. Formation only proposes: `form()` returns `status="candidate"`; only maintenance changes status.
+2. Retrieval is not use: usage events count retrieved / selected / supplied / applied separately;
+   only *applied* + outcome feeds utility. Reliability (on the unit) ≠ utility (usage stats keyed
+   by unit, executor, task_family).
+3. Adaptation is ephemeral: `utilize()` never writes a unit.
+4. Evidence refs must point to existing step spans; rewritten content is `derived=True`.
+5. Candidates without applicability conditions are rejected.
+6. Every maintenance update writes append-only history and can be rolled back; retirement is soft.
+7. With `protect_authored=True`, `human_authored` units may be retired but never rewritten.
+
+Further rules from design.md worth keeping in mind when editing utilization:
+- LLM-backed formers/judges validate structured output; malformed output yields nothing rather
+  than a guess. A failed `Judge` supplies nothing.
+- Rewrites (judge or adapter) may only remove, bind to entities the request names, and reorder;
+  over-long rewrites are discarded, not truncated.
+- Rendered guidance omits unit ids (they leak into agent output).
+
+## Tests
+
+`tests/conftest.py` builds fixtures from the survey's running example (a missing-dependency
+import failure: `repair_trajectory`, `failed_attempt`, in-memory `store`); `tests/helpers.py`
+has unit builders using `HashEmbedder`. Tests use `ScriptedLLM` for any LLM-backed path — keep
+the suite offline.
