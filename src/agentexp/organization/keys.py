@@ -8,7 +8,7 @@ by its applicability conditions, by the tasks behind its evidence, and by the sy
 
 from __future__ import annotations
 
-from agentexp.llm.base import Embedder
+from agentexp.llm.base import Embedder, embed
 from agentexp.model import ExperienceUnit, Precedent, StepSpan
 from agentexp.store.base import GraphStore, IndexKey, KeyKind
 
@@ -40,7 +40,7 @@ def index_keys(store: GraphStore, embedder: Embedder, unit: ExperienceUnit) -> l
     if tags:
         texts.append(("tag", " ".join(tags)))
 
-    vectors = embedder.embed([text for _, text in texts])
+    vectors = embed(embedder, [text for _, text in texts])
     return [
         IndexKey(kind=kind, text=text, vector=vector)
         for (kind, text), vector in zip(texts, vectors, strict=True)

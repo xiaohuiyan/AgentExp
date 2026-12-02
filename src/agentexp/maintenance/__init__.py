@@ -3,9 +3,15 @@
 from agentexp.maintenance.audit import Finding, audit
 from agentexp.maintenance.checks import Comparison, Runner, judge_support, support_problems
 from agentexp.maintenance.maintainer import Maintainer
-from agentexp.maintenance.policy import MaintenanceDecision, MaintenancePlan, MaintenancePolicy
+from agentexp.maintenance.policy import (
+    CheckTask,
+    MaintenanceDecision,
+    MaintenancePlan,
+    MaintenancePolicy,
+)
 
 __all__ = [
+    "CheckTask",
     "Comparison",
     "Finding",
     "MaintenanceDecision",

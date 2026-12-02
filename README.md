@@ -210,12 +210,14 @@ Pass `--llm anthropic` (or `openai:<model>@<base_url>`) and `--embedder` to use 
 
 ## Roadmap
 
-- 0.2: an evaluation harness that maps comparisons to the survey's three improvement claims —
-  fixed experience reuse (with vs. without a frozen library), feedback-driven sustained
-  improvement (closed-loop updates vs. a copy frozen at the start, over a declared task
-  stream), and improvement of the learning mechanism (mechanism variants under matched
-  budgets); adapters for the Claude Agent SDK, OpenAI Agents SDK, and LangGraph; export of
+- 0.2: adapters for the Claude Agent SDK, OpenAI Agents SDK, and LangGraph; export of
   procedures as Agent Skills; Neo4j and Kuzu backends.
+
+The evaluation protocols for the survey's three improvement claims — fixed experience reuse,
+feedback-driven sustained improvement, and improvement of the learning mechanism (with
+versioned, provenance-tracked mechanisms in `agentexp.mechanism`) — are in
+`agentexp.evaluation` ([`examples/05_downstream_eval.py`](examples/05_downstream_eval.py);
+design in [docs/design.md](docs/design.md) section 12).
 
 ## Development
 

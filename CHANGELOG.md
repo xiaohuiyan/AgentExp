@@ -14,6 +14,66 @@ Lessons carried over from running an experience graph inside a multi-agent resea
 - Retrieval lets the query's focus (subgoal, symptoms) decide and weighs the task every
   consultation shares at `context_weight`.
 - Usage events record the version of each supplied unit and the adapted text the agent read.
+- `utility_gain()`: success with a unit applied versus without it, within task families, with a
+  standard error. Retirement uses its upper bound (`max_retire_gain`, `min_baseline`) instead of
+  the raw success rate, which now only flags a unit for review (`nominate_below`, replacing
+  `min_utility`); with a runner, a paired check confirms a retirement first. Usage statistics
+  count each episode once, however often it consulted.
+- Paired and collection checks supply the unit through the library's selection and adapter,
+  take `CheckTask(task, context)`, skip tasks where the unit would not be supplied, repeat each
+  arm `check_repeats` times, and defer a candidate when the result is inconclusive
+  (`confidence_z`) or no task applies.
+- Retirement tiers (survey section 6.4). Downweighting: sweeps cache each unit's observed
+  gain and selection ranks by it once it rests on enough episodes (neutral before), with
+  exploration turns (`explore_every`, `UsageEvent.explored`) that ignore it. Archiving:
+  `protect_coverage` keeps a unit that an admitted unit requires, or that is the only one keyed
+  to an error symptom, from retiring for lack of gain; `restore()` brings an archived unit back
+  through admission. Deletion: `purge()` erases a retired or rejected unit and leaves a
+  tombstone, refused while anything active relies on it.
+- Region-level consolidation (survey section 6.2.2): sweeps nominate regions of related
+  units; `consolidate_region()` (or `consolidate_regions=True` with a model and runner)
+  replaces one jointly, kept only if every original condition has a fate checked against the
+  new units, every original's evidence is carried, every recorded request is still covered,
+  and, with a runner, it does no worse than the region; `rollback_region()` undoes it whole.
+- Learning mechanism versions (survey sections 2.5 and 7.5): the library's configuration
+  and lifecycle source are hashed into a mechanism id (`agentexp.mechanism`), registered in
+  the store with its parent and `Provenance` (who produced it, from which trajectories, how it
+  was selected), and stamped on formed units, history records, usage events, and evaluation
+  states. `revise_mechanism()` switches to a revision; `fork(provenance=...)` records one on a
+  copy. `LearningConfig` no longer takes `mechanism`/`produced_by`: the audit reads them from
+  the registry, and `mechanism_contrast` reports the changed parts of the spec, the producer,
+  and whether each configuration's mechanism formed the units along the stream, and refuses
+  two configurations running the same mechanism.
+- Allocation of shared experience to recipients (survey section 5.2.3): `Context.role` and
+  `role:<name>` conditions; `AllocationPolicy` (selector option `allocation`) by role, by
+  granularity per role, and by producer model or family; `ExperienceUnit.producers` recorded
+  at formation and merged on absorption; per-recipient utility; maintenance blocks a unit for
+  a role or executor where its gain is confidently none (`block_per_recipient`); and
+  `compare_placement` to evaluate which roles should receive experience.
+- Evaluation protocols for survey sections 7.3-7.5: `compare_access` (fixed experience reuse),
+  `stream_comparison` and `checkpoint_audit` (sustained improvement), `mechanism_contrast`
+  (improvement of the learning mechanism), `utilization_report` and the four-condition
+  `replay`. `ExperienceLibrary.fork()` and `SQLiteGraphStore.clone()` give each condition its
+  own copy. Example: `examples/05_downstream_eval.py`.
+- Cost accounting: `Cost` (LLM calls and tokens, embeddings, agent runs, time) on each
+  consultation's usage event, on `FormationResult` and `MaintenancePlan`, and totalled by
+  `ExperienceLibrary.costs()` and `agentexp stats`. Providers report tokens through
+  `last_usage`; calls without it are counted as unmetered.
+- Refinement keeps a revision only if it still passes the support check and, with a runner,
+  does no worse than the original on the failed task and the paired tasks; the counterexample
+  cites a step span that exists. Revisions and rollbacks redraw `similar_to` edges, and
+  consolidation re-measures similarity before merging.
+- `invalidate(trajectory_id)` and `relabel(trajectory_id, outcome)` carry a source correction to
+  the units built on it; `ExperienceUnit.lineage` records absorbed and merged units.
+- Pack units record `source` and, unless `trust_packs`, need a paired or collection check to be
+  admitted: a pack's claim of human authorship no longer skips checks.
+- `Feedback.step_span` for step-level feedback; `Trajectory.attempt_group` (and
+  `episode(attempt_group=...)`) ties retries together. Contrastive formation no longer pairs
+  trajectories that share neither a goal nor a task family.
+- Closed-loop episodes admit what they formed and sweep the repository every `sweep_every`
+  episodes; `maintain(sweep=False)` skips deferred candidates, consolidation, and retirement.
+- Admission with `judge_support=True` defers a candidate when the support judge gives no
+  verdict or the provider fails, instead of admitting it unjudged.
 - `audit()` / `agentexp audit --queries`: long, case-bound, and unreachable units.
 - The rendered block states that the agent's instructions and the task's requirements take
   precedence over experience.

@@ -13,18 +13,23 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, Literal
 
+from agentexp import mechanism
+from agentexp.cost import meter
 from agentexp.formation import FormationContext, FormationResult, Former, default_formers, form
 from agentexp.io.packs import export_pack, import_pack
 from agentexp.io.skills import import_skills
 from agentexp.llm.base import LLM, Embedder, HashEmbedder, LLMError
 from agentexp.maintenance import Maintainer, MaintenancePlan, MaintenancePolicy, Runner
 from agentexp.maintenance.audit import Finding, audit
+from agentexp.mechanism import Provenance
 from agentexp.model import (
+    Cost,
     EpisodeEnd,
     Executor,
     ExperienceUnit,
     Feedback,
     Form,
+    HistoryRecord,
     Outcome,
     Relation,
     RelationCheck,
@@ -51,8 +56,10 @@ from agentexp.utilization import (
     Trigger,
     TriggerState,
     UtilityEstimate,
+    UtilityGain,
     default_trigger,
     utility,
+    utility_gain,
 )
 
 
@@ -70,22 +77,37 @@ class ExperienceLibrary:
         retriever_options: dict[str, Any] | None = None,
         selector_options: dict[str, Any] | None = None,
         reindex: bool = False,
+        sweep_every: int = 10,
+        provenance: Provenance | None = None,
     ) -> None:
         """``reindex=True`` re-embeds the index keys when the library was indexed with a
-        different embedder; vectors from two embedders cannot be compared."""
+        different embedder; vectors from two embedders cannot be compared.
+
+        A closed-loop episode admits what it formed and reviews new failures; every
+        ``sweep_every`` closed-loop episodes it also sweeps the repository (deferred
+        candidates, consolidation, retirement). ``1`` sweeps after every episode.
+
+        The configuration is the learning mechanism: opening a library registers it in the
+        store under its id and stamps that id on what the library forms, changes, and
+        serves. ``provenance`` records who produced it when the configuration is new to the
+        store; see ``revise_mechanism``."""
         self.store = store
         self.llm = llm
+        self.runner = runner
+        self.policy = policy
         self.embedder = embedder or HashEmbedder()
         self.formers = list(formers) if formers is not None else default_formers(llm)
         self.adapter = adapter or DirectUse()
         self.retriever_options = retriever_options or {}
         self.selector_options = selector_options or {}
+        self.sweep_every = max(1, sweep_every)
         self.maintainer = Maintainer(
             store,
             self.embedder,
             llm=llm,
             policy=policy,
             runner=runner,
+            adapter=self.adapter,
             retriever_options=self.retriever_options,
             selector_options=self.selector_options,
         )
@@ -100,6 +122,10 @@ class ExperienceLibrary:
                     f"{self.embedder.name!r}"
                 )
             self.reindex()
+        self.mechanism = mechanism.register(
+            store, mechanism.mechanism_spec(self), provenance
+        )
+        store.mechanism_id = self.mechanism.id
 
     def reindex(self) -> int:
         """Rebuild the index keys of admitted units with the current embedder."""
@@ -113,6 +139,51 @@ class ExperienceLibrary:
     @classmethod
     def open(cls, path: str | Path = "agentexp.db", **kwargs: Any) -> ExperienceLibrary:
         return cls(SQLiteGraphStore(path), **kwargs)
+
+    def fork(self, path: str | Path = ":memory:", **overrides: Any) -> ExperienceLibrary:
+        """An independent copy of this library: same contents, same configuration unless
+        overridden (``formers``, ``policy``, ``adapter``, ...). Changes to either do not reach
+        the other, so evaluation conditions can start from one shared state. An override that
+        changes the mechanism registers it in the copy; pass ``provenance`` to say who
+        produced it."""
+        settings = self._settings()
+        settings.update(overrides)
+        return ExperienceLibrary(self.store.clone(str(path)), **settings)
+
+    def revise_mechanism(
+        self, provenance: Provenance | None = None, **overrides: Any
+    ) -> ExperienceLibrary:
+        """Switch this store to a revised learning mechanism (new ``formers``, ``policy``,
+        ``adapter``, options, ...) and return the library that runs it; stop using this one.
+        The revision is registered with its parent and ``provenance``: who produced it
+        (``human``, ``optimizer``, or ``agent``), from which trajectories, and how it was
+        selected. A revision that changes nothing is refused."""
+        settings = self._settings()
+        settings.update(overrides)
+        candidate = mechanism.mechanism_id(
+            mechanism.mechanism_spec(_Configured(settings))
+        )
+        if candidate == self.mechanism.id:
+            raise ValueError("the revision does not change the learning mechanism")
+        return ExperienceLibrary(self.store, provenance=provenance, **settings)
+
+    def mechanisms(self) -> list[tuple[mechanism.MechanismRecord, str]]:
+        """The mechanisms this store has run, in order of activation, with when each became
+        active."""
+        return mechanism.history(self.store)
+
+    def _settings(self) -> dict[str, Any]:
+        return {
+            "llm": self.llm,
+            "embedder": self.embedder,
+            "formers": self.formers,
+            "adapter": self.adapter,
+            "policy": self.policy,
+            "runner": self.runner,
+            "retriever_options": self.retriever_options,
+            "selector_options": self.selector_options,
+            "sweep_every": self.sweep_every,
+        }
 
     def close(self) -> None:
         self.store.close()
@@ -138,14 +209,28 @@ class ExperienceLibrary:
                 t
                 for t in self.store.list_trajectories()
                 if t.id != trajectory.id
-                and (trajectory.task_family is None or t.task_family == trajectory.task_family)
+                and "invalidated" not in t.tags
+                and (
+                    trajectory.task_family is None
+                    or t.task_family == trajectory.task_family
+                    or (
+                        trajectory.attempt_group is not None
+                        and t.attempt_group == trajectory.attempt_group
+                    )
+                )
             ][-20:]
-        result = form(trajectory, self.formers, FormationContext(history=history))
+        with meter() as metered:
+            result = form(trajectory, self.formers, FormationContext(history=history))
+        result.cost = metered.cost
+        self._spend("formation", result.cost)
         with self.store.transaction():
             self.store.put_trajectory(trajectory)
             for replay in result.trajectories:
                 self.store.put_trajectory(replay)
-            for unit in result.units:
+            for i, unit in enumerate(result.units):
+                if unit.mechanism_id is None:
+                    unit = unit.model_copy(update={"mechanism_id": self.mechanism.id})
+                    result.units[i] = unit
                 self.store.put_unit(unit, operation="propose", reason=f"formed by {unit.formed_by}")
             for relation in result.relations:
                 self.store.add_relation(relation)
@@ -168,9 +253,61 @@ class ExperienceLibrary:
     # --- maintenance ----------------------------------------------------------------------
 
     def maintain(
-        self, candidates: Sequence[ExperienceUnit] | None = None, *, dry_run: bool = False
+        self,
+        candidates: Sequence[ExperienceUnit] | None = None,
+        *,
+        dry_run: bool = False,
+        sweep: bool = True,
     ) -> MaintenancePlan:
-        return self.maintainer.maintain(candidates, dry_run=dry_run)
+        plan = self.maintainer.maintain(candidates, dry_run=dry_run, sweep=sweep)
+        self._spend("maintenance", plan.cost)
+        return plan
+
+    def invalidate(self, trajectory_id: str, reason: str, *, dry_run: bool = False):
+        """Withdraw a trajectory as evidence and repair the units built on it."""
+        return self.maintainer.invalidate(trajectory_id, reason, dry_run=dry_run)
+
+    def relabel(
+        self,
+        trajectory_id: str,
+        outcome: Outcome,
+        *,
+        feedback: Sequence[Feedback] = (),
+        reason: str = "",
+        dry_run: bool = False,
+    ) -> MaintenancePlan:
+        """Correct a trajectory's outcome after the fact (a delayed or audited verdict)."""
+        return self.maintainer.relabel(
+            trajectory_id, outcome, feedback=feedback, reason=reason, dry_run=dry_run
+        )
+
+    def costs(self) -> dict[str, Cost]:
+        """What the library has spent so far: on consultations (from their usage events), on
+        formation, and on maintenance (recorded by this facade's ``form`` and ``maintain``).
+        Set them against the task benefit to judge whether experience pays off."""
+        consultation = sum(
+            (e.cost for e in self.store.list_usage() if e.cost is not None), Cost()
+        )
+        return {
+            "consultation": consultation,
+            "formation": self._spent("formation"),
+            "maintenance": self._spent("maintenance"),
+        }
+
+    def _spent(self, kind: str) -> Cost:
+        raw = self.store.get_meta(f"cost:{kind}")
+        return Cost.model_validate_json(raw) if raw else Cost()
+
+    def _spend(self, kind: str, cost: Cost | None) -> None:
+        if cost is not None:
+            self.store.set_meta(f"cost:{kind}", (self._spent(kind) + cost).model_dump_json())
+
+    def _sweep_due(self) -> bool:
+        """Count closed-loop episodes in the store, so the schedule survives reopening."""
+        count = int(self.store.get_meta("episodes_since_sweep") or 0) + 1
+        due = count >= self.sweep_every
+        self.store.set_meta("episodes_since_sweep", "0" if due else str(count))
+        return due
 
     def audit(self, queries: Sequence[str] = (), **options: Any) -> list[Finding]:
         """Advisory offline checks: over-long, case-bound, and unreachable units."""
@@ -186,7 +323,30 @@ class ExperienceLibrary:
         return self.maintainer.retire(unit_id, reason)
 
     def rollback(self, unit_id: str, version: int) -> ExperienceUnit:
+        """Forced restore of an earlier version, without checks."""
         return self.maintainer.rollback(unit_id, version)
+
+    def restore(self, unit_id: str, reason: str) -> MaintenancePlan:
+        """Bring an archived (retired) unit back through admission checks."""
+        plan = self.maintainer.restore(unit_id, reason)
+        self._spend("maintenance", plan.cost)
+        return plan
+
+    def consolidate_region(
+        self, unit_ids: Sequence[str], *, dry_run: bool = False
+    ) -> MaintenancePlan:
+        """Replace related units jointly, if the replacement passes the region checks;
+        ``plan.notes`` says why not otherwise."""
+        plan = self.maintainer.consolidate_region(unit_ids, dry_run=dry_run)
+        self._spend("maintenance", plan.cost)
+        return plan
+
+    def rollback_region(self, region_id: str, reason: str = "region rolled back") -> None:
+        self.maintainer.rollback_region(region_id, reason)
+
+    def purge(self, unit_id: str, reason: str) -> HistoryRecord:
+        """Delete a retired or rejected unit irreversibly, leaving a tombstone."""
+        return self.maintainer.purge(unit_id, reason)
 
     def relate(
         self,
@@ -227,10 +387,11 @@ class ExperienceLibrary:
                 )
             trigger_label = f"{trigger.name}: {decision.reason}"
         query = Query.from_history(task, history, subgoal=subgoal)
-        selection = Selector(self.store, **self.selector_options).select(
-            self._retriever().retrieve(query), context, query
-        )
-        guidance = self.adapter.adapt(selection, query, context)
+        with meter() as metered:
+            selection = Selector(self.store, **self.selector_options).select(
+                self._retriever().retrieve(query), context, query
+            )
+            guidance = self.adapter.adapt(selection, query, context)
         # A revised unit keeps its id and an adapted one reads differently in every task, so
         # the id alone does not say what the agent was given.
         event = UsageEvent(
@@ -238,6 +399,7 @@ class ExperienceLibrary:
             episode_id=episode_id,
             step=len(history),
             executor=context.executor,
+            role=context.role,
             task_family=task_family or context.task_family,
             trigger=trigger_label,
             retrieved=selection.retrieved,
@@ -245,6 +407,9 @@ class ExperienceLibrary:
             supplied=guidance.unit_ids(),
             versions={i.unit_id: i.version for i in guidance.items},
             supplied_text={i.unit_id: i.text for i in guidance.items if i.adapted},
+            cost=metered.cost,
+            mechanism_id=self.mechanism.id,
+            explored=selection.explored,
         )
         self.store.put_usage(event)
         return guidance.model_copy(update={"usage_id": event.id})
@@ -294,7 +459,12 @@ class ExperienceLibrary:
         return self._retriever().retrieve(Query(task=text))[:limit]
 
     def utility(self, unit_id: str, *, executor: str | None = None) -> UtilityEstimate:
+        """Success rate of episodes that applied the unit (used for ranking)."""
         return utility(self.store, unit_id, executor=executor)
+
+    def utility_gain(self, unit_id: str, *, executor: str | None = None) -> UtilityGain:
+        """Success with the unit applied versus without it, within task families."""
+        return utility_gain(self.store, unit_id, executor=executor)
 
     def episode(
         self,
@@ -304,8 +474,13 @@ class ExperienceLibrary:
         mode: Literal["closed_loop", "frozen"] = "closed_loop",
         trigger: Trigger | None = None,
         task_family: str | None = None,
+        attempt_group: str | None = None,
     ) -> Episode:
-        return Episode(self, task, context or Context(), mode, trigger, task_family)
+        """``attempt_group`` ties retries of the same goal together; pass the same value for
+        each attempt so formation can compare them."""
+        return Episode(
+            self, task, context or Context(), mode, trigger, task_family, attempt_group
+        )
 
     def _retriever(self) -> Retriever:
         return Retriever(self.store, self.embedder, **self.retriever_options)
@@ -333,7 +508,24 @@ class ExperienceLibrary:
             "admitted_by_form": by_form,
             "trajectories": len(self.store.list_trajectories()),
             "consultations": len(self.store.list_usage()),
+            "mechanism": self.mechanism.id,
         }
+
+
+class _Configured:
+    """Settings seen as a library, to compute a mechanism spec before building one."""
+
+    def __init__(self, settings: dict[str, Any]) -> None:
+        formers = settings["formers"]
+        self.formers = list(formers) if formers is not None else default_formers(settings["llm"])
+        self.adapter = settings["adapter"] or DirectUse()
+        self.policy = settings["policy"]
+        self.retriever_options = settings["retriever_options"] or {}
+        self.selector_options = settings["selector_options"] or {}
+        self.embedder = settings["embedder"] or HashEmbedder()
+        self.llm = settings["llm"]
+        self.runner = settings["runner"]
+        self.sweep_every = max(1, settings["sweep_every"])
 
 
 class Episode:
@@ -349,6 +541,7 @@ class Episode:
         mode: Literal["closed_loop", "frozen"],
         trigger: Trigger | None,
         task_family: str | None,
+        attempt_group: str | None = None,
     ) -> None:
         self.id = new_id("ep")
         self.library = library
@@ -357,6 +550,7 @@ class Episode:
         self.mode = mode
         self.trigger = trigger or default_trigger()
         self.task_family = task_family
+        self.attempt_group = attempt_group
         self.steps: list[Step] = []
         self.usage_ids: list[str] = []
         self._applied: set[str] | None = None
@@ -418,6 +612,7 @@ class Episode:
             end=end,
             executor=Executor(model=self.context.executor, tools=self.context.tools or []),
             task_family=self.task_family or self.context.task_family,
+            attempt_group=self.attempt_group,
         )
         self.library.add_trajectory(self.trajectory)
         for usage_id in self.usage_ids:
@@ -430,5 +625,9 @@ class Episode:
             )
         if self.mode == "closed_loop":
             self.formation = self.library.form(self.trajectory)
-            self.plan = self.library.maintain()
+            sweep = self.library._sweep_due()
+            # Without a sweep, admit only what this episode formed; leftovers wait for one.
+            self.plan = self.library.maintain(
+                None if sweep else self.formation.units, sweep=sweep
+            )
         return self.trajectory

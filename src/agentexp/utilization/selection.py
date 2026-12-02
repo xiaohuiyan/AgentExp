@@ -4,16 +4,17 @@ permissions."""
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+import json
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Literal
 
 from pydantic import BaseModel, ConfigDict
 
-from agentexp.model import Condition, ExperienceUnit
+from agentexp.model import Condition, ExperienceUnit, Granularity
 from agentexp.store.base import GraphStore
 from agentexp.utilization.context import Context, Query
 from agentexp.utilization.retrieval import Candidate
-from agentexp.utilization.usage import utility
 
 if TYPE_CHECKING:
     from agentexp.utilization.judge import Judge
@@ -49,7 +50,71 @@ class ApplicabilityChecker:
                 status = "supported" if holds else "contradicted"
         elif kind == "executor" and context.executor is not None:
             status = "supported" if value.lower() in context.executor.lower() else "contradicted"
+        elif kind == "role" and context.role is not None:
+            status = "supported" if value.lower() == context.role.lower() else "contradicted"
         return ConditionCheck(condition=condition, status=status)
+
+
+def blocked_flag(kind: Literal["role", "executor"], recipient: str) -> str:
+    """The flag that stops a unit from being supplied to one recipient (see maintenance)."""
+    return f"blocked_for:{kind}:{recipient.lower()}"
+
+
+def model_family(model: str) -> str:
+    """Default family of an executor model: its first name segment (``claude-sonnet-5-5`` ->
+    ``claude``). Pass a function of your own when that is too coarse."""
+    return model.lower().replace(":", "-").split("-", 1)[0]
+
+
+@dataclass
+class AllocationPolicy:
+    """Which recipient receives which experience when several agents share one repository.
+
+    ``roles`` limits experience to agents in those roles (the placement of experience);
+    ``granularity`` gives each role the granularities it receives (an orchestrator the
+    task-level units, a subtask agent the subtask- and step-level ones); ``producers`` keeps
+    units formed from the recipient's own model (``same``) or model family (``family``).
+    A unit with no recorded producer, or a request with no role or executor, is not
+    excluded on that ground: nothing says it does not fit. The default allocates nothing:
+    every recipient may receive every unit."""
+
+    roles: set[str] | None = None
+    granularity: dict[str, set[Granularity]] = field(default_factory=dict)
+    producers: Literal["any", "same", "family"] = "any"
+    family: Callable[[str], str] = model_family
+
+    def exclusion(self, unit: ExperienceUnit, context: Context) -> str | None:
+        role = context.role
+        if self.roles is not None and (role is None or role not in self.roles):
+            return f"allocation: role {role!r} does not receive experience"
+        allowed = self.granularity.get(role) if role is not None else None
+        if allowed is not None and unit.granularity not in allowed:
+            return f"allocation: {unit.granularity}-level units do not go to role {role!r}"
+        executor = context.executor
+        if self.producers != "any" and executor and unit.producers:
+            if self.producers == "same":
+                fits = executor.lower() in {p.lower() for p in unit.producers}
+            else:
+                fits = self.family(executor) in {self.family(p) for p in unit.producers}
+            if not fits:
+                return f"allocation: formed from {', '.join(unit.producers)}, not {executor}"
+        return None
+
+
+def gain_weight(store: GraphStore, unit_id: str) -> float:
+    """0.5 plus half the observed gain, clamped to [0, 1]; neutral without enough data."""
+    raw = store.get_meta(f"gain:{unit_id}")
+    record = json.loads(raw) if raw else None
+    if not record or not record.get("sufficient") or record.get("gain") is None:
+        return 0.5
+    return 0.5 + 0.5 * max(-1.0, min(1.0, float(record["gain"])))
+
+
+def recipient_block(unit: ExperienceUnit, context: Context) -> str | None:
+    for kind, recipient in (("role", context.role), ("executor", context.executor)):
+        if recipient and blocked_flag(kind, recipient) in unit.flags:
+            return f"blocked for {kind} {recipient}: no added benefit there"
+    return None
 
 
 class JudgeError(RuntimeError):
@@ -67,6 +132,8 @@ class Selected(BaseModel):
     unmet: list[str] = []
     """Non-essential conditions that do not hold here."""
     utility: float
+    """The gain weight used in ranking: 0.5 is neutral, 0 and 1 are a confident loss or
+    gain of the whole success rate."""
     adapted: str | None = None
     """The judge's restatement for the current request; the unit itself is unchanged."""
     reminder: str | None = None
@@ -79,16 +146,26 @@ class Selection(BaseModel):
     excluded: list[tuple[str, str]] = []
     conflicts: list[tuple[str, str]] = []
     reason: str = ""
+    explored: bool = False
+    """Ranked without observed gain (an exploration turn)."""
 
 
 class Selector:
-    """Filters by applicability, ranks by relevance, reliability, and per-executor utility,
-    then builds the set: drops near-duplicates, flags conflicts, adds required units, and
+    """Filters by applicability, ranks by relevance, reliability, and observed gain, then
+    builds the set: drops near-duplicates, flags conflicts, adds required units, and
     stops at the delivery budget.
 
     With a ``judge``, that set is a candidate pool (size it with ``max_units``): one model
     call keeps the candidates whose conditions hold for the request and restates them, and a
-    failed call supplies nothing."""
+    failed call supplies nothing.
+
+    Observed gain is the success rate with the unit applied minus without it, within task
+    families, as the last maintenance sweep estimated it (downweighting, section 6.4). It
+    counts only once it rests on enough episodes on both sides; until then a unit ranks as
+    neutral. The term is bounded, so a downweighted unit that is clearly the most relevant
+    can still be supplied, and every ``explore_every``-th selection ignores gain altogether,
+    so a downweighted unit keeps receiving the uses that could show it recovered: a drop in
+    use caused by downweighting is not itself evidence of declining value."""
 
     def __init__(
         self,
@@ -100,6 +177,8 @@ class Selector:
         weights: tuple[float, float, float] = (0.6, 0.2, 0.2),
         add_required: bool = True,
         judge: Judge | None = None,
+        allocation: AllocationPolicy | None = None,
+        explore_every: int = 10,
     ) -> None:
         self.store = store
         self.checker = checker or ApplicabilityChecker()
@@ -108,6 +187,8 @@ class Selector:
         self.weights = weights
         self.add_required = add_required
         self.judge = judge
+        self.allocation = allocation or AllocationPolicy()
+        self.explore_every = explore_every
 
     def select(
         self, candidates: Sequence[Candidate], context: Context, query: Query | None = None
@@ -121,8 +202,11 @@ class Selector:
         viable: list[Selected] = []
         top = max(c.score for c in candidates) or 1.0
         w_rel, w_reliability, w_utility = self.weights
+        explored = self._explore_turn()
         for c in candidates:
-            item = self._assess(c, context, top, w_rel, w_reliability, w_utility)
+            item = self._assess(
+                c, context, top, w_rel, w_reliability, 0.0 if explored else w_utility
+            )
             if isinstance(item, str):
                 excluded.append((c.unit.id, item))
             else:
@@ -171,6 +255,7 @@ class Selector:
             retrieved=retrieved,
             excluded=excluded,
             conflicts=conflicts,
+            explored=explored,
         )
         if self.judge is None:
             return selection
@@ -222,13 +307,16 @@ class Selector:
         w_reliability: float,
         w_utility: float,
     ) -> Selected | str:
+        withheld = recipient_block(c.unit, context) or self.allocation.exclusion(c.unit, context)
+        if withheld:
+            return withheld
         checks = self.checker.check(c.unit, context)
         for check in checks:
             if check.status == "contradicted" and check.condition.essential:
                 return f"contradicted: {check.condition.statement}"
         open_checks = [ch.condition.statement for ch in checks if ch.status == "unresolved"]
         unmet = [ch.condition.statement for ch in checks if ch.status == "contradicted"]
-        u = utility(self.store, c.unit.id, executor=context.executor).mean
+        u = gain_weight(self.store, c.unit.id)
         score = w_rel * (c.score / top) + w_reliability * c.unit.reliability.mean + w_utility * u
         return Selected(
             unit=c.unit,
@@ -239,6 +327,13 @@ class Selector:
             unmet=unmet,
             utility=u,
         )
+
+    def _explore_turn(self) -> bool:
+        if self.explore_every <= 0:
+            return False
+        count = int(self.store.get_meta("selection:count") or 0) + 1
+        self.store.set_meta("selection:count", str(count))
+        return count % self.explore_every == 0
 
     def _related(self, unit_id: str, others: set[str], types: tuple[str, ...]) -> str | None:
         for rel in self.store.relations(unit_id, types=list(types), direction="both"):

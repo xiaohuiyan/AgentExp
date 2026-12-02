@@ -38,7 +38,12 @@ comparative, corrective. Form and type are independent.
 **Reliability is not utility.** Reliability asks whether the guidance is well supported under its
 stated conditions and is stored on the unit. Utility asks whether using it pays off for a given
 executor and task; it depends on context and is stored separately, as usage statistics keyed by
-`(unit, executor, task_family)`.
+`(unit, executor, task_family)`. Two estimates come from those statistics, one record per
+episode however often it consulted: `utility()`, the success rate of episodes that applied the
+unit, ranks candidates; `utility_gain()` compares those episodes with episodes of the same task
+family that did not apply it, and is what retirement uses. A success rate alone cannot tell a
+unneeded unit from one whose tasks are hard. Both are observational, since the agent chose what
+to apply; a paired check is the stronger evidence.
 
 Where guidance comes from is recorded as `origin`: `agent_formed`, `human_authored`, or
 `imported`. Skills that people write from their own practice are experience grounded in human
@@ -86,7 +91,8 @@ These follow from the survey's responsibility boundaries. Tests enforce them.
    formation check; over-generalization is the most common formation error.
 6. **Every update is versioned.** Maintenance writes an append-only history record with the
    operation, the check level that justified it, and the previous version, so any update can be
-   rolled back.
+   rolled back. The one exception is an explicit `purge` of a retired or rejected unit
+   (privacy, contamination), which erases its content and history and leaves a tombstone.
 7. **Authored skills can be protected.** With `protect_authored=True`, maintenance may retire
    but never rewrite a `human_authored` unit.
 
@@ -102,14 +108,19 @@ feedback.
 ```
 Trajectory
   id, task (q), steps: [Step(observation, action, thought?, error?)], output (y)
-  feedback: [Feedback(source = env | verifier | self | model | human, value, text)]
+  feedback: [Feedback(source = env | verifier | self | model | human, value, text, step_span?)]
   outcome = success | failure | partial | unknown
   end = completed | terminated | budget_exhausted
-  executor: {model, agent, tools}, environment: {...}, tags, task_family, created_at
+  executor: {model, agent, tools}, environment: {...}, tags, task_family, attempt_group,
+  created_at
 ```
 
 A self-assessed outcome label (`source="self"`) is kept apart from an independent one; formers
-and maintenance can weigh them differently.
+and maintenance can weigh them differently. Feedback with a `step_span` evaluates those steps
+(whether an action ran, whether it changed what it was meant to) and does not label the
+outcome; its span must exist. Attempts at the same goal share an `attempt_group`, so a retry
+can be compared with the attempt it followed. A label found wrong later is corrected with
+`relabel()` (section 8), not by editing the record.
 
 ### ExperienceUnit
 
@@ -129,7 +140,11 @@ ExperienceUnit
   reminder?        one line restated at the end of each request while the unit is in use
   status = candidate | deferred | admitted | rejected | retired
   origin = agent_formed | human_authored | imported
-  version, lineage, tags, task_family, created_at, updated_at
+  source?          where it entered when not formed here: skills:<dir> | pack:<file>
+  lineage          ids of the units it absorbed or was merged from
+  producers        executor models whose trajectories it was formed from
+  mechanism_id?    the learning mechanism it was formed under (section 13); none if imported
+  version, tags, flags, task_family, created_at, updated_at
 ```
 
 `Reliability` keeps a Beta(alpha, beta) summary of supporting versus contradicting evidence; its
@@ -186,7 +201,7 @@ protocol.
 |---|---|---|---|
 | `PrecedentFormer` | trajectory | success / failure | select, segment, and summarize a trajectory |
 | `ReflectiveLessonFormer` | semantic | failure / success | reflect on one trajectory |
-| `ContrastiveLessonFormer` | semantic | comparative | compare successful and failed attempts at comparable tasks |
+| `ContrastiveLessonFormer` | semantic | comparative | compare successful and failed attempts at the same goal (`attempt_group`) or task family; nothing without one |
 | `GeneralizingLessonFormer` | semantic | any | abstract lessons shared by a group of trajectories |
 | `ProcedureFormer` | procedural | success | extract a parameterized workflow; optional `Verifier` replays it |
 | `CorrectiveFormer` | semantic | corrective | link an error to the change that resolved it; proposes `fixed_by` |
@@ -196,7 +211,9 @@ candidates rather than a guess. `agentexp.formation.checks` enforces invariants 
 
 Import paths do not go through formation: `import_skills()` reads Agent Skills folders
 (`SKILL.md` with YAML front matter) as `human_authored` procedural candidates, and
-`import_pack()` reads JSONL packs exported by another library.
+`import_pack()` reads JSONL packs exported by another library. A pack's claims about authorship
+and evidence come from a library this one cannot check, so unless `trust_packs` is set its
+units are admitted only on a paired or collection check and otherwise stay deferred.
 
 ## 7. Utilization
 
@@ -216,6 +233,18 @@ The four runtime questions of the survey are four steps:
    reliability, and per-executor utility; the set step removes near-duplicates, flags
    conflicts, and adds `requires` dependencies under a *delivery* budget. Selection may return
    nothing.
+
+   When several agents share a repository, selection also decides which recipient receives
+   which unit. `Context.role` names the recipient's role and `Context.executor` its model; a
+   condition keyed `role:<name>` is checked like any other. An `AllocationPolicy` (selector
+   option `allocation`) limits experience to some roles (`roles`), gives each role its
+   granularities (`granularity`: task-level units to an orchestrator, subtask- and step-level
+   ones to a subtask agent), and can keep units formed from the recipient's own model or model
+   family (`producers`), since a constraint learned from one model's errors may not hold for
+   another. A unit with no recorded producer, or a request with no role or executor, is not
+   excluded on that ground. Units blocked for a recipient by maintenance are excluded for it.
+   Per-recipient utility (by executor and role) feeds the ranking, and usage events record the
+   role.
 
    Matching says what a request is about, not whether a unit holds for it, and most
    conditions are prose that `Context` cannot settle. An optional `Judge` therefore reads the
@@ -249,9 +278,9 @@ The four runtime questions of the survey are four steps:
 | Operation | Trigger | Effect |
 |---|---|---|
 | admission | new candidates | accept, defer, or reject |
-| consolidation | repeated or related units | merge while keeping distinct conditions; `merged_into` |
+| consolidation | repeated or related units | merge near-duplicates while keeping distinct conditions (`merged_into`); nominate regions, and with a model and runner replace them jointly |
 | refinement | contradicting evidence | narrow conditions or revise guidance; new version |
-| retirement | harm, staleness, or no added benefit | soft-retire; never hard-delete |
+| retirement | harm, staleness, or no added benefit | downweight by observed gain; archive (soft-retire), restorable through admission; purge only on request |
 
 Each decision records the check level behind it:
 
@@ -259,28 +288,107 @@ Each decision records the check level behind it:
 - **paired** — the same task with and without the unit, through a user-supplied `Runner`;
 - **collection** — the unit together with the units it would join.
 
+A check supplies the unit through the same selection (keyed conditions, judge) and adapter as
+`utilize()`, so it tests what the agent would read. Check tasks may carry a `Context`; a task on
+which the unit would not be supplied is skipped, not counted as no gain. Each arm runs
+`check_repeats` times per task, and the gain carries a standard error from the paired
+differences: the check passes when the lower bound (`confidence_z` errors below the estimate)
+exceeds `min_gain`, fails when the upper bound does not, and otherwise leaves the candidate
+deferred, as it does when no task applies.
+
+A refinement is kept only if the revised unit still passes the support check (and the support
+judge, when enabled) and, with a runner, does not do confidently worse than the original on the
+failed task and the paired tasks; otherwise the unit is flagged `review:revision_rejected` and
+left unchanged. The counterexample is cited with a step span that exists. A revision or
+rollback re-indexes the unit and redraws its `similar_to` edges, and consolidation re-measures
+guidance similarity before merging, since a merge keeps only the survivor's text.
+
 Safeguards: versioned history and `rollback(unit_id, version)`; `maintain(dry_run=True)` returns
 a `MaintenancePlan` without applying it; `protect_authored`; when a unit is revised or retired,
 units derived from it are flagged for review.
 
-Retirement rests on reliability or utility with enough observations, never on disuse alone: a
-unit that is never supplied may simply be one that retrieval never offers. `audit(queries)`
+Source corrections reach what was built on a source. `invalidate(trajectory_id)` withdraws a
+trajectory as evidence: units lose its support, a unit left with none (or a precedent of it) is
+retired, units whose `lineage` includes an affected unit are flagged, and formation stops
+reading it. `relabel(trajectory_id, outcome)` corrects a delayed or audited outcome: linked
+consultations take the new outcome and are reviewed again, success or failure units formed on
+the old label lose its support, and other citing units are flagged.
+
+Scheduling: `maintain()` admits candidates and reviews new failures, and with `sweep=True`
+(the default) also reconsiders deferred candidates, consolidates, and retires. A closed-loop
+episode admits only what it formed and sweeps every `sweep_every` episodes, since a sweep reads
+the whole repository and usage log and, with a runner, reruns checks.
+
+Retirement rests on reliability or on observed gain with enough observations on both sides,
+never on disuse alone: a unit that is never supplied may simply be one that retrieval never
+offers. A unit retires on gain when its upper bound is at or below `max_retire_gain`; with a
+runner, a paired check confirms it first, and a check that finds a gain keeps the unit. A low
+success rate when applied only flags the unit for review. With `block_per_recipient` (the
+default), a unit whose gain is confidently none for one role or executor alone, under the same
+thresholds, is flagged `blocked_for:<role|executor>:<name>` and no longer supplied there, while
+other recipients keep receiving it; a rollback lifts the block. `audit(queries)`
 reports such units as `unreachable` over a representative query set, together with `long`
 guidance and `bound` units, whose guidance or conditions copy a long run from their source
 task (not abstracted from it) or from a held-out query (leaked into the library). Findings
 are advisory and change nothing; the first remedy for an unreachable unit is its index keys.
+
+Retirement has three tiers (survey section 6.4), which save different costs and keep different
+routes back:
+
+- **Downweighting.** A sweep estimates each admitted unit's observed gain and caches it;
+  selection ranks by it (0.5 plus half the gain, in the place absolute utility used to take)
+  once it rests on `min_applied` and `min_baseline` episodes, and treats the unit as neutral
+  before. The term is bounded, and every `explore_every`-th selection ignores it (recorded as
+  `explored` on the usage event), so a downweighted unit still receives the uses that could
+  show it recovered: less use caused by downweighting is not evidence of less value.
+- **Archiving.** A retired unit leaves retrieval but keeps its content and history. Before
+  retiring a unit for lack of gain, `protect_coverage` (the default) keeps it, flagged, when
+  an admitted unit `requires` it (`review:required_by_admitted`) or it is the only admitted
+  unit keyed to one of its error symptoms (`review:sole_recovery`); of two units that each
+  seem to cover the other, at most one retires in a sweep. Retirement for low reliability is
+  not held. `restore(unit_id)` returns an archived unit as a candidate and runs admission on
+  it, so it is revalidated under current checks; `rollback` remains the forced restore.
+- **Deletion.** `purge(unit_id)` erases a retired or rejected unit: content, history
+  snapshots, keys, relations, and text adapted from it in usage events, leaving a tombstone
+  history record. It is refused while an active unit depends on it or carries it in its
+  lineage. Nothing purges automatically.
+
+Region-level consolidation (survey section 6.2.2) reconsiders related experience jointly when
+guidance is spread over several units or repeated edits obscure their common structure. A
+sweep nominates regions (`nominate_regions`): admitted units of one task family connected by
+`similar_to`, `variant_of`, `specializes`, or `part_of`, at least `region_min_units` of them, or
+at least two when one was refined `region_refinements` times, and not all pairwise duplicates.
+Nomination only flags them (`review:region:<id>`). A replacement, from `consolidate_region(ids)`
+or from a sweep with `consolidate_regions=True` and a model and runner configured, is proposed
+by the model with a fate for every original condition (preserved, changed, omitted) and the
+new units that carry each original's guidance, and is kept only if:
+
+- every original condition has a fate; a preserved one appears in its target unit, a changed
+  one has a note, and an omitted essential one has a reason: the record is checked against the
+  new units, not taken from the model's account;
+- every original's guidance and evidence goes to a new unit, which cites it as derived and
+  records the originals in its lineage;
+- the new units pass the candidate and support checks and are no longer than the originals;
+- on every distinct recorded request where an original was supplied (up to
+  `region_max_tasks`), retrieval and selection over the replaced repository supply a new unit;
+- with a runner, the replacement does not do confidently worse than the original region on
+  those requests (collection level).
+
+Applying it admits the new units, retires the originals (flag `consolidated_into:<id>`, a
+`specializes` edge to the unit that absorbed each), and stores a region record;
+`rollback_region(id)` undoes it as a whole. Whether consolidation pays off across successive
+sweeps is an evaluation question: compare the original and consolidated repositories under the
+same reuse budget with `compare_access`, and watch for a rise-then-decline with
+`checkpoint_audit`.
 
 ## 9. Integrations
 
 - **Python facade** — `ExperienceLibrary` (see README).
 - **MCP server** — `agentexp mcp --db exp.db` exposes `exp_consult`, `exp_record_trajectory`,
   `exp_feedback`, `exp_propose`, and `exp_show` to any MCP client.
+- **Evaluation** — `agentexp.evaluation` (section 12).
 - **Planned (v0.2)** — Claude Agent SDK hooks, OpenAI Agents SDK, LangGraph, export of
-  procedures as Agent Skills, and an evaluation harness that maps comparisons to the survey's
-  three improvement claims: fixed experience reuse (with vs. without a frozen library),
-  feedback-driven sustained improvement (closed-loop updates vs. a copy frozen at the start,
-  over a predeclared task stream), and improvement of the learning mechanism (mechanism
-  variants under matched budgets).
+  procedures as Agent Skills.
 
 ## 10. LLM and embedding providers
 
@@ -288,3 +396,83 @@ are advisory and change nothing; the first remedy for an unreachable unit is its
 `OpenAICompatLLM` (OpenAI and any compatible endpoint), `OpenAICompatEmbedder`,
 `SentenceTransformerEmbedder` (optional extra), and the deterministic `ScriptedLLM` and
 `HashEmbedder` used by the tests and the offline quickstart.
+
+## 11. Cost accounting
+
+Consulting, forming, and maintaining experience spend model calls, embeddings, agent runs, and
+time before any guidance helps, so a benefit is worth claiming only net of them. `Cost` records
+LLM calls with input and output tokens, embedding calls and texts, agent runs, and wall time.
+`agentexp.cost.meter()` opens a scope; every LLM call goes through `llm.base.complete` (and
+`complete_json`), every embedding through `llm.base.embed`, and every check run through
+`maintenance.checks.compare`, each reporting into all open scopes. A provider reports tokens by
+setting `last_usage = (input_tokens, output_tokens)` after a call (`AnthropicLLM` and
+`OpenAICompatLLM` do); calls whose provider does not are counted as `unmetered_calls`, so a
+token total never claims to be complete when it is not.
+
+Each consultation stores its cost on its usage event; `form()` returns it on the
+`FormationResult` and `maintain()` on the `MaintenancePlan`, agent runs for checks included.
+`ExperienceLibrary.costs()` totals consultation, formation, and maintenance spending (the last
+two kept in store metadata by the facade), and `agentexp stats` prints it.
+
+## 12. Evaluation
+
+`agentexp.evaluation` follows section 7 of the survey. Intrinsic quality (7.2) audits units and
+the repository against declared references (`IntrinsicQualityEvaluator`). The other protocols
+map comparisons to the three improvement claims, and each reports what a claim needs rather than
+one score.
+
+An evaluated agent is an `EvalAgent(task, library | None) -> Trajectory`: it may consult the
+library but not change it (a run that changes unit contents is refused). Every condition runs
+on its own `ExperienceLibrary.fork()`, so conditions share a start and nothing reaches the
+library under test. Updating conditions form and maintain from a trajectory only after it is
+scored, so a task is scored before the agent learns from it, and audit runs never feed back.
+`EvalTask.verify` scores a run independently of the agent's own label; `feedback` declares
+whether the learner sees that verdict.
+
+| Protocol | Section | Claim | Reports |
+|---|---|---|---|
+| `utilization_report` | 7.3.1 | (diagnostic) | consultations per gate, retrieved/selected/supplied/applied, proceeding without experience, cost; pool vs. delivery recall and missed consultations against annotations |
+| `replay` | 7.3.3 | (diagnostic) | one decision under the original unit, no unit, a checked replacement, and an irrelevant length-matched unit: net contribution, beyond presence, against replacement |
+| `compare_access` | 7.4.1-7.4.2 | fixed experience reuse | paired difference with standard error; tasks solved in both, only with, only without, neither; costs per condition, with a matched attempt budget for the control; preparation cost and its amortization over a stated number of uses |
+| `compare_placement` | 5.2.3 | (allocation) | when several agents share the library: each placement of experience on some roles against no experience and against every role |
+| `stream_comparison` | 7.5.2 | sustained improvement (compatible with, not proof of) | updating vs. frozen copy by window and within task families, regressions, update and run costs, repository state per window |
+| `checkpoint_audit` | 7.5.1 | sustained improvement | configurations from one start (no experience, fixed repository, repository updates, or mechanism variants) audited on shared tasks at common checkpoints with updates off: acquisition, retention, regressions, cost, repository state |
+| `mechanism_contrast` | 7.5.4 | improvement of the learning mechanism | from a shared-start audit of two different mechanisms: immediate difference before acquisition, each mechanism's gain, difference in differences, area under the checkpoint curve per unit of cost, which parts of the spec the revision changes, who produced it, and whether the units formed along the stream were formed under each configuration's own mechanism |
+
+Internalization (7.4.4) trains the executor and is outside the library. A mechanism changed in
+the middle of a stream is not modeled; mechanism variants are compared from a shared start.
+Configurations' mechanism ids and provenance are read from the registry (section 13), not
+declared, and a contrast of two configurations running the same mechanism is refused: their
+difference comes from the repository.
+
+## 13. Learning mechanism versions
+
+The survey's third improvement claim concerns the procedure that forms and updates
+experience, not the experience itself (sections 2.5, 7.5). A growing repository, or one fixed
+updater applied many times, can look like a changed mechanism, so the mechanism must be
+identifiable.
+
+- **Spec and id.** The mechanism is the library's learnable configuration: formers (class,
+  settings, and module source, which holds the prompts), the maintenance policy, the adapter,
+  retrieval and selection options (including a judge and an allocation policy), the embedder,
+  the LLM by name and model, whether a runner checks updates, the closed-loop sweep interval,
+  and source hashes of the lifecycle packages. `mechanism_spec(library)` renders it and
+  `mechanism_id(spec)` hashes it. Credentials and other runtime state never count: two clients
+  of the same model are one mechanism. Any code or prompt edit in the lifecycle packages makes
+  a new mechanism.
+- **Registry.** Opening a library registers its mechanism in the store (metadata
+  `mechanism:<id>`) with its parent, the mechanism active before it, and makes it active;
+  `mechanisms()` lists activations in order. A mechanism seen before keeps its first record.
+- **Provenance.** `revise_mechanism(Provenance(...), **overrides)` switches the store to a
+  revised configuration and records who produced it (`human`, `optimizer`, or `agent`), from
+  which trajectories (`informed_by`), and how it was selected; a revision that changes nothing
+  is refused. `fork(..., provenance=...)` does the same on a copy. Only a revision produced by
+  the agent supports the claim that the agent improved its own learning; a designed one
+  supports a comparison of mechanisms.
+- **Stamps.** Formed units record `mechanism_id`; every history record and usage event
+  records the mechanism active when it was written. Evaluation records it in each
+  `RepositoryState`, with units counted by the mechanism they were formed under.
+
+The library records and compares mechanisms; it does not propose revisions to its own
+mechanism.
+

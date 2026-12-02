@@ -38,6 +38,7 @@ class AnthropicLLM:
         self.fallbacks = fallbacks
         self.max_tokens = max_tokens
         self.name = f"anthropic:{model}"
+        self.last_usage: tuple[int, int] | None = None
 
     def complete(
         self, prompt: str, *, system: str | None = None, max_tokens: int | None = None
@@ -57,6 +58,9 @@ class AnthropicLLM:
             )
         else:
             response = self.client.messages.create(**kwargs)
+        usage = getattr(response, "usage", None)
+        if usage is not None:
+            self.last_usage = (usage.input_tokens or 0, usage.output_tokens or 0)
         if response.stop_reason == "refusal":
             details = getattr(response, "stop_details", None)
             category = getattr(details, "category", None) if details else None

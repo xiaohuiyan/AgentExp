@@ -15,7 +15,7 @@ from agentexp.formation.lesson import (
 from agentexp.formation.precedent import PrecedentFormer
 from agentexp.formation.procedure import ProcedureFormer, Verifier
 from agentexp.llm.base import LLM, LLMError
-from agentexp.model import Trajectory
+from agentexp.model import ExperienceUnit, Precedent, Trajectory
 
 
 def default_formers(llm: LLM | None = None) -> list[Former]:
@@ -57,10 +57,25 @@ def form(
         if problems:
             result.rejected.append((unit, "; ".join(problems)))
         else:
-            result.units.append(unit)
+            result.units.append(_with_producers(unit, trajectory, known))
     kept = {u.id for u in result.units}
     result.relations = [r for r in raw.relations if r.src in kept and r.dst in kept]
     return result
+
+
+def _with_producers(
+    unit: ExperienceUnit, trajectory: Trajectory, known: dict[str, Trajectory]
+) -> ExperienceUnit:
+    """Record the executor models whose trajectories the unit cites (or, citing none, the one
+    it was formed from), unless the former already did."""
+    if unit.producers:
+        return unit
+    cited = [e.trajectory_id for e in unit.evidence]
+    if isinstance(unit.guidance, Precedent):
+        cited.append(unit.guidance.trajectory_id)
+    sources = [known[i] for i in cited if i in known] or [trajectory]
+    models = sorted({t.executor.model for t in sources if t.executor.model})
+    return unit.model_copy(update={"producers": models}) if models else unit
 
 
 __all__ = [

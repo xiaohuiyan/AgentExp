@@ -33,6 +33,7 @@ class OpenAICompatLLM:
         self.model = model
         self.max_tokens = max_tokens
         self.name = f"openai-compat:{model}"
+        self.last_usage: tuple[int, int] | None = None
 
     def complete(
         self, prompt: str, *, system: str | None = None, max_tokens: int | None = None
@@ -42,6 +43,9 @@ class OpenAICompatLLM:
         response = self.client.chat.completions.create(
             model=self.model, messages=messages, max_tokens=max_tokens or self.max_tokens
         )
+        usage = getattr(response, "usage", None)
+        if usage is not None:
+            self.last_usage = (usage.prompt_tokens or 0, usage.completion_tokens or 0)
         return response.choices[0].message.content or ""
 
 

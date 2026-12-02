@@ -66,12 +66,23 @@ class SQLiteGraphStore:
         if self.path != ":memory:":
             self._conn.execute("PRAGMA journal_mode = WAL")
         self._depth = 0
+        self.mechanism_id: str | None = None
         self._vector_cache: tuple[list[str], np.ndarray] | None = None
         self._conn.executescript(_SCHEMA)
         self._conn.execute(
             "INSERT OR IGNORE INTO meta (key, value) VALUES ('schema_version', ?)",
             (SCHEMA_VERSION,),
         )
+
+    def clone(self, path: str | Path = ":memory:") -> SQLiteGraphStore:
+        """An independent copy of the whole store, for an evaluation condition or a trial that
+        must not touch this one."""
+        if self._depth:
+            raise RuntimeError("cannot clone inside a transaction")
+        copy = SQLiteGraphStore(path)
+        self._conn.backup(copy._conn)
+        copy._vector_cache = None
+        return copy
 
     # --- transactions ---------------------------------------------------------------------
 
@@ -146,6 +157,7 @@ class SQLiteGraphStore:
                 check_level=check_level,
                 reason=reason,
                 snapshot=unit.model_dump(mode="json"),
+                mechanism_id=self.mechanism_id,
             )
             self._conn.execute(
                 "INSERT INTO history (unit_id, version, data) VALUES (?, ?, ?)",
@@ -197,6 +209,38 @@ class SQLiteGraphStore:
             "SELECT data FROM history WHERE unit_id = ? ORDER BY seq", (unit_id,)
         )
         return [HistoryRecord.model_validate_json(r[0]) for r in rows]
+
+    def purge_unit(self, unit_id: str, reason: str) -> HistoryRecord:
+        """Erase a unit: its content, history snapshots, index keys, relations, and the text
+        adapted from it in usage events. One tombstone history record remains."""
+        unit = self.get_unit(unit_id)
+        if unit is None:
+            raise KeyError(f"no unit {unit_id}")
+        last = max([h.version for h in self.history(unit_id)] + [unit.version])
+        tombstone = HistoryRecord(
+            unit_id=unit_id,
+            version=last + 1,
+            operation="purge",
+            reason=reason,
+            snapshot={},
+            mechanism_id=self.mechanism_id,
+        )
+        with self.transaction():
+            for event in self.usage_for(unit_id):
+                if unit_id in event.supplied_text:
+                    text = {k: v for k, v in event.supplied_text.items() if k != unit_id}
+                    self.put_usage(event.model_copy(update={"supplied_text": text}))
+            self._conn.execute("DELETE FROM units WHERE id = ?", (unit_id,))
+            self._conn.execute("DELETE FROM history WHERE unit_id = ?", (unit_id,))
+            self._conn.execute("DELETE FROM keys WHERE unit_id = ?", (unit_id,))
+            self._conn.execute("DELETE FROM keys_fts WHERE unit_id = ?", (unit_id,))
+            self._conn.execute("DELETE FROM relations WHERE src = ? OR dst = ?", (unit_id, unit_id))
+            self._conn.execute(
+                "INSERT INTO history (unit_id, version, data) VALUES (?, ?, ?)",
+                (unit_id, tombstone.version, tombstone.model_dump_json()),
+            )
+            self._vector_cache = None
+        return tombstone
 
     # --- trajectories ---------------------------------------------------------------------
 

@@ -1,9 +1,11 @@
 """AgentExp: an experience library for LLM agents."""
 
 from agentexp.library import Episode, ExperienceLibrary
+from agentexp.mechanism import MechanismRecord, Provenance
 from agentexp.model import (
     Condition,
     Conditions,
+    Cost,
     EvidenceRef,
     Executor,
     ExperienceUnit,
@@ -21,6 +23,9 @@ from agentexp.utilization import Context, Query, SituatedGuidance
 __version__ = "0.1.0.dev0"
 
 __all__ = [
+    "Cost",
+    "MechanismRecord",
+    "Provenance",
     "Condition",
     "Conditions",
     "Context",

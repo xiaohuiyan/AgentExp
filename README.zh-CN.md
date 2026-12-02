@@ -169,11 +169,13 @@ agentexp stats
 
 ## 路线图
 
-- **0.2** 计划提供评估工具，针对综述中的三类改进主张设置对照实验。
-  - 固定经验复用。比较使用冻结经验库与无经验库的表现。
-  - 反馈驱动的持续改进。在预先指定的任务序列上，比较闭环更新的经验库与从起点冻结的副本。
-  - 学习机制改进。在相同预算下比较不同的学习机制。
-- 同一版本还计划提供 Claude Agent SDK、OpenAI Agents SDK 和 LangGraph 适配器，支持将操作流程导出为 Agent Skills，并增加 Neo4j 和 Kuzu 后端。
+- **0.2** 计划提供 Claude Agent SDK、OpenAI Agents SDK 和 LangGraph 适配器，支持将操作流程导出为 Agent Skills，并增加 Neo4j 和 Kuzu 后端。
+
+针对综述中三类改进主张的评估协议已在 `agentexp.evaluation` 中提供（示例见 [`examples/05_downstream_eval.py`](examples/05_downstream_eval.py)，设计见 [docs/design.md](docs/design.md) 第 12 节）：
+
+- 固定经验复用：`compare_access` 比较使用冻结经验库与无经验库的表现。
+- 反馈驱动的持续改进：`stream_comparison` 与 `checkpoint_audit` 比较闭环更新的经验库与从起点冻结的副本。
+- 学习机制改进：`mechanism_contrast` 从共同起点比较不同的学习机制；机制由 `agentexp.mechanism` 按配置自动生成版本号，并记录修订来源。
 
 ## 开发
 

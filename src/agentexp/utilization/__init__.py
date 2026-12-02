@@ -15,12 +15,15 @@ from agentexp.utilization.context import Context, Query
 from agentexp.utilization.judge import Judge
 from agentexp.utilization.retrieval import Candidate, Retriever
 from agentexp.utilization.selection import (
+    AllocationPolicy,
     ApplicabilityChecker,
     ConditionCheck,
     JudgeError,
     Selected,
     Selection,
     Selector,
+    blocked_flag,
+    model_family,
 )
 from agentexp.utilization.triggers import (
     AnyTrigger,
@@ -34,9 +37,19 @@ from agentexp.utilization.triggers import (
     TriggerState,
     default_trigger,
 )
-from agentexp.utilization.usage import UtilityEstimate, usage_counts, utility
+from agentexp.utilization.usage import (
+    StratumGain,
+    UtilityEstimate,
+    UtilityGain,
+    usage_counts,
+    utility,
+    utility_gain,
+)
 
 __all__ = [
+    "AllocationPolicy",
+    "blocked_flag",
+    "model_family",
     "Adapter",
     "AnyTrigger",
     "ApplicabilityChecker",
@@ -65,8 +78,11 @@ __all__ = [
     "Trigger",
     "TriggerDecision",
     "TriggerState",
+    "StratumGain",
     "UtilityEstimate",
+    "UtilityGain",
     "default_trigger",
     "usage_counts",
     "utility",
+    "utility_gain",
 ]

@@ -254,9 +254,10 @@ def import_pack_command(path: Path, db: Db = "agentexp.db") -> None:
 
 @app.command()
 def stats(db: Db = "agentexp.db") -> None:
-    """Counts by status and form."""
+    """Counts by status and form, and what consultation, formation, and maintenance spent."""
     with ExperienceLibrary.open(db, embedder=_stored_embedder(db)) as lib:
-        _echo_json(lib.stats())
+        costs = {kind: cost.model_dump() for kind, cost in lib.costs().items()}
+        _echo_json({**lib.stats(), "costs": costs})
 
 
 @app.command()

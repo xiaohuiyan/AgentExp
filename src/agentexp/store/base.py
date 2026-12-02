@@ -36,6 +36,10 @@ class IndexKey(BaseModel):
 
 
 class GraphStore(Protocol):
+    mechanism_id: str | None
+    """The learning mechanism stamped on the history records this store writes; set by the
+    library that opens it."""
+
     # units
     def put_unit(
         self,
@@ -56,6 +60,8 @@ class GraphStore(Protocol):
     ) -> ExperienceUnit: ...
 
     def get_unit(self, unit_id: str) -> ExperienceUnit | None: ...
+
+    def purge_unit(self, unit_id: str, reason: str) -> HistoryRecord: ...
 
     def list_units(
         self,
@@ -112,5 +118,9 @@ class GraphStore(Protocol):
     def set_meta(self, key: str, value: str) -> None: ...
 
     def transaction(self) -> AbstractContextManager[None]: ...
+
+    def clone(self, path: str = ":memory:") -> GraphStore:
+        """An independent copy of the whole store."""
+        ...
 
     def close(self) -> None: ...
