@@ -97,7 +97,9 @@ becomes a drawer.
      admission.
    - Earlier turns stay in the thread and in the sidebar's session list; *New comparison*
      clears the composer.
-2. **Distilled experience**: the library as cards, grouped by task family.
+2. **Experience overview**: what the library has learned, as cards grouped by task family.
+   Only admitted units are shown (the units an agent can be supplied); *Include candidates*
+   adds those waiting for admission. Units in any other status are under *All units*.
    - Lessons, procedures (preconditions, steps, completion criterion, code), and precedents.
    - Applicability conditions, with the essential ones highlighted.
    - Reliability, supplied/applied counts, and utility gain.
@@ -106,7 +108,8 @@ becomes a drawer.
      the units shown; they can be sorted by it. *Review unscored experience* reviews every
      candidate, deferred, and admitted unit without a review (one model call each), or all of
      them again with *Re-review scored units*. Reviews are advisory and stored as a new version.
-3. **Library**: a filterable table of every unit, in any status.
+3. **All units**: a filterable table of every unit, in any status (deferred, rejected, and
+   retired included), for checking what maintenance did.
    - The detail drawer shows guidance, evidence linked to trajectory steps, version history
      with the mechanism id, relations, index keys, usage, and gain.
 4. **Learn from reading** (theory learning): experience from an article or paper.

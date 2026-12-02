@@ -371,7 +371,8 @@ function decisionsTable(decisions) {
 // --- distilled experience ------------------------------------------------------------------
 
 async function loadExperience() {
-  const params = new URLSearchParams({ status: $("#xp-status").value, sort: $("#xp-sort").value });
+  const params = new URLSearchParams({ sort: $("#xp-sort").value });
+  if ($("#xp-candidates").checked) params.set("candidates", "true");
   if ($("#xp-form").value) params.set("form", $("#xp-form").value);
   if ($("#xp-q").value.trim()) params.set("q", $("#xp-q").value.trim());
   try {
@@ -1096,7 +1097,7 @@ function init() {
   for (const id of ["lib-status", "lib-form"]) $(`#${id}`).addEventListener("change", loadLibrary);
   for (const id of ["lib-family", "lib-q"]) $(`#${id}`).addEventListener("keydown", (e) => e.key === "Enter" && loadLibrary());
   $("#lib-refresh").addEventListener("click", loadLibrary);
-  for (const id of ["xp-status", "xp-form", "xp-sort"]) $(`#${id}`).addEventListener("change", loadExperience);
+  for (const id of ["xp-candidates", "xp-form", "xp-sort"]) $(`#${id}`).addEventListener("change", loadExperience);
   $("#xp-q").addEventListener("keydown", (e) => e.key === "Enter" && loadExperience());
   $("#xp-refresh").addEventListener("click", loadExperience);
   $("#xp-review").addEventListener("click", reviewExperience);

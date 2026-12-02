@@ -263,6 +263,8 @@ def test_documents_are_read_from_uploaded_files_and_urls(reading_client, monkeyp
     data = client.post("/api/documents", json={**upload, "review": False}).json()
     assert data["formed"][0]["status"] == "candidate" and data["decisions"] == []
     assert data["formed"][0]["review"] is None
+    assert client.get("/api/experience").json()["groups"] == []
+    assert client.get("/api/experience?candidates=true").json()["overview"]["units"] == 1
 
     monkeypatch.setattr(web_app, "fetch_url", lambda url, title=None: web_app.read_text(
         ARTICLE, title=title, source=url))
@@ -278,7 +280,7 @@ def test_existing_experience_is_reviewed_from_the_page(reading_client):
     assert data["reviewed"][0]["review"]["score"] == 4.0
     again = client.post("/api/review", json={}).json()
     assert not again["reviewed"] and again["skipped"] == 1
-    xp = client.get("/api/experience?status=&sort=review").json()
+    xp = client.get("/api/experience?candidates=true&sort=review").json()
     assert xp["overview"]["reviewed"] == 1 and xp["overview"]["review"] == 4.0
     assert xp["groups"][0]["units"][0]["review"]["feedback"]
 

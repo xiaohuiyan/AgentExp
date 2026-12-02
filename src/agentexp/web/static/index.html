@@ -131,12 +131,7 @@
     <section id="tab-experience" class="view page hidden">
     <div class="stats" id="xp-overview"></div>
     <div class="card filters" style="margin-top:14px">
-      <select id="xp-status">
-        <option value="admitted" data-i18n="xp.admitted"></option>
-        <option value="candidate">candidate</option>
-        <option value="retired">retired</option>
-        <option value="" data-i18n="library.allStatus"></option>
-      </select>
+      <label class="check"><input type="checkbox" id="xp-candidates"> <span data-i18n="xp.withCandidates"></span></label>
       <select id="xp-form">
         <option value="" data-i18n="library.allForms"></option>
         <option value="semantic" data-i18n="form.semantic"></option>

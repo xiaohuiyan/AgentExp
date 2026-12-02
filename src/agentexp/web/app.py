@@ -32,7 +32,7 @@ from agentexp.io.trajectories import from_anthropic_messages, from_openai_messag
 from agentexp.library import REVIEWABLE, ExperienceLibrary
 from agentexp.llm.base import LLM, complete, embedder_name
 from agentexp.maintenance.policy import MaintenancePlan
-from agentexp.model import Cost, ExperienceUnit, Trajectory, new_id
+from agentexp.model import Cost, ExperienceUnit, Status, Trajectory, new_id
 from agentexp.utilization import Context, SituatedGuidance, utility_gain
 from agentexp.web import seed
 from agentexp.web.agent import Answer
@@ -582,16 +582,18 @@ def create_app(
 
     @app.get("/api/experience")
     def experience(
-        status: str = "admitted",
+        candidates: bool = False,
         form: str | None = None,
         family: str | None = None,
         q: str | None = None,
         sort: Literal["reliability", "review", "applied", "recent"] = "reliability",
     ) -> JSONResponse:
-        """Distilled experience as cards, grouped by task family, with where each was
-        distilled from and how it has been used."""
+        """The experience overview: admitted units (and candidates, if asked) as cards,
+        grouped by task family, with where each was distilled from and how it has been used.
+        Units in any other status are listed by /api/units."""
+        statuses: list[Status] = ["admitted", "candidate"] if candidates else ["admitted"]
         with lock:
-            found = rt.library.units(status=status or None, form=form or None)
+            found = rt.library.units(status=statuses, form=form or None)
             if family:
                 found = [u for u in found if (u.task_family or "") == family]
             if q:
