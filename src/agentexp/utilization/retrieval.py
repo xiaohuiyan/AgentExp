@@ -6,7 +6,7 @@ from __future__ import annotations
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 
-from agentexp.llm.base import Embedder
+from agentexp.llm.base import Embedder, embed
 from agentexp.model import ExperienceUnit, RelationType
 from agentexp.store.base import GraphStore
 from agentexp.utilization.context import Query
@@ -67,7 +67,7 @@ class Retriever:
         focus = query.focus_text()
         texts = [(focus, 1.0), (query.task, self.context_weight)] if focus else [(query.task, 1.0)]
         texts = [(text, weight) for text, weight in texts if text.strip() and weight > 0]
-        vectors = self.embedder.embed([text for text, _ in texts]) if texts else []
+        vectors = embed(self.embedder, [text for text, _ in texts]) if texts else []
         fused: dict[str, float] = {}
         for (text, weight), vector in zip(texts, vectors, strict=True):
             lexical = self.store.search_lexical(text, limit=self.pool_size * 2)

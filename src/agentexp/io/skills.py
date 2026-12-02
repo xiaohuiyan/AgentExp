@@ -36,7 +36,10 @@ def load_skill(path: str | Path) -> ExperienceUnit:
 
 def import_skills(root: str | Path) -> list[ExperienceUnit]:
     """Load every ``SKILL.md`` under ``root``."""
-    return [load_skill(p) for p in sorted(Path(root).rglob("SKILL.md"))]
+    return [
+        load_skill(p).model_copy(update={"source": f"skills:{p.parent.as_posix()}"})
+        for p in sorted(Path(root).rglob("SKILL.md"))
+    ]
 
 
 def _split_front_matter(text: str) -> tuple[dict[str, object], str]:

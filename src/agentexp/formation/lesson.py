@@ -205,14 +205,20 @@ def _multi(
 
 
 def _opposite(trajectory: Trajectory, history: list[Trajectory] | tuple) -> Trajectory | None:
+    """The latest attempt that ended the other way: at the same goal if one is recorded
+    (same ``attempt_group``), else in the same task family. Without either, nothing says two
+    trajectories are comparable, and a contrast between unrelated tasks would credit the
+    outcome to whatever differs between them."""
     wanted = {"success": "failure", "failure": "success"}.get(trajectory.outcome)
     if wanted is None:
         return None
-    matches = [
-        t
-        for t in history
-        if t.id != trajectory.id
-        and t.outcome == wanted
-        and (trajectory.task_family is None or t.task_family == trajectory.task_family)
-    ]
-    return matches[-1] if matches else None
+    others = [t for t in history if t.id != trajectory.id and t.outcome == wanted]
+    for same in (
+        lambda t: trajectory.attempt_group is not None
+        and t.attempt_group == trajectory.attempt_group,
+        lambda t: trajectory.task_family is not None and t.task_family == trajectory.task_family,
+    ):
+        matches = [t for t in others if same(t)]
+        if matches:
+            return matches[-1]
+    return None

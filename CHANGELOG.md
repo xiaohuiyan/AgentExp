@@ -14,6 +14,34 @@ Lessons carried over from running an experience graph inside a multi-agent resea
 - Retrieval lets the query's focus (subgoal, symptoms) decide and weighs the task every
   consultation shares at `context_weight`.
 - Usage events record the version of each supplied unit and the adapted text the agent read.
+- `utility_gain()`: success with a unit applied versus without it, within task families, with a
+  standard error. Retirement uses its upper bound (`max_retire_gain`, `min_baseline`) instead of
+  the raw success rate, which now only flags a unit for review (`nominate_below`, replacing
+  `min_utility`); with a runner, a paired check confirms a retirement first. Usage statistics
+  count each episode once, however often it consulted.
+- Paired and collection checks supply the unit through the library's selection and adapter,
+  take `CheckTask(task, context)`, skip tasks where the unit would not be supplied, repeat each
+  arm `check_repeats` times, and defer a candidate when the result is inconclusive
+  (`confidence_z`) or no task applies.
+- Cost accounting: `Cost` (LLM calls and tokens, embeddings, agent runs, time) on each
+  consultation's usage event, on `FormationResult` and `MaintenancePlan`, and totalled by
+  `ExperienceLibrary.costs()` and `agentexp stats`. Providers report tokens through
+  `last_usage`; calls without it are counted as unmetered.
+- Refinement keeps a revision only if it still passes the support check and, with a runner,
+  does no worse than the original on the failed task and the paired tasks; the counterexample
+  cites a step span that exists. Revisions and rollbacks redraw `similar_to` edges, and
+  consolidation re-measures similarity before merging.
+- `invalidate(trajectory_id)` and `relabel(trajectory_id, outcome)` carry a source correction to
+  the units built on it; `ExperienceUnit.lineage` records absorbed and merged units.
+- Pack units record `source` and, unless `trust_packs`, need a paired or collection check to be
+  admitted: a pack's claim of human authorship no longer skips checks.
+- `Feedback.step_span` for step-level feedback; `Trajectory.attempt_group` (and
+  `episode(attempt_group=...)`) ties retries together. Contrastive formation no longer pairs
+  trajectories that share neither a goal nor a task family.
+- Closed-loop episodes admit what they formed and sweep the repository every `sweep_every`
+  episodes; `maintain(sweep=False)` skips deferred candidates, consolidation, and retirement.
+- Admission with `judge_support=True` defers a candidate when the support judge gives no
+  verdict or the provider fails, instead of admitting it unjudged.
 - `audit()` / `agentexp audit --queries`: long, case-bound, and unreachable units.
 - The rendered block states that the agent's instructions and the task's requirements take
   precedence over experience.

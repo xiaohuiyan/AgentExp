@@ -38,7 +38,12 @@ comparative, corrective. Form and type are independent.
 **Reliability is not utility.** Reliability asks whether the guidance is well supported under its
 stated conditions and is stored on the unit. Utility asks whether using it pays off for a given
 executor and task; it depends on context and is stored separately, as usage statistics keyed by
-`(unit, executor, task_family)`.
+`(unit, executor, task_family)`. Two estimates come from those statistics, one record per
+episode however often it consulted: `utility()`, the success rate of episodes that applied the
+unit, ranks candidates; `utility_gain()` compares those episodes with episodes of the same task
+family that did not apply it, and is what retirement uses. A success rate alone cannot tell a
+unneeded unit from one whose tasks are hard. Both are observational, since the agent chose what
+to apply; a paired check is the stronger evidence.
 
 Where guidance comes from is recorded as `origin`: `agent_formed`, `human_authored`, or
 `imported`. Skills that people write from their own practice are experience grounded in human
@@ -102,14 +107,19 @@ feedback.
 ```
 Trajectory
   id, task (q), steps: [Step(observation, action, thought?, error?)], output (y)
-  feedback: [Feedback(source = env | verifier | self | model | human, value, text)]
+  feedback: [Feedback(source = env | verifier | self | model | human, value, text, step_span?)]
   outcome = success | failure | partial | unknown
   end = completed | terminated | budget_exhausted
-  executor: {model, agent, tools}, environment: {...}, tags, task_family, created_at
+  executor: {model, agent, tools}, environment: {...}, tags, task_family, attempt_group,
+  created_at
 ```
 
 A self-assessed outcome label (`source="self"`) is kept apart from an independent one; formers
-and maintenance can weigh them differently.
+and maintenance can weigh them differently. Feedback with a `step_span` evaluates those steps
+(whether an action ran, whether it changed what it was meant to) and does not label the
+outcome; its span must exist. Attempts at the same goal share an `attempt_group`, so a retry
+can be compared with the attempt it followed. A label found wrong later is corrected with
+`relabel()` (section 8), not by editing the record.
 
 ### ExperienceUnit
 
@@ -129,7 +139,9 @@ ExperienceUnit
   reminder?        one line restated at the end of each request while the unit is in use
   status = candidate | deferred | admitted | rejected | retired
   origin = agent_formed | human_authored | imported
-  version, lineage, tags, task_family, created_at, updated_at
+  source?          where it entered when not formed here: skills:<dir> | pack:<file>
+  lineage          ids of the units it absorbed or was merged from
+  version, tags, flags, task_family, created_at, updated_at
 ```
 
 `Reliability` keeps a Beta(alpha, beta) summary of supporting versus contradicting evidence; its
@@ -186,7 +198,7 @@ protocol.
 |---|---|---|---|
 | `PrecedentFormer` | trajectory | success / failure | select, segment, and summarize a trajectory |
 | `ReflectiveLessonFormer` | semantic | failure / success | reflect on one trajectory |
-| `ContrastiveLessonFormer` | semantic | comparative | compare successful and failed attempts at comparable tasks |
+| `ContrastiveLessonFormer` | semantic | comparative | compare successful and failed attempts at the same goal (`attempt_group`) or task family; nothing without one |
 | `GeneralizingLessonFormer` | semantic | any | abstract lessons shared by a group of trajectories |
 | `ProcedureFormer` | procedural | success | extract a parameterized workflow; optional `Verifier` replays it |
 | `CorrectiveFormer` | semantic | corrective | link an error to the change that resolved it; proposes `fixed_by` |
@@ -196,7 +208,9 @@ candidates rather than a guess. `agentexp.formation.checks` enforces invariants 
 
 Import paths do not go through formation: `import_skills()` reads Agent Skills folders
 (`SKILL.md` with YAML front matter) as `human_authored` procedural candidates, and
-`import_pack()` reads JSONL packs exported by another library.
+`import_pack()` reads JSONL packs exported by another library. A pack's claims about authorship
+and evidence come from a library this one cannot check, so unless `trust_packs` is set its
+units are admitted only on a paired or collection check and otherwise stay deferred.
 
 ## 7. Utilization
 
@@ -259,12 +273,42 @@ Each decision records the check level behind it:
 - **paired** — the same task with and without the unit, through a user-supplied `Runner`;
 - **collection** — the unit together with the units it would join.
 
+A check supplies the unit through the same selection (keyed conditions, judge) and adapter as
+`utilize()`, so it tests what the agent would read. Check tasks may carry a `Context`; a task on
+which the unit would not be supplied is skipped, not counted as no gain. Each arm runs
+`check_repeats` times per task, and the gain carries a standard error from the paired
+differences: the check passes when the lower bound (`confidence_z` errors below the estimate)
+exceeds `min_gain`, fails when the upper bound does not, and otherwise leaves the candidate
+deferred, as it does when no task applies.
+
+A refinement is kept only if the revised unit still passes the support check (and the support
+judge, when enabled) and, with a runner, does not do confidently worse than the original on the
+failed task and the paired tasks; otherwise the unit is flagged `review:revision_rejected` and
+left unchanged. The counterexample is cited with a step span that exists. A revision or
+rollback re-indexes the unit and redraws its `similar_to` edges, and consolidation re-measures
+guidance similarity before merging, since a merge keeps only the survivor's text.
+
 Safeguards: versioned history and `rollback(unit_id, version)`; `maintain(dry_run=True)` returns
 a `MaintenancePlan` without applying it; `protect_authored`; when a unit is revised or retired,
 units derived from it are flagged for review.
 
-Retirement rests on reliability or utility with enough observations, never on disuse alone: a
-unit that is never supplied may simply be one that retrieval never offers. `audit(queries)`
+Source corrections reach what was built on a source. `invalidate(trajectory_id)` withdraws a
+trajectory as evidence: units lose its support, a unit left with none (or a precedent of it) is
+retired, units whose `lineage` includes an affected unit are flagged, and formation stops
+reading it. `relabel(trajectory_id, outcome)` corrects a delayed or audited outcome: linked
+consultations take the new outcome and are reviewed again, success or failure units formed on
+the old label lose its support, and other citing units are flagged.
+
+Scheduling: `maintain()` admits candidates and reviews new failures, and with `sweep=True`
+(the default) also reconsiders deferred candidates, consolidates, and retires. A closed-loop
+episode admits only what it formed and sweeps every `sweep_every` episodes, since a sweep reads
+the whole repository and usage log and, with a runner, reruns checks.
+
+Retirement rests on reliability or on observed gain with enough observations on both sides,
+never on disuse alone: a unit that is never supplied may simply be one that retrieval never
+offers. A unit retires on gain when its upper bound is at or below `max_retire_gain`; with a
+runner, a paired check confirms it first, and a check that finds a gain keeps the unit. A low
+success rate when applied only flags the unit for review. `audit(queries)`
 reports such units as `unreachable` over a representative query set, together with `long`
 guidance and `bound` units, whose guidance or conditions copy a long run from their source
 task (not abstracted from it) or from a held-out query (leaked into the library). Findings
@@ -288,3 +332,20 @@ are advisory and change nothing; the first remedy for an unreachable unit is its
 `OpenAICompatLLM` (OpenAI and any compatible endpoint), `OpenAICompatEmbedder`,
 `SentenceTransformerEmbedder` (optional extra), and the deterministic `ScriptedLLM` and
 `HashEmbedder` used by the tests and the offline quickstart.
+
+## 11. Cost accounting
+
+Consulting, forming, and maintaining experience spend model calls, embeddings, agent runs, and
+time before any guidance helps, so a benefit is worth claiming only net of them. `Cost` records
+LLM calls with input and output tokens, embedding calls and texts, agent runs, and wall time.
+`agentexp.cost.meter()` opens a scope; every LLM call goes through `llm.base.complete` (and
+`complete_json`), every embedding through `llm.base.embed`, and every check run through
+`maintenance.checks.compare`, each reporting into all open scopes. A provider reports tokens by
+setting `last_usage = (input_tokens, output_tokens)` after a call (`AnthropicLLM` and
+`OpenAICompatLLM` do); calls whose provider does not are counted as `unmetered_calls`, so a
+token total never claims to be complete when it is not.
+
+Each consultation stores its cost on its usage event; `form()` returns it on the
+`FormationResult` and `maintain()` on the `MaintenancePlan`, agent runs for checks included.
+`ExperienceLibrary.costs()` totals consultation, formation, and maintenance spending (the last
+two kept in store metadata by the facade), and `agentexp stats` prints it.

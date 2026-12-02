@@ -58,7 +58,12 @@ def import_pack(store: GraphStore, path: str | Path) -> dict[str, int]:
                     origin = "human_authored" if unit.origin == "human_authored" else "imported"
                     store.put_unit(
                         unit.model_copy(
-                            update={"status": "candidate", "origin": origin, "version": 1}
+                            update={
+                                "status": "candidate",
+                                "origin": origin,
+                                "version": 1,
+                                "source": f"pack:{Path(path).name}",
+                            }
                         ),
                         operation="import",
                         reason=f"imported from {Path(path).name}",

@@ -6,6 +6,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from typing import Protocol, TypeVar
@@ -13,6 +14,7 @@ from typing import Protocol, TypeVar
 import numpy as np
 from pydantic import BaseModel, ValidationError
 
+from agentexp.cost import record_embedding, record_llm_call
 from agentexp.text import content_words
 
 T = TypeVar("T", bound=BaseModel)
@@ -23,6 +25,9 @@ class LLMError(RuntimeError):
 
 
 class LLM(Protocol):
+    """``complete`` returns the text. A provider that knows what a call used sets
+    ``last_usage = (input_tokens, output_tokens)`` after it, for cost accounting."""
+
     name: str
 
     def complete(
@@ -37,6 +42,26 @@ class Embedder(Protocol):
 
 
 _FENCED = re.compile(r"```(?:json)?\s*(\{.*?\})\s*```", re.DOTALL)
+
+
+def complete(llm: LLM, prompt: str, *, system: str | None = None) -> str:
+    """Call the model and report the call to any open cost meter, failed calls included."""
+    if hasattr(llm, "last_usage"):
+        llm.last_usage = None  # a provider that fails mid-call must not report the last one
+    started = time.perf_counter()
+    try:
+        return llm.complete(prompt, system=system)
+    finally:
+        record_llm_call(llm, time.perf_counter() - started)
+
+
+def embed(embedder: Embedder, texts: Sequence[str]) -> list[list[float]]:
+    """Embed and report the call to any open cost meter."""
+    started = time.perf_counter()
+    try:
+        return embedder.embed(texts)
+    finally:
+        record_embedding(len(texts), time.perf_counter() - started)
 
 
 def complete_json(
@@ -56,7 +81,7 @@ def complete_json(
     )
     current = request
     for attempt in range(retries + 1):
-        text = llm.complete(current, system=system)
+        text = complete(llm, current, system=system)
         try:
             return schema.model_validate(json.loads(_extract_json(text)))
         except (ValueError, ValidationError) as exc:

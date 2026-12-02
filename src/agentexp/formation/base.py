@@ -12,6 +12,7 @@ from pydantic import BaseModel
 from agentexp.model import (
     Condition,
     ConditionKind,
+    Cost,
     ExperienceType,
     ExperienceUnit,
     Relation,
@@ -35,6 +36,7 @@ class FormationResult:
     trajectories: list[Trajectory] = field(default_factory=list)
     rejected: list[tuple[ExperienceUnit, str]] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
+    cost: Cost | None = None
 
     def extend(self, other: FormationResult) -> None:
         self.units += other.units

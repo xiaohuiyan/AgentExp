@@ -34,7 +34,14 @@ from agentexp.utilization.triggers import (
     TriggerState,
     default_trigger,
 )
-from agentexp.utilization.usage import UtilityEstimate, usage_counts, utility
+from agentexp.utilization.usage import (
+    StratumGain,
+    UtilityEstimate,
+    UtilityGain,
+    usage_counts,
+    utility,
+    utility_gain,
+)
 
 __all__ = [
     "Adapter",
@@ -65,8 +72,11 @@ __all__ = [
     "Trigger",
     "TriggerDecision",
     "TriggerState",
+    "StratumGain",
     "UtilityEstimate",
+    "UtilityGain",
     "default_trigger",
     "usage_counts",
     "utility",
+    "utility_gain",
 ]

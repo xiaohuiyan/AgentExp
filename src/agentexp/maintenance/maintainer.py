@@ -14,8 +14,9 @@ from typing import Any, Literal
 import numpy as np
 from pydantic import BaseModel
 
+from agentexp.cost import meter
 from agentexp.formation.base import ConditionOut
-from agentexp.llm.base import LLM, Embedder, complete_json
+from agentexp.llm.base import LLM, Embedder, complete_json, embed
 from agentexp.maintenance.checks import (
     Comparison,
     Runner,
@@ -24,9 +25,11 @@ from agentexp.maintenance.checks import (
     support_problems,
 )
 from agentexp.maintenance.policy import (
+    CheckTask,
     MaintenanceDecision,
     MaintenancePlan,
     MaintenancePolicy,
+    check_tasks,
 )
 from agentexp.model import (
     CheckLevel,
@@ -34,16 +37,19 @@ from agentexp.model import (
     Conditions,
     EvidenceRef,
     ExperienceUnit,
+    Feedback,
     Lesson,
+    Outcome,
+    Precedent,
     Relation,
 )
 from agentexp.organization import index_unit, link_provenance, link_similar
 from agentexp.store.base import GraphStore
-from agentexp.utilization.adaptation import DirectUse, SituatedGuidance
-from agentexp.utilization.context import Context, Query
-from agentexp.utilization.retrieval import Retriever
-from agentexp.utilization.selection import Selected, Selection, Selector
-from agentexp.utilization.usage import utility
+from agentexp.utilization.adaptation import Adapter, DirectUse, SituatedGuidance
+from agentexp.utilization.context import Query
+from agentexp.utilization.retrieval import Candidate, Retriever
+from agentexp.utilization.selection import Selector
+from agentexp.utilization.usage import utility, utility_gain
 
 _DEPENDENT_TYPES = ["part_of", "specializes", "variant_of", "requires", "implemented_by"]
 
@@ -58,6 +64,7 @@ class _RefineOut(BaseModel):
     when: str | None = None
     add_conditions: list[ConditionOut] = []
     revised_text: str | None = None
+    span: tuple[int, int] | None = None
 
 
 _REFINE_PROMPT = """An agent applied this experience and the episode failed.
@@ -73,7 +80,8 @@ Does the failure contradict the guidance under its stated conditions? Answer "co
 if the episode shows the guidance was wrong or applied outside a condition it should have
 stated; "unrelated" if the failure had another cause; "unclear" otherwise. If it contradicts,
 prefer narrowing the conditions (a new "when" and added conditions) over rewriting the guidance;
-give revised_text only if the guidance itself was wrong."""
+give revised_text only if the guidance itself was wrong, and give span: the [start, end] step
+numbers of the failed episode that show it."""
 
 
 class Maintainer:
@@ -85,6 +93,7 @@ class Maintainer:
         llm: LLM | None = None,
         policy: MaintenancePolicy | None = None,
         runner: Runner | None = None,
+        adapter: Adapter | None = None,
         retriever_options: dict[str, Any] | None = None,
         selector_options: dict[str, Any] | None = None,
     ) -> None:
@@ -93,26 +102,43 @@ class Maintainer:
         self.llm = llm
         self.policy = policy or MaintenancePolicy()
         self.runner = runner
+        self.adapter = adapter or DirectUse()
+        """The adapter the library supplies guidance through; checks run the same one."""
         self.retriever_options = retriever_options or {}
         self.selector_options = selector_options or {}
 
     # --- entry points ---------------------------------------------------------------------
 
     def maintain(
-        self, candidates: Sequence[ExperienceUnit] | None = None, *, dry_run: bool = False
+        self,
+        candidates: Sequence[ExperienceUnit] | None = None,
+        *,
+        dry_run: bool = False,
+        sweep: bool = True,
     ) -> MaintenancePlan:
-        plan = self.plan(candidates)
-        return plan if dry_run else self.apply(plan)
+        with meter() as metered:
+            plan = self.plan(candidates, sweep=sweep)
+            if not dry_run:
+                plan = self.apply(plan)
+        return plan.model_copy(update={"cost": metered.cost})
 
-    def plan(self, candidates: Sequence[ExperienceUnit] | None = None) -> MaintenancePlan:
+    def plan(
+        self, candidates: Sequence[ExperienceUnit] | None = None, *, sweep: bool = True
+    ) -> MaintenancePlan:
+        """Admission and failure review always run; they touch only what is new. A ``sweep``
+        also reconsiders deferred candidates and reviews the whole repository (consolidation,
+        retirement), which reads every unit and the whole usage log and, with a runner,
+        reruns checks; ``sweep=False`` leaves that for a later pass."""
         if candidates is None:
-            candidates = self.store.list_units(status=["candidate", "deferred"])
+            statuses = ["candidate", "deferred"] if sweep else ["candidate"]
+            candidates = self.store.list_units(status=statuses)
         plan = MaintenancePlan(decisions=[self._admission(u) for u in candidates])
         if self.policy.review_failures:
             self._review_failures(plan)
-        if self.policy.consolidate:
-            self._consolidation(plan)
-        self._retirement(plan)
+        if sweep:
+            if self.policy.consolidate:
+                self._consolidation(plan)
+            self._retirement(plan)
         return plan
 
     def apply(self, plan: MaintenancePlan) -> MaintenancePlan:
@@ -124,6 +150,135 @@ class Maintainer:
                 if event is not None:
                     self.store.put_usage(event.model_copy(update={"reviewed": True}))
         return plan.model_copy(update={"applied": True})
+
+    # --- source corrections ---------------------------------------------------------------
+
+    def invalidate(
+        self, trajectory_id: str, reason: str, *, dry_run: bool = False
+    ) -> MaintenancePlan:
+        """Withdraw a trajectory as evidence: it was poisoned, invalid, or mislabeled beyond
+        repair. Units lose the support it gave; a unit left with none is retired (or rejected,
+        if not yet admitted); units that carry an affected unit forward are flagged. The
+        trajectory is kept, tagged ``invalidated``, and formation no longer reads it."""
+        trajectory = self._trajectory(trajectory_id)
+        plan = MaintenancePlan(
+            decisions=[
+                d
+                for unit in self._citing(trajectory_id)
+                for d in self._withdraw(unit, trajectory_id, f"source invalidated: {reason}")
+            ]
+        )
+        if dry_run:
+            return plan
+        with self.store.transaction():
+            if "invalidated" not in trajectory.tags:
+                tags = [*trajectory.tags, "invalidated"]
+                self.store.put_trajectory(trajectory.model_copy(update={"tags": tags}))
+            return self.apply(plan)
+
+    def relabel(
+        self,
+        trajectory_id: str,
+        outcome: Outcome,
+        *,
+        feedback: Sequence[Feedback] = (),
+        reason: str = "",
+        dry_run: bool = False,
+    ) -> MaintenancePlan:
+        """Correct a trajectory's outcome when later evidence arrives: a delayed verdict, an
+        audit of a model evaluator's label. Consultations linked to it take the new outcome
+        and are reviewed again. A success or failure unit formed on the old label loses that
+        support; other units citing it are flagged."""
+        trajectory = self._trajectory(trajectory_id)
+        old = trajectory.outcome
+        why = f"outcome relabeled {old} -> {outcome}" + (f": {reason}" if reason else "")
+        decisions: list[MaintenanceDecision] = []
+        for unit in self._citing(trajectory_id) if outcome != old else []:
+            if old in unit.types and old in ("success", "failure"):
+                decisions += self._withdraw(unit, trajectory_id, why)
+            else:
+                decisions.append(
+                    MaintenanceDecision(
+                        operation="flag",
+                        unit_id=unit.id,
+                        reason=why,
+                        patch={"flag": f"review:source_relabeled:{trajectory_id}"},
+                    )
+                )
+        plan = MaintenancePlan(decisions=decisions)
+        if dry_run:
+            return plan
+        with self.store.transaction():
+            updated = trajectory.model_copy(
+                update={"outcome": outcome, "feedback": [*trajectory.feedback, *feedback]}
+            )
+            self.store.put_trajectory(updated)
+            for event in self.store.list_usage():
+                if event.trajectory_id == trajectory_id:
+                    self.store.put_usage(
+                        event.model_copy(update={"outcome": outcome, "reviewed": False})
+                    )
+            return self.apply(plan)
+
+    def _trajectory(self, trajectory_id: str):
+        trajectory = self.store.get_trajectory(trajectory_id)
+        if trajectory is None:
+            raise KeyError(f"no trajectory {trajectory_id}")
+        return trajectory
+
+    def _citing(self, trajectory_id: str) -> list[ExperienceUnit]:
+        """Live units whose guidance or supporting evidence comes from the trajectory."""
+        return [
+            u
+            for u in self.store.list_units(status=["candidate", "deferred", "admitted"])
+            if _precedent_of(u) == trajectory_id
+            or any(e.trajectory_id == trajectory_id and e.role == "supports" for e in u.evidence)
+        ]
+
+    def _withdraw(
+        self, unit: ExperienceUnit, trajectory_id: str, reason: str
+    ) -> list[MaintenanceDecision]:
+        remaining = [
+            e
+            for e in unit.evidence
+            if e.role == "supports" and e.trajectory_id != trajectory_id
+        ]
+        unsupported = _precedent_of(unit) == trajectory_id or (
+            not remaining and unit.origin == "agent_formed"
+        )
+        if unsupported:
+            op = "retire" if unit.status == "admitted" else "reject"
+            decisions = [
+                MaintenanceDecision(
+                    operation=op,
+                    unit_id=unit.id,
+                    check_level="support",
+                    reason=f"{reason}; no other support",
+                )
+            ]
+        else:
+            decisions = [
+                MaintenanceDecision(
+                    operation="drop_evidence",
+                    unit_id=unit.id,
+                    check_level="support",
+                    reason=reason,
+                    patch={"trajectory_id": trajectory_id},
+                )
+            ]
+        # Units that absorbed this one carry its evidence themselves and are found directly;
+        # its lineage descendants are flagged in case they restate it.
+        for other in self.store.list_units(status="admitted"):
+            if unit.id in other.lineage:
+                decisions.append(
+                    MaintenanceDecision(
+                        operation="flag",
+                        unit_id=other.id,
+                        reason=f"carries {unit.id} forward; {reason}",
+                        patch={"flag": f"review:lineage_affected:{unit.id}"},
+                    )
+                )
+        return decisions
 
     def retire(self, unit_id: str, reason: str) -> ExperienceUnit:
         decision = MaintenanceDecision(operation="retire", unit_id=unit_id, reason=reason)
@@ -142,7 +297,7 @@ class Maintainer:
                 restored, operation="rollback", reason=f"rolled back to version {version}"
             )
             if unit.status == "admitted":
-                index_unit(self.store, self.embedder, unit)
+                self._reindex(unit)
         return unit
 
     # --- admission ------------------------------------------------------------------------
@@ -164,7 +319,18 @@ class Maintainer:
         duplicate = self._duplicate_of(unit)
         if duplicate is not None:
             return decide("absorb", "support", f"duplicate of {duplicate.id}", duplicate.id)
-        authored = unit.origin == "human_authored"
+        from_pack = (unit.source or "").startswith("pack:") and not self.policy.trust_packs
+        # A pack's claim of human authorship is not evidence of it.
+        authored = unit.origin == "human_authored" and not from_pack
+        checks_configured = self.runner is not None and (
+            self.policy.paired_tasks or self.policy.collection_tasks
+        )
+        if from_pack and not checks_configured:
+            return decide(
+                "defer",
+                "none",
+                f"from {unit.source}: needs a paired or collection check (or trust_packs)",
+            )
         if authored and not self.policy.admit_authored:
             return decide("defer", "none", "authored skills wait for review")
         if (
@@ -182,23 +348,32 @@ class Maintainer:
         )
         if self.llm is not None and self.policy.judge_support and unit.evidence:
             supported, why = judge_support(self.llm, self.store, unit)
+            if supported is None:  # unjudged: wait for the next pass rather than admit
+                return decide("defer", "none", why)
             if not supported:
                 return decide("reject", "support", f"evidence does not support it: {why}")
             reason = why
-        if self.runner is not None and self.policy.paired_tasks:
-            result = self._paired(unit)
-            if result.gain <= self.policy.min_gain:
-                return decide("reject", "paired", f"{result.describe()}: no gain")
-            level, reason = "paired", result.describe()
-        if self.runner is not None and self.policy.collection_tasks:
-            result = self._collection(unit)
-            if result.gain <= self.policy.min_gain:
-                return decide("reject", "collection", f"{result.describe()}: no gain")
-            level, reason = "collection", result.describe()
+        for kind, tasks, check in (
+            ("paired", self.policy.paired_tasks, self._paired),
+            ("collection", self.policy.collection_tasks, self._collection),
+        ):
+            if self.runner is None or not tasks:
+                continue
+            result = check(unit)
+            verdict = result.verdict(self.policy.confidence_z, self.policy.min_gain)
+            if verdict == "fail":
+                return decide("reject", kind, f"{result.describe()}: no gain")
+            if verdict == "inconclusive":
+                return decide("defer", level, f"{result.describe()}: inconclusive")
+            if verdict == "no_tasks":
+                return decide("defer", level, result.describe())
+            level, reason = kind, result.describe()
+        if from_pack and level not in ("paired", "collection"):
+            return decide("defer", level, f"from {unit.source}: no paired or collection check ran")
         return decide("admit", level, reason)
 
     def _duplicate_of(self, unit: ExperienceUnit) -> ExperienceUnit | None:
-        vector = _unit_vector(self.embedder.embed([unit.guidance_text()])[0])
+        vector = _unit_vector(embed(self.embedder, [unit.guidance_text()])[0])
         for other_id, _ in self.store.search_vectors(vector.tolist(), limit=10):
             other = self.store.get_unit(other_id)
             if other is None or other.id == unit.id or other.status != "admitted":
@@ -218,18 +393,42 @@ class Maintainer:
                 return _unit_vector(key.vector)
         return None
 
-    def _paired(self, unit: ExperienceUnit) -> Comparison:
-        def with_unit(task: str) -> SituatedGuidance:
-            item = Selected(
-                unit=unit, score=1.0, source="paired check", checks=[], open_checks=[], utility=0.5
-            )
-            return DirectUse().adapt(
-                Selection(decision="use", items=[item]), Query(task=task), Context()
-            )
+    def _near_duplicates(self, a: str, b: str) -> bool:
+        va, vb = self._guidance_vector(a), self._guidance_vector(b)
+        if va is None or vb is None:
+            return False
+        return float(va @ vb) >= self.policy.duplicate_threshold
 
-        return compare("paired", self.runner, self.policy.paired_tasks, with_unit, lambda t: None)
+    def _paired(self, unit: ExperienceUnit) -> Comparison:
+        """The unit alone against no guidance, supplied through the same selection (keyed
+        conditions, judge) and adapter as in use; tasks where it would not be supplied are
+        skipped."""
+
+        return compare(
+            "paired",
+            self.runner,
+            check_tasks(self.policy.paired_tasks),
+            lambda t: self._supplied(unit, t),
+            lambda t: None,
+            repeats=self.policy.check_repeats,
+        )
+
+    def _supplied(self, unit: ExperienceUnit, t: CheckTask) -> SituatedGuidance | None:
+        """The unit alone, as selection and the adapter would supply it for the task, or
+        ``None`` when they would not supply it."""
+        query = Query(task=t.task)
+        selection = Selector(self.store, **self.selector_options).select(
+            [Candidate(unit=unit, score=1.0, source="check")], t.context, query
+        )
+        if unit.id not in {s.unit.id for s in selection.items}:
+            return None
+        return self.adapter.adapt(selection, query, t.context)
 
     def _collection(self, unit: ExperienceUnit) -> Comparison:
+        def with_unit(t: CheckTask) -> SituatedGuidance | None:
+            guidance = self._consult(t, include=[unit.id])
+            return guidance if unit.id in guidance.unit_ids() else None
+
         try:
             with self.store.transaction():  # trial indexing, always rolled back
                 if self.store.get_unit(unit.id) is None:
@@ -238,23 +437,24 @@ class Maintainer:
                 result = compare(
                     "collection",
                     self.runner,
-                    self.policy.collection_tasks,
-                    lambda t: self._consult(t, include=[unit.id]),
+                    check_tasks(self.policy.collection_tasks),
+                    with_unit,
                     lambda t: self._consult(t, exclude=[unit.id]),
+                    repeats=self.policy.check_repeats,
                 )
                 raise _Discard(result)
         except _Discard as discarded:
             return discarded.args[0]
 
-    def _consult(self, task: str, include=(), exclude=()) -> SituatedGuidance:
-        query = Query(task=task)
+    def _consult(self, task: CheckTask, include=(), exclude=()) -> SituatedGuidance:
+        query = Query(task=task.task)
         retriever = Retriever(
             self.store, self.embedder, include=include, exclude=exclude, **self.retriever_options
         )
         selection = Selector(self.store, **self.selector_options).select(
-            retriever.retrieve(query), Context(), query
+            retriever.retrieve(query), task.context, query
         )
-        return DirectUse().adapt(selection, query, Context())
+        return self.adapter.adapt(selection, query, task.context)
 
     # --- refinement -----------------------------------------------------------------------
 
@@ -277,15 +477,15 @@ class Maintainer:
                     plan.decisions.append(decision)
 
     def _refinement(self, unit: ExperienceUnit, trajectory) -> MaintenanceDecision | None:
-        flag = MaintenanceDecision(
-            operation="flag",
-            unit_id=unit.id,
-            reason="applied in a failed episode; needs review",
-            patch={"flag": "review:failed_after_use"},
-        )
+        def flag(reason: str, name: str) -> MaintenanceDecision:
+            return MaintenanceDecision(
+                operation="flag", unit_id=unit.id, reason=reason, patch={"flag": name}
+            )
+
+        failed = flag("applied in a failed episode; needs review", "review:failed_after_use")
         protected = unit.origin == "human_authored" and self.policy.protect_authored
         if self.llm is None or trajectory is None or protected:
-            return flag
+            return failed
         prompt = _REFINE_PROMPT.format(
             guidance=unit.guidance_text(),
             when=unit.conditions.when,
@@ -294,23 +494,76 @@ class Maintainer:
         )
         out = complete_json(self.llm, prompt, _RefineOut)
         if out is None or out.verdict == "unclear":
-            return flag
+            return failed
         if out.verdict == "unrelated":
             return None
+        # The contradicting segment must exist, like any evidence; without a usable span the
+        # whole episode is cited.
+        span = out.span if out.span and trajectory.span_exists(out.span) else None
+        if span is None and trajectory.steps:
+            span = (0, len(trajectory.steps) - 1)
+        patch = {
+            "when": out.when,
+            "add_conditions": [c.model_dump() for c in out.add_conditions],
+            "revised_text": out.revised_text,
+            "evidence": EvidenceRef(
+                trajectory_id=trajectory.id, step_span=span, role="contradicts"
+            ).model_dump(mode="json"),
+        }
+        revised = _refined(unit, patch)
+        accepted, level, why = self._validate_revision(unit, revised, trajectory)
+        reason = out.reason or "contradicted by a failed episode"
+        if not accepted:
+            return flag(f"{reason}; revision not kept: {why}", "review:revision_rejected")
         return MaintenanceDecision(
             operation="refine",
             unit_id=unit.id,
-            check_level="support",
-            reason=out.reason or "contradicted by a failed episode",
-            patch={
-                "when": out.when,
-                "add_conditions": [c.model_dump() for c in out.add_conditions],
-                "revised_text": out.revised_text,
-                "evidence": EvidenceRef(trajectory_id=trajectory.id, role="contradicts").model_dump(
-                    mode="json"
-                ),
-            },
+            check_level=level,
+            reason=f"{reason}; {why}",
+            patch=patch,
         )
+
+    def _validate_revision(
+        self, original: ExperienceUnit, revised: ExperienceUnit, failed
+    ) -> tuple[bool, CheckLevel, str]:
+        """A revision must still be grounded and supported by the evidence it keeps, and,
+        with a runner, must not do confidently worse than the original on the failed task and
+        the paired tasks (the uses the original was admitted for)."""
+        problems = support_problems(self.store, revised)
+        if problems:
+            return False, "support", "; ".join(problems)
+        why = "revision keeps its cited evidence"
+        if self.llm is not None and self.policy.judge_support and revised.evidence:
+            supported, judged = judge_support(self.llm, self.store, revised)
+            if not supported:
+                return False, "support", judged
+            why = judged
+        if self.runner is None:
+            return True, "support", why
+        tasks = [CheckTask(failed.task), *check_tasks(self.policy.paired_tasks)]
+        nothing = SituatedGuidance(decision="none", reason="not supplied")
+
+        def revised_arm(t: CheckTask) -> SituatedGuidance | None:
+            guided = self._supplied(revised, t)
+            if guided is None and self._supplied(original, t) is None:
+                return None  # neither version is in play: the task says nothing
+            return guided or nothing
+
+        result = compare(
+            "paired",
+            self.runner,
+            tasks,
+            revised_arm,
+            lambda t: self._supplied(original, t) or nothing,
+            repeats=self.policy.check_repeats,
+        )
+        _, upper = result.bounds(self.policy.confidence_z)
+        description = result.describe().replace("with,", "revised,").replace(
+            "without", "original"
+        )
+        if result.n and upper < 0:
+            return False, "paired", f"{description}: worse than the original"
+        return True, "paired" if result.n else "support", f"{why}; {description}"
 
     # --- consolidation and retirement -----------------------------------------------------
 
@@ -323,6 +576,10 @@ class Maintainer:
                 if other is None or other.status != "admitted":
                     continue
                 if {unit.id, other.id} & touched or not _same_conditions(unit, other):
+                    continue
+                # A merge keeps only the survivor's text, so the guidance must still be a
+                # near-duplicate now, not merely when the edge was drawn.
+                if not self._near_duplicates(unit.id, other.id):
                     continue
                 survivor, loser = sorted(
                     (unit, other),
@@ -340,27 +597,73 @@ class Maintainer:
                 touched |= {loser.id, survivor.id}
 
     def _retirement(self, plan: MaintenancePlan) -> None:
+        """Retire on low reliability, or on observed gain that is confidently no better than
+        ``max_retire_gain``; a paired check through the runner confirms it when configured.
+        A low success rate alone only flags the unit: its tasks may simply be hard."""
+        p = self.policy
         touched = {d.unit_id for d in plan.decisions} | {d.target_id for d in plan.decisions}
+        events = self.store.list_usage()
         for unit in self.store.list_units(status="admitted"):
             if unit.id in touched:
                 continue
             r = unit.reliability
-            reason = None
-            if r.observations >= self.policy.min_observations and r.mean < self.policy.retire_below:
+            if r.observations >= p.min_observations and r.mean < p.retire_below:
                 reason = f"reliability {r.mean:.2f} after {r.observations:g} observations"
-            else:
-                u = utility(self.store, unit.id)
-                if u.observations >= self.policy.min_applied and u.mean < self.policy.min_utility:
-                    reason = f"utility {u.mean:.2f} over {u.observations:g} applications"
-            if reason:
+                plan.decisions.append(self._retire_decision(unit, r.check_level, reason))
+                continue
+            gain = utility_gain(self.store, unit.id, events=events)
+            _, upper = gain.bounds(p.confidence_z)
+            if (
+                gain.applied >= p.min_applied
+                and gain.baseline >= p.min_baseline
+                and upper <= p.max_retire_gain
+            ):
+                decision = self._confirm_retirement(unit, f"no added benefit: {gain.describe()}")
+                if decision is not None:
+                    plan.decisions.append(decision)
+                continue
+            u = utility(self.store, unit.id)
+            flag = "review:low_success_rate"
+            if (
+                u.observations >= p.min_applied
+                and u.mean < p.nominate_below
+                and flag not in unit.flags
+            ):
                 plan.decisions.append(
                     MaintenanceDecision(
-                        operation="retire",
+                        operation="flag",
                         unit_id=unit.id,
-                        check_level=r.check_level,
-                        reason=reason,
+                        reason=f"success rate {u.mean:.2f} when applied; {gain.describe()}",
+                        patch={"flag": flag},
                     )
                 )
+
+    def _confirm_retirement(self, unit: ExperienceUnit, reason: str) -> MaintenanceDecision | None:
+        """Observed gain is observational: the agent chose what to apply. With a runner, a
+        paired check decides; a check that finds a gain keeps the unit."""
+        if self.runner is None or not self.policy.paired_tasks:
+            return self._retire_decision(unit, "none", f"{reason} (observed in use)")
+        result = self._paired(unit)
+        verdict = result.verdict(self.policy.confidence_z, self.policy.min_gain)
+        if verdict == "fail":
+            return self._retire_decision(unit, "paired", f"{reason}; {result.describe()}")
+        if verdict == "pass":
+            return None
+        flag = "review:no_observed_gain"
+        if flag in unit.flags:
+            return None
+        return MaintenanceDecision(
+            operation="flag",
+            unit_id=unit.id,
+            reason=f"{reason}; {result.describe()}",
+            patch={"flag": flag},
+        )
+
+    @staticmethod
+    def _retire_decision(unit: ExperienceUnit, level: CheckLevel, reason: str):
+        return MaintenanceDecision(
+            operation="retire", unit_id=unit.id, check_level=level, reason=reason
+        )
 
     # --- applying decisions ---------------------------------------------------------------
 
@@ -412,23 +715,43 @@ class Maintainer:
 
     def _apply_refine(self, d: MaintenanceDecision) -> None:
         unit = self.store.get_unit(d.unit_id)
-        patch = d.patch or {}
-        items = list(unit.conditions.items) + [Condition(**c) for c in patch["add_conditions"]]
-        guidance = unit.guidance
-        if patch.get("revised_text") and isinstance(guidance, Lesson):
-            guidance = Lesson(text=patch["revised_text"])
-        refined = unit.model_copy(
+        refined = self._write(_refined(unit, d.patch or {}), "refine", d.check_level, d.reason)
+        self._reindex(refined)
+        self._flag_dependents(unit.id, f"review:depends_on_revised:{unit.id}")
+
+    def _reindex(self, unit: ExperienceUnit) -> None:
+        """New keys, and similarity edges recomputed from them: an edge measured against the
+        old text no longer says the two units are alike, and consolidation merges along it."""
+        index_unit(self.store, self.embedder, unit)
+        for rel in self.store.relations(unit.id, types=["similar_to"], direction="both"):
+            if rel.check == "similarity":
+                self.store.remove_relation(rel.id)
+        if unit.status == "admitted":
+            link_similar(self.store, unit)
+
+    def _apply_drop_evidence(self, d: MaintenanceDecision) -> None:
+        unit = self.store.get_unit(d.unit_id)
+        trajectory_id = (d.patch or {})["trajectory_id"]
+        kept = [
+            e
+            for e in unit.evidence
+            if not (e.trajectory_id == trajectory_id and e.role == "supports")
+        ]
+        reliability = unit.reliability.model_copy(
+            update={"alpha": max(1.0, unit.reliability.alpha - 1.0)}
+        )
+        flag = f"review:source_withdrawn:{trajectory_id}"
+        updated = unit.model_copy(
             update={
-                "guidance": guidance,
-                "conditions": Conditions(
-                    when=patch.get("when") or unit.conditions.when, items=items
-                ),
-                "evidence": [*unit.evidence, EvidenceRef(**patch["evidence"])],
-                "reliability": unit.reliability.observe(supports=False),
+                "evidence": kept,
+                "reliability": reliability,
+                "flags": unit.flags if flag in unit.flags else [*unit.flags, flag],
             }
         )
-        refined = self._write(refined, "refine", d.check_level, d.reason)
-        index_unit(self.store, self.embedder, refined)
+        self._write(updated, "drop_evidence", d.check_level, d.reason)
+        for rel in self.store.relations(unit.id, types=["derived_from"]):
+            if rel.dst == trajectory_id:
+                self.store.remove_relation(rel.id)
         self._flag_dependents(unit.id, f"review:depends_on_revised:{unit.id}")
 
     def _apply_retire(self, d: MaintenanceDecision) -> None:
@@ -463,8 +786,33 @@ def _absorb(target: ExperienceUnit, source: ExperienceUnit) -> ExperienceUnit:
     reliability = target.reliability.model_copy(
         update={"alpha": target.reliability.alpha + len(fresh)}
     )
+    carried = [i for i in [source.id, *source.lineage] if i not in target.lineage]
     return target.model_copy(
-        update={"evidence": [*target.evidence, *new], "reliability": reliability}
+        update={
+            "evidence": [*target.evidence, *new],
+            "reliability": reliability,
+            "lineage": [*target.lineage, *carried],
+        }
+    )
+
+
+def _precedent_of(unit: ExperienceUnit) -> str | None:
+    return unit.guidance.trajectory_id if isinstance(unit.guidance, Precedent) else None
+
+
+def _refined(unit: ExperienceUnit, patch: dict[str, Any]) -> ExperienceUnit:
+    """The unit with narrowed conditions or revised guidance and the contradicting evidence."""
+    items = list(unit.conditions.items) + [Condition(**c) for c in patch.get("add_conditions", [])]
+    guidance = unit.guidance
+    if patch.get("revised_text") and isinstance(guidance, Lesson):
+        guidance = Lesson(text=patch["revised_text"])
+    return unit.model_copy(
+        update={
+            "guidance": guidance,
+            "conditions": Conditions(when=patch.get("when") or unit.conditions.when, items=items),
+            "evidence": [*unit.evidence, EvidenceRef(**patch["evidence"])],
+            "reliability": unit.reliability.observe(supports=False),
+        }
     )
 
 

@@ -4,6 +4,7 @@ from agentexp.library import Episode, ExperienceLibrary
 from agentexp.model import (
     Condition,
     Conditions,
+    Cost,
     EvidenceRef,
     Executor,
     ExperienceUnit,
@@ -21,6 +22,7 @@ from agentexp.utilization import Context, Query, SituatedGuidance
 __version__ = "0.1.0.dev0"
 
 __all__ = [
+    "Cost",
     "Condition",
     "Conditions",
     "Context",

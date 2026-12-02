@@ -3,7 +3,7 @@ import json
 from helpers import EMBEDDER, admit, env_check_lesson
 
 from agentexp.llm import ScriptedLLM
-from agentexp.maintenance import Maintainer, MaintenancePolicy
+from agentexp.maintenance import CheckTask, Maintainer, MaintenancePolicy
 from agentexp.model import (
     Conditions,
     EvidenceRef,
@@ -16,6 +16,7 @@ from agentexp.model import (
     UsageEvent,
 )
 from agentexp.organization import link_similar
+from agentexp.utilization import Context
 
 
 def candidate(store, trajectory, **kw) -> ExperienceUnit:
@@ -273,8 +274,152 @@ def test_collection_check_compares_the_library_with_and_without_the_unit(store, 
         return Trajectory(task=task, outcome="success" if unit.id in seen[-1] else "failure")
 
     policy = MaintenancePolicy(
-        collection_tasks=["tests fail at import time with ModuleNotFoundError"]
+        collection_tasks=["tests fail at import time with ModuleNotFoundError"], check_repeats=2
     )
     plan = Maintainer(store, EMBEDDER, policy=policy, runner=run).maintain(dry_run=True)
     assert ops(plan) == [("admit", unit.id)] and plan.decisions[0].check_level == "collection"
     assert [unit.id] in seen and [] in seen
+
+
+def _judged(store, trajectory, llm):
+    store.put_trajectory(trajectory)
+    unit = candidate(store, trajectory)
+    policy = MaintenancePolicy(judge_support=True)
+    plan = Maintainer(store, EMBEDDER, llm=llm, policy=policy).maintain()
+    return unit, plan
+
+
+def test_support_judge_rejects_unsupported_candidates(store, repair_trajectory):
+    llm = ScriptedLLM(lambda p: '{"supported": false, "reason": "segments show another cause"}')
+    unit, plan = _judged(store, repair_trajectory, llm)
+    assert ops(plan) == [("reject", unit.id)]
+
+
+def test_support_judge_admits_supported_candidates(store, repair_trajectory):
+    llm = ScriptedLLM(lambda p: '{"supported": true, "reason": "step 2 shows it"}')
+    unit, plan = _judged(store, repair_trajectory, llm)
+    assert ops(plan) == [("admit", unit.id)]
+
+
+def test_support_judge_without_verdict_defers_instead_of_admitting(store, repair_trajectory):
+    unit, plan = _judged(store, repair_trajectory, ScriptedLLM(lambda p: "not json"))
+    assert ops(plan) == [("defer", unit.id)]
+    assert plan.decisions[0].check_level == "none"
+    assert store.get_unit(unit.id).status == "deferred"
+
+
+def test_support_judge_provider_error_defers(store, repair_trajectory):
+    unit, plan = _judged(store, repair_trajectory, ScriptedLLM([]))  # raises LLMError
+    assert ops(plan) == [("defer", unit.id)]
+    assert "support judge failed" in plan.decisions[0].reason
+
+
+def test_a_single_run_per_arm_is_inconclusive_and_defers(store, repair_trajectory):
+    store.put_trajectory(repair_trajectory)
+    unit = candidate(store, repair_trajectory)
+    policy = MaintenancePolicy(paired_tasks=["fix import error a"])
+    plan = Maintainer(store, EMBEDDER, policy=policy, runner=runner_where(True)).maintain(
+        dry_run=True
+    )
+    assert ops(plan) == [("defer", unit.id)] and "inconclusive" in plan.decisions[0].reason
+
+
+def test_paired_check_skips_tasks_where_the_unit_would_not_be_supplied(store, repair_trajectory):
+    store.put_trajectory(repair_trajectory)
+    unit = candidate(store, repair_trajectory)  # needs permission:read_env
+    runs = []
+
+    def run(task, guidance):
+        runs.append(task)
+        return Trajectory(task=task, outcome="failure")
+
+    no_read = Context(permissions=[])
+    policy = MaintenancePolicy(paired_tasks=[CheckTask("fix import error", no_read)])
+    plan = Maintainer(store, EMBEDDER, policy=policy, runner=run).maintain(dry_run=True)
+    # Not a failed check: the unit was never in play, so nothing was run and nothing learned.
+    assert ops(plan) == [("defer", unit.id)] and runs == []
+    assert "no task where the unit would be supplied" in plan.decisions[0].reason
+
+
+def test_paired_check_supplies_through_the_library_adapter(store, repair_trajectory):
+    store.put_trajectory(repair_trajectory)
+    unit = candidate(store, repair_trajectory)
+    adapted = []
+
+    class Marking:
+        def adapt(self, selection, query, context):
+            adapted.append(query.task)
+            from agentexp.utilization import DirectUse
+
+            return DirectUse().adapt(selection, query, context)
+
+    policy = MaintenancePolicy(paired_tasks=["a", "b"])
+    m = Maintainer(store, EMBEDDER, policy=policy, runner=runner_where(True), adapter=Marking())
+    assert ops(m.maintain(dry_run=True)) == [("admit", unit.id)]
+    assert adapted == ["a", "b"]
+
+
+def record(store, unit_id, family, outcome, applied, episode=None):
+    store.put_usage(
+        UsageEvent(
+            task=f"{family} task",
+            episode_id=episode,
+            task_family=family,
+            supplied=[unit_id] if applied else [],
+            applied=[unit_id] if applied else [],
+            outcome=outcome,
+        )
+    )
+
+
+def history(store, unit_id, family, with_ok, with_n, without_ok, without_n):
+    for i in range(with_n):
+        record(store, unit_id, family, "success" if i < with_ok else "failure", True)
+    for i in range(without_n):
+        record(store, unit_id, family, "success" if i < without_ok else "failure", False)
+
+
+# Failure review flags units applied in failed episodes, which defers their retirement to a
+# later pass; these tests look at retirement alone.
+RETIRE_ONLY = MaintenancePolicy(review_failures=False)
+
+
+def test_low_success_on_hard_tasks_flags_but_does_not_retire(store, repair_trajectory):
+    store.put_trajectory(repair_trajectory)
+    unit = admit(store, env_check_lesson(repair_trajectory.id))
+    # Applied on a hard family: 1/10 with it, 0/10 without. Absolute utility is low; gain is not.
+    history(store, unit.id, "hard", 1, 10, 0, 10)
+    plan = Maintainer(store, EMBEDDER, policy=RETIRE_ONLY).maintain()
+    assert ops(plan) == [("flag", unit.id)]
+    assert store.get_unit(unit.id).status == "admitted"
+    assert "review:low_success_rate" in store.get_unit(unit.id).flags
+    assert ops(Maintainer(store, EMBEDDER, policy=RETIRE_ONLY).maintain()) == []  # flagged once
+
+
+def test_confidently_no_gain_retires_on_observed_use(store, repair_trajectory):
+    store.put_trajectory(repair_trajectory)
+    unit = admit(store, env_check_lesson(repair_trajectory.id))
+    history(store, unit.id, "easy", 4, 12, 11, 12)
+    plan = Maintainer(store, EMBEDDER, policy=RETIRE_ONLY).maintain()
+    assert ops(plan) == [("retire", unit.id)]
+    assert plan.decisions[0].check_level == "none"
+    assert "observed in use" in plan.decisions[0].reason
+
+
+def test_a_paired_check_overrides_observed_no_gain(store, repair_trajectory):
+    store.put_trajectory(repair_trajectory)
+    unit = admit(store, env_check_lesson(repair_trajectory.id))
+    history(store, unit.id, "easy", 4, 12, 11, 12)
+    policy = MaintenancePolicy(paired_tasks=["a", "b"], review_failures=False)
+    m = Maintainer(store, EMBEDDER, policy=policy, runner=runner_where(True))
+    assert ops(m.maintain()) == []
+    m = Maintainer(store, EMBEDDER, policy=policy, runner=runner_where(False))
+    plan = m.maintain()
+    assert ops(plan) == [("retire", unit.id)] and plan.decisions[0].check_level == "paired"
+
+
+def test_few_observations_do_not_retire(store, repair_trajectory):
+    store.put_trajectory(repair_trajectory)
+    unit = admit(store, env_check_lesson(repair_trajectory.id))
+    history(store, unit.id, "easy", 0, 3, 3, 3)
+    assert ops(Maintainer(store, EMBEDDER, policy=RETIRE_ONLY).maintain()) == []

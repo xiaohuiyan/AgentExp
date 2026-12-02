@@ -29,6 +29,7 @@ def test_ingest_maintain_search_show(tmp_path, repair_trajectory):
     assert shown["unit"]["status"] == "admitted"
     stats = json.loads(invoke("stats", "--db", db))
     assert stats["trajectories"] == 1
+    assert stats["costs"]["formation"]["seconds"] > 0
 
 
 def test_audit_reads_queries_as_lines_or_jsonl(tmp_path, repair_trajectory):

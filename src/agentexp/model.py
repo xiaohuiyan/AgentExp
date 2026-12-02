@@ -10,7 +10,7 @@ import uuid
 from datetime import UTC, datetime
 from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 Form = Literal["trajectory", "semantic", "procedural"]
 ExperienceType = Literal["success", "failure", "comparative", "corrective"]
@@ -78,9 +78,14 @@ class Step(_Record):
 
 
 class Feedback(_Record):
+    """Feedback on the trajectory, or with ``step_span`` on the steps it evaluates: whether an
+    action ran, whether it changed what it was meant to, and whether the task was completed
+    are different findings, and a later failure does not undo an earlier step that worked."""
+
     source: FeedbackSource
     value: float | None = None
     text: str = ""
+    step_span: StepSpan | None = None
 
 
 class Executor(_Record):
@@ -104,6 +109,9 @@ class Trajectory(_Record):
     executor: Executor = Field(default_factory=Executor)
     environment: dict[str, Any] = Field(default_factory=dict)
     task_family: str | None = None
+    attempt_group: str | None = None
+    """Attempts at the same goal share a group (a retry after failure, parallel samples), so
+    formation can compare what changed between them."""
     tags: list[str] = Field(default_factory=list)
     created_at: datetime = Field(default_factory=utcnow)
 
@@ -119,13 +127,21 @@ class Trajectory(_Record):
 
         return from_anthropic_messages(messages, **kwargs)
 
+    @model_validator(mode="after")
+    def _feedback_spans_exist(self) -> Trajectory:
+        for f in self.feedback:
+            if f.step_span is not None and not self.span_exists(f.step_span):
+                raise ValueError(f"feedback span {list(f.step_span)} not in the trajectory")
+        return self
+
     def span_exists(self, span: StepSpan) -> bool:
         start, end = span
         return 0 <= start <= end < len(self.steps)
 
     def label_source(self) -> FeedbackSource | None:
-        """The most independent feedback source available for the outcome label."""
-        sources = {f.source for f in self.feedback}
+        """The most independent feedback source available for the outcome label. Step-level
+        feedback evaluates its steps, not the outcome, and does not count."""
+        sources = {f.source for f in self.feedback if f.step_span is None}
         return next((s for s in _SOURCE_ORDER if s in sources), None)
 
     def errors(self) -> list[tuple[int, str]]:
@@ -141,11 +157,20 @@ class Trajectory(_Record):
                 lines.append(f"[{i}] thought: {_clip(step.thought, max_chars)}")
             lines.append(f"[{i}] action: {_clip(step.action, max_chars)}")
             lines.append(f"[{i}] observation: {_clip(step.observation, max_chars)}")
+            lines.extend(
+                f"[{i}] feedback ({f.source}): {_clip(f.text, max_chars)}"
+                for f in self.feedback
+                if f.text and f.step_span and f.step_span[1] == i
+            )
         if span is None:
             if self.output:
                 lines.append(f"Output: {_clip(self.output, max_chars)}")
             lines.append(f"Outcome: {self.outcome}")
-            lines.extend(f"Feedback ({f.source}): {f.text}" for f in self.feedback if f.text)
+            lines.extend(
+                f"Feedback ({f.source}): {f.text}"
+                for f in self.feedback
+                if f.text and f.step_span is None
+            )
         return "\n".join(lines)
 
 
@@ -270,6 +295,11 @@ class ExperienceUnit(_Record):
     flags: list[str] = Field(default_factory=list)
     version: int = 1
     lineage: list[str] = Field(default_factory=list)
+    """Ids of the units this one absorbed or was merged from, so an error found in one can be
+    traced to the units that carry it forward."""
+    source: str | None = None
+    """Where the unit entered this library when it was not formed here: ``skills:<dir>`` or
+    ``pack:<file>``. A pack's claims about authorship and evidence come from elsewhere."""
     created_at: datetime = Field(default_factory=utcnow)
     updated_at: datetime = Field(default_factory=utcnow)
 
@@ -306,6 +336,34 @@ class Relation(_Record):
     created_at: datetime = Field(default_factory=utcnow)
 
 
+class Cost(_Record):
+    """What one operation spent: model calls and tokens, embeddings, agent runs, and time.
+
+    Tokens are summed only over calls whose provider reported them; ``unmetered_calls``
+    counts the rest, so a total is never presented as complete when it is not."""
+
+    llm_calls: int = 0
+    input_tokens: int = 0
+    output_tokens: int = 0
+    unmetered_calls: int = 0
+    llm_seconds: float = 0.0
+    embed_calls: int = 0
+    embedded_texts: int = 0
+    embed_seconds: float = 0.0
+    agent_runs: int = 0
+    agent_seconds: float = 0.0
+    seconds: float = 0.0
+    """Wall time of the whole operation, including the parts counted above."""
+
+    def __add__(self, other: Cost) -> Cost:
+        fields = Cost.model_fields
+        return Cost(**{name: getattr(self, name) + getattr(other, name) for name in fields})
+
+    @property
+    def tokens(self) -> int:
+        return self.input_tokens + self.output_tokens
+
+
 class UsageEvent(_Record):
     """One consultation. Retrieved, selected, supplied, and applied are counted separately:
     retrieval alone never shows use or benefit."""
@@ -328,6 +386,8 @@ class UsageEvent(_Record):
     outcome: Outcome | None = None
     trajectory_id: str | None = None
     reviewed: bool = False
+    cost: Cost | None = None
+    """What the consultation spent on retrieval, selection, and adaptation."""
     created_at: datetime = Field(default_factory=utcnow)
 
 
