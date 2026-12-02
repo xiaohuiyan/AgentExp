@@ -23,6 +23,12 @@ Lessons carried over from running an experience graph inside a multi-agent resea
   take `CheckTask(task, context)`, skip tasks where the unit would not be supplied, repeat each
   arm `check_repeats` times, and defer a candidate when the result is inconclusive
   (`confidence_z`) or no task applies.
+- Allocation of shared experience to recipients (survey section 5.2.3): `Context.role` and
+  `role:<name>` conditions; `AllocationPolicy` (selector option `allocation`) by role, by
+  granularity per role, and by producer model or family; `ExperienceUnit.producers` recorded
+  at formation and merged on absorption; per-recipient utility; maintenance blocks a unit for
+  a role or executor where its gain is confidently none (`block_per_recipient`); and
+  `compare_placement` to evaluate which roles should receive experience.
 - Evaluation protocols for survey sections 7.3-7.5: `compare_access` (fixed experience reuse),
   `stream_comparison` and `checkpoint_audit` (sustained improvement), `mechanism_contrast`
   (improvement of the learning mechanism), `utilization_report` and the four-condition

@@ -333,6 +333,7 @@ class ExperienceLibrary:
             episode_id=episode_id,
             step=len(history),
             executor=context.executor,
+            role=context.role,
             task_family=task_family or context.task_family,
             trigger=trigger_label,
             retrieved=selection.retrieved,

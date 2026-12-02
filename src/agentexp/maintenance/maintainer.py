@@ -48,7 +48,7 @@ from agentexp.store.base import GraphStore
 from agentexp.utilization.adaptation import Adapter, DirectUse, SituatedGuidance
 from agentexp.utilization.context import Query
 from agentexp.utilization.retrieval import Candidate, Retriever
-from agentexp.utilization.selection import Selector
+from agentexp.utilization.selection import Selector, blocked_flag
 from agentexp.utilization.usage import utility, utility_gain
 
 _DEPENDENT_TYPES = ["part_of", "specializes", "variant_of", "requires", "implemented_by"]
@@ -612,16 +612,13 @@ class Maintainer:
                 plan.decisions.append(self._retire_decision(unit, r.check_level, reason))
                 continue
             gain = utility_gain(self.store, unit.id, events=events)
-            _, upper = gain.bounds(p.confidence_z)
-            if (
-                gain.applied >= p.min_applied
-                and gain.baseline >= p.min_baseline
-                and upper <= p.max_retire_gain
-            ):
+            if self._no_gain(gain):
                 decision = self._confirm_retirement(unit, f"no added benefit: {gain.describe()}")
                 if decision is not None:
                     plan.decisions.append(decision)
                 continue
+            if p.block_per_recipient:
+                plan.decisions += self._recipient_blocks(unit, events)
             u = utility(self.store, unit.id)
             flag = "review:low_success_rate"
             if (
@@ -637,6 +634,42 @@ class Maintainer:
                         patch={"flag": flag},
                     )
                 )
+
+    def _no_gain(self, gain) -> bool:
+        p = self.policy
+        _, upper = gain.bounds(p.confidence_z)
+        return (
+            gain.applied >= p.min_applied
+            and gain.baseline >= p.min_baseline
+            and upper <= p.max_retire_gain
+        )
+
+    def _recipient_blocks(self, unit: ExperienceUnit, events) -> list[MaintenanceDecision]:
+        """A unit that helps one recipient can be useless or harmful to another (an
+        orchestrator's plan distracting a subtask agent, one model's constraint misleading
+        another). Where the gain for one role or executor alone is confidently none, stop
+        supplying it there rather than retiring it for everyone."""
+        applied = [e for e in events if unit.id in (e.applied or [])]
+        recipients = sorted(
+            {("role", e.role) for e in applied if e.role}
+            | {("executor", e.executor) for e in applied if e.executor}
+        )
+        decisions = []
+        for kind, recipient in recipients:
+            flag = blocked_flag(kind, recipient)
+            if flag in unit.flags:
+                continue
+            gain = utility_gain(self.store, unit.id, events=events, **{kind: recipient})
+            if self._no_gain(gain):
+                decisions.append(
+                    MaintenanceDecision(
+                        operation="flag",
+                        unit_id=unit.id,
+                        reason=f"no added benefit for {kind} {recipient}: {gain.describe()}",
+                        patch={"flag": flag},
+                    )
+                )
+        return decisions
 
     def _confirm_retirement(self, unit: ExperienceUnit, reason: str) -> MaintenanceDecision | None:
         """Observed gain is observational: the agent chose what to apply. With a runner, a
@@ -787,11 +820,13 @@ def _absorb(target: ExperienceUnit, source: ExperienceUnit) -> ExperienceUnit:
         update={"alpha": target.reliability.alpha + len(fresh)}
     )
     carried = [i for i in [source.id, *source.lineage] if i not in target.lineage]
+    producers = sorted({*target.producers, *source.producers})
     return target.model_copy(
         update={
             "evidence": [*target.evidence, *new],
             "reliability": reliability,
             "lineage": [*target.lineage, *carried],
+            "producers": producers,
         }
     )
 

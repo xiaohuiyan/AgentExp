@@ -217,7 +217,8 @@ Guidance = Annotated[Precedent | Lesson | Procedure, Field(discriminator="kind")
 
 class Condition(_Record):
     """One applicability condition. ``key`` makes it machine-checkable against a Context:
-    ``tool:<name>``, ``permission:<name>``, ``fact:<name>``, or ``executor:<substring>``."""
+    ``tool:<name>``, ``permission:<name>``, ``fact:<name>``, ``executor:<substring>``, or
+    ``role:<name>``."""
 
     kind: ConditionKind
     statement: str
@@ -294,6 +295,9 @@ class ExperienceUnit(_Record):
     tags: list[str] = Field(default_factory=list)
     flags: list[str] = Field(default_factory=list)
     version: int = 1
+    producers: list[str] = Field(default_factory=list)
+    """Executor models whose trajectories the unit was formed from. A constraint learned from
+    one model's errors may not hold for another, so selection can allocate by it."""
     lineage: list[str] = Field(default_factory=list)
     """Ids of the units this one absorbed or was merged from, so an error found in one can be
     traced to the units that carry it forward."""
@@ -373,6 +377,7 @@ class UsageEvent(_Record):
     episode_id: str | None = None
     step: int | None = None
     executor: str | None = None
+    role: str | None = None
     task_family: str | None = None
     trigger: str = "manual"
     retrieved: list[str] = Field(default_factory=list)

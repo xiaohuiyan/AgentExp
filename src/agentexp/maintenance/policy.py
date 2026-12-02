@@ -70,6 +70,9 @@ class MaintenancePolicy:
     """Comparable episodes without the unit before its observed gain can retire it."""
     max_retire_gain: float = 0.0
     """Retire when the upper bound of the observed gain is at or below this."""
+    block_per_recipient: bool = True
+    """Stop supplying a unit to a role or executor for which its observed gain is confidently
+    none (same thresholds as retirement), while others keep receiving it."""
     nominate_below: float = 0.2
     """A success rate this low among episodes that applied the unit flags it for review. It
     does not retire it: the rate mixes the unit's contribution with how hard its tasks were."""

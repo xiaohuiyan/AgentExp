@@ -4,12 +4,13 @@ permissions."""
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Literal
 
 from pydantic import BaseModel, ConfigDict
 
-from agentexp.model import Condition, ExperienceUnit
+from agentexp.model import Condition, ExperienceUnit, Granularity
 from agentexp.store.base import GraphStore
 from agentexp.utilization.context import Context, Query
 from agentexp.utilization.retrieval import Candidate
@@ -49,7 +50,62 @@ class ApplicabilityChecker:
                 status = "supported" if holds else "contradicted"
         elif kind == "executor" and context.executor is not None:
             status = "supported" if value.lower() in context.executor.lower() else "contradicted"
+        elif kind == "role" and context.role is not None:
+            status = "supported" if value.lower() == context.role.lower() else "contradicted"
         return ConditionCheck(condition=condition, status=status)
+
+
+def blocked_flag(kind: Literal["role", "executor"], recipient: str) -> str:
+    """The flag that stops a unit from being supplied to one recipient (see maintenance)."""
+    return f"blocked_for:{kind}:{recipient.lower()}"
+
+
+def model_family(model: str) -> str:
+    """Default family of an executor model: its first name segment (``claude-sonnet-5-5`` ->
+    ``claude``). Pass a function of your own when that is too coarse."""
+    return model.lower().replace(":", "-").split("-", 1)[0]
+
+
+@dataclass
+class AllocationPolicy:
+    """Which recipient receives which experience when several agents share one repository.
+
+    ``roles`` limits experience to agents in those roles (the placement of experience);
+    ``granularity`` gives each role the granularities it receives (an orchestrator the
+    task-level units, a subtask agent the subtask- and step-level ones); ``producers`` keeps
+    units formed from the recipient's own model (``same``) or model family (``family``).
+    A unit with no recorded producer, or a request with no role or executor, is not
+    excluded on that ground: nothing says it does not fit. The default allocates nothing:
+    every recipient may receive every unit."""
+
+    roles: set[str] | None = None
+    granularity: dict[str, set[Granularity]] = field(default_factory=dict)
+    producers: Literal["any", "same", "family"] = "any"
+    family: Callable[[str], str] = model_family
+
+    def exclusion(self, unit: ExperienceUnit, context: Context) -> str | None:
+        role = context.role
+        if self.roles is not None and (role is None or role not in self.roles):
+            return f"allocation: role {role!r} does not receive experience"
+        allowed = self.granularity.get(role) if role is not None else None
+        if allowed is not None and unit.granularity not in allowed:
+            return f"allocation: {unit.granularity}-level units do not go to role {role!r}"
+        executor = context.executor
+        if self.producers != "any" and executor and unit.producers:
+            if self.producers == "same":
+                fits = executor.lower() in {p.lower() for p in unit.producers}
+            else:
+                fits = self.family(executor) in {self.family(p) for p in unit.producers}
+            if not fits:
+                return f"allocation: formed from {', '.join(unit.producers)}, not {executor}"
+        return None
+
+
+def recipient_block(unit: ExperienceUnit, context: Context) -> str | None:
+    for kind, recipient in (("role", context.role), ("executor", context.executor)):
+        if recipient and blocked_flag(kind, recipient) in unit.flags:
+            return f"blocked for {kind} {recipient}: no added benefit there"
+    return None
 
 
 class JudgeError(RuntimeError):
@@ -100,6 +156,7 @@ class Selector:
         weights: tuple[float, float, float] = (0.6, 0.2, 0.2),
         add_required: bool = True,
         judge: Judge | None = None,
+        allocation: AllocationPolicy | None = None,
     ) -> None:
         self.store = store
         self.checker = checker or ApplicabilityChecker()
@@ -108,6 +165,7 @@ class Selector:
         self.weights = weights
         self.add_required = add_required
         self.judge = judge
+        self.allocation = allocation or AllocationPolicy()
 
     def select(
         self, candidates: Sequence[Candidate], context: Context, query: Query | None = None
@@ -222,13 +280,16 @@ class Selector:
         w_reliability: float,
         w_utility: float,
     ) -> Selected | str:
+        withheld = recipient_block(c.unit, context) or self.allocation.exclusion(c.unit, context)
+        if withheld:
+            return withheld
         checks = self.checker.check(c.unit, context)
         for check in checks:
             if check.status == "contradicted" and check.condition.essential:
                 return f"contradicted: {check.condition.statement}"
         open_checks = [ch.condition.statement for ch in checks if ch.status == "unresolved"]
         unmet = [ch.condition.statement for ch in checks if ch.status == "contradicted"]
-        u = utility(self.store, c.unit.id, executor=context.executor).mean
+        u = utility(self.store, c.unit.id, executor=context.executor, role=context.role).mean
         score = w_rel * (c.score / top) + w_reliability * c.unit.reliability.mean + w_utility * u
         return Selected(
             unit=c.unit,

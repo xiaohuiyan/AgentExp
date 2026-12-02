@@ -57,8 +57,9 @@ class Former(Protocol):
 CONDITION_KEY_HELP = (
     "Give a checkable condition a key: tool:<name>, permission:<name> "
     "(for example permission:write_env or permission:network), fact:<name>, or "
-    "executor:<model>. Mark a condition essential only if the guidance is wrong or unsafe "
-    "without it."
+    "executor:<model>, or role:<name> when only an agent in that role should receive it "
+    "(for example role:orchestrator). Mark a condition essential only if the guidance is "
+    "wrong or unsafe without it."
 )
 
 

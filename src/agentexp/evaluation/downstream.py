@@ -10,6 +10,8 @@ it, and audit runs never feed back into learning.
 
 Protocols:
 
+- ``compare_placement`` (5.2.3): when several agents share the library, which roles should
+  receive experience; each placement against no experience and against every role.
 - ``compare_access`` (7.4.1-7.4.2): a frozen repository against no access, with task-level
   gains and harms, a matched budget for the control, and preparation versus per-use cost.
   Supports the claim of fixed experience reuse.
@@ -27,8 +29,8 @@ Protocols:
 from __future__ import annotations
 
 import math
-from collections.abc import Callable, Sequence
-from dataclasses import dataclass, field
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Literal
 
 from pydantic import BaseModel
@@ -36,6 +38,7 @@ from pydantic import BaseModel
 from agentexp.cost import meter
 from agentexp.model import Cost, Feedback, Trajectory, new_id
 from agentexp.utilization.context import Context
+from agentexp.utilization.selection import AllocationPolicy
 
 if TYPE_CHECKING:
     from agentexp.library import ExperienceLibrary
@@ -297,6 +300,63 @@ def _transitions(
         }[(t.id in sa, t.id in sb)]
         bucket.append(t.id)
     return split
+
+
+class PlacementReport(BaseModel):
+    """Success when experience reaches only some roles (5.2.3), each paired against no
+    experience at all (``none``) and against every role receiving it (``all``)."""
+
+    runs: list[Run]
+    rates: dict[str, float]
+    against_none: dict[str, Difference]
+    against_all: dict[str, Difference]
+    cost: dict[str, Cost]
+
+
+def compare_placement(
+    agent: EvalAgent,
+    library: ExperienceLibrary,
+    tasks: Sequence[EvalTask],
+    placements: Mapping[str, set[str]],
+    *,
+    repeats: int = 1,
+) -> PlacementReport:
+    """Which recipients should receive experience? Each placement names the roles that
+    receive it; the agent consults with ``Context(role=...)`` for each of its roles, and the
+    library supplies only to the roles in the placement. ``none`` (no library) and ``all``
+    (every role) are added as references."""
+    if {"none", "all"} & set(placements):
+        raise ValueError("'none' and 'all' are reserved placement names")
+    base = library.selector_options.get("allocation") or AllocationPolicy()
+    conditions: dict[str, ExperienceLibrary | None] = {"none": None, "all": library.fork()}
+    for name, roles in placements.items():
+        allocation = replace(base, roles=set(roles))
+        options = {**library.selector_options, "allocation": allocation}
+        conditions[name] = library.fork(selector_options=options)
+    runs: list[Run] = []
+    for repeat in range(max(1, repeats)):
+        order = list(conditions.items())
+        shift = repeat % len(order)
+        for task in tasks:
+            for name, lib in order[shift:] + order[:shift]:
+                runs.append(_run(agent, task, lib, name, repeat)[0])
+
+    by = {
+        n: [
+            r.success
+            for r in sorted(
+                (r for r in runs if r.condition == n), key=lambda r: (r.repeat, r.task_id)
+            )
+        ]
+        for n in conditions
+    }
+    return PlacementReport(
+        runs=runs,
+        rates={n: (sum(v) / len(v) if v else 0.0) for n, v in by.items()},
+        against_none={n: Difference.paired(by[n], by["none"]) for n in conditions},
+        against_all={n: Difference.paired(by[n], by["all"]) for n in conditions},
+        cost={n: _total([r for r in runs if r.condition == n]) for n in conditions},
+    )
 
 
 # --- 7.5.2: updating against frozen along a stream -----------------------------------------

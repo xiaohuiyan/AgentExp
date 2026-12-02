@@ -18,6 +18,9 @@ class Context(BaseModel):
     permissions: list[str] | None = None
     facts: dict[str, bool | str] = Field(default_factory=dict)
     executor: str | None = None
+    role: str | None = None
+    """The recipient's role when several agents share a repository (orchestrator, coder, ...);
+    selection can allocate experience by it."""
     task_family: str | None = None
     environment: dict[str, Any] = Field(default_factory=dict)
 

@@ -141,6 +141,7 @@ ExperienceUnit
   origin = agent_formed | human_authored | imported
   source?          where it entered when not formed here: skills:<dir> | pack:<file>
   lineage          ids of the units it absorbed or was merged from
+  producers        executor models whose trajectories it was formed from
   version, tags, flags, task_family, created_at, updated_at
 ```
 
@@ -231,6 +232,18 @@ The four runtime questions of the survey are four steps:
    conflicts, and adds `requires` dependencies under a *delivery* budget. Selection may return
    nothing.
 
+   When several agents share a repository, selection also decides which recipient receives
+   which unit. `Context.role` names the recipient's role and `Context.executor` its model; a
+   condition keyed `role:<name>` is checked like any other. An `AllocationPolicy` (selector
+   option `allocation`) limits experience to some roles (`roles`), gives each role its
+   granularities (`granularity`: task-level units to an orchestrator, subtask- and step-level
+   ones to a subtask agent), and can keep units formed from the recipient's own model or model
+   family (`producers`), since a constraint learned from one model's errors may not hold for
+   another. A unit with no recorded producer, or a request with no role or executor, is not
+   excluded on that ground. Units blocked for a recipient by maintenance are excluded for it.
+   Per-recipient utility (by executor and role) feeds the ranking, and usage events record the
+   role.
+
    Matching says what a request is about, not whether a unit holds for it, and most
    conditions are prose that `Context` cannot settle. An optional `Judge` therefore reads the
    pool (sized by `max_units`) against the request in one model call: it keeps only the
@@ -308,7 +321,10 @@ Retirement rests on reliability or on observed gain with enough observations on 
 never on disuse alone: a unit that is never supplied may simply be one that retrieval never
 offers. A unit retires on gain when its upper bound is at or below `max_retire_gain`; with a
 runner, a paired check confirms it first, and a check that finds a gain keeps the unit. A low
-success rate when applied only flags the unit for review. `audit(queries)`
+success rate when applied only flags the unit for review. With `block_per_recipient` (the
+default), a unit whose gain is confidently none for one role or executor alone, under the same
+thresholds, is flagged `blocked_for:<role|executor>:<name>` and no longer supplied there, while
+other recipients keep receiving it; a rollback lifts the block. `audit(queries)`
 reports such units as `unreachable` over a representative query set, together with `long`
 guidance and `bound` units, whose guidance or conditions copy a long run from their source
 task (not abstracted from it) or from a held-out query (leaked into the library). Findings
@@ -367,6 +383,7 @@ whether the learner sees that verdict.
 | `utilization_report` | 7.3.1 | (diagnostic) | consultations per gate, retrieved/selected/supplied/applied, proceeding without experience, cost; pool vs. delivery recall and missed consultations against annotations |
 | `replay` | 7.3.3 | (diagnostic) | one decision under the original unit, no unit, a checked replacement, and an irrelevant length-matched unit: net contribution, beyond presence, against replacement |
 | `compare_access` | 7.4.1-7.4.2 | fixed experience reuse | paired difference with standard error; tasks solved in both, only with, only without, neither; costs per condition, with a matched attempt budget for the control; preparation cost and its amortization over a stated number of uses |
+| `compare_placement` | 5.2.3 | (allocation) | when several agents share the library: each placement of experience on some roles against no experience and against every role |
 | `stream_comparison` | 7.5.2 | sustained improvement (compatible with, not proof of) | updating vs. frozen copy by window and within task families, regressions, update and run costs, repository state per window |
 | `checkpoint_audit` | 7.5.1 | sustained improvement | configurations from one start (no experience, fixed repository, repository updates, or mechanism variants) audited on shared tasks at common checkpoints with updates off: acquisition, retention, regressions, cost, repository state |
 | `mechanism_contrast` | 7.5.4 | improvement of the learning mechanism | from a shared-start audit: immediate difference before acquisition, each mechanism's gain, difference in differences, area under the checkpoint curve per unit of cost, and who produced the revision |

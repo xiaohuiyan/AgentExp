@@ -13,6 +13,7 @@ from agentexp.evaluation.downstream import (
     EvalTask,
     LearningConfig,
     MechanismContrast,
+    PlacementReport,
     RepositoryState,
     Run,
     StreamReport,
@@ -20,6 +21,7 @@ from agentexp.evaluation.downstream import (
     Window,
     checkpoint_audit,
     compare_access,
+    compare_placement,
     mechanism_contrast,
     stream_comparison,
 )
@@ -93,6 +95,8 @@ from agentexp.evaluation.unit_quality import (
 )
 
 __all__ = [
+    "PlacementReport",
+    "compare_placement",
     "FIXED_REPOSITORY",
     "NO_EXPERIENCE",
     "REPOSITORY_UPDATES",
