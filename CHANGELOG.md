@@ -23,6 +23,15 @@ Lessons carried over from running an experience graph inside a multi-agent resea
   take `CheckTask(task, context)`, skip tasks where the unit would not be supplied, repeat each
   arm `check_repeats` times, and defer a candidate when the result is inconclusive
   (`confidence_z`) or no task applies.
+- Learning mechanism versions (survey sections 2.5 and 7.5): the library's configuration
+  and lifecycle source are hashed into a mechanism id (`agentexp.mechanism`), registered in
+  the store with its parent and `Provenance` (who produced it, from which trajectories, how it
+  was selected), and stamped on formed units, history records, usage events, and evaluation
+  states. `revise_mechanism()` switches to a revision; `fork(provenance=...)` records one on a
+  copy. `LearningConfig` no longer takes `mechanism`/`produced_by`: the audit reads them from
+  the registry, and `mechanism_contrast` reports the changed parts of the spec, the producer,
+  and whether each configuration's mechanism formed the units along the stream, and refuses
+  two configurations running the same mechanism.
 - Allocation of shared experience to recipients (survey section 5.2.3): `Context.role` and
   `role:<name>` conditions; `AllocationPolicy` (selector option `allocation`) by role, by
   granularity per role, and by producer model or family; `ExperienceUnit.producers` recorded

@@ -214,7 +214,8 @@ Pass `--llm anthropic` (or `openai:<model>@<base_url>`) and `--embedder` to use 
   procedures as Agent Skills; Neo4j and Kuzu backends.
 
 The evaluation protocols for the survey's three improvement claims — fixed experience reuse,
-feedback-driven sustained improvement, and improvement of the learning mechanism — are in
+feedback-driven sustained improvement, and improvement of the learning mechanism (with
+versioned, provenance-tracked mechanisms in `agentexp.mechanism`) — are in
 `agentexp.evaluation` ([`examples/05_downstream_eval.py`](examples/05_downstream_eval.py);
 design in [docs/design.md](docs/design.md) section 12).
 

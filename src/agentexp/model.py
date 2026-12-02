@@ -291,6 +291,9 @@ class ExperienceUnit(_Record):
     status: Status = "candidate"
     origin: Origin = "agent_formed"
     formed_by: str | None = None
+    mechanism_id: str | None = None
+    """The learning mechanism (see ``agentexp.mechanism``) it was formed under; ``None`` for
+    imported and authored units."""
     task_family: str | None = None
     tags: list[str] = Field(default_factory=list)
     flags: list[str] = Field(default_factory=list)
@@ -393,6 +396,7 @@ class UsageEvent(_Record):
     reviewed: bool = False
     cost: Cost | None = None
     """What the consultation spent on retrieval, selection, and adaptation."""
+    mechanism_id: str | None = None
     created_at: datetime = Field(default_factory=utcnow)
 
 
@@ -405,4 +409,6 @@ class HistoryRecord(_Record):
     check_level: CheckLevel = "none"
     reason: str = ""
     snapshot: dict[str, Any]
+    mechanism_id: str | None = None
+    """The learning mechanism active when the change was made."""
     created_at: datetime = Field(default_factory=utcnow)

@@ -47,6 +47,9 @@ lifecycle packages, mapping the survey's closed loop:
 - `llm/` — small `LLM` / `Embedder` protocols with Anthropic and OpenAI-compatible
   implementations, plus deterministic `ScriptedLLM` and `HashEmbedder` used by tests and the
   offline quickstart.
+- `mechanism.py` — the learning mechanism's id (hash of the library configuration plus
+  lifecycle source), registry with provenance in store meta, stamped on formed units, history,
+  and usage. Any edit under formation/maintenance/organization/utilization changes the id.
 - `cost.py` — `meter()` scopes; all LLM calls must go through `llm.base.complete` /
   `complete_json` and embeddings through `llm.base.embed`, or they escape cost accounting.
 - `io/` — Agent Skills (`SKILL.md`) import, JSONL packs, OpenAI/Anthropic transcript →

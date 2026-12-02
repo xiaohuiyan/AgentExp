@@ -142,6 +142,7 @@ ExperienceUnit
   source?          where it entered when not formed here: skills:<dir> | pack:<file>
   lineage          ids of the units it absorbed or was merged from
   producers        executor models whose trajectories it was formed from
+  mechanism_id?    the learning mechanism it was formed under (section 13); none if imported
   version, tags, flags, task_family, created_at, updated_at
 ```
 
@@ -386,8 +387,42 @@ whether the learner sees that verdict.
 | `compare_placement` | 5.2.3 | (allocation) | when several agents share the library: each placement of experience on some roles against no experience and against every role |
 | `stream_comparison` | 7.5.2 | sustained improvement (compatible with, not proof of) | updating vs. frozen copy by window and within task families, regressions, update and run costs, repository state per window |
 | `checkpoint_audit` | 7.5.1 | sustained improvement | configurations from one start (no experience, fixed repository, repository updates, or mechanism variants) audited on shared tasks at common checkpoints with updates off: acquisition, retention, regressions, cost, repository state |
-| `mechanism_contrast` | 7.5.4 | improvement of the learning mechanism | from a shared-start audit: immediate difference before acquisition, each mechanism's gain, difference in differences, area under the checkpoint curve per unit of cost, and who produced the revision |
+| `mechanism_contrast` | 7.5.4 | improvement of the learning mechanism | from a shared-start audit of two different mechanisms: immediate difference before acquisition, each mechanism's gain, difference in differences, area under the checkpoint curve per unit of cost, which parts of the spec the revision changes, who produced it, and whether the units formed along the stream were formed under each configuration's own mechanism |
 
 Internalization (7.4.4) trains the executor and is outside the library. A mechanism changed in
 the middle of a stream is not modeled; mechanism variants are compared from a shared start.
+Configurations' mechanism ids and provenance are read from the registry (section 13), not
+declared, and a contrast of two configurations running the same mechanism is refused: their
+difference comes from the repository.
+
+## 13. Learning mechanism versions
+
+The survey's third improvement claim concerns the procedure that forms and updates
+experience, not the experience itself (sections 2.5, 7.5). A growing repository, or one fixed
+updater applied many times, can look like a changed mechanism, so the mechanism must be
+identifiable.
+
+- **Spec and id.** The mechanism is the library's learnable configuration: formers (class,
+  settings, and module source, which holds the prompts), the maintenance policy, the adapter,
+  retrieval and selection options (including a judge and an allocation policy), the embedder,
+  the LLM by name and model, whether a runner checks updates, the closed-loop sweep interval,
+  and source hashes of the lifecycle packages. `mechanism_spec(library)` renders it and
+  `mechanism_id(spec)` hashes it. Credentials and other runtime state never count: two clients
+  of the same model are one mechanism. Any code or prompt edit in the lifecycle packages makes
+  a new mechanism.
+- **Registry.** Opening a library registers its mechanism in the store (metadata
+  `mechanism:<id>`) with its parent, the mechanism active before it, and makes it active;
+  `mechanisms()` lists activations in order. A mechanism seen before keeps its first record.
+- **Provenance.** `revise_mechanism(Provenance(...), **overrides)` switches the store to a
+  revised configuration and records who produced it (`human`, `optimizer`, or `agent`), from
+  which trajectories (`informed_by`), and how it was selected; a revision that changes nothing
+  is refused. `fork(..., provenance=...)` does the same on a copy. Only a revision produced by
+  the agent supports the claim that the agent improved its own learning; a designed one
+  supports a comparison of mechanisms.
+- **Stamps.** Formed units record `mechanism_id`; every history record and usage event
+  records the mechanism active when it was written. Evaluation records it in each
+  `RepositoryState`, with units counted by the mechanism they were formed under.
+
+The library records and compares mechanisms; it does not propose revisions to its own
+mechanism.
 

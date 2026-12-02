@@ -36,6 +36,10 @@ class IndexKey(BaseModel):
 
 
 class GraphStore(Protocol):
+    mechanism_id: str | None
+    """The learning mechanism stamped on the history records this store writes; set by the
+    library that opens it."""
+
     # units
     def put_unit(
         self,

@@ -13,6 +13,7 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, Literal
 
+from agentexp import mechanism
 from agentexp.cost import meter
 from agentexp.formation import FormationContext, FormationResult, Former, default_formers, form
 from agentexp.io.packs import export_pack, import_pack
@@ -20,6 +21,7 @@ from agentexp.io.skills import import_skills
 from agentexp.llm.base import LLM, Embedder, HashEmbedder, LLMError
 from agentexp.maintenance import Maintainer, MaintenancePlan, MaintenancePolicy, Runner
 from agentexp.maintenance.audit import Finding, audit
+from agentexp.mechanism import Provenance
 from agentexp.model import (
     Cost,
     EpisodeEnd,
@@ -75,13 +77,19 @@ class ExperienceLibrary:
         selector_options: dict[str, Any] | None = None,
         reindex: bool = False,
         sweep_every: int = 10,
+        provenance: Provenance | None = None,
     ) -> None:
         """``reindex=True`` re-embeds the index keys when the library was indexed with a
         different embedder; vectors from two embedders cannot be compared.
 
         A closed-loop episode admits what it formed and reviews new failures; every
         ``sweep_every`` closed-loop episodes it also sweeps the repository (deferred
-        candidates, consolidation, retirement). ``1`` sweeps after every episode."""
+        candidates, consolidation, retirement). ``1`` sweeps after every episode.
+
+        The configuration is the learning mechanism: opening a library registers it in the
+        store under its id and stamps that id on what the library forms, changes, and
+        serves. ``provenance`` records who produced it when the configuration is new to the
+        store; see ``revise_mechanism``."""
         self.store = store
         self.llm = llm
         self.runner = runner
@@ -113,6 +121,10 @@ class ExperienceLibrary:
                     f"{self.embedder.name!r}"
                 )
             self.reindex()
+        self.mechanism = mechanism.register(
+            store, mechanism.mechanism_spec(self), provenance
+        )
+        store.mechanism_id = self.mechanism.id
 
     def reindex(self) -> int:
         """Rebuild the index keys of admitted units with the current embedder."""
@@ -130,8 +142,37 @@ class ExperienceLibrary:
     def fork(self, path: str | Path = ":memory:", **overrides: Any) -> ExperienceLibrary:
         """An independent copy of this library: same contents, same configuration unless
         overridden (``formers``, ``policy``, ``adapter``, ...). Changes to either do not reach
-        the other, so evaluation conditions can start from one shared state."""
-        settings: dict[str, Any] = {
+        the other, so evaluation conditions can start from one shared state. An override that
+        changes the mechanism registers it in the copy; pass ``provenance`` to say who
+        produced it."""
+        settings = self._settings()
+        settings.update(overrides)
+        return ExperienceLibrary(self.store.clone(str(path)), **settings)
+
+    def revise_mechanism(
+        self, provenance: Provenance | None = None, **overrides: Any
+    ) -> ExperienceLibrary:
+        """Switch this store to a revised learning mechanism (new ``formers``, ``policy``,
+        ``adapter``, options, ...) and return the library that runs it; stop using this one.
+        The revision is registered with its parent and ``provenance``: who produced it
+        (``human``, ``optimizer``, or ``agent``), from which trajectories, and how it was
+        selected. A revision that changes nothing is refused."""
+        settings = self._settings()
+        settings.update(overrides)
+        candidate = mechanism.mechanism_id(
+            mechanism.mechanism_spec(_Configured(settings))
+        )
+        if candidate == self.mechanism.id:
+            raise ValueError("the revision does not change the learning mechanism")
+        return ExperienceLibrary(self.store, provenance=provenance, **settings)
+
+    def mechanisms(self) -> list[tuple[mechanism.MechanismRecord, str]]:
+        """The mechanisms this store has run, in order of activation, with when each became
+        active."""
+        return mechanism.history(self.store)
+
+    def _settings(self) -> dict[str, Any]:
+        return {
             "llm": self.llm,
             "embedder": self.embedder,
             "formers": self.formers,
@@ -142,8 +183,6 @@ class ExperienceLibrary:
             "selector_options": self.selector_options,
             "sweep_every": self.sweep_every,
         }
-        settings.update(overrides)
-        return ExperienceLibrary(self.store.clone(str(path)), **settings)
 
     def close(self) -> None:
         self.store.close()
@@ -187,7 +226,10 @@ class ExperienceLibrary:
             self.store.put_trajectory(trajectory)
             for replay in result.trajectories:
                 self.store.put_trajectory(replay)
-            for unit in result.units:
+            for i, unit in enumerate(result.units):
+                if unit.mechanism_id is None:
+                    unit = unit.model_copy(update={"mechanism_id": self.mechanism.id})
+                    result.units[i] = unit
                 self.store.put_unit(unit, operation="propose", reason=f"formed by {unit.formed_by}")
             for relation in result.relations:
                 self.store.add_relation(relation)
@@ -342,6 +384,7 @@ class ExperienceLibrary:
             versions={i.unit_id: i.version for i in guidance.items},
             supplied_text={i.unit_id: i.text for i in guidance.items if i.adapted},
             cost=metered.cost,
+            mechanism_id=self.mechanism.id,
         )
         self.store.put_usage(event)
         return guidance.model_copy(update={"usage_id": event.id})
@@ -440,7 +483,24 @@ class ExperienceLibrary:
             "admitted_by_form": by_form,
             "trajectories": len(self.store.list_trajectories()),
             "consultations": len(self.store.list_usage()),
+            "mechanism": self.mechanism.id,
         }
+
+
+class _Configured:
+    """Settings seen as a library, to compute a mechanism spec before building one."""
+
+    def __init__(self, settings: dict[str, Any]) -> None:
+        formers = settings["formers"]
+        self.formers = list(formers) if formers is not None else default_formers(settings["llm"])
+        self.adapter = settings["adapter"] or DirectUse()
+        self.policy = settings["policy"]
+        self.retriever_options = settings["retriever_options"] or {}
+        self.selector_options = settings["selector_options"] or {}
+        self.embedder = settings["embedder"] or HashEmbedder()
+        self.llm = settings["llm"]
+        self.runner = settings["runner"]
+        self.sweep_every = max(1, settings["sweep_every"])
 
 
 class Episode:

@@ -66,6 +66,7 @@ class SQLiteGraphStore:
         if self.path != ":memory:":
             self._conn.execute("PRAGMA journal_mode = WAL")
         self._depth = 0
+        self.mechanism_id: str | None = None
         self._vector_cache: tuple[list[str], np.ndarray] | None = None
         self._conn.executescript(_SCHEMA)
         self._conn.execute(
@@ -156,6 +157,7 @@ class SQLiteGraphStore:
                 check_level=check_level,
                 reason=reason,
                 snapshot=unit.model_dump(mode="json"),
+                mechanism_id=self.mechanism_id,
             )
             self._conn.execute(
                 "INSERT INTO history (unit_id, version, data) VALUES (?, ?, ?)",

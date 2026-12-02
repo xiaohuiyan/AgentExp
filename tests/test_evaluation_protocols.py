@@ -15,6 +15,7 @@ from agentexp.evaluation import (
     stream_comparison,
     utilization_report,
 )
+from agentexp.mechanism import Provenance
 from agentexp.model import Conditions, ExperienceUnit, Lesson
 from agentexp.organization import index_unit
 
@@ -125,9 +126,9 @@ def test_checkpoint_audit_reports_acquisition_and_keeps_audits_out_of_learning()
 def test_mechanism_contrast_records_provenance_and_needs_a_pre_acquisition_audit(built):
     revised = LearningConfig(
         "no_formation",
-        configure=lambda lib: lib.fork(formers=[]),
-        mechanism="v2",
-        produced_by="designer",
+        configure=lambda lib: lib.fork(
+            formers=[], provenance=Provenance(produced_by="optimizer", selection="ablation")
+        ),
     )
     original = LearningConfig("original")
     # From a start that already solves the audit, the mechanisms differ in nothing.
@@ -137,7 +138,11 @@ def test_mechanism_contrast_records_provenance_and_needs_a_pre_acquisition_audit
     )
     contrast = mechanism_contrast(report, "original", "no_formation")
     assert contrast.immediate == 0 and contrast.difference_in_differences == 0
-    assert report.configs["no_formation"]["produced_by"] == "designer"
+    described = report.configs["no_formation"]
+    assert described["produced_by"] == contrast.produced_by == "optimizer"
+    assert described["changes"] == contrast.changes == ["formers"]
+    assert described["parent"] == report.configs["original"]["mechanism"] == built.mechanism.id
+    assert contrast.mechanisms["no_formation"] == described["mechanism"] != built.mechanism.id
     with pytest.raises(ValueError):
         mechanism_contrast(
             checkpoint_audit(agent, built, stream, [task("x")], checkpoints=[1], configs=[original]),

@@ -31,11 +31,12 @@ from __future__ import annotations
 import math
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 from pydantic import BaseModel
 
 from agentexp.cost import meter
+from agentexp.mechanism import formed_under
 from agentexp.model import Cost, Feedback, Trajectory, new_id
 from agentexp.utilization.context import Context
 from agentexp.utilization.selection import AllocationPolicy
@@ -83,6 +84,10 @@ class RepositoryState(BaseModel):
 
     units: dict[str, int] = {}
     history_records: int = 0
+    mechanism: str | None = None
+    """The learning mechanism the library runs."""
+    formed_under: dict[str, int] = {}
+    """Units by the mechanism they were formed under (``unknown`` for imported ones)."""
 
     @classmethod
     def of(cls, library: ExperienceLibrary) -> RepositoryState:
@@ -93,6 +98,8 @@ class RepositoryState(BaseModel):
         return cls(
             units=counts,
             history_records=sum(len(library.store.history(u.id)) for u in units),
+            mechanism=library.mechanism.id,
+            formed_under=formed_under(units),
         )
 
 
@@ -467,16 +474,14 @@ class LearningConfig:
     """One learning configuration in a checkpoint audit. All start from the same library.
 
     ``configure`` returns the library this configuration learns with, from a fork of the
-    shared start: ``lambda lib: lib.fork(formers=..., policy=...)`` sets a mechanism.
-    ``mechanism`` names that mechanism's version, and ``produced_by`` records who or what
-    produced it, which a claim that the agent improved its own learning needs."""
+    shared start: ``lambda lib: lib.fork(formers=..., provenance=Provenance(...))`` sets a
+    mechanism. Its version and provenance are read from the library's mechanism registry,
+    not declared here, so the report names the mechanism that actually ran."""
 
     name: str
     experience: bool = True
     updates: bool = True
     configure: Callable[[ExperienceLibrary], ExperienceLibrary] | None = None
-    mechanism: str = "original"
-    produced_by: str = ""
 
 
 NO_EXPERIENCE = LearningConfig("no_experience", experience=False, updates=False)
@@ -502,7 +507,10 @@ class Checkpoint(BaseModel):
 
 
 class AuditReport(BaseModel):
-    configs: dict[str, dict[str, str]]
+    configs: dict[str, dict[str, Any]]
+    """Per configuration: experience and updates on or off, and for those with a library
+    the mechanism id, its parent, its provenance, and the parts of the spec it changes
+    relative to the shared start."""
     checkpoints: list[Checkpoint]
     stream_runs: list[Run]
     audit_runs: list[Run]
@@ -590,20 +598,27 @@ def checkpoint_audit(
             audit_all(i)
 
     return AuditReport(
-        configs={
-            c.name: {
-                "experience": str(c.experience),
-                "updates": str(c.updates),
-                "mechanism": c.mechanism,
-                "produced_by": c.produced_by,
-            }
-            for c in configs
-        },
+        configs={c.name: _describe_config(c, libs[c.name], library) for c in configs},
         checkpoints=results,
         stream_runs=stream_runs,
         audit_runs=audit_runs,
         feedback=feedback,
     )
+
+
+def _describe_config(
+    config: LearningConfig, lib: ExperienceLibrary | None, start: ExperienceLibrary
+) -> dict[str, Any]:
+    described: dict[str, Any] = {"experience": config.experience, "updates": config.updates}
+    if lib is not None:
+        record = lib.mechanism
+        described |= {
+            "mechanism": record.id,
+            "parent": record.parent_id,
+            "changes": record.changes(start.mechanism),
+            **record.provenance.model_dump(),
+        }
+    return described
 
 
 class MechanismContrast(BaseModel):
@@ -625,6 +640,19 @@ class MechanismContrast(BaseModel):
     cost: dict[str, float]
     area_per_cost: dict[str, float]
     cost_measure: str
+    mechanisms: dict[str, str]
+    """Each configuration's mechanism id."""
+    changes: list[str]
+    """Parts of the mechanism spec the revision changes (``formers``, ``policy``, ``code``,
+    ...)."""
+    produced_by: str
+    """Who produced the revision. Only ``agent`` supports the claim that the agent improved
+    its own learning; otherwise this is a comparison of two mechanisms."""
+    carried_forward: dict[str, bool]
+    """Whether every unit formed along the stream was formed under the configuration's own
+    mechanism, so the revision kept shaping later rounds."""
+    formed: dict[str, dict[str, int]]
+    """Units formed along the stream, by the mechanism they were formed under."""
 
 
 def mechanism_contrast(
@@ -641,6 +669,15 @@ def mechanism_contrast(
     for name, curve in curves.items():
         if len(curve) < 2 or curve[0].after != 0:
             raise ValueError(f"{name}: needs a checkpoint at 0 and one after it")
+        if curve[0].state is None:
+            raise ValueError(f"{name}: a configuration without experience has no mechanism")
+    ids = {n: c[0].state.mechanism for n, c in curves.items()}
+    if ids[original] == ids[revised]:
+        raise ValueError(
+            "both configurations run the same mechanism; their difference comes from the "
+            "repository, not the learning mechanism"
+        )
+    formed = {n: _formed_along(c) for n, c in curves.items()}
     pre = {n: c[0].success for n, c in curves.items()}
     post = {n: c[-1].success for n, c in curves.items()}
     area = {n: _area(c) for n, c in curves.items()}
@@ -659,7 +696,20 @@ def mechanism_contrast(
         cost=cost,
         area_per_cost={n: (area[n] / cost[n] if cost[n] else math.inf) for n in curves},
         cost_measure=cost_measure,
+        mechanisms=ids,
+        changes=list(report.configs[revised].get("changes", [])),
+        produced_by=str(report.configs[revised].get("produced_by", "")),
+        carried_forward={n: set(formed[n]) <= {ids[n]} for n in curves},
+        formed=formed,
     )
+
+
+def _formed_along(curve: Sequence[Checkpoint]) -> dict[str, int]:
+    first, last = curve[0].state, curve[-1].state
+    grown = {
+        k: n - first.formed_under.get(k, 0) for k, n in last.formed_under.items()
+    }
+    return {k: n for k, n in grown.items() if n > 0}
 
 
 def _area(curve: Sequence[Checkpoint]) -> float:

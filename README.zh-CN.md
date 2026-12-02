@@ -175,7 +175,7 @@ agentexp stats
 
 - 固定经验复用：`compare_access` 比较使用冻结经验库与无经验库的表现。
 - 反馈驱动的持续改进：`stream_comparison` 与 `checkpoint_audit` 比较闭环更新的经验库与从起点冻结的副本。
-- 学习机制改进：`mechanism_contrast` 从共同起点比较不同的学习机制。
+- 学习机制改进：`mechanism_contrast` 从共同起点比较不同的学习机制；机制由 `agentexp.mechanism` 按配置自动生成版本号，并记录修订来源。
 
 ## 开发
 
