@@ -52,14 +52,19 @@ class OpenAICompatEmbedder:
         *,
         base_url: str | None = None,
         api_key: str | None = None,
+        dimensions: int | None = None,
         client: Any = None,
     ) -> None:
         self.client = _client(client, base_url, api_key)
         self.model = model
+        self.dimensions = dimensions
         self.name = f"openai-compat:{model}"
 
     def embed(self, texts: Sequence[str]) -> list[list[float]]:
-        response = self.client.embeddings.create(model=self.model, input=list(texts))
+        kwargs: dict[str, Any] = {"model": self.model, "input": list(texts)}
+        if self.dimensions is not None:
+            kwargs["dimensions"] = self.dimensions
+        response = self.client.embeddings.create(**kwargs)
         return [list(d.embedding) for d in response.data]
 
 

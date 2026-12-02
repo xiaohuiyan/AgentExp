@@ -1,0 +1,41 @@
+"""DeepSeek API provider via OpenAI-compatible interface
+(``pip install "agentexp[openai]"``).
+
+Defaults to ``https://api.deepseek.com`` and model ``deepseek-chat``, reading
+``DEEPSEEK_API_KEY`` and optional ``DEEPSEEK_BASE_URL`` from the environment.
+"""
+
+from __future__ import annotations
+
+import os
+from typing import Any
+
+from agentexp.llm.openai_compat import OpenAICompatLLM
+
+DEEPSEEK_BASE_URL = "https://api.deepseek.com"
+DEFAULT_DEEPSEEK_MODEL = "deepseek-chat"
+
+
+class DeepSeekLLM(OpenAICompatLLM):
+    """OpenAI-compatible client targeting the DeepSeek API."""
+
+    def __init__(
+        self,
+        model: str = DEFAULT_DEEPSEEK_MODEL,
+        *,
+        api_key: str | None = None,
+        base_url: str | None = None,
+        client: Any = None,
+        max_tokens: int = 4096,
+    ) -> None:
+        resolved_base_url = base_url or os.getenv("DEEPSEEK_BASE_URL") or DEEPSEEK_BASE_URL
+        resolved_api_key = api_key or os.getenv("DEEPSEEK_API_KEY")
+        super().__init__(
+            model,
+            base_url=resolved_base_url,
+            api_key=resolved_api_key,
+            client=client,
+            max_tokens=max_tokens,
+        )
+        self.base_url = resolved_base_url
+        self.name = f"deepseek:{model}"
