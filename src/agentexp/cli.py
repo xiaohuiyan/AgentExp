@@ -24,7 +24,10 @@ LlmSpec = Annotated[
     typer.Option(
         "--llm",
         envvar="AGENTEXP_LLM",
-        help="anthropic[:model] or openai:<model>[@base_url]. Without it, formation is heuristic.",
+        help=(
+            "glm[:model][@base_url] (default: GLM-5.4), deepseek[:model][@base_url], "
+            "anthropic[:model], or openai:<model>[@base_url]. Without it, formation is heuristic."
+        ),
     ),
 ]
 EmbedderSpec = Annotated[
@@ -32,7 +35,11 @@ EmbedderSpec = Annotated[
     typer.Option(
         "--embedder",
         envvar="AGENTEXP_EMBEDDER",
-        help="hash, openai:<model>[@base_url], or st:<sentence-transformers model>.",
+        help=(
+            "hash, aliyun[:model][@base_url] (default: qwen3.7-text-embedding), "
+            "zhipu[:model][@base_url] (default: embedding-3), "
+            "openai:<model>[@base_url], or st:<sentence-transformers model>."
+        ),
     ),
 ]
 
@@ -42,6 +49,14 @@ def _llm(spec: str | None) -> LLM | None:
         return None
     provider, _, rest = spec.partition(":")
     model, _, base_url = rest.partition("@")
+    if provider in ("glm", "glm-coding", "default"):
+        from agentexp.llm.glm import DEFAULT_GLM_MODEL, GLMCodingPlanLLM
+
+        return GLMCodingPlanLLM(model or DEFAULT_GLM_MODEL, base_url=base_url or None)
+    if provider == "deepseek":
+        from agentexp.llm.deepseek import DEFAULT_DEEPSEEK_MODEL, DeepSeekLLM
+
+        return DeepSeekLLM(model or DEFAULT_DEEPSEEK_MODEL, base_url=base_url or None)
     if provider == "anthropic":
         from agentexp.llm.anthropic import AnthropicLLM
 
@@ -58,6 +73,14 @@ def _embedder(spec: str) -> Embedder:
     model, _, base_url = rest.partition("@")
     if provider == "hash":
         return HashEmbedder()
+    if provider in ("aliyun", "dashscope"):
+        from agentexp.llm.aliyun import DEFAULT_ALIYUN_EMBEDDING_MODEL, AliyunEmbedder
+
+        return AliyunEmbedder(model or DEFAULT_ALIYUN_EMBEDDING_MODEL, base_url=base_url or None)
+    if provider in ("zhipu", "zhipuai", "glm"):
+        from agentexp.llm.glm import DEFAULT_ZHIPU_EMBEDDING_MODEL, ZhipuEmbedder
+
+        return ZhipuEmbedder(model or DEFAULT_ZHIPU_EMBEDDING_MODEL, base_url=base_url or None)
     if provider == "openai":
         from agentexp.llm.openai_compat import OpenAICompatEmbedder
 

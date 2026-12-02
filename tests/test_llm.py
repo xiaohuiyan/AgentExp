@@ -4,7 +4,37 @@ import numpy as np
 import pytest
 from pydantic import BaseModel
 
-from agentexp.llm import HashEmbedder, LLMError, ScriptedLLM, complete_json
+from agentexp.cli import _embedder as parse_cli_embedder
+from agentexp.cli import _llm as parse_cli_llm
+from agentexp.llm import (
+    ALIYUN_BASE_URL,
+    ALIYUN_INTL_BASE_URL,
+    DEEPSEEK_BASE_URL,
+    DEFAULT_ALIYUN_EMBEDDING_MODEL,
+    DEFAULT_DEEPSEEK_MODEL,
+    DEFAULT_EMBEDDER_MODEL,
+    DEFAULT_EMBEDDER_PROVIDER,
+    DEFAULT_GLM_MODEL,
+    DEFAULT_LLM_MODEL,
+    DEFAULT_LLM_PROVIDER,
+    DEFAULT_ZHIPU_EMBEDDING_MODEL,
+    GLM_CODING_BASE_URL,
+    GLM_CODING_INTL_BASE_URL,
+    ZHIPU_BASE_URL,
+    ZHIPU_INTL_BASE_URL,
+    AliyunEmbedder,
+    DeepSeekLLM,
+    GLMCodingPlanLLM,
+    HashEmbedder,
+    LLMError,
+    ScriptedLLM,
+    ZhipuEmbedder,
+    complete_json,
+    create_embedder,
+    create_llm,
+    default_embedder,
+    default_llm,
+)
 from agentexp.llm.anthropic import AnthropicLLM
 from agentexp.llm.openai_compat import OpenAICompatEmbedder, OpenAICompatLLM
 
@@ -129,3 +159,243 @@ def test_openai_compat_llm_and_embedder():
     assert captured["chat"]["messages"][0] == {"role": "system", "content": "sys"}
     emb = OpenAICompatEmbedder("text-embedding-3-small", client=client)
     assert emb.embed(["a", "b"]) == [[0.1, 0.2], [0.1, 0.2]]
+
+
+def _fake_openai_client(captured: dict):
+    def create_chat(**kw):
+        captured["chat"] = kw
+        msg = SimpleNamespace(content="ok")
+        return SimpleNamespace(choices=[SimpleNamespace(message=msg)])
+
+    return SimpleNamespace(
+        chat=SimpleNamespace(completions=SimpleNamespace(create=create_chat))
+    )
+
+
+def test_glm_coding_plan_llm_defaults_and_regions(monkeypatch):
+    monkeypatch.delenv("GLM_CODING_BASE_URL", raising=False)
+    monkeypatch.delenv("ZHIPUAI_API_KEY", raising=False)
+    monkeypatch.delenv("GLM_API_KEY", raising=False)
+    captured = {}
+    client = _fake_openai_client(captured)
+
+    llm = GLMCodingPlanLLM(client=client)
+    assert llm.model == "GLM-5.4" == DEFAULT_GLM_MODEL
+    assert llm.base_url == GLM_CODING_BASE_URL
+    assert llm.name == "glm-coding:GLM-5.4"
+    assert llm.complete("hello", system="sys") == "ok"
+    assert captured["chat"]["model"] == "GLM-5.4"
+    assert captured["chat"]["messages"] == [
+        {"role": "system", "content": "sys"},
+        {"role": "user", "content": "hello"},
+    ]
+
+    intl = GLMCodingPlanLLM(region="intl", client=client)
+    assert intl.base_url == GLM_CODING_INTL_BASE_URL
+
+    monkeypatch.setenv("GLM_CODING_BASE_URL", "https://custom.glm.local/v4")
+    custom = GLMCodingPlanLLM(client=client)
+    assert custom.base_url == "https://custom.glm.local/v4"
+
+
+def test_glm_coding_plan_reads_api_key_from_env(monkeypatch):
+    monkeypatch.delenv("ZHIPUAI_API_KEY", raising=False)
+    monkeypatch.setenv("GLM_API_KEY", "glm-test-key")
+    monkeypatch.delenv("GLM_CODING_BASE_URL", raising=False)
+    seen = {}
+
+    def fake_client(client, base_url, api_key):
+        seen["base_url"] = base_url
+        seen["api_key"] = api_key
+        return _fake_openai_client({})
+
+    monkeypatch.setattr("agentexp.llm.openai_compat._client", fake_client)
+    llm = GLMCodingPlanLLM()
+    assert llm.model == "GLM-5.4"
+    assert seen == {"base_url": GLM_CODING_BASE_URL, "api_key": "glm-test-key"}
+
+
+def test_deepseek_llm_defaults_and_env(monkeypatch):
+    monkeypatch.delenv("DEEPSEEK_BASE_URL", raising=False)
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "ds-test-key")
+    seen = {}
+    captured = {}
+
+    def fake_client(client, base_url, api_key):
+        seen["base_url"] = base_url
+        seen["api_key"] = api_key
+        return _fake_openai_client(captured)
+
+    monkeypatch.setattr("agentexp.llm.openai_compat._client", fake_client)
+    llm = DeepSeekLLM()
+    assert llm.model == DEFAULT_DEEPSEEK_MODEL == "deepseek-chat"
+    assert llm.base_url == DEEPSEEK_BASE_URL
+    assert llm.name == "deepseek:deepseek-chat"
+    assert seen == {"base_url": DEEPSEEK_BASE_URL, "api_key": "ds-test-key"}
+    assert llm.complete("hi") == "ok"
+    assert captured["chat"]["model"] == "deepseek-chat"
+
+
+def test_default_llm_and_create_llm():
+    client = _fake_openai_client({})
+    assert DEFAULT_LLM_PROVIDER == "glm-coding"
+    assert DEFAULT_LLM_MODEL == "GLM-5.4"
+
+    d = default_llm(client=client)
+    assert isinstance(d, GLMCodingPlanLLM)
+    assert d.model == "GLM-5.4"
+    assert d.name == "glm-coding:GLM-5.4"
+
+    g = create_llm(client=client)
+    assert isinstance(g, GLMCodingPlanLLM)
+    assert g.model == "GLM-5.4"
+
+    ds = create_llm("deepseek", model="deepseek-reasoner", client=client)
+    assert isinstance(ds, DeepSeekLLM)
+    assert ds.model == "deepseek-reasoner"
+    assert ds.name == "deepseek:deepseek-reasoner"
+
+    with pytest.raises(ValueError):
+        create_llm("unknown-provider")
+
+
+def test_cli_llm_parses_glm_and_deepseek(monkeypatch):
+    seen = []
+
+    def fake_client(client, base_url, api_key):
+        seen.append((base_url, api_key))
+        return _fake_openai_client({})
+
+    monkeypatch.setattr("agentexp.llm.openai_compat._client", fake_client)
+
+    glm_default = parse_cli_llm("glm")
+    assert isinstance(glm_default, GLMCodingPlanLLM)
+    assert glm_default.model == "GLM-5.4"
+    assert glm_default.base_url == GLM_CODING_BASE_URL
+
+    glm_custom = parse_cli_llm("glm-coding:GLM-5.4@https://api.z.ai/api/coding/paas/v4")
+    assert isinstance(glm_custom, GLMCodingPlanLLM)
+    assert glm_custom.base_url == GLM_CODING_INTL_BASE_URL
+
+    ds = parse_cli_llm("deepseek:deepseek-reasoner")
+    assert isinstance(ds, DeepSeekLLM)
+    assert ds.model == "deepseek-reasoner"
+    assert ds.base_url == DEEPSEEK_BASE_URL
+
+
+def _fake_embed_client(captured: dict):
+    def create_emb(**kw):
+        captured["emb"] = kw
+        return SimpleNamespace(data=[SimpleNamespace(embedding=[0.25, 0.75]) for _ in kw["input"]])
+
+    return SimpleNamespace(embeddings=SimpleNamespace(create=create_emb))
+
+
+def test_aliyun_embedder_defaults_regions_and_env(monkeypatch):
+    monkeypatch.delenv("DASHSCOPE_BASE_URL", raising=False)
+    monkeypatch.delenv("ALIYUN_BASE_URL", raising=False)
+    monkeypatch.delenv("DASHSCOPE_API_KEY", raising=False)
+    monkeypatch.setenv("ALIYUN_API_KEY", "aliyun-test-key")
+    seen = {}
+    captured = {}
+
+    def fake_client(client, base_url, api_key):
+        seen["base_url"] = base_url
+        seen["api_key"] = api_key
+        return _fake_embed_client(captured)
+
+    monkeypatch.setattr("agentexp.llm.openai_compat._client", fake_client)
+    emb = AliyunEmbedder(dimensions=512)
+    assert emb.model == DEFAULT_ALIYUN_EMBEDDING_MODEL == "qwen3.7-text-embedding"
+    assert emb.base_url == ALIYUN_BASE_URL
+    assert emb.name == "aliyun:qwen3.7-text-embedding"
+    assert seen == {"base_url": ALIYUN_BASE_URL, "api_key": "aliyun-test-key"}
+    assert emb.embed(["hello", "world"]) == [[0.25, 0.75], [0.25, 0.75]]
+    assert captured["emb"] == {
+        "model": "qwen3.7-text-embedding",
+        "input": ["hello", "world"],
+        "dimensions": 512,
+    }
+
+    intl = AliyunEmbedder(region="intl", client=_fake_embed_client({}))
+    assert intl.base_url == ALIYUN_INTL_BASE_URL
+
+    monkeypatch.setenv("DASHSCOPE_BASE_URL", "https://custom.dashscope.local/v1")
+    custom = AliyunEmbedder(client=_fake_embed_client({}))
+    assert custom.base_url == "https://custom.dashscope.local/v1"
+
+
+def test_zhipu_embedder_defaults_regions_and_env(monkeypatch):
+    monkeypatch.delenv("ZHIPU_BASE_URL", raising=False)
+    monkeypatch.delenv("ZHIPUAI_BASE_URL", raising=False)
+    monkeypatch.delenv("ZHIPUAI_API_KEY", raising=False)
+    monkeypatch.setenv("GLM_API_KEY", "zhipu-test-key")
+    seen = {}
+    captured = {}
+
+    def fake_client(client, base_url, api_key):
+        seen["base_url"] = base_url
+        seen["api_key"] = api_key
+        return _fake_embed_client(captured)
+
+    monkeypatch.setattr("agentexp.llm.openai_compat._client", fake_client)
+    emb = ZhipuEmbedder(dimensions=1024)
+    assert emb.model == DEFAULT_ZHIPU_EMBEDDING_MODEL == "embedding-3"
+    assert emb.base_url == ZHIPU_BASE_URL
+    assert emb.name == "zhipu:embedding-3"
+    assert seen == {"base_url": ZHIPU_BASE_URL, "api_key": "zhipu-test-key"}
+    assert emb.embed(["a"]) == [[0.25, 0.75]]
+    assert captured["emb"] == {
+        "model": "embedding-3",
+        "input": ["a"],
+        "dimensions": 1024,
+    }
+
+    intl = ZhipuEmbedder(region="intl", client=_fake_embed_client({}))
+    assert intl.base_url == ZHIPU_INTL_BASE_URL
+
+    monkeypatch.setenv("ZHIPU_BASE_URL", "https://custom.zhipu.local/v4")
+    custom = ZhipuEmbedder(client=_fake_embed_client({}))
+    assert custom.base_url == "https://custom.zhipu.local/v4"
+
+
+def test_create_embedder_and_cli_parse(monkeypatch):
+    client = _fake_embed_client({})
+    assert DEFAULT_EMBEDDER_PROVIDER == "aliyun"
+    assert DEFAULT_EMBEDDER_MODEL == "qwen3.7-text-embedding"
+
+    d = default_embedder(client=client)
+    assert isinstance(d, AliyunEmbedder)
+    assert d.model == "qwen3.7-text-embedding"
+
+    al = create_embedder(client=client)
+    assert isinstance(al, AliyunEmbedder)
+    assert al.model == "qwen3.7-text-embedding"
+
+    assert isinstance(create_embedder("hash"), HashEmbedder)
+
+    ds = create_embedder("dashscope", model="text-embedding-v3", client=client)
+    assert isinstance(ds, AliyunEmbedder)
+    assert ds.model == "text-embedding-v3"
+
+    zp = create_embedder("zhipu", client=client)
+    assert isinstance(zp, ZhipuEmbedder)
+    assert zp.model == "embedding-3"
+
+    with pytest.raises(ValueError):
+        create_embedder("unknown-embedder")
+
+    seen = []
+    monkeypatch.setattr(
+        "agentexp.llm.openai_compat._client",
+        lambda c, base_url, api_key: seen.append((base_url, api_key)) or client,
+    )
+    cli_al = parse_cli_embedder("aliyun:text-embedding-v3@https://dashscope-intl.aliyuncs.com/compatible-mode/v1")
+    assert isinstance(cli_al, AliyunEmbedder)
+    assert cli_al.model == "text-embedding-v3"
+    assert cli_al.base_url == ALIYUN_INTL_BASE_URL
+
+    cli_zp = parse_cli_embedder("zhipu")
+    assert isinstance(cli_zp, ZhipuEmbedder)
+    assert cli_zp.model == "embedding-3"
+    assert cli_zp.base_url == ZHIPU_BASE_URL
