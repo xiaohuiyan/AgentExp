@@ -7,6 +7,7 @@ record per change. ``maintain(dry_run=True)`` returns the plan without applying 
 
 from __future__ import annotations
 
+import json
 import re
 from collections.abc import Sequence
 from typing import Any, Literal
@@ -17,6 +18,7 @@ from pydantic import BaseModel
 from agentexp.cost import meter
 from agentexp.formation.base import ConditionOut
 from agentexp.llm.base import LLM, Embedder, complete_json, embed
+from agentexp.maintenance import regions
 from agentexp.maintenance.checks import (
     Comparison,
     Runner,
@@ -38,6 +40,7 @@ from agentexp.model import (
     EvidenceRef,
     ExperienceUnit,
     Feedback,
+    HistoryRecord,
     Lesson,
     Outcome,
     Precedent,
@@ -138,6 +141,8 @@ class Maintainer:
         if sweep:
             if self.policy.consolidate:
                 self._consolidation(plan)
+            if self.policy.nominate_regions or self.policy.consolidate_regions:
+                self._regions(plan)
             self._retirement(plan)
         return plan
 
@@ -149,7 +154,54 @@ class Maintainer:
                 event = self.store.get_usage(usage_id)
                 if event is not None:
                     self.store.put_usage(event.model_copy(update={"reviewed": True}))
+            for unit_id, gain in plan.gains.items():
+                self.store.set_meta(f"gain:{unit_id}", json.dumps(gain))
         return plan.model_copy(update={"applied": True})
+
+    # --- archive tiers --------------------------------------------------------------------
+
+    def restore(self, unit_id: str, reason: str) -> MaintenancePlan:
+        """Bring a retired (archived) unit back as a candidate and run admission on it: a
+        restored unit is revalidated under current checks, not trusted because it was once
+        admitted. ``rollback`` remains the forced restore."""
+        unit = self.store.get_unit(unit_id)
+        if unit is None or unit.status != "retired":
+            raise ValueError(f"{unit_id} is not a retired unit")
+        flags = [f for f in unit.flags if f != "restored"] + ["restored"]
+        with self.store.transaction():
+            candidate = self._write(
+                unit.model_copy(update={"status": "candidate", "flags": flags}),
+                "restore",
+                "none",
+                reason,
+            )
+        return self.maintain([candidate], sweep=False)
+
+    def purge(self, unit_id: str, reason: str) -> HistoryRecord:
+        """Delete a retired or rejected unit for good (privacy, contamination). Its content,
+        snapshots, keys, relations, and adapted text in usage events are erased; one tombstone
+        history record remains. Refused while an active unit depends on it or carries it in
+        its lineage: repair those first (``invalidate`` handles a bad source)."""
+        unit = self.store.get_unit(unit_id)
+        if unit is None:
+            raise KeyError(f"no unit {unit_id}")
+        if unit.status not in ("retired", "rejected"):
+            raise ValueError(f"retire {unit_id} before purging it")
+        active = ("candidate", "deferred", "admitted")
+        dependents = [
+            rel.src
+            for rel in self.store.relations(unit_id, types=_DEPENDENT_TYPES, direction="in")
+            if (dep := self.store.get_unit(rel.src)) is not None and dep.status in active
+        ]
+        carriers = [
+            u.id for u in self.store.list_units(status=list(active)) if unit_id in u.lineage
+        ]
+        if dependents or carriers:
+            raise ValueError(
+                f"{unit_id} is still relied on by {', '.join(sorted({*dependents, *carriers}))}"
+            )
+        self.store.set_meta(f"gain:{unit_id}", "null")
+        return self.store.purge_unit(unit_id, reason)
 
     # --- source corrections ---------------------------------------------------------------
 
@@ -596,13 +648,54 @@ class Maintainer:
                 )
                 touched |= {loser.id, survivor.id}
 
+    def _regions(self, plan: MaintenancePlan) -> None:
+        p = self.policy
+        replace = p.consolidate_regions and self.llm is not None and self.runner is not None
+        for region in regions.find_regions(self, _touched(plan), self._near_duplicates):
+            why = ""
+            if replace:
+                proposal, why = regions.propose(self, region)
+                if proposal is not None:
+                    plan.decisions.append(regions.decision(proposal))
+                    continue
+                plan.notes.append(f"region {region.id} not replaced: {why}")
+            if p.nominate_regions:
+                regions.nominate(self, plan, region, f"replacement not kept: {why}" if why else "")
+
+    def consolidate_region(
+        self, unit_ids: Sequence[str], *, dry_run: bool = False
+    ) -> MaintenancePlan:
+        """Propose and check a joint replacement for these admitted units, and apply it unless
+        ``dry_run`` or it fails its checks (``notes`` say why). Needs a model; a runner adds
+        the collection check."""
+        with meter() as metered:
+            units = [self.store.get_unit(i) for i in unit_ids]
+            family = units[0].task_family if units and units[0] else None
+            region = regions.Region.of(list(unit_ids), family, "requested")
+            proposal, why = regions.propose(self, region)
+            plan = MaintenancePlan()
+            if proposal is None:
+                plan.notes.append(f"region {region.id} not replaced: {why}")
+            else:
+                plan.decisions.append(regions.decision(proposal))
+                if not dry_run:
+                    plan = self.apply(plan)
+        return plan.model_copy(update={"cost": metered.cost})
+
+    def rollback_region(self, region_id: str, reason: str = "region rolled back") -> None:
+        regions.rollback(self, region_id, reason)
+
+    def _apply_consolidate_region(self, d: MaintenanceDecision) -> None:
+        regions.apply(self, d)
+
     def _retirement(self, plan: MaintenancePlan) -> None:
         """Retire on low reliability, or on observed gain that is confidently no better than
         ``max_retire_gain``; a paired check through the runner confirms it when configured.
         A low success rate alone only flags the unit: its tasks may simply be hard."""
         p = self.policy
-        touched = {d.unit_id for d in plan.decisions} | {d.target_id for d in plan.decisions}
+        touched = _touched(plan)
         events = self.store.list_usage()
+        symptoms = _Symptoms(self.store)
         for unit in self.store.list_units(status="admitted"):
             if unit.id in touched:
                 continue
@@ -610,12 +703,22 @@ class Maintainer:
             if r.observations >= p.min_observations and r.mean < p.retire_below:
                 reason = f"reliability {r.mean:.2f} after {r.observations:g} observations"
                 plan.decisions.append(self._retire_decision(unit, r.check_level, reason))
+                symptoms.drop(unit.id)
                 continue
             gain = utility_gain(self.store, unit.id, events=events)
+            plan.gains[unit.id] = self._gain_record(gain)
             if self._no_gain(gain):
+                hold = self._coverage_hold(unit, symptoms) if p.protect_coverage else None
+                if hold is not None:
+                    if hold.patch["flag"] not in unit.flags:
+                        plan.decisions.append(hold)
+                    continue
                 decision = self._confirm_retirement(unit, f"no added benefit: {gain.describe()}")
                 if decision is not None:
                     plan.decisions.append(decision)
+                    if decision.operation == "retire":
+                        # Two units that each seem to cover the other cannot both go.
+                        symptoms.drop(unit.id)
                 continue
             if p.block_per_recipient:
                 plan.decisions += self._recipient_blocks(unit, events)
@@ -634,6 +737,41 @@ class Maintainer:
                         patch={"flag": flag},
                     )
                 )
+
+    def _gain_record(self, gain) -> dict[str, Any]:
+        p = self.policy
+        return {
+            "gain": gain.gain,
+            "stderr": gain.stderr if gain.gain is not None else None,
+            "applied": gain.applied,
+            "baseline": gain.baseline,
+            "sufficient": gain.gain is not None
+            and gain.applied >= p.min_applied
+            and gain.baseline >= p.min_baseline,
+        }
+
+    def _coverage_hold(
+        self, unit: ExperienceUnit, symptoms: _Symptoms
+    ) -> MaintenanceDecision | None:
+        """What future tasks would lose without the unit, beyond its observed gain."""
+        required_by = sorted(
+            rel.src
+            for rel in self.store.relations(unit.id, types=["requires"], direction="in")
+            if (dep := self.store.get_unit(rel.src)) is not None and dep.status == "admitted"
+        )
+        if required_by:
+            flag, why = "review:required_by_admitted", f"required by {', '.join(required_by)}"
+        else:
+            sole = symptoms.sole_cover(unit.id)
+            if not sole:
+                return None
+            flag, why = "review:sole_recovery", f"only admitted unit keyed to: {sole}"
+        return MaintenanceDecision(
+            operation="flag",
+            unit_id=unit.id,
+            reason=f"no observed gain, kept for coverage: {why}",
+            patch={"flag": flag},
+        )
 
     def _no_gain(self, gain) -> bool:
         p = self.policy
@@ -808,6 +946,46 @@ class Maintainer:
         """Units built on a revised or retired unit may carry its error forward."""
         for rel in self.store.relations(unit_id, types=_DEPENDENT_TYPES, direction="in"):
             self._add_flag(rel.src, flag, f"depends on {unit_id}")
+
+
+def _touched(plan: MaintenancePlan) -> set[str]:
+    """Units a planned decision already changes; later stages leave them alone."""
+    ids = {d.unit_id for d in plan.decisions} | {d.target_id for d in plan.decisions if d.target_id}
+    for d in plan.decisions:
+        if d.operation == "consolidate_region":
+            ids |= set(d.patch["region"]["unit_ids"])
+    return ids
+
+
+class _Symptoms:
+    """Which admitted units are keyed to each error symptom; read once per sweep, on demand."""
+
+    def __init__(self, store: GraphStore) -> None:
+        self.store = store
+        self._by_symptom: dict[str, set[str]] | None = None
+
+    def sole_cover(self, unit_id: str) -> str | None:
+        if self._by_symptom is None:
+            self._by_symptom = {}
+            for u in self.store.list_units(status="admitted"):
+                for key in self.store.keys(u.id):
+                    if key.kind == "symptom":
+                        self._by_symptom.setdefault(_normal(key.text), set()).add(u.id)
+        for key in self.store.keys(unit_id):
+            if key.kind == "symptom" and self._by_symptom.get(_normal(key.text)) == {unit_id}:
+                return key.text
+        return None
+
+    def drop(self, unit_id: str) -> None:
+        """The unit is about to retire: it no longer covers anything."""
+        if self._by_symptom is None:
+            self.sole_cover(unit_id)
+        for units in self._by_symptom.values():
+            units.discard(unit_id)
+
+
+def _normal(text: str) -> str:
+    return " ".join(text.lower().split())
 
 
 def _absorb(target: ExperienceUnit, source: ExperienceUnit) -> ExperienceUnit:

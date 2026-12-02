@@ -29,6 +29,7 @@ from agentexp.model import (
     ExperienceUnit,
     Feedback,
     Form,
+    HistoryRecord,
     Outcome,
     Relation,
     RelationCheck,
@@ -322,7 +323,30 @@ class ExperienceLibrary:
         return self.maintainer.retire(unit_id, reason)
 
     def rollback(self, unit_id: str, version: int) -> ExperienceUnit:
+        """Forced restore of an earlier version, without checks."""
         return self.maintainer.rollback(unit_id, version)
+
+    def restore(self, unit_id: str, reason: str) -> MaintenancePlan:
+        """Bring an archived (retired) unit back through admission checks."""
+        plan = self.maintainer.restore(unit_id, reason)
+        self._spend("maintenance", plan.cost)
+        return plan
+
+    def consolidate_region(
+        self, unit_ids: Sequence[str], *, dry_run: bool = False
+    ) -> MaintenancePlan:
+        """Replace related units jointly, if the replacement passes the region checks;
+        ``plan.notes`` says why not otherwise."""
+        plan = self.maintainer.consolidate_region(unit_ids, dry_run=dry_run)
+        self._spend("maintenance", plan.cost)
+        return plan
+
+    def rollback_region(self, region_id: str, reason: str = "region rolled back") -> None:
+        self.maintainer.rollback_region(region_id, reason)
+
+    def purge(self, unit_id: str, reason: str) -> HistoryRecord:
+        """Delete a retired or rejected unit irreversibly, leaving a tombstone."""
+        return self.maintainer.purge(unit_id, reason)
 
     def relate(
         self,
@@ -385,6 +409,7 @@ class ExperienceLibrary:
             supplied_text={i.unit_id: i.text for i in guidance.items if i.adapted},
             cost=metered.cost,
             mechanism_id=self.mechanism.id,
+            explored=selection.explored,
         )
         self.store.put_usage(event)
         return guidance.model_copy(update={"usage_id": event.id})

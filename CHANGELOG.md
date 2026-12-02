@@ -23,6 +23,18 @@ Lessons carried over from running an experience graph inside a multi-agent resea
   take `CheckTask(task, context)`, skip tasks where the unit would not be supplied, repeat each
   arm `check_repeats` times, and defer a candidate when the result is inconclusive
   (`confidence_z`) or no task applies.
+- Retirement tiers (survey section 6.4). Downweighting: sweeps cache each unit's observed
+  gain and selection ranks by it once it rests on enough episodes (neutral before), with
+  exploration turns (`explore_every`, `UsageEvent.explored`) that ignore it. Archiving:
+  `protect_coverage` keeps a unit that an admitted unit requires, or that is the only one keyed
+  to an error symptom, from retiring for lack of gain; `restore()` brings an archived unit back
+  through admission. Deletion: `purge()` erases a retired or rejected unit and leaves a
+  tombstone, refused while anything active relies on it.
+- Region-level consolidation (survey section 6.2.2): sweeps nominate regions of related
+  units; `consolidate_region()` (or `consolidate_regions=True` with a model and runner)
+  replaces one jointly, kept only if every original condition has a fate checked against the
+  new units, every original's evidence is carried, every recorded request is still covered,
+  and, with a runner, it does no worse than the region; `rollback_region()` undoes it whole.
 - Learning mechanism versions (survey sections 2.5 and 7.5): the library's configuration
   and lifecycle source are hashed into a mechanism id (`agentexp.mechanism`), registered in
   the store with its parent and `Provenance` (who produced it, from which trajectories, how it

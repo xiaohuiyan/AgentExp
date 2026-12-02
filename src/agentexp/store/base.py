@@ -61,6 +61,8 @@ class GraphStore(Protocol):
 
     def get_unit(self, unit_id: str) -> ExperienceUnit | None: ...
 
+    def purge_unit(self, unit_id: str, reason: str) -> HistoryRecord: ...
+
     def list_units(
         self,
         *,

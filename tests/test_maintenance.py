@@ -381,7 +381,7 @@ def history(store, unit_id, family, with_ok, with_n, without_ok, without_n):
 
 # Failure review flags units applied in failed episodes, which defers their retirement to a
 # later pass; these tests look at retirement alone.
-RETIRE_ONLY = MaintenancePolicy(review_failures=False)
+RETIRE_ONLY = MaintenancePolicy(review_failures=False, protect_coverage=False)
 
 
 def test_low_success_on_hard_tasks_flags_but_does_not_retire(store, repair_trajectory):
@@ -410,7 +410,7 @@ def test_a_paired_check_overrides_observed_no_gain(store, repair_trajectory):
     store.put_trajectory(repair_trajectory)
     unit = admit(store, env_check_lesson(repair_trajectory.id))
     history(store, unit.id, "easy", 4, 12, 11, 12)
-    policy = MaintenancePolicy(paired_tasks=["a", "b"], review_failures=False)
+    policy = MaintenancePolicy(paired_tasks=["a", "b"], review_failures=False, protect_coverage=False)
     m = Maintainer(store, EMBEDDER, policy=policy, runner=runner_where(True))
     assert ops(m.maintain()) == []
     m = Maintainer(store, EMBEDDER, policy=policy, runner=runner_where(False))

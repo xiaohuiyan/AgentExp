@@ -91,7 +91,8 @@ These follow from the survey's responsibility boundaries. Tests enforce them.
    formation check; over-generalization is the most common formation error.
 6. **Every update is versioned.** Maintenance writes an append-only history record with the
    operation, the check level that justified it, and the previous version, so any update can be
-   rolled back.
+   rolled back. The one exception is an explicit `purge` of a retired or rejected unit
+   (privacy, contamination), which erases its content and history and leaves a tombstone.
 7. **Authored skills can be protected.** With `protect_authored=True`, maintenance may retire
    but never rewrite a `human_authored` unit.
 
@@ -277,9 +278,9 @@ The four runtime questions of the survey are four steps:
 | Operation | Trigger | Effect |
 |---|---|---|
 | admission | new candidates | accept, defer, or reject |
-| consolidation | repeated or related units | merge while keeping distinct conditions; `merged_into` |
+| consolidation | repeated or related units | merge near-duplicates while keeping distinct conditions (`merged_into`); nominate regions, and with a model and runner replace them jointly |
 | refinement | contradicting evidence | narrow conditions or revise guidance; new version |
-| retirement | harm, staleness, or no added benefit | soft-retire; never hard-delete |
+| retirement | harm, staleness, or no added benefit | downweight by observed gain; archive (soft-retire), restorable through admission; purge only on request |
 
 Each decision records the check level behind it:
 
@@ -330,6 +331,55 @@ reports such units as `unreachable` over a representative query set, together wi
 guidance and `bound` units, whose guidance or conditions copy a long run from their source
 task (not abstracted from it) or from a held-out query (leaked into the library). Findings
 are advisory and change nothing; the first remedy for an unreachable unit is its index keys.
+
+Retirement has three tiers (survey section 6.4), which save different costs and keep different
+routes back:
+
+- **Downweighting.** A sweep estimates each admitted unit's observed gain and caches it;
+  selection ranks by it (0.5 plus half the gain, in the place absolute utility used to take)
+  once it rests on `min_applied` and `min_baseline` episodes, and treats the unit as neutral
+  before. The term is bounded, and every `explore_every`-th selection ignores it (recorded as
+  `explored` on the usage event), so a downweighted unit still receives the uses that could
+  show it recovered: less use caused by downweighting is not evidence of less value.
+- **Archiving.** A retired unit leaves retrieval but keeps its content and history. Before
+  retiring a unit for lack of gain, `protect_coverage` (the default) keeps it, flagged, when
+  an admitted unit `requires` it (`review:required_by_admitted`) or it is the only admitted
+  unit keyed to one of its error symptoms (`review:sole_recovery`); of two units that each
+  seem to cover the other, at most one retires in a sweep. Retirement for low reliability is
+  not held. `restore(unit_id)` returns an archived unit as a candidate and runs admission on
+  it, so it is revalidated under current checks; `rollback` remains the forced restore.
+- **Deletion.** `purge(unit_id)` erases a retired or rejected unit: content, history
+  snapshots, keys, relations, and text adapted from it in usage events, leaving a tombstone
+  history record. It is refused while an active unit depends on it or carries it in its
+  lineage. Nothing purges automatically.
+
+Region-level consolidation (survey section 6.2.2) reconsiders related experience jointly when
+guidance is spread over several units or repeated edits obscure their common structure. A
+sweep nominates regions (`nominate_regions`): admitted units of one task family connected by
+`similar_to`, `variant_of`, `specializes`, or `part_of`, at least `region_min_units` of them, or
+at least two when one was refined `region_refinements` times, and not all pairwise duplicates.
+Nomination only flags them (`review:region:<id>`). A replacement, from `consolidate_region(ids)`
+or from a sweep with `consolidate_regions=True` and a model and runner configured, is proposed
+by the model with a fate for every original condition (preserved, changed, omitted) and the
+new units that carry each original's guidance, and is kept only if:
+
+- every original condition has a fate; a preserved one appears in its target unit, a changed
+  one has a note, and an omitted essential one has a reason: the record is checked against the
+  new units, not taken from the model's account;
+- every original's guidance and evidence goes to a new unit, which cites it as derived and
+  records the originals in its lineage;
+- the new units pass the candidate and support checks and are no longer than the originals;
+- on every distinct recorded request where an original was supplied (up to
+  `region_max_tasks`), retrieval and selection over the replaced repository supply a new unit;
+- with a runner, the replacement does not do confidently worse than the original region on
+  those requests (collection level).
+
+Applying it admits the new units, retires the originals (flag `consolidated_into:<id>`, a
+`specializes` edge to the unit that absorbed each), and stores a region record;
+`rollback_region(id)` undoes it as a whole. Whether consolidation pays off across successive
+sweeps is an evaluation question: compare the original and consolidated repositories under the
+same reuse budget with `compare_access`, and watch for a rise-then-decline with
+`checkpoint_audit`.
 
 ## 9. Integrations
 

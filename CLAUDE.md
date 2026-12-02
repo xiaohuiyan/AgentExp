@@ -71,6 +71,7 @@ lifecycle packages, mapping the survey's closed loop:
 4. Evidence refs must point to existing step spans; rewritten content is `derived=True`.
 5. Candidates without applicability conditions are rejected.
 6. Every maintenance update writes append-only history and can be rolled back; retirement is soft.
+   The only exception is an explicit `purge()` of a retired/rejected unit, which leaves a tombstone.
 7. With `protect_authored=True`, `human_authored` units may be retired but never rewritten.
 
 Further rules from design.md worth keeping in mind when editing utilization:

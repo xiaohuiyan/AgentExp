@@ -11,7 +11,16 @@ from agentexp.model import CheckLevel, Cost, ExperienceUnit
 from agentexp.utilization.context import Context
 
 Operation = Literal[
-    "admit", "defer", "reject", "absorb", "merge", "refine", "retire", "flag", "drop_evidence"
+    "admit",
+    "defer",
+    "reject",
+    "absorb",
+    "merge",
+    "refine",
+    "retire",
+    "flag",
+    "drop_evidence",
+    "consolidate_region",
 ]
 
 
@@ -70,6 +79,23 @@ class MaintenancePolicy:
     """Comparable episodes without the unit before its observed gain can retire it."""
     max_retire_gain: float = 0.0
     """Retire when the upper bound of the observed gain is at or below this."""
+    nominate_regions: bool = True
+    """Flag regions worth consolidating jointly (``review:region:<id>``): related admitted
+    units of one task family, at least ``region_min_units`` of them, or at least two when one
+    was refined ``region_refinements`` times. Nomination changes no guidance."""
+    region_min_units: int = 3
+    region_refinements: int = 3
+    consolidate_regions: bool = False
+    """Replace nominated regions in a sweep, with a model and a runner configured; each
+    replacement must pass the region checks (see ``agentexp.maintenance.regions``)."""
+    region_max_tasks: int = 20
+    """Recorded requests a region replacement is checked against for coverage."""
+    protect_coverage: bool = True
+    """Before retiring a unit for lack of observed gain, keep it (flagged for review) when an
+    admitted unit requires it, or when it is the only admitted unit keyed to one of its error
+    symptoms: a rarely needed recovery can still prevent a costly failure, and a unit that
+    seems redundant may hold the one prerequisite the others lack. Retirement for low
+    reliability (wrong guidance) is not held."""
     block_per_recipient: bool = True
     """Stop supplying a unit to a role or executor for which its observed gain is confidently
     none (same thresholds as retirement), while others keep receiving it."""
@@ -91,6 +117,12 @@ class MaintenanceDecision(BaseModel):
 class MaintenancePlan(BaseModel):
     decisions: list[MaintenanceDecision] = []
     reviewed_usage: list[str] = []
+    notes: list[str] = []
+    """Why nominated work was not done (for example a region replacement that failed its
+    checks)."""
+    gains: dict[str, dict[str, Any]] = {}
+    """Observed gain per admitted unit from a sweep; applying the plan caches it for
+    selection, which ranks by it (downweighting) once it rests on enough episodes."""
     applied: bool = False
     cost: Cost = Cost()
     """What planning (and applying, once applied) spent, agent runs for checks included."""

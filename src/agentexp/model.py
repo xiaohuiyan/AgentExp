@@ -397,6 +397,8 @@ class UsageEvent(_Record):
     cost: Cost | None = None
     """What the consultation spent on retrieval, selection, and adaptation."""
     mechanism_id: str | None = None
+    explored: bool = False
+    """Selection ranked without observed gain for this consultation (see ``Selector``)."""
     created_at: datetime = Field(default_factory=utcnow)
 
 
