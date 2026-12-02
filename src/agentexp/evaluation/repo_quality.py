@@ -175,7 +175,8 @@ def _deterministic_match_requirement(
                 or _word_overlap(nc, combined_lower) >= 0.5
             )
             cond_ok = cond_matches == len(req.necessary_conditions)
-            unit_credit = 1.0 if cond_ok else 0.5 * (cond_matches / len(req.necessary_conditions) + 0.5)
+            cond_ratio = cond_matches / len(req.necessary_conditions)
+            unit_credit = 1.0 if cond_ok else 0.5 * (cond_ratio + 0.5)
             unit_credit = min(unit_credit, 0.75) if not cond_ok else 1.0
         else:
             cond_ok = True
@@ -329,7 +330,11 @@ def _check_required_valid_unit(
         return "valid_missing", "required-valid unit is missing from store"
     if unit.status != "admitted":
         return "valid_not_admitted", f"required-valid unit has status '{unit.status}'"
-    if reference.require_conditions and not unit.conditions.when.strip() and not unit.conditions.items:
+    if (
+        reference.require_conditions
+        and not unit.conditions.when.strip()
+        and not unit.conditions.items
+    ):
         return "valid_conditions_lost", "required-valid unit lost its applicability conditions"
     if reference.require_evidence:
         supporting = [ref for ref in unit.evidence if ref.role == "supports"]
@@ -526,13 +531,14 @@ def _default_conflict_check(
         for rel in store.relations(u.id, types=("contradicts", "conflicts_with"), direction="both"):
             other = rel.dst if rel.src == u.id else rel.src
             if other in unit_id_set and other != u.id:
-                return "conflict", f"explicit '{rel.type}' relation ({rel.check}) between {u.id} and {other}"
+                msg = f"explicit '{rel.type}' relation ({rel.check}) between {u.id} and {other}"
+                return "conflict", msg
 
     for u in units:
         for rel in store.relations(u.id, types=("alternative_to",), direction="both"):
             other = rel.dst if rel.src == u.id else rel.src
             if other in unit_id_set and other != u.id:
-                return "compatible", f"declared as permitted alternatives ('alternative_to')"
+                return "compatible", "declared as permitted alternatives ('alternative_to')"
 
     if llm is not None:
         return _llm_judge_coherence(llm, units, group)

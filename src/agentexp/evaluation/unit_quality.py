@@ -48,7 +48,9 @@ from agentexp.text import content_words
 from agentexp.utilization.selection import ApplicabilityChecker
 
 ClaimRunner = Callable[[ExperienceUnit, Any], Any]
-SupportVerifier = Callable[[AuditedClaim, ExperienceUnit, list[tuple[str, str]]], tuple[SupportStatus, str]]
+SupportVerifier = Callable[
+    [AuditedClaim, ExperienceUnit, list[tuple[str, str]]], tuple[SupportStatus, str]
+]
 DecisionChecker = Callable[
     [RequiredDecision, ExperienceUnit, ActionabilitySpec], tuple[DecisionStatus, str | None, str]
 ]
@@ -707,7 +709,9 @@ def _llm_judge_scope(
     item: LabeledContext,
     checks: Sequence[Any],
 ) -> tuple[ScopeDecision, str]:
-    cond_lines = [f"- ({c.condition.kind}, status={c.status}): {c.condition.statement}" for c in checks]
+    cond_lines = [
+        f"- ({c.condition.kind}, status={c.status}): {c.condition.statement}" for c in checks
+    ]
     prompt = (
         "Decide whether the experience unit's stated applicability scope admits or excludes "
         "the given target context. Judge ONLY against the unit's stated conditions, not "

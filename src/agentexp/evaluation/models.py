@@ -118,7 +118,7 @@ class AuditedClaim(_EvalModel):
     text: str
     kind: ClaimKind
     target_entities: list[str] = Field(default_factory=list)
-    """Optional target objects/entities expected to appear in source evidence (Honest-Lying style)."""
+    """Optional target entities expected in source evidence (Honest-Lying style)."""
 
 
 class ClaimSupportVerdict(_EvalModel):
@@ -662,7 +662,8 @@ class IntrinsicQualityReport(_EvalModel):
             if self.coherence_revision is not None:
                 rev = self.coherence_revision
                 lines.append(
-                    f"- revision audit: before={rev.before_conflicts}, after={rev.after_conflicts}, "
+                    f"- revision audit: before={rev.before_conflicts}, "
+                    f"after={rev.after_conflicts}, "
                     f"traced_resolutions={len(rev.resolved_traced)}, "
                     f"untraced_drops={len(rev.dropped_untraced)}"
                 )
