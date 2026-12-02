@@ -10,6 +10,7 @@ lib.record_outcome(g.usage_id, outcome="success", applied=[...])
 from __future__ import annotations
 
 from collections.abc import Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
@@ -51,6 +52,7 @@ from agentexp.utilization import (
     FeedbackRevision,
     Query,
     Retriever,
+    Selection,
     Selector,
     SituatedGuidance,
     Trigger,
@@ -414,6 +416,27 @@ class ExperienceLibrary:
         self.store.put_usage(event)
         return guidance.model_copy(update={"usage_id": event.id})
 
+    def inspect(
+        self,
+        task: str,
+        history: Sequence[Step] = (),
+        context: Context | None = None,
+        *,
+        subgoal: str | None = None,
+    ) -> Inspection:
+        """What a consultation would retrieve, select, exclude (and why), and supply, for
+        inspection and debugging. Records no usage and does not advance the exploration
+        schedule, so it ranks with observed gain as a regular turn would."""
+        context = context or Context()
+        query = Query.from_history(task, history, subgoal=subgoal)
+        candidates = self._retriever().retrieve(query)
+        options = {**self.selector_options, "explore_every": 0}
+        selection = Selector(self.store, **options).select(candidates, context, query)
+        guidance = self.adapter.adapt(selection, query, context)
+        return Inspection(
+            query=query, candidates=candidates, selection=selection, guidance=guidance
+        )
+
     def revise(
         self,
         guidance: SituatedGuidance,
@@ -510,6 +533,17 @@ class ExperienceLibrary:
             "consultations": len(self.store.list_usage()),
             "mechanism": self.mechanism.id,
         }
+
+
+@dataclass
+class Inspection:
+    """One consultation laid open: the query, every retrieved candidate with its score and
+    source, the selection (with excluded units and reasons), and the guidance supplied."""
+
+    query: Query
+    candidates: list[Candidate]
+    selection: Selection
+    guidance: SituatedGuidance
 
 
 class _Configured:

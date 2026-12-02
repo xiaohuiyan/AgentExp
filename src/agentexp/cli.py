@@ -283,6 +283,40 @@ def mcp(
     create_server(lib, auto_maintain=not no_auto_maintain).run("stdio")
 
 
+@app.command()
+def ui(
+    db: Db = "agentexp.db",
+    llm: LlmSpec = None,
+    embedder: EmbedderSpec = "hash",
+    host: Annotated[str, typer.Option(help="Interface to bind; keep it local.")] = "127.0.0.1",
+    port: Annotated[int, typer.Option(help="Port to serve on.")] = 8765,
+) -> None:
+    """Serve the web UI: compare answers with and without experience side by side, and
+    inspect formation, the library, retrieval, and maintenance."""
+    if not llm:
+        raise typer.BadParameter(
+            "the web UI compares a real model's answers; pass --llm, for example --llm deepseek "
+            "or --llm anthropic, with the provider's API key in the environment",
+            param_hint="--llm",
+        )
+    try:
+        import uvicorn
+
+        from agentexp.web import create_app
+    except ImportError as exc:
+        raise typer.BadParameter('the web UI needs: pip install "agentexp[ui]"') from exc
+    if host not in ("127.0.0.1", "localhost", "::1"):
+        typer.echo(
+            f"warning: serving on {host}; the UI has no authentication and can spend your "
+            "API credits",
+            err=True,
+        )
+    model = _llm(llm)
+    lib = ExperienceLibrary.open(db, llm=model, embedder=_embedder(embedder))
+    typer.echo(f"AgentExp UI on http://{host}:{port}  (library {db}, model {llm})")
+    uvicorn.run(create_app(lib, model, provider=llm.split(":", 1)[0]), host=host, port=port)
+
+
 def _stored_embedder(db: str) -> Embedder:
     """Commands that do not search reuse whatever embedder name the library recorded."""
     from agentexp.store.sqlite import SQLiteGraphStore

@@ -90,3 +90,8 @@ def test_export_and_import_pack(tmp_path, repair_trajectory):
     assert "unit" in invoke("export", pack, "--db", db)
     out = invoke("import-pack", pack, "--db", str(tmp_path / "b.db"))
     assert '"trajectory": 1' in out
+
+
+def test_ui_needs_a_model(tmp_path):
+    result = runner.invoke(app, ["ui", "--db", str(tmp_path / "x.db")])
+    assert result.exit_code != 0 and "--llm" in result.output

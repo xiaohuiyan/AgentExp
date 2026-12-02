@@ -1,0 +1,225 @@
+<!doctype html>
+<html lang="zh">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>AgentExp</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<header class="top">
+  <div class="brand">AgentExp</div>
+  <nav class="tabs" id="tabs">
+    <button data-tab="compare" class="active" data-i18n="tab.compare"></button>
+    <button data-tab="experience" data-i18n="tab.experience"></button>
+    <button data-tab="library" data-i18n="tab.library"></button>
+    <button data-tab="formation" data-i18n="tab.formation"></button>
+    <button data-tab="retrieval" data-i18n="tab.retrieval"></button>
+    <button data-tab="eval" data-i18n="tab.eval"></button>
+  </nav>
+  <div class="status" id="status"></div>
+  <button class="ghost" id="lang" title="中文 / English"></button>
+</header>
+
+<main>
+  <div class="banner hidden" id="empty-banner">
+    <span data-i18n="banner.empty"></span>
+    <button id="seed" data-i18n="banner.seed"></button>
+  </div>
+  <div class="toast hidden" id="toast"></div>
+
+  <!-- Compare -->
+  <section id="tab-compare" class="tab">
+    <div class="card">
+      <label class="field">
+        <span data-i18n="compare.task"></span>
+        <textarea id="cmp-task" rows="3" data-i18n-placeholder="compare.taskHint"></textarea>
+      </label>
+      <details class="more">
+        <summary data-i18n="common.context"></summary>
+        <div class="grid4">
+          <label class="field"><span data-i18n="common.executor"></span><input id="cmp-executor"></label>
+          <label class="field"><span data-i18n="common.role"></span><input id="cmp-role"></label>
+          <label class="field"><span data-i18n="common.family"></span><input id="cmp-family"></label>
+          <label class="field"><span data-i18n="common.permissions"></span><input id="cmp-permissions" data-i18n-placeholder="common.commaList"></label>
+        </div>
+        <label class="field"><span data-i18n="compare.reference"></span>
+          <textarea id="cmp-reference" rows="2" data-i18n-placeholder="compare.referenceHint"></textarea></label>
+      </details>
+      <div class="actions">
+        <button id="cmp-run" class="primary" data-i18n="compare.run"></button>
+        <span class="muted" id="cmp-busy"></span>
+      </div>
+    </div>
+
+    <div class="split hidden" id="cmp-result">
+      <article class="card side" id="side-left">
+        <header class="side-head">
+          <h3 data-i18n="compare.without"></h3>
+          <span class="meta" data-meta></span>
+        </header>
+        <div class="output" data-output></div>
+        <div class="judge" data-judge></div>
+      </article>
+      <article class="card side with" id="side-right">
+        <header class="side-head">
+          <h3 data-i18n="compare.with"></h3>
+          <span class="meta" data-meta></span>
+        </header>
+        <details class="guidance" data-guidance open>
+          <summary></summary>
+          <div class="funnel" data-funnel></div>
+          <div data-items></div>
+          <details class="raw"><summary data-i18n="compare.rendered"></summary><pre data-rendered></pre></details>
+          <div data-excluded></div>
+        </details>
+        <div class="output" data-output></div>
+        <div class="judge" data-judge></div>
+      </article>
+    </div>
+
+    <div class="card hidden" id="cmp-learn">
+      <div class="actions">
+        <button id="cmp-learn-btn" class="primary" data-i18n="compare.learn"></button>
+        <span class="muted" data-i18n="compare.learnHint"></span>
+      </div>
+      <div id="cmp-learned"></div>
+    </div>
+  </section>
+
+  <!-- Distilled experience -->
+  <section id="tab-experience" class="tab hidden">
+    <div class="stats" id="xp-overview"></div>
+    <div class="card filters" style="margin-top:14px">
+      <select id="xp-status">
+        <option value="admitted" data-i18n="xp.admitted"></option>
+        <option value="candidate">candidate</option>
+        <option value="retired">retired</option>
+        <option value="" data-i18n="library.allStatus"></option>
+      </select>
+      <select id="xp-form">
+        <option value="" data-i18n="library.allForms"></option>
+        <option value="semantic" data-i18n="form.semantic"></option>
+        <option value="procedural" data-i18n="form.procedural"></option>
+        <option value="trajectory" data-i18n="form.trajectory"></option>
+      </select>
+      <select id="xp-sort">
+        <option value="reliability" data-i18n="xp.sortReliability"></option>
+        <option value="applied" data-i18n="xp.sortApplied"></option>
+        <option value="recent" data-i18n="xp.sortRecent"></option>
+      </select>
+      <input id="xp-q" data-i18n-placeholder="library.search">
+      <button id="xp-refresh" data-i18n="common.refresh"></button>
+    </div>
+    <div id="xp-groups"></div>
+  </section>
+
+  <!-- Library -->
+  <section id="tab-library" class="tab hidden">
+    <div class="card filters">
+      <select id="lib-status">
+        <option value="" data-i18n="library.allStatus"></option>
+        <option value="admitted">admitted</option><option value="candidate">candidate</option>
+        <option value="deferred">deferred</option><option value="rejected">rejected</option>
+        <option value="retired">retired</option>
+      </select>
+      <select id="lib-form">
+        <option value="" data-i18n="library.allForms"></option>
+        <option value="semantic">semantic</option><option value="procedural">procedural</option>
+        <option value="trajectory">trajectory</option>
+      </select>
+      <input id="lib-family" data-i18n-placeholder="common.family">
+      <input id="lib-q" data-i18n-placeholder="library.search">
+      <button id="lib-refresh" data-i18n="common.refresh"></button>
+    </div>
+    <div class="card"><table class="table" id="lib-table"></table></div>
+  </section>
+
+  <!-- Formation & maintenance -->
+  <section id="tab-formation" class="tab hidden">
+    <div class="split">
+      <div class="card">
+        <h3 data-i18n="formation.title"></h3>
+        <p class="muted" data-i18n="formation.hint"></p>
+        <div class="grid4">
+          <label class="field"><span data-i18n="formation.format"></span>
+            <select id="tr-format">
+              <option value="trajectory">AgentExp Trajectory JSON</option>
+              <option value="openai">OpenAI messages</option>
+              <option value="anthropic">Anthropic messages</option>
+            </select></label>
+          <label class="field"><span data-i18n="formation.outcome"></span>
+            <select id="tr-outcome">
+              <option value="unknown">unknown</option><option value="success">success</option>
+              <option value="failure">failure</option><option value="partial">partial</option>
+            </select></label>
+          <label class="field"><span data-i18n="common.family"></span><input id="tr-family"></label>
+          <label class="field"><span data-i18n="formation.task"></span><input id="tr-task"></label>
+        </div>
+        <label class="field"><span>JSON</span><textarea id="tr-content" rows="12" class="mono"></textarea></label>
+        <label class="field"><span data-i18n="formation.feedback"></span><input id="tr-feedback"></label>
+        <div class="actions">
+          <button id="tr-example" class="ghost" data-i18n="formation.example"></button>
+          <label class="check"><input type="checkbox" id="tr-maintain" checked> <span data-i18n="formation.admit"></span></label>
+          <button id="tr-run" class="primary" data-i18n="formation.run"></button>
+        </div>
+        <div id="tr-result"></div>
+      </div>
+      <div class="card">
+        <h3 data-i18n="maintain.title"></h3>
+        <p class="muted" data-i18n="maintain.hint"></p>
+        <div class="actions">
+          <label class="check"><input type="checkbox" id="mt-sweep" checked> <span data-i18n="maintain.sweep"></span></label>
+          <button id="mt-preview" data-i18n="maintain.preview"></button>
+          <button id="mt-apply" class="primary" data-i18n="maintain.apply"></button>
+        </div>
+        <div id="mt-result"></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- Retrieval -->
+  <section id="tab-retrieval" class="tab hidden">
+    <div class="card">
+      <label class="field"><span data-i18n="retrieval.query"></span>
+        <textarea id="rt-query" rows="2" data-i18n-placeholder="compare.taskHint"></textarea></label>
+      <div class="grid4">
+        <label class="field"><span data-i18n="common.executor"></span><input id="rt-executor"></label>
+        <label class="field"><span data-i18n="common.role"></span><input id="rt-role"></label>
+        <label class="field"><span data-i18n="common.family"></span><input id="rt-family"></label>
+        <label class="field"><span data-i18n="common.permissions"></span><input id="rt-permissions" data-i18n-placeholder="common.commaList"></label>
+      </div>
+      <div class="actions">
+        <button id="rt-run" class="primary" data-i18n="retrieval.run"></button>
+        <span class="muted" data-i18n="retrieval.hint"></span>
+      </div>
+    </div>
+    <div id="rt-result"></div>
+  </section>
+
+  <!-- Batch evaluation -->
+  <section id="tab-eval" class="tab hidden">
+    <div class="card">
+      <label class="field"><span data-i18n="eval.tasks"></span>
+        <textarea id="ev-tasks" rows="6" class="mono" data-i18n-placeholder="eval.tasksHint"></textarea></label>
+      <div class="actions">
+        <label class="field inline"><span data-i18n="eval.repeats"></span>
+          <input id="ev-repeats" type="number" min="1" max="5" value="1"></label>
+        <button id="ev-run" class="primary" data-i18n="eval.run"></button>
+        <span class="muted" data-i18n="eval.hint"></span>
+      </div>
+    </div>
+    <div id="ev-result"></div>
+  </section>
+</main>
+
+<aside class="drawer hidden" id="drawer">
+  <button class="ghost close" id="drawer-close">×</button>
+  <div id="drawer-body"></div>
+</aside>
+
+<script src="/static/i18n.js"></script>
+<script src="/static/app.js"></script>
+</body>
+</html>

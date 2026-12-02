@@ -33,7 +33,8 @@ anthropic = ["anthropic>=0.40"]
 openai = ["openai>=1.40"]
 mcp = ["mcp>=2.0"]
 local-embed = ["sentence-transformers>=3.0"]
-all = ["agentexp[anthropic,openai,mcp]"]
+ui = ["fastapi>=0.110", "uvicorn>=0.29"]
+all = ["agentexp[anthropic,openai,mcp,ui]"]
 
 [project.scripts]
 agentexp = "agentexp.cli:app"
@@ -48,6 +49,8 @@ dev = [
     "pytest>=8.0",
     "ruff>=0.6",
     "mcp>=2.0",
+    "fastapi>=0.110",
+    "httpx>=0.27",
 ]
 
 [tool.hatch.build.targets.wheel]

@@ -193,6 +193,18 @@ procedural experience ([`examples/02_import_skills.py`](examples/02_import_skill
 **Packs.** `lib.export_pack("pack.jsonl")` / `lib.import_pack(...)` share experience between
 libraries; imported units re-enter as candidates.
 
+## Web UI
+
+```bash
+pip install "agentexp[ui]"
+DEEPSEEK_API_KEY=... agentexp ui --db demo.db --llm deepseek   # http://127.0.0.1:8765
+```
+
+A local page shows a real model's answers to the same task without and with experience, side by
+side, and lets you judge them and learn from the run. It also has pages for distilled
+experience, the library, formation and maintenance, a retrieval debugger, and batch evaluation.
+The interface is available in Chinese and English. See [`src/agentexp/web/README.md`](src/agentexp/web/README.md).
+
 ## Command line
 
 ```bash

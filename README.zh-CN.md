@@ -152,6 +152,15 @@ claude mcp add agentexp -- agentexp mcp --db ~/.agentexp/exp.db
 
 **经验包。** 使用 `lib.export_pack("pack.jsonl")` 和 `lib.import_pack(...)` 在经验库之间共享经验。导入的经验以候选状态进入目标经验库。
 
+## Web UI
+
+```bash
+pip install "agentexp[ui]"
+DEEPSEEK_API_KEY=... agentexp ui --db demo.db --llm deepseek   # http://127.0.0.1:8765
+```
+
+本地网页会把同一任务交给真实模型作答两次，一次不用经验，一次使用经验，并左右分栏对比。你可以判定结果，再让经验库从这次运行中学习。另有提炼的经验、经验库、提取与维护、检索调试和批量评估页面，界面支持中英文切换。详见 [`src/agentexp/web/README.md`](src/agentexp/web/README.md)。
+
 ## 命令行
 
 ```bash
