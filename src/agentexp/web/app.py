@@ -7,9 +7,12 @@ batch evaluation runs on a fork."""
 
 from __future__ import annotations
 
+import base64
+import binascii
 import json
 import math
 import threading
+import time
 from collections import OrderedDict
 from pathlib import Path
 from typing import Any, Literal
@@ -17,18 +20,42 @@ from typing import Any, Literal
 from pydantic import BaseModel, Field
 
 from agentexp.evaluation.downstream import EvalTask, compare_access
-from agentexp.integrations.mcp_server import ExperienceTools
+from agentexp.io.documents import (
+    Document,
+    DocumentError,
+    document_info,
+    fetch_url,
+    read_bytes,
+    read_text,
+)
 from agentexp.io.trajectories import from_anthropic_messages, from_openai_messages
-from agentexp.library import ExperienceLibrary
-from agentexp.llm.base import LLM
+from agentexp.library import REVIEWABLE, ExperienceLibrary
+from agentexp.llm.base import LLM, complete, embedder_name
 from agentexp.maintenance.policy import MaintenancePlan
 from agentexp.model import Cost, ExperienceUnit, Trajectory, new_id
 from agentexp.utilization import Context, SituatedGuidance, utility_gain
 from agentexp.web import seed
-from agentexp.web.agent import Answer, AnswerAgent
+from agentexp.web.agent import Answer
+from agentexp.web.settings import (
+    EMBEDDER_KEYS,
+    LLM_DEFAULTS,
+    LLM_KEYS,
+    Factory,
+    Runtime,
+    SettingsError,
+    UISettings,
+    apply_keys,
+    build_llm,
+    config_path,
+    key_status,
+    save_settings,
+)
 
 STATIC = Path(__file__).parent / "static"
 MAX_SESSIONS = 200
+MAX_JOBS = 20
+MAX_TEXT_CHARS = 2_000_000
+MAX_FILE_BYTES = 20 * 1024 * 1024
 
 
 # --- requests ---------------------------------------------------------------------------------
@@ -67,6 +94,9 @@ class JudgeIn(BaseModel):
 class LearnIn(BaseModel):
     compare_id: str
     maintain: bool = True
+    task_family: str | None = None
+    """Overrides the family given with the task; the page suggests one from the supplied
+    units, since experience formed without a family is never compared with its kin."""
 
 
 class TrajectoryIn(BaseModel):
@@ -79,9 +109,55 @@ class TrajectoryIn(BaseModel):
     maintain: bool = True
 
 
+class DocumentIn(BaseModel):
+    kind: Literal["text", "file", "url"] = "text"
+    text: str = Field(default="", max_length=MAX_TEXT_CHARS)
+    filename: str = ""
+    data_base64: str = Field(default="", max_length=MAX_FILE_BYTES * 4 // 3 + 8)
+    url: str = ""
+    title: str = ""
+    source: str = ""
+    focus: str = ""
+    task_family: str | None = None
+    max_units: int = Field(default=12, ge=1, le=30)
+    review: bool = True
+    maintain: bool = True
+
+    def read(self) -> Document:
+        title = self.title.strip() or None
+        source = self.source.strip() or None
+        if self.kind == "url":
+            if not self.url.strip():
+                raise DocumentError("enter a URL")
+            return fetch_url(self.url.strip(), title=title)
+        if self.kind == "file":
+            if not self.data_base64:
+                raise DocumentError("choose a file")
+            try:
+                data = base64.b64decode(self.data_base64, validate=True)
+            except (binascii.Error, ValueError) as exc:
+                raise DocumentError("the file was not sent as base64") from exc
+            return read_bytes(data, self.filename or "document.txt", title=title, source=source)
+        return read_text(self.text, title=title, source=source)
+
+
+class SettingsIn(BaseModel):
+    settings: UISettings
+    api_keys: dict[str, str] = Field(default_factory=dict)
+    """Entered on the page; set in this process only and never returned or saved."""
+    reindex: bool = False
+
+
 class MaintainIn(BaseModel):
     dry_run: bool = True
     sweep: bool = True
+
+
+class ReviewIn(BaseModel):
+    unit_ids: list[str] = Field(default_factory=list)
+    """Units to review; empty for every candidate, deferred, and admitted unit."""
+    redo: bool = False
+    limit: int | None = Field(default=None, ge=1, le=500)
 
 
 class SearchIn(ContextIn):
@@ -102,7 +178,17 @@ class EvalIn(BaseModel):
 # --- the app --------------------------------------------------------------------------------
 
 
-def create_app(library: ExperienceLibrary, llm: LLM, *, provider: str | None = None):
+def create_app(
+    library: ExperienceLibrary,
+    llm: LLM,
+    *,
+    provider: str | None = None,
+    settings: UISettings | None = None,
+    factory: Factory | None = None,
+    config_file: Path | None = None,
+):
+    """``settings`` describe how ``library`` and ``llm`` were made, and ``factory`` builds new
+    ones from edited settings; without a factory the settings page is read-only."""
     try:
         from fastapi import FastAPI, HTTPException
         from fastapi.responses import FileResponse, JSONResponse
@@ -112,9 +198,9 @@ def create_app(library: ExperienceLibrary, llm: LLM, *, provider: str | None = N
 
     app = FastAPI(title="AgentExp", docs_url="/api/docs", openapi_url="/api/openapi.json")
     lock = threading.RLock()
-    agent = AnswerAgent(llm)
-    tools = ExperienceTools(library, auto_maintain=False)
+    rt = Runtime(library, llm, provider, settings or UISettings.describe(library, llm, provider))
     sessions: OrderedDict[str, dict[str, Any]] = OrderedDict()
+    jobs: OrderedDict[str, dict[str, Any]] = OrderedDict()
 
     def respond(data: Any) -> JSONResponse:
         return JSONResponse(_finite(data))
@@ -129,19 +215,85 @@ def create_app(library: ExperienceLibrary, llm: LLM, *, provider: str | None = N
     def index() -> FileResponse:
         return FileResponse(STATIC / "index.html")
 
+    def settings_view() -> dict[str, Any]:
+        db = rt.settings.db
+        resolved = Path(db).expanduser().resolve() if db and db != ":memory:" else None
+        return {
+            "settings": rt.settings.model_dump(),
+            "editable": factory is not None,
+            "config_path": str(config_path(config_file)),
+            "db_resolved": str(resolved) if resolved else db,
+            "db_exists": bool(resolved and resolved.exists()),
+            "keys": key_status(),
+            "llm_providers": dict(LLM_KEYS),
+            "llm_defaults": LLM_DEFAULTS,
+            "embedder_providers": dict(EMBEDDER_KEYS),
+        }
+
+    @app.get("/api/settings")
+    def get_settings() -> JSONResponse:
+        with lock:
+            return respond(settings_view())
+
+    @app.post("/api/settings")
+    def put_settings(body: SettingsIn) -> JSONResponse:
+        """Open the library and model the settings name, then serve them. Comparisons of the
+        previous library are dropped; a running evaluation keeps its own copy."""
+        if factory is None:
+            raise HTTPException(403, "settings are read-only when the app is embedded")
+        try:
+            apply_keys(body.api_keys)
+            library, llm = factory(body.settings, body.reindex)
+        except SettingsError as exc:
+            message = _scrub(str(exc), body.api_keys)
+            raise HTTPException(422, {"code": exc.code, "message": message}) from exc
+        settings = body.settings.opened()
+        with lock:
+            old = rt.library
+            rt.__init__(library, llm, settings.llm_provider, settings)
+            sessions.clear()
+            if old is not library:
+                old.close()
+        saved, note = None, None
+        try:
+            saved = str(save_settings(settings, config_file))
+        except OSError as exc:  # served anyway; the page says it was not saved
+            note = f"not saved: {exc}"
+        with lock:
+            return respond({**settings_view(), "saved_to": saved, "note": note})
+
+    @app.post("/api/settings/test")
+    def test_model(body: SettingsIn) -> JSONResponse:
+        """One short call to the model the settings name, to check provider, model, and key."""
+        try:
+            apply_keys(body.api_keys)
+            llm = build_llm(body.settings)
+        except SettingsError as exc:
+            message = _scrub(str(exc), body.api_keys)
+            raise HTTPException(422, {"code": exc.code, "message": message}) from exc
+        started = time.perf_counter()
+        try:
+            reply = complete(llm, "Reply with the single word OK.")
+        except Exception as exc:  # provider errors: auth, network, unknown model
+            error = _scrub(f"{type(exc).__name__}: {exc}", body.api_keys)
+            return respond({"ok": False, "error": error[:500]})
+        return respond(
+            {"ok": True, "reply": reply.strip()[:200], "seconds": time.perf_counter() - started}
+        )
+
     @app.get("/api/status")
     def status() -> JSONResponse:
         with lock:
             return respond(
                 {
                     "llm": {
-                        "provider": provider or getattr(llm, "name", None),
-                        "model": agent.model,
+                        "provider": rt.provider or getattr(rt.llm, "name", None),
+                        "model": rt.agent.model,
                     },
-                    "embedder": library.embedder.name,
-                    "mechanism": library.mechanism.id,
-                    "stats": library.stats(),
-                    "costs": {k: v.model_dump() for k, v in library.costs().items()},
+                    "embedder": embedder_name(rt.library.embedder),
+                    "mechanism": rt.library.mechanism.id,
+                    "stats": rt.library.stats(),
+                    "costs": {k: v.model_dump() for k, v in rt.library.costs().items()},
                 }
             )
 
@@ -150,24 +302,26 @@ def create_app(library: ExperienceLibrary, llm: LLM, *, provider: str | None = N
         with lock:
             formed = rejected = 0
             for trajectory in seed.trajectories():
-                if library.store.get_trajectory(trajectory.id) is None:
-                    result = library.form(trajectory)
+                if rt.library.store.get_trajectory(trajectory.id) is None:
+                    result = rt.library.form(trajectory)
                     formed += len(result.units)
                     rejected += len(result.rejected)
-            plan = library.maintain()
+            plan = rt.library.maintain()
             return respond({"formed": formed, "rejected": rejected, **_plan(plan)})
 
     @app.post("/api/compare")
     def compare(body: CompareIn) -> JSONResponse:
         context = body.context()
         with lock:
-            inspection = library.inspect(body.task, context=context)
-            guidance = library.utilize(
+            inspection = rt.library.inspect(body.task, context=context)
+            guidance = rt.library.utilize(
                 body.task, context=context, task_family=body.task_family or None
             )
-            event = library.store.get_usage(guidance.usage_id)
-        left = agent.answer(body.task)
-        right = agent.answer(body.task, guidance.render() or None)
+            event = rt.library.store.get_usage(guidance.usage_id)
+            supplied_units = [rt.library.get(i.unit_id) for i in guidance.items]
+            suggested = body.task_family or _common_family([u for u in supplied_units if u])
+        left = rt.agent.answer(body.task)
+        right = rt.agent.answer(body.task, guidance.render() or None)
         compare_id = new_id("cmp")
         sessions[compare_id] = {
             "task": body.task,
@@ -176,6 +330,7 @@ def create_app(library: ExperienceLibrary, llm: LLM, *, provider: str | None = N
             "usage_id": guidance.usage_id,
             "supplied": guidance.unit_ids(),
             "judgements": {},
+            "verdicts": {"left": {}, "right": {}},
             "learned": False,
         }
         while len(sessions) > MAX_SESSIONS:
@@ -184,6 +339,7 @@ def create_app(library: ExperienceLibrary, llm: LLM, *, provider: str | None = N
             {
                 "id": compare_id,
                 "task": body.task,
+                "suggested_family": suggested,
                 "left": _answer(left),
                 "right": {
                     **_answer(right),
@@ -194,7 +350,7 @@ def create_app(library: ExperienceLibrary, llm: LLM, *, provider: str | None = N
                         "selected": len(event.selected) if event else 0,
                         "supplied": len(guidance.items),
                         "excluded": [
-                            {"unit_id": uid, "reason": reason, "text": _text_of(library, uid)}
+                            {"unit_id": uid, "reason": reason, "text": _text_of(rt.library, uid)}
                             for uid, reason in inspection.selection.excluded
                         ],
                     },
@@ -208,16 +364,21 @@ def create_app(library: ExperienceLibrary, llm: LLM, *, provider: str | None = N
         answer: Answer = s["answers"][body.side]
         success, reason, source, cost = body.success, body.feedback, "human", Cost()
         if body.auto:
-            verdict, cost = agent.judge(s["task"], answer.output, body.reference)
+            verdict, cost = rt.agent.judge(s["task"], answer.output, body.reference)
             if verdict is None:
                 raise HTTPException(502, "the model gave no usable verdict")
             success, reason, source = verdict.success, verdict.reason, "model"
         if success is None:
             raise HTTPException(422, "give success or ask for an automatic verdict")
         s["judgements"][body.side] = {"success": success, "feedback": reason, "source": source}
+        # A person and the model may disagree on the same answer; learning then proceeds on
+        # the latest verdict, but the page flags it so the units can wait for review.
+        verdicts = s["verdicts"][body.side]
+        verdicts[source] = success
+        s["judgements"][body.side]["conflict"] = len(set(verdicts.values())) > 1
         if body.side == "right" and s["usage_id"]:
             with lock:
-                library.record_outcome(
+                rt.library.record_outcome(
                     s["usage_id"],
                     outcome="success" if success else "failure",
                     applied=s["supplied"],
@@ -238,26 +399,26 @@ def create_app(library: ExperienceLibrary, llm: LLM, *, provider: str | None = N
                 judged = s["judgements"].get(side)
                 if judged is None:
                     continue
-                trajectory = agent.trajectory(
+                trajectory = rt.agent.trajectory(
                     s["task"],
                     s["answers"][side],
                     "success" if judged["success"] else "failure",
                     feedback=judged["feedback"],
                     feedback_source=judged["source"],
-                    task_family=s["family"],
+                    task_family=body.task_family or s["family"],
                     attempt_group=body.compare_id,
                     tags=[f"web:{side}"],
                 )
                 if side == "right" and s["usage_id"]:
-                    library.record_outcome(s["usage_id"], trajectory=trajectory)
-                result = library.form(trajectory)
+                    rt.library.record_outcome(s["usage_id"], trajectory=trajectory)
+                result = rt.library.form(trajectory)
                 formed += result.units
                 rejected += [{"text": u.guidance_text(), "reason": r} for u, r in result.rejected]
-            plan = library.maintain(formed, sweep=False) if body.maintain and formed else None
+            plan = rt.library.maintain(formed, sweep=False) if body.maintain and formed else None
             s["learned"] = True
             return respond(
                 {
-                    "formed": [_summary(library.get(u.id) or u) for u in formed],
+                    "formed": [_summary(rt.library.get(u.id) or u) for u in formed],
                     "rejected": rejected,
                     **(_plan(plan) if plan else {"decisions": [], "notes": []}),
                 }
@@ -270,12 +431,12 @@ def create_app(library: ExperienceLibrary, llm: LLM, *, provider: str | None = N
         except (ValueError, TypeError) as exc:
             raise HTTPException(422, f"could not read the trajectory: {exc}") from exc
         with lock:
-            result = library.form(trajectory)
-            plan = library.maintain(result.units, sweep=False) if body.maintain else None
+            result = rt.library.form(trajectory)
+            plan = rt.library.maintain(result.units, sweep=False) if body.maintain else None
             return respond(
                 {
                     "trajectory_id": trajectory.id,
-                    "formed": [_summary(library.get(u.id) or u) for u in result.units],
+                    "formed": [_summary(rt.library.get(u.id) or u) for u in result.units],
                     "rejected": [
                         {"text": u.guidance_text(), "reason": r} for u, r in result.rejected
                     ],
@@ -283,10 +444,55 @@ def create_app(library: ExperienceLibrary, llm: LLM, *, provider: str | None = N
                 }
             )
 
+    @app.post("/api/documents")
+    def learn_from_document(body: DocumentIn) -> JSONResponse:
+        """Theory learning: read an article or paper and form candidates from it."""
+        try:
+            document = body.read()  # fetching happens outside the library lock
+        except DocumentError as exc:
+            raise HTTPException(422, f"could not read the document: {exc}") from exc
+        with lock:
+            try:
+                result = rt.library.learn_from_document(
+                    document,
+                    focus=body.focus,
+                    task_family=body.task_family or None,
+                    max_units=body.max_units,
+                    review=body.review,
+                )
+            except DocumentError as exc:
+                raise HTTPException(422, str(exc)) from exc
+            formed = result.units
+            plan = rt.library.maintain(formed, sweep=False) if body.maintain and formed else None
+            reading = result.source
+            return respond(
+                {
+                    "trajectory_id": reading.id if reading else None,
+                    "document": {
+                        "title": document.title,
+                        "source": document.source,
+                        "kind": document.kind,
+                        "chars": len(document.text),
+                        "passages": len(reading.steps) if reading else 0,
+                    },
+                    "formed": [
+                        _summary(rt.library.get(u.id) or u)
+                        | {"evidence": [_evidence(rt.library, e) for e in u.evidence]}
+                        for u in formed
+                    ],
+                    "rejected": [
+                        {"text": u.guidance_text(), "reason": r} for u, r in result.rejected
+                    ],
+                    "errors": result.errors,
+                    "cost": result.cost.model_dump() if result.cost else None,
+                    **(_plan(plan) if plan else {"decisions": [], "notes": []}),
+                }
+            )
+
     @app.get("/api/trajectories/{trajectory_id}")
     def get_trajectory(trajectory_id: str) -> JSONResponse:
         with lock:
-            trajectory = library.store.get_trajectory(trajectory_id)
+            trajectory = rt.library.store.get_trajectory(trajectory_id)
         if trajectory is None:
             raise HTTPException(404, f"no trajectory {trajectory_id}")
         return respond(trajectory.model_dump(mode="json"))
@@ -294,8 +500,40 @@ def create_app(library: ExperienceLibrary, llm: LLM, *, provider: str | None = N
     @app.post("/api/maintain")
     def maintain(body: MaintainIn) -> JSONResponse:
         with lock:
-            plan = library.maintain(dry_run=body.dry_run, sweep=body.sweep)
+            plan = rt.library.maintain(dry_run=body.dry_run, sweep=body.sweep)
             return respond(_plan(plan))
+
+    @app.post("/api/review")
+    def review(body: ReviewIn) -> JSONResponse:
+        """Score units already in the library and give feedback, one model call each. The lock
+        is held per unit, so the page stays usable while a long run goes on."""
+        with lock:
+            if rt.library.llm is None:
+                raise HTTPException(422, "reviewing needs a model; configure one in Settings")
+            pool = (
+                [u for u in (rt.library.get(i) for i in body.unit_ids) if u is not None]
+                if body.unit_ids
+                else rt.library.units(status=REVIEWABLE)
+            )
+        pool.sort(key=lambda u: u.created_at)
+        todo = [u.id for u in pool if body.redo or u.review is None][: body.limit]
+        reviewed: list[ExperienceUnit] = []
+        errors: list[str] = []
+        cost = Cost()
+        for unit_id in todo:
+            with lock:
+                run = rt.library.review([unit_id], redo=True)
+            reviewed += run.reviewed
+            errors += run.errors
+            cost = cost + (run.cost or Cost())
+        return respond(
+            {
+                "reviewed": [_summary(u) for u in reviewed],
+                "skipped": len(pool) - len(todo),
+                "errors": errors,
+                "cost": cost.model_dump(),
+            }
+        )
 
     @app.get("/api/units")
     def units(
@@ -305,7 +543,7 @@ def create_app(library: ExperienceLibrary, llm: LLM, *, provider: str | None = N
         q: str | None = None,
     ) -> JSONResponse:
         with lock:
-            found = library.units(status=status or None, form=form or None)
+            found = rt.library.units(status=status or None, form=form or None)
         if family:
             found = [u for u in found if u.task_family == family]
         if q:
@@ -317,17 +555,18 @@ def create_app(library: ExperienceLibrary, llm: LLM, *, provider: str | None = N
     @app.get("/api/units/{unit_id}")
     def unit(unit_id: str) -> JSONResponse:
         with lock:
-            shown = tools.show(unit_id)
+            shown = rt.tools.show(unit_id)
             if "error" in shown:
                 raise HTTPException(404, shown["error"])
-            u = library.get(unit_id)
-            gain = library.utility_gain(unit_id)
-            utility = library.utility(unit_id)
+            u = rt.library.get(unit_id)
+            gain = rt.library.utility_gain(unit_id)
+            utility = rt.library.utility(unit_id)
             shown["history"] = [
                 {**h, "mechanism_id": r.mechanism_id}
-                for h, r in zip(shown["history"], library.store.history(unit_id), strict=True)
+                for h, r in zip(shown["history"], rt.library.store.history(unit_id), strict=True)
             ]
-            shown["keys"] = [{"kind": k.kind, "text": k.text} for k in library.store.keys(unit_id)]
+            keys = rt.library.store.keys(unit_id)
+            shown["keys"] = [{"kind": k.kind, "text": k.text} for k in keys]
             shown["gain"] = {
                 "gain": gain.gain,
                 "stderr": gain.stderr,
@@ -336,7 +575,7 @@ def create_app(library: ExperienceLibrary, llm: LLM, *, provider: str | None = N
                 "describe": gain.describe(),
             }
             shown["utility"] = {"mean": utility.mean, "observations": utility.observations}
-            shown["evidence"] = [_evidence(library, e) for e in u.evidence]
+            shown["evidence"] = [_evidence(rt.library, e) for e in u.evidence]
             shown["text"] = u.guidance_text()
             shown["summary"] = _summary(u)
             return respond(shown)
@@ -347,22 +586,23 @@ def create_app(library: ExperienceLibrary, llm: LLM, *, provider: str | None = N
         form: str | None = None,
         family: str | None = None,
         q: str | None = None,
-        sort: Literal["reliability", "applied", "recent"] = "reliability",
+        sort: Literal["reliability", "review", "applied", "recent"] = "reliability",
     ) -> JSONResponse:
         """Distilled experience as cards, grouped by task family, with where each was
         distilled from and how it has been used."""
         with lock:
-            found = library.units(status=status or None, form=form or None)
+            found = rt.library.units(status=status or None, form=form or None)
             if family:
                 found = [u for u in found if (u.task_family or "") == family]
             if q:
                 needle = q.lower()
                 found = [u for u in found if needle in u.guidance_text().lower()]
-            events = library.store.list_usage()
+            events = rt.library.store.list_usage()
             trajectories: dict[str, Trajectory | None] = {}
-            cards = [_card(library, u, events, trajectories) for u in found]
+            cards = [_card(rt.library, u, events, trajectories) for u in found]
         key = {
             "reliability": lambda c: -c["reliability"],
+            "review": lambda c: -(c["review"]["score"] if c["review"] else 0.0),
             "applied": lambda c: -c["usage"]["applied"],
             "recent": lambda c: c["updated_at"],
         }[sort]
@@ -385,7 +625,7 @@ def create_app(library: ExperienceLibrary, llm: LLM, *, provider: str | None = N
     @app.post("/api/search")
     def search(body: SearchIn) -> JSONResponse:
         with lock:
-            inspection = library.inspect(body.query, context=body.context())
+            inspection = rt.library.inspect(body.query, context=body.context())
         selection = inspection.selection
         selected = {s.unit.id: s for s in selection.items}
         excluded = dict(selection.excluded)
@@ -414,40 +654,96 @@ def create_app(library: ExperienceLibrary, llm: LLM, *, provider: str | None = N
 
     @app.post("/api/eval")
     def evaluate(body: EvalIn) -> JSONResponse:
+        """Start a batch comparison in the background; poll ``/api/eval/{job}`` for progress.
+        It runs on a copy taken under the lock, so the page stays usable meanwhile."""
         references: dict[str, str] = {}
         tasks = []
         for i, t in enumerate(body.tasks):
             task_id = f"t{i + 1}"
             references[task_id] = t.reference
             tasks.append(EvalTask(t.task, family=t.family or None, id=task_id))
+        job_id = new_id("job")
+        job: dict[str, Any] = {
+            "id": job_id,
+            "status": "running",
+            "done": 0,
+            "total": len(tasks) * body.repeats * 2,
+            "result": None,
+            "error": None,
+        }
+
+        agent = rt.agent  # the job keeps the model it started with if settings change
 
         def run(task: EvalTask, lib: ExperienceLibrary | None) -> Trajectory:
             guidance = lib.utilize(task.task, context=task.context) if lib is not None else None
             answer = agent.answer(task.task, guidance.render() if guidance else None)
             verdict, _ = agent.judge(task.task, answer.output, references[task.id])
             outcome = "unknown" if verdict is None else "success" if verdict.success else "failure"
+            job["done"] += 1
             return agent.trajectory(task.task, answer, outcome, feedback_source="model")
 
-        with lock:
-            report = compare_access(run, library, tasks, repeats=body.repeats)
-        texts = {t.id: t.task for t in tasks}
-        transitions = report.transitions.model_dump()
-        return respond(
-            {
-                "success": report.success.model_dump(),
-                "transitions": {k: [texts[i] for i in v] for k, v in transitions.items()},
-                "runs": [r.model_dump() | {"task": texts[r.task_id]} for r in report.runs],
-                "cost_with": report.cost_with.model_dump(),
-                "cost_without": report.cost_without.model_dump(),
-                "preparation": report.preparation.model_dump(),
-            }
-        )
+        def work() -> None:
+            try:
+                with lock:
+                    copy = rt.library.fork()
+                report = compare_access(run, copy, tasks, repeats=body.repeats)
+                copy.close()
+                job["result"] = _report(report, {t.id: t.task for t in tasks})
+                job["status"] = "finished"
+            except Exception as exc:  # reported to the page; the library is untouched
+                job["status"], job["error"] = "failed", f"{type(exc).__name__}: {exc}"
+
+        jobs[job_id] = job
+        while len(jobs) > MAX_JOBS:
+            jobs.popitem(last=False)
+        threading.Thread(target=work, name=job_id, daemon=True).start()
+        return respond(job)
+
+    @app.get("/api/eval/{job_id}")
+    def evaluation(job_id: str) -> JSONResponse:
+        job = jobs.get(job_id)
+        if job is None:
+            raise HTTPException(404, f"no evaluation {job_id}")
+        return respond(job)
 
     app.mount("/static", StaticFiles(directory=STATIC), name="static")
     return app
 
 
+def _scrub(message: str, keys: dict[str, str]) -> str:
+    """Provider errors may quote the key they were given; keys never go back to the page."""
+    for value in keys.values():
+        value = value.strip()
+        if len(value) >= 4:
+            message = message.replace(value, "****")
+    return message
+
+
 # --- views ----------------------------------------------------------------------------------
+
+
+def _report(report, texts: dict[str, str]) -> dict[str, Any]:
+    transitions = report.transitions.model_dump()
+    return {
+        "success": report.success.model_dump(),
+        "transitions": {k: [texts[i] for i in v] for k, v in transitions.items()},
+        "runs": [r.model_dump() | {"task": texts[r.task_id]} for r in report.runs],
+        "cost_with": report.cost_with.model_dump(),
+        "cost_without": report.cost_without.model_dump(),
+        "preparation": report.preparation.model_dump(),
+    }
+
+
+def _common_family(units: list[ExperienceUnit]) -> str | None:
+    """The task family most supplied units share, if at least half of them do."""
+    counts: dict[str, int] = {}
+    for u in units:
+        if u.task_family:
+            counts[u.task_family] = counts.get(u.task_family, 0) + 1
+    if not counts:
+        return None
+    family, n = max(counts.items(), key=lambda kv: (kv[1], kv[0]))
+    return family if 2 * n >= len(units) else None
 
 
 def _finite(value: Any) -> Any:
@@ -485,6 +781,8 @@ def _summary(u: ExperienceUnit) -> dict[str, Any]:
         "flags": u.flags,
         "version": u.version,
         "formed_by": u.formed_by,
+        "source": u.source,
+        "review": u.review.model_dump(mode="json") if u.review else None,
         "updated_at": u.updated_at.isoformat(),
     }
 
@@ -519,6 +817,7 @@ def _card(
                 "trajectory_id": trajectory_id,
                 "task": t.task if t else None,
                 "outcome": t.outcome if t else None,
+                "document": document_info(t) if t else None,
                 "role": role,
                 "derived": derived,
                 "steps": [],
@@ -557,6 +856,7 @@ def _overview(
                 counts[str(value)] = counts.get(str(value), 0) + 1
         return counts
 
+    reviewed = [c for c in cards if c["review"]]
     return {
         "units": len(cards),
         "by_form": count("form"),
@@ -565,6 +865,8 @@ def _overview(
         "families": len({c["task_family"] for c in cards}),
         "trajectories": sum(1 for t in trajectories.values() if t is not None),
         "reliability": sum(c["reliability"] for c in cards) / len(cards) if cards else None,
+        "reviewed": len(reviewed),
+        "review": sum(c["review"]["score"] for c in reviewed) / len(reviewed) if reviewed else None,
         "applied": sum(c["usage"]["applied"] for c in cards),
     }
 
@@ -608,6 +910,7 @@ def _evidence(library: ExperienceLibrary, ref) -> dict[str, Any]:
         **ref.model_dump(mode="json"),
         "task": trajectory.task if trajectory else None,
         "outcome": trajectory.outcome if trajectory else None,
+        "document": document_info(trajectory) if trajectory else None,
         "steps": [s.model_dump(mode="json") for s in trajectory.steps] if trajectory else [],
     }
 

@@ -1,11 +1,38 @@
 """Builders shared by the utilization and maintenance tests."""
 
-from agentexp.llm import HashEmbedder
+import hashlib
+import re
+
+import numpy as np
+
 from agentexp.model import Condition, Conditions, EvidenceRef, ExperienceUnit, Lesson, Procedure
 from agentexp.organization import index_unit
 from agentexp.store import SQLiteGraphStore
 
-EMBEDDER = HashEmbedder()
+
+class FakeEmbedder:
+    """Test double for the vector path: a deterministic vector per word, summed and normalized,
+    so texts that share words are close. The library itself never uses it."""
+
+    def __init__(self, dim: int = 64, name: str = "fake") -> None:
+        self.dim = dim
+        self.name = name
+
+    def embed(self, texts):
+        out = []
+        for text in texts:
+            vec = np.zeros(self.dim)
+            for word in re.findall(r"\w+", text.lower()):
+                seed = int.from_bytes(hashlib.blake2b(word.encode(), digest_size=8).digest(), "big")
+                vec += np.random.default_rng(seed).standard_normal(self.dim)
+            norm = np.linalg.norm(vec)
+            out.append((vec / norm if norm else vec).tolist())
+        return out
+
+
+# Vector-dependent tests (duplicates, similarity links) use the fake embedder; the library
+# default is no embedder, which tests reach with ``ExperienceLibrary(store)``.
+EMBEDDER = FakeEmbedder()
 
 
 def admit(store: SQLiteGraphStore, unit: ExperienceUnit) -> ExperienceUnit:

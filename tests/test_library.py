@@ -185,7 +185,7 @@ def test_trajectory_reexport():
 
 
 def test_library_refuses_a_different_embedder_until_reindexed(tmp_path, repair_trajectory):
-    from agentexp.llm import HashEmbedder
+    from helpers import FakeEmbedder
 
     path = tmp_path / "exp.db"
     lib = ExperienceLibrary.open(path)
@@ -195,8 +195,8 @@ def test_library_refuses_a_different_embedder_until_reindexed(tmp_path, repair_t
     import pytest
 
     with pytest.raises(ValueError, match="reindex"):
-        ExperienceLibrary.open(path, embedder=HashEmbedder(dim=64, name="hash64"))
-    lib = ExperienceLibrary.open(path, embedder=HashEmbedder(dim=64, name="hash64"), reindex=True)
+        ExperienceLibrary.open(path, embedder=FakeEmbedder(dim=64, name="fake64"))
+    lib = ExperienceLibrary.open(path, embedder=FakeEmbedder(dim=64, name="fake64"), reindex=True)
     assert len(lib.store.keys(lib.units(status="admitted")[0].id)[0].vector) == 64
     assert lib.utilize("Fix the failing tests", NEW_FAILURE).decision == "use"
 

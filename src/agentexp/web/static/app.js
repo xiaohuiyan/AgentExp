@@ -28,7 +28,12 @@ async function api(path, body, method) {
   const data = await response.json().catch(() => ({}));
   if (!response.ok) {
     const detail = data.detail;
-    throw new Error(typeof detail === "string" ? detail : detail ? JSON.stringify(detail) : response.statusText);
+    const message = typeof detail === "string" ? detail
+      : detail && detail.message ? detail.message
+      : detail ? JSON.stringify(detail) : response.statusText;
+    const error = new Error(message);
+    error.code = detail && detail.code;
+    throw error;
   }
   return data;
 }
@@ -69,6 +74,12 @@ function renderText(text) {
 }
 
 const badge = (text, cls = "") => h("span", { class: `badge ${cls || text}` }, text);
+// A badge for an enumerated value: localized label, colored by the raw value.
+const label = (kind, value) => {
+  const key = `${kind}.${value}`;
+  return (MESSAGES[LANG] && MESSAGES[LANG][key]) || MESSAGES.en[key] || value;
+};
+const tag = (kind, value, cls) => badge(label(kind, value), cls || value);
 const fmt = (n, d = 2) => (n === null || n === undefined ? "–" : Number(n).toFixed(d));
 const pct = (n) => (n === null || n === undefined ? "–" : `${Math.round(n * 100)}%`);
 const tokens = (cost) => (cost ? (cost.input_tokens || 0) + (cost.output_tokens || 0) : 0);
@@ -95,81 +106,159 @@ function table(headers, rows) {
     h("tbody", {}, rows));
 }
 
-// --- status ------------------------------------------------------------------------------
+// --- status (sidebar footer) -------------------------------------------------------------
 
 async function refreshStatus() {
   try {
     const s = await api("/api/status");
     state.status = s;
     const units = s.stats.units || {};
-    const box = $("#status");
-    box.replaceChildren(
-      h("span", { class: "pill" }, "LLM ", h("b", {}, [s.llm.provider, s.llm.model].filter(Boolean).join(" · "))),
-      h("span", { class: "pill" }, "embed ", h("b", {}, s.embedder)),
-      h("span", { class: "pill", title: s.mechanism }, "mech ", h("b", {}, s.mechanism.replace("mech_", "").slice(0, 6))),
-      h("span", { class: "pill" }, "admitted ", h("b", {}, units.admitted || 0),
-        units.candidate ? ` · candidate ${units.candidate}` : ""),
-    );
+    const row = (label, value, title) => [h("dt", {}, label), h("dd", { title: title || value }, value)];
+    $("#status").replaceChildren(h("dl", { class: "status" },
+      row(t("status.model"), [s.llm.provider, s.llm.model].filter((x, i, a) => x && a.indexOf(x) === i).join(" · ")),
+      row(t("status.embedder"), s.embedder),
+      row(t("status.mechanism"), s.mechanism.replace("mech_", "").slice(0, 8), s.mechanism),
+      h("div", { class: "count-row" },
+        badge(`${t("status.admitted")} ${units.admitted || 0}`, "admitted"),
+        units.candidate ? badge(`${t("status.candidate")} ${units.candidate}`, "candidate") : "",
+        units.deferred ? badge(`${t("status.deferred")} ${units.deferred}`, "deferred") : "")));
     $("#empty-banner").classList.toggle("hidden", (units.admitted || 0) > 0);
   } catch (err) {
     toast(err.message, true);
   }
 }
 
-// --- compare -----------------------------------------------------------------------------
+// --- compare: a conversation thread ------------------------------------------------------
+// Each turn is one task answered twice, without and with experience. Turns live for the
+// session; the library keeps what is learned from them.
+
+state.turns = [];
+
+const SUGGESTIONS = [
+  { task: "Make the failing tests of the inventory service pass: pytest fails with ModuleNotFoundError: No module named 'yaml'", family: "python-test-repair" },
+  { task: "Publish version 2.0.0 of the docs-site package", family: "python-release" },
+  { task: "The billing service tests fail with ModuleNotFoundError: No module named 'stripe'. Fix it.", family: "python-test-repair" },
+];
+
+function renderSuggestions() {
+  $("#cmp-suggestions").replaceChildren(...SUGGESTIONS.map((s) => h("button", {
+    class: "suggestion",
+    onclick: () => { $("#cmp-task").value = s.task; $("#cmp-family").value = s.family; autosize(); updateOptionsCount(); $("#cmp-task").focus(); },
+  }, s.task, h("small", {}, s.family))));
+}
+
+function autosize() {
+  const el = $("#cmp-task");
+  el.style.height = "auto";
+  el.style.height = `${Math.min(el.scrollHeight, window.innerHeight * 0.4)}px`;
+}
+
+function updateOptionsCount() {
+  const n = ["executor", "role", "family", "permissions", "reference"]
+    .filter((k) => $(`#cmp-${k}`).value.trim()).length;
+  const count = $("#cmp-options-count");
+  count.textContent = n;
+  count.classList.toggle("hidden", !n);
+}
 
 async function runCompare() {
   const task = $("#cmp-task").value.trim();
   if (!task) return $("#cmp-task").focus();
-  const note = $("#cmp-busy");
-  note.dataset.busy = "compare.running";
-  const data = await busy($("#cmp-run"), () => api("/api/compare", { task, ...contextFrom("cmp") }), note);
-  if (!data) return;
-  state.compare = { data, judgements: {}, learned: null };
-  renderCompare();
-  refreshStatus();
-}
-
-function renderCompare() {
-  const c = state.compare;
-  if (!c) return;
-  $("#cmp-result").classList.remove("hidden");
-  $("#cmp-learn").classList.remove("hidden");
-  for (const side of ["left", "right"]) {
-    const root = $(`#side-${side}`);
-    const r = c.data[side];
-    $("[data-meta]", root).textContent =
-      `${fmt(r.seconds, 1)} ${t("meta.seconds")} · ${tokens(r.cost)} ${t("meta.tokens")}`;
-    const output = $("[data-output]", root);
-    output.replaceChildren(r.error ? h("p", { class: "error" }, r.error) : renderText(r.output));
-    renderJudge(side, $("[data-judge]", root));
+  const context = contextFrom("cmp");
+  const turn = { task, context, reference: $("#cmp-reference").value, data: null, judgements: {}, learned: null };
+  turn.el = $("#turn-template").content.firstElementChild.cloneNode(true);
+  applyI18n(turn.el);
+  state.turns.push(turn);
+  $("#cmp-empty").classList.add("hidden");
+  $("#thread").append(turn.el);
+  $("#cmp-task").value = "";
+  autosize();
+  renderTurn(turn);
+  renderHistory();
+  scrollToTurn(turn);
+  const button = $("#cmp-run");
+  button.disabled = true;
+  try {
+    turn.data = await api("/api/compare", { task, ...context });
+    $("[data-learn-family]", turn.el).value = turn.data.suggested_family || context.task_family || "";
+    refreshStatus();
+  } catch (err) {
+    turn.error = err.message;
+  } finally {
+    button.disabled = false;
   }
-  renderGuidance($("#side-right"), c.data.right);
-  renderLearned();
+  renderTurn(turn);
 }
 
-function renderGuidance(root, right) {
+function scrollToTurn(turn) {
+  turn.el.scrollIntoView({ behavior: "smooth", block: "start" });
+}
+
+function renderHistory() {
+  const box = $("#history");
+  if (!state.turns.length) return box.replaceChildren(h("div", { class: "history-empty" }, t("nav.historyEmpty")));
+  box.replaceChildren(...state.turns.slice().reverse().map((turn) => h("button", {
+    class: "history-item", title: turn.task,
+    onclick: () => { showTab("compare"); scrollToTurn(turn); closeSidebar(); },
+  }, turn.task)));
+}
+
+function renderTurn(turn) {
+  const el = turn.el;
+  const c = turn.context;
+  $("[data-task]", el).textContent = turn.task;
+  $("[data-context]", el).replaceChildren(
+    ...[c.task_family, c.executor, c.role && `role:${c.role}`, ...(c.permissions || []).map((p) => `permission:${p}`)]
+      .filter(Boolean).map((x) => badge(x)));
+  const d = turn.data;
+  $("[data-pending]", el).classList.toggle("hidden", Boolean(d || turn.error));
+  if (turn.error) {
+    $("[data-answers]", el).classList.add("hidden");
+    const pending = $("[data-pending]", el);
+    pending.classList.remove("hidden");
+    pending.replaceChildren(h("span", { class: "error" }, `${t("error.generic")}: ${turn.error}`));
+    return;
+  }
+  if (!d) return;
+  for (const side of ["left", "right"]) {
+    const root = $(`[data-side="${side}"]`, el);
+    const r = d[side];
+    $("[data-meta]", root).textContent = `${fmt(r.seconds, 1)} s · ${tokens(r.cost)} ${t("meta.tokens")}`;
+    $("[data-output]", root).replaceChildren(r.error ? h("p", { class: "error" }, r.error) : renderText(r.output));
+    renderJudge(turn, side, $("[data-judge]", root));
+  }
+  $("[data-answers]", el).classList.remove("hidden");
+  renderGuidance(turn);
+  $("[data-learn]", el).classList.remove("hidden");
+  renderConflict(turn);
+  renderLearned(turn);
+}
+
+function renderGuidance(turn) {
+  const right = turn.data.right;
   const g = right.guidance;
-  const box = $("[data-guidance]", root);
-  $("summary", box).textContent = g.items.length
-    ? `${t("compare.guidanceTitle")} (${g.items.length})`
-    : t("compare.noGuidance");
   const f = right.funnel;
+  const box = $("[data-guidance]", turn.el);
+  box.classList.remove("hidden");
+  $("[data-tool-title]", box).textContent = g.items.length
+    ? t("compare.consulted", { n: g.items.length })
+    : t("compare.consultedNone");
+  $("[data-tool-meta]", box).textContent = [
+    `${t("compare.retrieved")} ${f.retrieved} → ${t("compare.selected")} ${f.selected} → ${t("compare.supplied")} ${f.supplied}`,
+    right.consult_cost ? `${fmt(right.consult_cost.seconds * 1000, 0)} ms` : "",
+  ].filter(Boolean).join(" · ");
   $("[data-funnel]", box).replaceChildren(
     h("span", { class: "step" }, `${t("compare.retrieved")} ${f.retrieved}`), "→",
     h("span", { class: "step" }, `${t("compare.selected")} ${f.selected}`), "→",
-    h("span", { class: "step" }, `${t("compare.supplied")} ${f.supplied}`),
-    right.consult_cost ? h("span", { class: "muted" }, `· ${fmt(right.consult_cost.seconds * 1000, 0)} ms`) : "",
-  );
+    h("span", { class: "step" }, `${t("compare.supplied")} ${f.supplied}`));
   $("[data-items]", box).replaceChildren(...g.items.map((item) => h("div", { class: "item" },
-    h("div", {}, badge(item.form, "accent"), unitLink(item.unit_id)),
+    h("div", {}, badge(t(`form.${item.form}`), "accent"), unitLink(item.unit_id)),
     h("div", { class: "text" }, item.text),
     h("div", { class: "sub" }, `${t("col.when")}: ${item.when} · ${t("col.reliability")} ${fmt(item.reliability)}`),
-    item.open_checks.length ? h("div", { class: "sub" }, `⚑ ${item.open_checks.join("; ")}`) : "",
-  )));
+    item.open_checks.length ? h("div", { class: "sub" }, `⚑ ${item.open_checks.join("; ")}`) : "")));
   $("[data-rendered]", box).textContent = g.rendered || "—";
   const excluded = f.excluded || [];
-  $("[data-excluded]", box).replaceChildren(excluded.length ? h("details", {},
+  $("[data-excluded]", box).replaceChildren(excluded.length ? h("details", { class: "raw" },
     h("summary", {}, `${t("compare.excluded")} (${excluded.length})`),
     excluded.map((x) => h("div", { class: "item" },
       h("div", {}, badge("excluded"), unitLink(x.unit_id)),
@@ -177,49 +266,87 @@ function renderGuidance(root, right) {
       h("div", { class: "text" }, short(x.text, 220))))) : "");
 }
 
-function renderJudge(side, root) {
-  const verdict = state.compare.judgements[side];
-  const feedback = h("input", { placeholder: t("compare.feedback") });
-  const send = (body) => busy(root.querySelector("button"), async () => {
-    const res = await api("/api/judge", { compare_id: state.compare.data.id, side, ...body });
-    state.compare.judgements[side] = res;
-    renderJudge(side, root);
-  });
-  root.replaceChildren(
-    h("button", { class: "ok", onclick: () => send({ success: true, feedback: feedback.value }) }, t("compare.success")),
-    h("button", { class: "no", onclick: () => send({ success: false, feedback: feedback.value }) }, t("compare.failure")),
-    feedback,
-    h("button", { class: "ghost", onclick: () => send({ auto: true, reference: $("#cmp-reference").value }) }, t("compare.auto")),
-    verdict ? h("div", { class: "verdict" },
-      badge(verdict.success ? "success" : "failure"),
-      h("span", { class: "muted" }, `${t("compare.judgedBy")} ${verdict.source}`),
-      verdict.feedback ? ` — ${verdict.feedback}` : "") : "",
-  );
+const ICON_UP = '<svg viewBox="0 0 24 24"><path d="M7 11v9H4v-9zM7 11l4-8a2 2 0 0 1 3 2l-1 5h6a2 2 0 0 1 2 2.3l-1.3 6A2 2 0 0 1 17.7 20H7"/></svg>';
+const ICON_DOWN = '<svg viewBox="0 0 24 24"><path d="M17 13V4h3v9zM17 13l-4 8a2 2 0 0 1-3-2l1-5H5a2 2 0 0 1-2-2.3l1.3-6A2 2 0 0 1 6.3 4H17"/></svg>';
+const ICON_SPARK = '<svg viewBox="0 0 24 24"><path d="M12 3l1.8 5.2L19 10l-5.2 1.8L12 17l-1.8-5.2L5 10l5.2-1.8zM19 16l.8 2.2L22 19l-2.2.8L19 22l-.8-2.2L16 19l2.2-.8z"/></svg>';
+
+function iconButton(svg, label, attrs) {
+  const button = h("button", attrs, label);
+  button.insertAdjacentHTML("afterbegin", svg); // static markup defined above, never data
+  return button;
 }
 
-async function learn() {
-  const c = state.compare;
-  if (!Object.keys(c.judgements).length) return toast(t("compare.judgeFirst"), true);
-  const data = await busy($("#cmp-learn-btn"), () => api("/api/learn", { compare_id: c.data.id }));
+function renderJudge(turn, side, root) {
+  const verdict = turn.judgements[side];
+  const feedback = h("input", { placeholder: t("compare.feedback") });
+  const send = (button, body) => busy(button, async () => {
+    const res = await api("/api/judge", { compare_id: turn.data.id, side, ...body });
+    turn.judgements[side] = res;
+    if (res.conflict) $("[data-learn-admit]", turn.el).checked = false;
+    renderJudge(turn, side, root);
+    renderConflict(turn);
+  });
+  const on = (ok) => verdict && verdict.source === "human" && verdict.success === ok ? " on" : "";
+  const plain = (key) => t(key).replace(/^[✓✗]\s*/, "");
+  const up = iconButton(ICON_UP, plain("compare.success"), { class: `ok${on(true)}`, title: t("compare.success") });
+  const down = iconButton(ICON_DOWN, plain("compare.failure"), { class: `no${on(false)}`, title: t("compare.failure") });
+  const auto = iconButton(ICON_SPARK, t("compare.auto"), { class: "ghost", title: t("compare.autoHint") });
+  up.addEventListener("click", () => send(up, { success: true, feedback: feedback.value }));
+  down.addEventListener("click", () => send(down, { success: false, feedback: feedback.value }));
+  auto.addEventListener("click", () => send(auto, { auto: true, reference: turn.reference }));
+  root.replaceChildren(up, down, feedback, auto,
+    verdict ? h("div", { class: "verdict" },
+      tag("outcome", verdict.success ? "success" : "failure"),
+      `${t("compare.judgedBy")} ${t(`source.${verdict.source}`)}`,
+      verdict.feedback ? ` — ${verdict.feedback}` : "",
+      verdict.conflict ? badge(`⚠ ${t("compare.conflictBadge")}`, "flag") : "") : "");
+}
+
+function renderConflict(turn) {
+  const judged = Object.values(turn.judgements);
+  $("[data-conflict]", turn.el).classList.toggle("hidden", !judged.some((v) => v.conflict));
+}
+
+async function learn(turn) {
+  if (!Object.keys(turn.judgements).length) return toast(t("compare.judgeFirst"), true);
+  const button = $("[data-learn-btn]", turn.el);
+  const data = await busy(button, () => api("/api/learn", {
+    compare_id: turn.data.id,
+    task_family: $("[data-learn-family]", turn.el).value.trim() || null,
+    maintain: $("[data-learn-admit]", turn.el).checked,
+  }));
   if (!data) return;
-  c.learned = data;
-  renderLearned();
+  turn.learned = data;
+  renderLearned(turn);
   refreshStatus();
 }
 
-function renderLearned() {
-  const box = $("#cmp-learned");
-  const data = state.compare && state.compare.learned;
-  if (!data) return box.replaceChildren();
-  $("#cmp-learn-btn").disabled = true;
-  box.replaceChildren(renderFormation(data));
+function renderLearned(turn) {
+  const button = $("[data-learn-btn]", turn.el);
+  if (!button.dataset.wired) {
+    button.dataset.wired = "1";
+    button.addEventListener("click", () => learn(turn));
+  }
+  button.disabled = Boolean(turn.learned);
+  $("[data-learned]", turn.el).replaceChildren(turn.learned ? renderFormation(turn.learned) : "");
+}
+
+function newSession() {
+  showTab("compare");
+  $("#cmp-task").value = "";
+  for (const k of ["executor", "role", "family", "permissions", "reference"]) $(`#cmp-${k}`).value = "";
+  updateOptionsCount();
+  autosize();
+  $("#cmp-task").focus();
+  $("#thread").scrollTo({ top: 0 });
+  closeSidebar();
 }
 
 function renderFormation(data) {
   const parts = [];
   parts.push(h("h4", {}, t("compare.formed")));
   parts.push(data.formed.length ? data.formed.map((u) => h("div", { class: "item" },
-    h("div", {}, badge(u.status), badge(u.form, "accent"), unitLink(u.id)),
+    h("div", {}, tag("state", u.status), tag("form", u.form, "accent"), unitLink(u.id)),
     h("div", { class: "text" }, u.text),
     h("div", { class: "sub" }, `${t("col.when")}: ${u.when}`))) : h("p", { class: "muted" }, t("compare.nothingFormed")));
   if (data.rejected && data.rejected.length) {
@@ -237,7 +364,7 @@ function renderFormation(data) {
 function decisionsTable(decisions) {
   return table([t("col.operation"), t("col.unit"), t("col.check"), t("col.reason")],
     decisions.map((d) => h("tr", {},
-      h("td", {}, badge(d.operation)), h("td", {}, unitLink(d.unit_id)),
+      h("td", {}, tag("op", d.operation)), h("td", {}, unitLink(d.unit_id)),
       h("td", {}, d.check_level), h("td", {}, d.reason))));
 }
 
@@ -264,11 +391,13 @@ function renderExperience() {
   const dist = (counts, prefix) => h("div", { class: "dist" },
     Object.entries(counts).map(([k, n]) => badge(`${t(`${prefix}.${k}`)} ${n}`, "accent")));
   $("#xp-overview").replaceChildren(
-    stat(t("xp.total"), o.units, dist(o.by_form, "form")),
+    stat(t("xp.total"), o.units, h("div", {}, dist(o.by_form, "form"), dist(o.by_type, "type"))),
     stat(t("xp.sources"), o.trajectories, h("div", { class: "dist" }, badge(t("xp.families", { n: o.families })))),
     stat(t("xp.avgReliability"), fmt(o.reliability), o.reliability !== null
       ? h("div", { class: "bar" }, h("span", { style: `width:${Math.round(o.reliability * 100)}%` })) : ""),
-    stat(t("xp.applied"), o.applied, dist(o.by_type, "type")),
+    stat(t("xp.reviewScore"), o.review === null ? "–" : `${fmt(o.review, 1)}/5`,
+      h("div", { class: "sub muted" }, t("xp.reviewedOf", { n: o.reviewed, total: o.units }))),
+    stat(t("xp.applied"), o.applied),
   );
   const box = $("#xp-groups");
   if (!d.groups.length) return box.replaceChildren(h("div", { class: "card muted" }, t("xp.empty")));
@@ -297,6 +426,14 @@ function experienceCard(u) {
   } else {
     body = [h("div", { class: "body" }, g.text)];
   }
+  // Analysis and reasoning: what the problem is and how to decide, so the unit transfers.
+  // They follow the directive (a lesson's text, a procedure's name and description).
+  if (g.kind !== "precedent") {
+    const why = [["xp.analysis", g.analysis], ["xp.reasoning", g.reasoning]]
+      .filter(([, text]) => text)
+      .map(([key, text]) => h("div", {}, h("div", { class: "label" }, t(key)), h("div", { class: "body" }, text)));
+    body.splice(g.kind === "procedure" ? 2 : 1, 0, ...why);
+  }
   const conditions = u.conditions.map((c) => h("span", { class: `chip${c.essential ? " essential" : ""}` },
     c.statement, c.key ? h("code", {}, c.key) : ""));
   const success = u.usage.applied ? ` · ${pct(u.usage.success / u.usage.applied)} ✓` : "";
@@ -305,7 +442,9 @@ function experienceCard(u) {
       badge(t(`form.${u.form}`), "accent"),
       ...u.types.map((x) => badge(t(`type.${x}`), x === "failure" ? "bad" : x === "success" ? "good" : "")),
       u.granularity !== "task" ? badge(u.granularity) : "",
-      u.status !== "admitted" ? badge(u.status) : "",
+      u.status !== "admitted" ? tag("state", u.status) : "",
+      isDocumentUnit(u) ? badge(`📄 ${t("reading.notObserved")}`, "flag") : "",
+      u.review ? badge(`${t("reading.reviewScore")} ${fmt(u.review.score, 1)}/5`, reviewLevel(u.review.score)) : "",
       ...u.flags.filter((f) => f.startsWith("review:")).slice(0, 2).map((f) => badge(f.replace("review:", "⚑ ").split(":")[0], "flag")),
       unitLink(u.id)),
     h("div", {}, body),
@@ -320,15 +459,27 @@ function experienceCard(u) {
       h("div", {}, h("div", { class: "label" }, t("xp.gain")),
         h("span", { class: "v" }, u.gain === null ? "–" : `${u.gain >= 0 ? "+" : ""}${fmt(u.gain)}`),
         u.gain_stderr !== null && u.gain !== null ? h("span", { class: "muted" }, ` ± ${fmt(u.gain_stderr)}`) : "")),
+    renderReview(u.review),
     h("details", {},
       h("summary", {}, `${t("xp.distilledFrom")} ${u.sources.length} · ${t("xp.formedBy")} ${u.formed_by || u.origin}`,
         u.lineage.length ? ` · ${t("xp.merged", { n: u.lineage.length })}` : ""),
       u.sources.map((src) => h("div", { class: `source ${src.outcome || ""}` },
         h("div", {}, src.outcome ? badge(src.outcome) : "", src.role === "contradicts" ? badge("contradicts", "bad") : "",
-          src.derived ? badge(t("xp.derived")) : "", src.task || src.trajectory_id),
+          src.derived ? badge(t("xp.derived")) : "",
+          src.document ? `📄 ${src.document.title}` : src.task || src.trajectory_id),
         h("div", { class: "acts" }, src.steps.map((step) => h("div", { class: step.error ? "err" : "" },
           `${step.index}. ${short(step.action, 110)}`)))))),
   );
+}
+
+// Review every unit shown on this page's statuses that has no review yet (or all, with redo).
+async function reviewExperience() {
+  const redo = $("#xp-redo").checked;
+  const data = await busy($("#xp-review"), () => api("/api/review", { redo }), $("#xp-review-note"));
+  if (!data) return;
+  toast(t("xp.reviewDone", { n: data.reviewed.length, skipped: data.skipped }) +
+    (data.errors.length ? ` · ${t("xp.reviewFailed", { n: data.errors.length })}` : ""), data.errors.length > 0);
+  loadExperience();
 }
 
 // --- library -----------------------------------------------------------------------------
@@ -355,7 +506,7 @@ function renderLibrary() {
     h("thead", {}, h("tr", {}, [t("col.status"), t("col.form"), t("col.guidance"), t("col.when"),
       t("col.reliability"), t("col.family")].map((x) => h("th", {}, x)))),
     h("tbody", {}, rows.map((u) => h("tr", { class: "clickable", onclick: () => openUnit(u.id) },
-      h("td", {}, badge(u.status)), h("td", {}, u.form),
+      h("td", {}, tag("state", u.status)), h("td", {}, label("form", u.form)),
       h("td", { class: "text" }, short(u.text), u.flags.length ? h("div", { class: "sub muted" }, u.flags.join(" · ")) : ""),
       h("td", { class: "muted" }, short(u.when, 90)),
       h("td", { class: "num" }, fmt(u.reliability)), h("td", {}, u.task_family || "–")))),
@@ -372,6 +523,7 @@ async function openUnit(id) {
   state.drawer = d;
   renderDrawer();
   $("#drawer").classList.remove("hidden");
+  $("#drawer-scrim").classList.remove("hidden");
 }
 
 function renderDrawer() {
@@ -382,7 +534,7 @@ function renderDrawer() {
   const kv = (pairs) => h("dl", { class: "kv" }, pairs.filter(([, v]) => v !== undefined && v !== null && v !== "")
     .map(([k, v]) => [h("dt", {}, k), h("dd", {}, v)]));
   $("#drawer-body").replaceChildren(
-    h("div", {}, badge(s.status), badge(s.form, "accent"), badge(u.origin), badge(`check: ${s.check_level}`),
+    h("div", {}, tag("state", s.status), tag("form", s.form, "accent"), tag("origin", u.origin, "plain"), badge(`${label("misc", "check")}: ${s.check_level}`, "plain"),
       ...s.flags.map((f) => badge(f, "flag"))),
     h("h4", {}, t("drawer.guidance")), renderText(d.text),
     h("h4", {}, t("drawer.conditions")),
@@ -404,9 +556,9 @@ function renderDrawer() {
       ["lineage", (u.lineage || []).length ? h("span", {}, u.lineage.map((id) => [unitLink(id), " "])) : ""],
     ]),
     h("h4", {}, t("drawer.evidence")),
-    d.evidence.length ? d.evidence.map(renderEvidence) : h("p", { class: "muted" }, t("common.none")),
+    h("div", {}, d.evidence.length ? d.evidence.map((e) => renderEvidence(e)) : h("p", { class: "muted" }, t("common.none"))),
     h("h4", {}, t("drawer.keys")),
-    d.keys.map((k) => h("div", { class: "item" }, badge(k.kind, "accent"), short(k.text, 240))),
+    h("div", {}, d.keys.map((k) => h("div", { class: "item" }, badge(k.kind, "accent"), short(k.text, 240)))),
     h("h4", {}, t("drawer.relations")),
     d.relations.length ? table(["type", "", "check"], d.relations.map((r) => {
       const other = r.src === u.id ? r.dst : r.src;
@@ -420,8 +572,13 @@ function renderDrawer() {
   );
 }
 
+function isDocumentUnit(u) {
+  return (u.source || "").startsWith("doc:");
+}
+
 function renderEvidence(e) {
   const [start, end] = e.step_span || [0, e.steps.length - 1];
+  if (e.document) return renderPassages(e, start, end);
   return h("div", { class: "item" },
     h("div", {}, badge(e.role, e.role === "supports" ? "good" : "bad"), e.outcome ? badge(e.outcome) : "",
       e.derived ? badge("derived") : "", h("span", { class: "muted" }, ` ${e.trajectory_id} · steps ${start}–${end}`)),
@@ -429,6 +586,134 @@ function renderEvidence(e) {
     h("div", { class: "steps" }, e.steps.map((step, i) => h("div", { class: `step${i >= start && i <= end ? " cited" : ""}` },
       h("div", { class: "mono" }, `${i}. ${step.action}`),
       step.observation ? h("div", { class: "obs" }, short(step.observation, 300)) : ""))));
+}
+
+// A document's evidence: only the cited passages, with the quote the unit rests on.
+function renderPassages(e, start, end) {
+  const quote = (e.note || "").replace(/^quote:\s*/, "");
+  const doc = e.document;
+  return h("div", { class: "item" },
+    h("div", {}, badge(e.role, e.role === "supports" ? "good" : "bad"), e.derived ? badge("derived") : "",
+      `📄 ${doc.title}`, h("span", { class: "muted" }, ` · ${t("reading.passage")} ${start === end ? start : `${start}–${end}`}`),
+      doc.source && /^https?:\/\//.test(doc.source)
+        ? h("a", { class: "link", href: doc.source, target: "_blank", rel: "noopener noreferrer" }, doc.source)
+        : doc.source ? h("span", { class: "muted" }, ` · ${doc.source}`) : ""),
+    quote ? h("div", { class: "quote" }, quote) : "",
+    e.steps.slice(start, end + 1).map((step, i) => h("div", { class: "passage" },
+      h("span", { class: "mono" }, `[${start + i}] `), short(step.observation, 600))));
+}
+
+// --- theory learning -------------------------------------------------------------------------
+
+function readingKind() {
+  return $("#rd-kind button.active").dataset.kind;
+}
+
+function setReadingKind(kind) {
+  document.querySelectorAll("#rd-kind button").forEach((b) => b.classList.toggle("active", b.dataset.kind === kind));
+  document.querySelectorAll(".rd-input").forEach((el) => el.classList.toggle("hidden", el.dataset.kind !== kind));
+}
+
+function fileAsBase64(file) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result).split(",", 2)[1] || "");
+    reader.onerror = () => reject(reader.error);
+    reader.readAsDataURL(file);
+  });
+}
+
+async function learnDocument() {
+  const kind = readingKind();
+  const body = {
+    kind,
+    title: $("#rd-title").value.trim(),
+    source: $("#rd-source").value.trim(),
+    focus: $("#rd-focus").value.trim(),
+    task_family: $("#rd-family").value.trim() || null,
+    max_units: Number($("#rd-max").value) || 12,
+    review: $("#rd-review").checked,
+    maintain: $("#rd-maintain").checked,
+  };
+  if (kind === "text") body.text = $("#rd-text").value;
+  if (kind === "url") body.url = $("#rd-url").value.trim();
+  if (kind === "file") {
+    const file = $("#rd-file").files[0];
+    if (!file) return toast(t("reading.needInput"), true);
+    body.filename = file.name;
+    body.data_base64 = await fileAsBase64(file);
+  }
+  if ((kind === "text" && !body.text.trim()) || (kind === "url" && !body.url)) return toast(t("reading.needInput"), true);
+  const data = await busy($("#rd-run"), () => api("/api/documents", body), $("#rd-note"));
+  if (!data) return;
+  state.reading = data;
+  renderReadingResult();
+  refreshStatus();
+}
+
+// A candidate's review: overall score, feedback, and the per-criterion scores with comments.
+const reviewLevel = (score) => (score >= 4 ? "good" : score >= 3 ? "warn" : "bad");
+function renderReview(r) {
+  if (!r) return "";
+  return h("div", { class: `review ${reviewLevel(r.score)}` },
+    h("div", { class: "review-head" },
+      h("span", { class: "review-score" }, `${fmt(r.score, 1)}/5`),
+      h("span", { class: "review-title" }, t("reading.reviewScore"))),
+    h("div", { class: "review-feedback" }, `${t("reading.feedback")}: ${r.feedback}`),
+    h("details", { class: "folded" },
+      h("summary", {}, t("reading.criteria")),
+      h("table", { class: "review-criteria" }, r.criteria.map((c) =>
+        h("tr", {},
+          h("td", { class: "crit" }, label("review", c.criterion)),
+          h("td", { class: `num ${reviewLevel(c.score)}` }, String(c.score)),
+          h("td", {}, c.comment))))));
+}
+
+// One learned unit: the guidance and when it applies are shown; the passages it rests on are folded.
+function renderFormedUnit(u, i) {
+  const evidence = u.evidence || [];
+  return h("div", { class: "learned" },
+    h("div", { class: "learned-head" }, h("span", { class: "learned-no" }, `${i + 1}.`),
+      tag("state", u.status), tag("form", u.form, "accent"), unitLink(u.id),
+      u.review ? badge(`${t("reading.reviewScore")} ${fmt(u.review.score, 1)}`, reviewLevel(u.review.score)) : ""),
+    h("div", { class: "text" }, u.text),
+    u.when ? h("div", { class: "sub" }, `${t("col.when")}: ${u.when}`) : "",
+    renderReview(u.review),
+    evidence.length ? h("details", { class: "folded" },
+      h("summary", {}, t("reading.supports", { n: evidence.length })),
+      h("div", { class: "folded-body" }, evidence.map((e) => {
+        const [start, end] = e.step_span || [0, 0];
+        return renderPassages(e, start, end);
+      }))) : "");
+}
+
+function renderReadingResult() {
+  const data = state.reading;
+  if (!data) return;
+  const doc = data.document;
+  const header = h("div", { class: "item" },
+    h("div", {}, badge(doc.kind, "accent"), `📄 ${doc.title}`),
+    h("div", { class: "sub" }, [t("reading.passages", { n: doc.passages }),
+      doc.source || "", data.cost ? `${tokens(data.cost)} ${t("meta.tokens")} · ${fmt(data.cost.seconds, 1)} ${t("meta.seconds")}` : ""]
+      .filter(Boolean).join(" · ")));
+  const formed = data.formed.map((u, i) => renderFormedUnit(u, i));
+  const parts = [header, h("h4", {}, t("compare.formed")),
+    formed.length ? h("div", { class: "learned-list" }, formed) : h("p", { class: "muted" }, t("compare.nothingFormed"))];
+  if (data.rejected.length) {
+    parts.push(h("details", { class: "folded" },
+      h("summary", {}, `${t("formation.rejected")} (${data.rejected.length})`),
+      h("div", { class: "folded-body" }, data.rejected.map((r) => h("div", { class: "item" },
+        h("div", { class: "text" }, short(r.text, 200)), h("div", { class: "sub" }, r.reason))))));
+  }
+  if (data.errors && data.errors.length) {
+    parts.push(h("h4", {}, t("reading.errors")));
+    parts.push(data.errors.map((x) => h("div", { class: "sub muted" }, x)));
+  }
+  if (data.decisions.length) {
+    parts.push(h("h4", {}, t("compare.decisions")));
+    parts.push(decisionsTable(data.decisions));
+  }
+  $("#rd-result").replaceChildren(h("div", {}, parts));
 }
 
 // --- formation and maintenance -------------------------------------------------------------
@@ -523,12 +808,30 @@ async function runEval() {
   });
   if (!tasks.length) return $("#ev-tasks").focus();
   const repeats = Number($("#ev-repeats").value) || 1;
-  toast(t("eval.running"));
-  const data = await busy($("#ev-run"), () => api("/api/eval", { tasks, repeats }));
-  if (!data) return;
-  state.eval = data;
-  renderEval();
-  refreshStatus();
+  const button = $("#ev-run");
+  const job = await busy(button, () => api("/api/eval", { tasks, repeats }));
+  if (!job) return;
+  button.disabled = true;
+  const progress = $("#ev-progress");
+  progress.classList.remove("hidden");
+  try {
+    let current = job;
+    while (current.status === "running") {
+      $(".bar span", progress).style.width = `${Math.round((current.done / current.total) * 100)}%`;
+      $(":scope > .muted", progress).textContent = t("eval.progress", current);
+      await new Promise((resolve) => setTimeout(resolve, 800));
+      current = await api(`/api/eval/${encodeURIComponent(current.id)}`);
+    }
+    if (current.status === "failed") throw new Error(current.error);
+    state.eval = current.result;
+    renderEval();
+    refreshStatus();
+  } catch (err) {
+    toast(`${t("eval.failed")}: ${err.message}`, true);
+  } finally {
+    button.disabled = false;
+    progress.classList.add("hidden");
+  }
 }
 
 function renderEval() {
@@ -560,60 +863,288 @@ function renderEval() {
   );
 }
 
+// --- settings ------------------------------------------------------------------------------
+// The model, embedder, and library file the app serves. Saving opens them and switches the
+// whole app over; API keys entered here stay in the server process and are never shown again.
+
+state.settings = null;
+
+async function loadSettings() {
+  try {
+    state.settings = await api("/api/settings");
+    fillSettings();
+    markDirty(false);
+  } catch (err) {
+    toast(err.message, true);
+  }
+}
+
+function fillOptions(select, providers, value) {
+  const names = Object.keys(providers);
+  if (value && !names.includes(value)) names.push(value);  // an embedded app's own model
+  select.replaceChildren(...names.map((n) => h("option", { value: n }, t(`provider.${n}`) === `provider.${n}` ? n : t(`provider.${n}`))));
+  select.value = value || names[0];
+}
+
+function fillSettings() {
+  const data = state.settings;
+  if (!data) return;
+  const s = data.settings;
+  $("#st-llm-provider").value = s.llm_provider;  // renderSettings rebuilds the options
+  $("#st-emb-provider").value = s.embedder_provider;
+  const llmDefault = (data.llm_defaults || {})[s.llm_provider] || {};
+  $("#st-llm-model").value = s.llm_model || llmDefault.model || "";
+  $("#st-llm-url").value = s.llm_base_url || llmDefault.base_url || "";
+  state.llmProvider = s.llm_provider;
+  $("#st-emb-model").value = s.embedder_model;
+  $("#st-emb-url").value = s.embedder_base_url;
+  $("#st-db").value = s.db;
+  $("#st-judge").checked = s.judge_support;
+  $("#st-llm-key").value = "";
+  $("#st-emb-key").value = "";
+  $("#st-reindex").classList.add("hidden");
+  $("#st-test-result").textContent = "";
+  renderSettings();
+}
+
+function renderSettings() {
+  const data = state.settings;
+  if (!data) return;
+  // Option labels follow the language; keep what is selected.
+  fillOptions($("#st-llm-provider"), data.llm_providers, $("#st-llm-provider").value || data.settings.llm_provider);
+  fillOptions($("#st-emb-provider"), data.embedder_providers, $("#st-emb-provider").value || data.settings.embedder_provider);
+  const editable = data.editable;
+  $("#st-readonly").classList.toggle("hidden", editable);
+  document.querySelectorAll("#tab-settings input, #tab-settings select, #st-save, #st-reset, #st-reindex-btn")
+    .forEach((el) => { el.disabled = !editable; });
+  $("#st-db-state").replaceChildren(
+    h("span", { class: "mono" }, data.db_resolved),
+    " · ",
+    data.db_exists ? t("settings.dbExists") : t("settings.dbNew"));
+  const recent = data.settings.recent.filter((r) => r !== data.settings.db);
+  $("#st-recent").replaceChildren(...recent.map((r) => h("option", { value: r })));
+  $("#st-recent-chips").replaceChildren(...(recent.length ? [h("span", { class: "muted" }, t("settings.recent"))] : []),
+    ...recent.map((r) => h("button", { class: "chip mono", type: "button", title: r,
+      onclick: () => { $("#st-db").value = r; markDirty(); } }, r.split(/[\\/]/).pop())));
+  renderKeyState();
+}
+
+function renderKeyState() {
+  const data = state.settings;
+  if (!data) return;
+  const show = (providers, provider, nameEl, stateEl, row) => {
+    const key = providers[provider];
+    if (row) row.classList.toggle("hidden", !key);
+    nameEl.textContent = key || "";
+    if (!key) { stateEl.textContent = t("settings.noKey"); stateEl.className = "setting-note"; return; }
+    const set = data.keys[key];
+    stateEl.textContent = set ? t("settings.keySet") : t("settings.keyMissing");
+    stateEl.className = "setting-note " + (set ? "ok" : "bad");
+  };
+  show(data.llm_providers, $("#st-llm-provider").value, $("#st-llm-keyname"), $("#st-llm-keystate"));
+  show(data.embedder_providers, $("#st-emb-provider").value, $("#st-emb-keyname"), $("#st-emb-keystate"), $("#st-emb-key-row"));
+}
+
+function markDirty(dirty = true) {
+  state.settingsDirty = dirty;
+  $("#st-saved").textContent = dirty ? t("settings.unsaved") : "";
+  $("#st-saved").className = "setting-note" + (dirty ? " warn-text" : "");
+}
+
+function settingsBody(reindex = false) {
+  const data = state.settings;
+  const keys = {};
+  const llmKey = data.llm_providers[$("#st-llm-provider").value];
+  const embKey = data.embedder_providers[$("#st-emb-provider").value];
+  if (llmKey && $("#st-llm-key").value.trim()) keys[llmKey] = $("#st-llm-key").value.trim();
+  if (embKey && $("#st-emb-key").value.trim()) keys[embKey] = $("#st-emb-key").value.trim();
+  return {
+    settings: {
+      ...data.settings,
+      db: $("#st-db").value.trim(),
+      llm_provider: $("#st-llm-provider").value,
+      llm_model: $("#st-llm-model").value.trim(),
+      llm_base_url: $("#st-llm-url").value.trim(),
+      embedder_provider: $("#st-emb-provider").value,
+      embedder_model: $("#st-emb-model").value.trim(),
+      embedder_base_url: $("#st-emb-url").value.trim(),
+      judge_support: $("#st-judge").checked,
+    },
+    api_keys: keys,
+    reindex,
+  };
+}
+
+async function testModel() {
+  const out = $("#st-test-result");
+  out.className = "setting-note";
+  out.textContent = t("settings.testing");
+  $("#st-test").disabled = true;
+  try {
+    const r = await api("/api/settings/test", settingsBody());
+    out.textContent = r.ok ? t("settings.testOk", { seconds: r.seconds.toFixed(1), reply: r.reply }) : r.error;
+    out.className = "setting-note " + (r.ok ? "ok" : "bad");
+    if (r.ok) state.settings.keys = (await api("/api/settings")).keys;  // an entered key is now set
+    renderKeyState();
+  } catch (err) {
+    out.textContent = err.message;
+    out.className = "setting-note bad";
+  } finally {
+    $("#st-test").disabled = false;
+  }
+}
+
+async function saveSettings(reindex) {
+  const button = reindex ? $("#st-reindex-btn") : $("#st-save");
+  button.disabled = true;
+  $("#st-saved").textContent = t("settings.applying");
+  try {
+    const data = await api("/api/settings", settingsBody(reindex));
+    state.settings = data;
+    fillSettings();
+    markDirty(false);
+    $("#st-saved").textContent = data.saved_to ? t("settings.saved", { path: data.saved_to }) : data.note || "";
+    toast(t("settings.applied"));
+    // A new library or model: everything shown so far belonged to the old one.
+    state.turns.forEach((turn) => turn.el.remove());
+    state.turns = [];
+    state.library = null; state.experience = null; state.drawer = null;
+    $("#drawer").classList.add("hidden"); $("#drawer-scrim").classList.add("hidden");
+    renderHistory();
+    $("#cmp-empty").classList.remove("hidden");
+    refreshStatus();
+  } catch (err) {
+    if (err.code === "embedder_mismatch") {
+      $("#st-reindex").classList.remove("hidden");
+      $("#st-saved").textContent = "";
+    } else {
+      $("#st-saved").textContent = "";
+      toast(`${t("error.generic")}: ${err.message}`, true);
+    }
+  } finally {
+    button.disabled = false;
+  }
+}
+
 // --- wiring ----------------------------------------------------------------------------------
 
+const TABS = ["compare", "reading", "experience", "library", "formation", "retrieval", "eval", "settings"];
+
 function showTab(name) {
-  document.querySelectorAll("#tabs button").forEach((b) => b.classList.toggle("active", b.dataset.tab === name));
-  document.querySelectorAll(".tab").forEach((s) => s.classList.toggle("hidden", s.id !== `tab-${name}`));
+  document.querySelectorAll(".sidebar [data-tab]").forEach((b) => b.classList.toggle("active", b.dataset.tab === name));
+  document.querySelectorAll(".view").forEach((s) => s.classList.toggle("hidden", s.id !== `tab-${name}`));
+  state.tab = name;
+  renderPageTitle();
   if (name === "library") loadLibrary();
   if (name === "experience") loadExperience();
-  location.hash = name;
+  if (name === "settings") loadSettings();
+  if (location.hash.slice(1) !== name) history.replaceState(null, "", `#${name}`);
+  closeSidebar();
 }
+
+function renderPageTitle() {
+  const name = state.tab || "compare";
+  $("#page-title").textContent = t(`tab.${name}`);
+  $("#page-desc").textContent = t(`page.${name}`);
+  document.title = `${t(`tab.${name}`)} · AgentExp`;
+}
+
+function openSidebar() { $("#app").classList.add("nav-open"); }
+function closeSidebar() { $("#app").classList.remove("nav-open"); }
 
 function rerender() {
   applyI18n();
-  $("#lang").textContent = LANG === "zh" ? "EN" : "中文";
-  renderCompare();
+  $("#lang span").textContent = LANG === "zh" ? "English" : "中文";
+  renderPageTitle();
+  renderSuggestions();
+  renderHistory();
+  state.turns.forEach((turn) => { applyI18n(turn.el); renderTurn(turn); });
   renderLibrary();
   renderExperience();
   renderDrawer();
   renderFormationResult();
+  renderReadingResult();
   renderPlan();
   renderSearch();
   renderEval();
+  renderSettings();
+  if (state.status) refreshStatus();
 }
 
 function init() {
-  document.querySelectorAll("#tabs button").forEach((b) => b.addEventListener("click", () => showTab(b.dataset.tab)));
+  document.querySelectorAll(".sidebar [data-tab]").forEach((b) => b.addEventListener("click", () => showTab(b.dataset.tab)));
+  $("#new-session").addEventListener("click", newSession);
+  $("#sidebar-open").addEventListener("click", openSidebar);
+  $("#sidebar-close").addEventListener("click", closeSidebar);
+  $("#scrim").addEventListener("click", closeSidebar);
   $("#lang").addEventListener("click", () => { setLang(LANG === "zh" ? "en" : "zh"); rerender(); });
   $("#seed").addEventListener("click", async () => {
     const data = await busy($("#seed"), () => api("/api/seed", {}));
     if (data) { toast(t("seed.done", { formed: data.formed })); refreshStatus(); loadLibrary(); loadExperience(); }
   });
+  const task = $("#cmp-task");
+  task.addEventListener("input", autosize);
+  task.addEventListener("keydown", (e) => {
+    if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); if (!$("#cmp-run").disabled) runCompare(); }
+  });
   $("#cmp-run").addEventListener("click", runCompare);
-  $("#cmp-task").addEventListener("keydown", (e) => { if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) runCompare(); });
-  $("#cmp-learn-btn").addEventListener("click", learn);
+  $("#cmp-options-toggle").addEventListener("click", () => {
+    const open = $("#cmp-options").classList.toggle("hidden") === false;
+    $("#cmp-options-toggle").classList.toggle("on", open);
+  });
+  for (const k of ["executor", "role", "family", "permissions", "reference"]) $(`#cmp-${k}`).addEventListener("input", updateOptionsCount);
   for (const id of ["lib-status", "lib-form"]) $(`#${id}`).addEventListener("change", loadLibrary);
   for (const id of ["lib-family", "lib-q"]) $(`#${id}`).addEventListener("keydown", (e) => e.key === "Enter" && loadLibrary());
   $("#lib-refresh").addEventListener("click", loadLibrary);
   for (const id of ["xp-status", "xp-form", "xp-sort"]) $(`#${id}`).addEventListener("change", loadExperience);
   $("#xp-q").addEventListener("keydown", (e) => e.key === "Enter" && loadExperience());
   $("#xp-refresh").addEventListener("click", loadExperience);
-  $("#drawer-close").addEventListener("click", () => $("#drawer").classList.add("hidden"));
-  document.addEventListener("keydown", (e) => e.key === "Escape" && $("#drawer").classList.add("hidden"));
+  $("#xp-review").addEventListener("click", reviewExperience);
+  const closeDrawer = () => { $("#drawer").classList.add("hidden"); $("#drawer-scrim").classList.add("hidden"); };
+  $("#drawer-close").addEventListener("click", closeDrawer);
+  $("#drawer-scrim").addEventListener("click", closeDrawer);
+  document.addEventListener("keydown", (e) => {
+    if (e.key !== "Escape") return;
+    closeDrawer();
+    closeSidebar();
+  });
   $("#tr-example").addEventListener("click", () => {
     $("#tr-format").value = "trajectory";
     $("#tr-content").value = JSON.stringify(EXAMPLE_TRAJECTORY, null, 2);
   });
   $("#tr-run").addEventListener("click", formTrajectory);
+  document.querySelectorAll("#rd-kind button").forEach((b) => b.addEventListener("click", () => setReadingKind(b.dataset.kind)));
+  $("#rd-run").addEventListener("click", learnDocument);
   $("#mt-preview").addEventListener("click", () => maintain(true));
   $("#mt-apply").addEventListener("click", () => maintain(false));
   $("#rt-run").addEventListener("click", runSearch);
   $("#ev-run").addEventListener("click", runEval);
-  rerender();
-  refreshStatus();
+  $("#st-llm-provider").addEventListener("change", () => {
+    // Swap in the new provider's model and base URL, unless the old ones were edited by hand.
+    const defaults = (state.settings && state.settings.llm_defaults) || {};
+    const before = defaults[state.llmProvider] || {};
+    const after = defaults[$("#st-llm-provider").value] || {};
+    for (const [id, field] of [["#st-llm-model", "model"], ["#st-llm-url", "base_url"]]) {
+      const el = $(id);
+      if (!el.value.trim() || el.value.trim() === (before[field] || "")) el.value = after[field] || "";
+    }
+    state.llmProvider = $("#st-llm-provider").value;
+    $("#st-test-result").textContent = ""; renderKeyState(); markDirty();
+  });
+  $("#st-emb-provider").addEventListener("change", () => { renderKeyState(); markDirty(); });
+  document.querySelectorAll("#tab-settings input").forEach((el) => el.addEventListener("input", markDirty));
+  $("#st-judge").addEventListener("change", markDirty);
+  $("#st-db").addEventListener("input", () => { $("#st-reindex").classList.add("hidden"); });
+  $("#st-test").addEventListener("click", testModel);
+  $("#st-save").addEventListener("click", () => saveSettings(false));
+  $("#st-reindex-btn").addEventListener("click", () => saveSettings(true));
+  $("#st-reset").addEventListener("click", () => { fillSettings(); markDirty(false); });
+  window.addEventListener("hashchange", () => TABS.includes(location.hash.slice(1)) && showTab(location.hash.slice(1)));
   const start = location.hash.slice(1);
-  showTab(["compare", "experience", "library", "formation", "retrieval", "eval"].includes(start) ? start : "compare");
+  state.tab = TABS.includes(start) ? start : "compare";
+  rerender();
+  showTab(state.tab);
+  refreshStatus();
 }
 
 init();

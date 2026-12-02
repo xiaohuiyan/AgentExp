@@ -13,7 +13,7 @@ from agentexp.llm.aliyun import (
     DEFAULT_ALIYUN_EMBEDDING_MODEL,
     AliyunEmbedder,
 )
-from agentexp.llm.base import LLM, Embedder, HashEmbedder, LLMError, ScriptedLLM, complete_json
+from agentexp.llm.base import LEXICAL, LLM, Embedder, LLMError, ScriptedLLM, complete_json
 from agentexp.llm.deepseek import DEEPSEEK_BASE_URL, DEFAULT_DEEPSEEK_MODEL, DeepSeekLLM
 from agentexp.llm.glm import (
     DEFAULT_GLM_MODEL,
@@ -102,19 +102,20 @@ def create_embedder(
     api_key: str | None = None,
     client: Any = None,
     **kwargs: Any,
-) -> Embedder:
-    """Create an Embedder client by provider name.
+) -> Embedder | None:
+    """Create an Embedder client by provider name, or ``None`` for ``"bm25"``: lexical search
+    over index keys only, with no vectors and no network.
 
     Supported providers:
-    - ``"aliyun"`` / ``"dashscope"`` (default): Aliyun DashScope (``qwen3.7-text-embedding``)
+    - ``"bm25"``: no embedder (the default for a library and for the web UI)
+    - ``"aliyun"`` / ``"dashscope"``: Aliyun DashScope (``qwen3.7-text-embedding``)
     - ``"zhipu"`` / ``"zhipuai"`` / ``"glm"``: Zhipu BigModel embeddings (``embedding-3``)
     - ``"openai"``: OpenAI or any OpenAI-compatible embeddings endpoint
     - ``"st"`` / ``"sentence-transformers"``: Local ``sentence-transformers`` model
-    - ``"hash"``: Offline deterministic feature-hashing embedder
     """
     normalized = provider.strip().lower()
-    if normalized == "hash":
-        return HashEmbedder(**kwargs)
+    if normalized in (LEXICAL, "none", ""):
+        return None
     if normalized in ("aliyun", "dashscope"):
         return AliyunEmbedder(
             model or DEFAULT_ALIYUN_EMBEDDING_MODEL,
@@ -173,7 +174,6 @@ __all__ = [
     "DeepSeekLLM",
     "Embedder",
     "GLMCodingPlanLLM",
-    "HashEmbedder",
     "LLM",
     "LLMError",
     "ScriptedLLM",

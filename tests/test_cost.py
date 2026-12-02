@@ -4,7 +4,7 @@ import json
 from types import SimpleNamespace
 
 import pytest
-from helpers import EMBEDDER, env_check_lesson
+from helpers import EMBEDDER, FakeEmbedder, env_check_lesson
 from test_llm import FakeAnthropicClient
 
 from agentexp import Cost, ExperienceLibrary
@@ -82,7 +82,9 @@ def test_anthropic_llm_reports_its_usage():
 def test_a_consultation_records_what_it_spent(repair_trajectory):
     judge_reply = json.dumps({"selected": []})
     lib = ExperienceLibrary.open(
-        ":memory:", selector_options={"judge": Judge(CountingLLM([judge_reply] * 3))}
+        ":memory:",
+        embedder=FakeEmbedder(),
+        selector_options={"judge": Judge(CountingLLM([judge_reply] * 3))},
     )
     lib.form(repair_trajectory)
     lib.maintain()
@@ -94,12 +96,12 @@ def test_a_consultation_records_what_it_spent(repair_trajectory):
 
 def test_the_library_keeps_a_ledger_across_reopening(tmp_path, repair_trajectory):
     path = tmp_path / "exp.db"
-    with ExperienceLibrary.open(path) as lib:
+    with ExperienceLibrary.open(path, embedder=FakeEmbedder()) as lib:
         formed = lib.form(repair_trajectory)
         plan = lib.maintain()
         lib.utilize("Make the failing tests pass", [])
     assert formed.cost is not None and plan.cost.embed_calls >= 1  # admission indexes units
-    with ExperienceLibrary.open(path) as lib:
+    with ExperienceLibrary.open(path, embedder=FakeEmbedder()) as lib:
         costs = lib.costs()
     assert costs["maintenance"].embed_calls == plan.cost.embed_calls
     assert costs["consultation"].embed_calls >= 1

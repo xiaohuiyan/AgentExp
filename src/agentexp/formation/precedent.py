@@ -36,14 +36,22 @@ class PrecedentFormer:
         errors = trajectory.errors()
         start = errors[0][0] if errors and trajectory.outcome == "success" else 0
         span = (start, last)
-        actions = "; ".join(clip(s.action, 80) for s in trajectory.steps[start:])
-        summary = (
-            f"{trajectory.outcome.capitalize()} attempt at: {trajectory.task}. Steps: {actions}."
-        )
+        summary = f"{trajectory.outcome.capitalize()} attempt at: {trajectory.task}."
+        if len(trajectory.steps) == 1 and trajectory.output:
+            # A single-turn answer: its steps say nothing ("answer"); what was answered does.
+            summary += f" Answer: {clip(trajectory.output, 240)}"
+        else:
+            actions = "; ".join(clip(s.action, 80) for s in trajectory.steps[start:])
+            summary += f" Steps: {actions}."
         when = f"Tasks like: {trajectory.task}"
         if errors:
             summary += f" First error: {errors[0][1]}."
             when += f"; after observing an error like: {normalize_error(errors[0][1])}"
+        verdict = next(
+            (f.text for f in trajectory.feedback if f.step_span is None and f.text.strip()), None
+        )
+        if verdict:
+            summary += f" Feedback: {clip(verdict.strip(), 160)}"
         unit = ExperienceUnit(
             guidance=Precedent(trajectory_id=trajectory.id, step_span=span, summary=summary),
             conditions=Conditions(

@@ -29,6 +29,7 @@ from typing import TYPE_CHECKING, Any, Literal
 
 from pydantic import BaseModel, Field
 
+from agentexp.llm.base import embedder_name
 from agentexp.model import utcnow
 
 if TYPE_CHECKING:
@@ -79,7 +80,7 @@ def mechanism_spec(library: ExperienceLibrary) -> dict[str, Any]:
         "policy": plain(library.policy or MaintenancePolicy()),
         "retrieval": plain(library.retriever_options),
         "selection": plain(library.selector_options),
-        "embedder": library.embedder.name,
+        "embedder": embedder_name(library.embedder),
         "llm": _handle(library.llm),
         "runner": library.runner is not None,
         "sweep_every": library.sweep_every,

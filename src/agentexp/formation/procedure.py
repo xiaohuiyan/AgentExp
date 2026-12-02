@@ -4,13 +4,13 @@ from __future__ import annotations
 
 from collections.abc import Callable
 
-from pydantic import BaseModel
-
 from agentexp.formation.base import (
     CONDITION_KEY_HELP,
+    REASONING_HELP,
     ConditionOut,
     FormationContext,
     FormationResult,
+    ReasonedOut,
     modifies_environment,
     write_permission,
 )
@@ -30,7 +30,7 @@ Verifier = Callable[[ExperienceUnit], Trajectory]
 """Replays a candidate procedure and returns the resulting trajectory."""
 
 
-class _ProcedureOut(BaseModel):
+class _ProcedureOut(ReasonedOut):
     name: str
     description: str
     steps: list[str]
@@ -51,6 +51,10 @@ parameters written as {{param}} and describe each parameter. State preconditions
 and the conditions under which the procedure applies. evidence_span is the [start, end] step
 range (0-based, inclusive) that the procedure is drawn from.
 
+{reasoning_help} For a procedure, the analysis says what the workflow is for and what goes
+wrong without it; the reasoning names the decision points between steps and how to choose at
+each.
+
 {key_help}"""
 
 
@@ -70,6 +74,8 @@ class ProcedureFormer:
             return FormationResult()
         unit = self._from_llm(trajectory) if self.llm else None
         unit = unit or self._heuristic(trajectory)
+        if unit is None:
+            return FormationResult()
         result = FormationResult(units=[unit])
         if self.verifier is not None:
             replay = self.verifier(unit)
@@ -83,11 +89,14 @@ class ProcedureFormer:
                 result.units, result.rejected = [], [(unit, "verification replay failed")]
         return result
 
-    def _heuristic(self, trajectory: Trajectory) -> ExperienceUnit:
+    def _heuristic(self, trajectory: Trajectory) -> ExperienceUnit | None:
         steps: list[str] = []
         for step in trajectory.steps:
             if step.action and (not steps or steps[-1] != step.action):
                 steps.append(step.action)
+        # One action is not a workflow: a single-turn answer would become "1. answer".
+        if len(set(steps)) < 2:
+            return None
         span = (0, len(trajectory.steps) - 1)
         conditions = [
             Condition(kind="tool", statement=f"the {t} tool is available", key=f"tool:{t}")
@@ -113,7 +122,11 @@ class ProcedureFormer:
         )
 
     def _from_llm(self, trajectory: Trajectory) -> ExperienceUnit | None:
-        prompt = _PROMPT.format(trajectory=trajectory.render(), key_help=CONDITION_KEY_HELP)
+        prompt = _PROMPT.format(
+            trajectory=trajectory.render(),
+            key_help=CONDITION_KEY_HELP,
+            reasoning_help=REASONING_HELP,
+        )
         out = complete_json(self.llm, prompt, _ProcedureOut)
         if out is None:
             return None
@@ -125,6 +138,8 @@ class ProcedureFormer:
                 params=out.params,
                 preconditions=out.preconditions,
                 termination=out.termination,
+                analysis=out.analysis,
+                reasoning=out.reasoning,
             ),
             conditions=Conditions(when=out.when, items=[c.to_condition() for c in out.conditions]),
             evidence=[

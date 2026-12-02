@@ -70,10 +70,10 @@ def _source_tasks(store: GraphStore, unit: ExperienceUnit) -> list[str]:
 
 def audit(
     store: GraphStore,
-    embedder: Embedder,
+    embedder: Embedder | None,
     *,
     queries: Sequence[str] = (),
-    max_chars: int = 400,
+    max_chars: int = 1200,
     bound_weight: int = 8,
     retriever_options: dict[str, Any] | None = None,
 ) -> list[Finding]:

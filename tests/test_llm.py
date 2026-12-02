@@ -25,7 +25,6 @@ from agentexp.llm import (
     AliyunEmbedder,
     DeepSeekLLM,
     GLMCodingPlanLLM,
-    HashEmbedder,
     LLMError,
     ScriptedLLM,
     ZhipuEmbedder,
@@ -47,24 +46,15 @@ def cosine(a, b):
     return float(np.dot(a, b) / (np.linalg.norm(a) * np.linalg.norm(b)))
 
 
-def test_hash_embedder_is_deterministic_and_normalized():
-    e = HashEmbedder(dim=64)
-    v1, v2 = e.embed(["import error in tests", "import error in tests"])
-    assert v1 == v2
-    assert len(v1) == 64
-    assert np.linalg.norm(v1) == pytest.approx(1.0)
+def test_bm25_is_the_default_and_needs_no_embedder():
+    assert create_embedder("bm25") is None
+    assert create_embedder("none") is None
+    from agentexp.llm.specs import embedder_from_spec
 
-
-def test_hash_embedder_places_overlapping_texts_closer():
-    e = HashEmbedder()
-    a, b, c = e.embed(
-        [
-            "ModuleNotFoundError no module named requests",
-            "ModuleNotFoundError no module named numpy",
-            "pin the flask version in production",
-        ]
-    )
-    assert cosine(a, b) > cosine(a, c)
+    assert embedder_from_spec("bm25") is None
+    assert embedder_from_spec("") is None
+    with pytest.raises(ValueError, match="unknown embedder"):
+        create_embedder("hash")
 
 
 def test_scripted_llm_replays_responses_and_records_prompts():
@@ -371,8 +361,6 @@ def test_create_embedder_and_cli_parse(monkeypatch):
     al = create_embedder(client=client)
     assert isinstance(al, AliyunEmbedder)
     assert al.model == "qwen3.7-text-embedding"
-
-    assert isinstance(create_embedder("hash"), HashEmbedder)
 
     ds = create_embedder("dashscope", model="text-embedding-v3", client=client)
     assert isinstance(ds, AliyunEmbedder)

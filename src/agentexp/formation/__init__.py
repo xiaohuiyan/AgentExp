@@ -7,6 +7,7 @@ from collections.abc import Sequence
 from agentexp.formation.base import FormationContext, FormationResult, Former
 from agentexp.formation.checks import check_candidate
 from agentexp.formation.corrective import CorrectiveFormer
+from agentexp.formation.document import DocumentFormer
 from agentexp.formation.lesson import (
     ContrastiveLessonFormer,
     GeneralizingLessonFormer,
@@ -14,6 +15,7 @@ from agentexp.formation.lesson import (
 )
 from agentexp.formation.precedent import PrecedentFormer
 from agentexp.formation.procedure import ProcedureFormer, Verifier
+from agentexp.formation.review import CandidateReviewer
 from agentexp.llm.base import LLM, LLMError
 from agentexp.model import ExperienceUnit, Precedent, Trajectory
 
@@ -79,8 +81,10 @@ def _with_producers(
 
 
 __all__ = [
+    "CandidateReviewer",
     "ContrastiveLessonFormer",
     "CorrectiveFormer",
+    "DocumentFormer",
     "FormationContext",
     "FormationResult",
     "Former",

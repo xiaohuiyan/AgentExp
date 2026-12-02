@@ -9,9 +9,10 @@ from typing import Annotated, Literal
 import typer
 
 from agentexp.io.trajectories import from_anthropic_messages, from_openai_messages
-from agentexp.library import ExperienceLibrary
-from agentexp.llm.base import LLM, Embedder, HashEmbedder
-from agentexp.model import Outcome, Status, Trajectory
+from agentexp.library import REVIEWABLE, ExperienceLibrary
+from agentexp.llm.base import LEXICAL, LLM, Embedder, embedder_name
+from agentexp.llm.specs import embedder_from_spec, llm_from_spec
+from agentexp.model import ExperienceUnit, Outcome, Status, Trajectory
 
 app = typer.Typer(
     help="AgentExp: form, organize, utilize, and maintain experience for LLM agents.",
@@ -36,7 +37,8 @@ EmbedderSpec = Annotated[
         "--embedder",
         envvar="AGENTEXP_EMBEDDER",
         help=(
-            "hash, aliyun[:model][@base_url] (default: qwen3.7-text-embedding), "
+            "bm25 (default: no vectors; lexical search over index keys), "
+            "aliyun[:model][@base_url] (default: qwen3.7-text-embedding), "
             "zhipu[:model][@base_url] (default: embedding-3), "
             "openai:<model>[@base_url], or st:<sentence-transformers model>."
         ),
@@ -45,54 +47,20 @@ EmbedderSpec = Annotated[
 
 
 def _llm(spec: str | None) -> LLM | None:
-    if not spec:
-        return None
-    provider, _, rest = spec.partition(":")
-    model, _, base_url = rest.partition("@")
-    if provider in ("glm", "glm-coding", "default"):
-        from agentexp.llm.glm import DEFAULT_GLM_MODEL, GLMCodingPlanLLM
-
-        return GLMCodingPlanLLM(model or DEFAULT_GLM_MODEL, base_url=base_url or None)
-    if provider == "deepseek":
-        from agentexp.llm.deepseek import DEFAULT_DEEPSEEK_MODEL, DeepSeekLLM
-
-        return DeepSeekLLM(model or DEFAULT_DEEPSEEK_MODEL, base_url=base_url or None)
-    if provider == "anthropic":
-        from agentexp.llm.anthropic import AnthropicLLM
-
-        return AnthropicLLM(model) if model else AnthropicLLM()
-    if provider == "openai":
-        from agentexp.llm.openai_compat import OpenAICompatLLM
-
-        return OpenAICompatLLM(model, base_url=base_url or None)
-    raise typer.BadParameter(f"unknown LLM provider {provider!r}")
+    try:
+        return llm_from_spec(spec)
+    except ValueError as exc:
+        raise typer.BadParameter(str(exc)) from exc
 
 
-def _embedder(spec: str) -> Embedder:
-    provider, _, rest = spec.partition(":")
-    model, _, base_url = rest.partition("@")
-    if provider == "hash":
-        return HashEmbedder()
-    if provider in ("aliyun", "dashscope"):
-        from agentexp.llm.aliyun import DEFAULT_ALIYUN_EMBEDDING_MODEL, AliyunEmbedder
-
-        return AliyunEmbedder(model or DEFAULT_ALIYUN_EMBEDDING_MODEL, base_url=base_url or None)
-    if provider in ("zhipu", "zhipuai", "glm"):
-        from agentexp.llm.glm import DEFAULT_ZHIPU_EMBEDDING_MODEL, ZhipuEmbedder
-
-        return ZhipuEmbedder(model or DEFAULT_ZHIPU_EMBEDDING_MODEL, base_url=base_url or None)
-    if provider == "openai":
-        from agentexp.llm.openai_compat import OpenAICompatEmbedder
-
-        return OpenAICompatEmbedder(model or "text-embedding-3-small", base_url=base_url or None)
-    if provider == "st":
-        from agentexp.llm.openai_compat import SentenceTransformerEmbedder
-
-        return SentenceTransformerEmbedder(model) if model else SentenceTransformerEmbedder()
-    raise typer.BadParameter(f"unknown embedder {provider!r}")
+def _embedder(spec: str) -> Embedder | None:
+    try:
+        return embedder_from_spec(spec)
+    except ValueError as exc:
+        raise typer.BadParameter(str(exc)) from exc
 
 
-def _open(db: str, llm: str | None = None, embedder: str = "hash", **kw) -> ExperienceLibrary:
+def _open(db: str, llm: str | None = None, embedder: str = LEXICAL, **kw) -> ExperienceLibrary:
     return ExperienceLibrary.open(db, llm=_llm(llm), embedder=_embedder(embedder), **kw)
 
 
@@ -123,7 +91,7 @@ def ingest(
     ] = "unknown",
     no_form: Annotated[bool, typer.Option("--no-form", help="Store without forming.")] = False,
     llm: LlmSpec = None,
-    embedder: EmbedderSpec = "hash",
+    embedder: EmbedderSpec = LEXICAL,
 ) -> None:
     """Store a trajectory and form candidate experience from it."""
     data = json.loads(file.read_text(encoding="utf-8"))
@@ -151,11 +119,97 @@ def ingest(
 
 
 @app.command()
+def read(
+    document: Annotated[str, typer.Argument(help="A .txt/.md/.pdf/.html file, or a URL.")],
+    db: Db = "agentexp.db",
+    title: Annotated[str | None, typer.Option(help="Document title.")] = None,
+    focus: Annotated[
+        str, typer.Option(help="Who the experience is for, e.g. 'a coding agent'.")
+    ] = "",
+    family: Annotated[str | None, typer.Option(help="Task family of the units.")] = None,
+    max_units: Annotated[int, typer.Option(help="At most this many units.")] = 12,
+    review: Annotated[
+        bool, typer.Option(help="Score each candidate and give feedback (one call each).")
+    ] = True,
+    llm: LlmSpec = None,
+    embedder: EmbedderSpec = LEXICAL,
+) -> None:
+    """Learn candidate experience by reading an article or paper (theory learning)."""
+    from agentexp.io.documents import DocumentError, fetch_url, read_file
+
+    if not llm:
+        raise typer.BadParameter("reading a document needs a model; pass --llm", param_hint="--llm")
+    try:
+        doc = (
+            fetch_url(document, title=title)
+            if document.startswith(("http://", "https://"))
+            else read_file(document, title=title)
+        )
+        with _open(db, llm, embedder) as lib:
+            result = lib.learn_from_document(
+                doc, focus=focus, task_family=family, max_units=max_units, review=review
+            )
+    except (DocumentError, OSError) as exc:
+        raise typer.BadParameter(str(exc), param_hint="DOCUMENT") from exc
+    passages = len(result.source.steps) if result.source else 0
+    typer.echo(
+        f"read {doc.title!r} ({passages} passages): {len(result.units)} candidates, "
+        f"{len(result.rejected)} rejected"
+    )
+    for unit in result.units:
+        typer.echo(f"  {unit.id}  {unit.form:<10}  {_first_line(unit.guidance_text())}")
+        _echo_review(unit)
+    for unit, reason in result.rejected:
+        typer.echo(f"  rejected {unit.form}: {reason}")
+    for error in result.errors:
+        typer.echo(f"  note: {error}")
+    typer.echo("run `agentexp maintain` to decide which candidates to admit")
+
+
+@app.command()
+def review(
+    db: Db = "agentexp.db",
+    unit: Annotated[
+        list[str] | None, typer.Option("--unit", help="Review only this unit (repeatable).")
+    ] = None,
+    status: Annotated[
+        list[str] | None,
+        typer.Option(help="Statuses to review (repeatable); default candidate/deferred/admitted."),
+    ] = None,
+    redo: Annotated[bool, typer.Option("--redo", help="Review units already reviewed.")] = False,
+    limit: Annotated[int | None, typer.Option(help="At most this many units.")] = None,
+    llm: LlmSpec = None,
+    embedder: EmbedderSpec = LEXICAL,
+) -> None:
+    """Score units already in the library and give feedback (one model call each; advisory)."""
+    if not llm:
+        raise typer.BadParameter("reviewing needs a model; pass --llm", param_hint="--llm")
+    statuses = [_status(s) for s in status] if status else REVIEWABLE
+    with _open(db, llm, embedder) as lib:
+        run = lib.review(
+            unit or None,
+            status=statuses,
+            redo=redo,
+            limit=limit,
+            progress=lambda done, total: typer.echo(f"[{done}/{total}]", err=True),
+        )
+    for u in run.reviewed:
+        typer.echo(f"{u.id}  {u.status:<9}  {u.form:<10}  {_first_line(u.guidance_text())}")
+        _echo_review(u, indent="    ")
+    for error in run.errors:
+        typer.echo(f"note: {error}")
+    typer.echo(
+        f"reviewed {len(run.reviewed)}, skipped {run.skipped} already reviewed"
+        + (" (pass --redo to review them again)" if run.skipped and not redo else "")
+    )
+
+
+@app.command()
 def maintain(
     db: Db = "agentexp.db",
     dry_run: Annotated[bool, typer.Option("--dry-run", help="Show the plan only.")] = False,
     llm: LlmSpec = None,
-    embedder: EmbedderSpec = "hash",
+    embedder: EmbedderSpec = LEXICAL,
 ) -> None:
     """Admit, consolidate, refine, and retire experience."""
     with _open(db, llm, embedder) as lib:
@@ -179,7 +233,7 @@ def audit(
             "Use requests held out from formation.",
         ),
     ] = None,
-    embedder: EmbedderSpec = "hash",
+    embedder: EmbedderSpec = LEXICAL,
 ) -> None:
     """List over-long, case-bound, and unreachable units (advisory; changes nothing)."""
     with _open(db, embedder=embedder) as lib:
@@ -195,7 +249,7 @@ def search(
     query: str,
     db: Db = "agentexp.db",
     limit: int = 10,
-    embedder: EmbedderSpec = "hash",
+    embedder: EmbedderSpec = LEXICAL,
 ) -> None:
     """Show what retrieval finds for a request (records no usage)."""
     with _open(db, embedder=embedder) as lib:
@@ -227,7 +281,10 @@ def list_units(
     with ExperienceLibrary.open(db, embedder=_stored_embedder(db)) as lib:
         units = lib.units(status=_status(status) if status else None)
     for u in units:
-        typer.echo(f"{u.id}  {u.status:<9}  {u.form:<10}  {_first_line(u.guidance_text())}")
+        score = f"{u.review.score:.1f}" if u.review else "  - "
+        typer.echo(
+            f"{u.id}  {u.status:<9}  {u.form:<10}  {score}  {_first_line(u.guidance_text())}"
+        )
 
 
 @app.command("import-skills")
@@ -261,17 +318,17 @@ def stats(db: Db = "agentexp.db") -> None:
 
 
 @app.command()
-def reindex(db: Db = "agentexp.db", embedder: EmbedderSpec = "hash") -> None:
+def reindex(db: Db = "agentexp.db", embedder: EmbedderSpec = LEXICAL) -> None:
     """Re-embed index keys with another embedder."""
     with _open(db, embedder=embedder, reindex=True) as lib:
-        typer.echo(f"reindexed {lib.reindex()} units with {lib.embedder.name}")
+        typer.echo(f"reindexed {lib.reindex()} units with {embedder_name(lib.embedder)}")
 
 
 @app.command()
 def mcp(
     db: Db = "agentexp.db",
     llm: LlmSpec = None,
-    embedder: EmbedderSpec = "hash",
+    embedder: EmbedderSpec = LEXICAL,
     no_auto_maintain: Annotated[
         bool, typer.Option("--no-auto-maintain", help="Leave candidates for `agentexp maintain`.")
     ] = False,
@@ -285,46 +342,87 @@ def mcp(
 
 @app.command()
 def ui(
-    db: Db = "agentexp.db",
+    db: Annotated[
+        str | None,
+        typer.Option("--db", envvar="AGENTEXP_DB", help="Library file (default: last used)."),
+    ] = None,
     llm: LlmSpec = None,
-    embedder: EmbedderSpec = "hash",
+    embedder: Annotated[
+        str | None,
+        typer.Option("--embedder", envvar="AGENTEXP_EMBEDDER", help="Embedder spec, as elsewhere."),
+    ] = None,
+    config: Annotated[
+        Path | None,
+        typer.Option(
+            help="Settings file (default: settings.yaml here, or AGENTEXP_SETTINGS)."
+        ),
+    ] = None,
     host: Annotated[str, typer.Option(help="Interface to bind; keep it local.")] = "127.0.0.1",
     port: Annotated[int, typer.Option(help="Port to serve on.")] = 8765,
 ) -> None:
     """Serve the web UI: compare answers with and without experience side by side, and
-    inspect formation, the library, retrieval, and maintenance."""
-    if not llm:
-        raise typer.BadParameter(
-            "the web UI compares a real model's answers; pass --llm, for example --llm deepseek "
-            "or --llm anthropic, with the provider's API key in the environment",
-            param_hint="--llm",
-        )
+    inspect formation, the library, retrieval, and maintenance. Options given here override
+    the settings saved from the UI's settings page."""
     try:
         import uvicorn
 
         from agentexp.web import create_app
+        from agentexp.web.settings import (
+            SettingsError,
+            UISettings,
+            default_factory,
+            load_settings,
+            save_settings,
+        )
     except ImportError as exc:
         raise typer.BadParameter('the web UI needs: pip install "agentexp[ui]"') from exc
+    saved = load_settings(config)
+    base = saved or UISettings()  # default model: GLM-5.4 on the Zhipu Coding Plan
+    settings = UISettings.from_specs(
+        db or base.db,
+        llm or base.llm_spec,
+        embedder or base.embedder_spec,
+        judge_support=base.judge_support,
+        recent=base.recent,
+    ).opened()
     if host not in ("127.0.0.1", "localhost", "::1"):
         typer.echo(
             f"warning: serving on {host}; the UI has no authentication and can spend your "
             "API credits",
             err=True,
         )
-    model = _llm(llm)
-    lib = ExperienceLibrary.open(db, llm=model, embedder=_embedder(embedder))
-    typer.echo(f"AgentExp UI on http://{host}:{port}  (library {db}, model {llm})")
-    uvicorn.run(create_app(lib, model, provider=llm.split(":", 1)[0]), host=host, port=port)
+    try:
+        lib, model = default_factory(settings)
+    except SettingsError as exc:
+        raise typer.BadParameter(str(exc)) from exc
+    try:
+        save_settings(settings, config)  # the next plain `agentexp ui` reopens the same setup
+    except OSError as exc:
+        typer.echo(f"warning: settings not saved: {exc}", err=True)
+    typer.echo(
+        f"AgentExp UI on http://{host}:{port}  (library {settings.db}, model {settings.llm_spec})"
+    )
+    app_ = create_app(
+        lib,
+        model,
+        provider=settings.llm_provider,
+        settings=settings,
+        factory=default_factory,
+        config_file=config,
+    )
+    uvicorn.run(app_, host=host, port=port)
 
 
-def _stored_embedder(db: str) -> Embedder:
+def _stored_embedder(db: str) -> Embedder | None:
     """Commands that do not search reuse whatever embedder name the library recorded."""
     from agentexp.store.sqlite import SQLiteGraphStore
 
     store = SQLiteGraphStore(db)
     name = store.get_meta("embedder")
     store.close()
-    return HashEmbedder() if name in (None, "hash") else _NamedEmbedder(name)
+    if name in (None, LEXICAL):
+        return None
+    return _NamedEmbedder(name)
 
 
 class _NamedEmbedder:
@@ -355,6 +453,14 @@ def _read_queries(path: Path) -> list[str]:
 def _first_line(text: str, n: int = 90) -> str:
     line = text.strip().splitlines()[0] if text.strip() else ""
     return line if len(line) <= n else line[: n - 3] + "..."
+
+
+def _echo_review(unit: ExperienceUnit, indent: str = "      ") -> None:
+    if unit.review is None:
+        return
+    scores = "  ".join(f"{c.criterion} {c.score}" for c in unit.review.criteria)
+    typer.echo(f"{indent}review {unit.review.score:.1f}/5  ({scores})")
+    typer.echo(f"{indent}feedback: {unit.review.feedback}")
 
 
 def _outcome(value: str) -> Outcome:

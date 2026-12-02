@@ -2,7 +2,7 @@
 library supplies guidance for it, and solves ``[easy]`` tasks without help."""
 
 import pytest
-from helpers import env_check_lesson
+from helpers import FakeEmbedder, env_check_lesson
 
 from agentexp import ExperienceLibrary, Step, Trajectory
 from agentexp.evaluation import (
@@ -49,7 +49,7 @@ def task(name, easy=False):
 
 @pytest.fixture
 def built(repair_trajectory):
-    lib = ExperienceLibrary.open(":memory:")
+    lib = ExperienceLibrary.open(":memory:", embedder=FakeEmbedder())
     lib.form(repair_trajectory)
     lib.maintain()
     assert lib.units(status="admitted")

@@ -26,7 +26,7 @@ from agentexp.model import (
 from agentexp.store.base import Direction, IndexKey
 from agentexp.text import content_words
 
-SCHEMA_VERSION = "1"
+SCHEMA_VERSION = "2"
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT);
@@ -73,6 +73,22 @@ class SQLiteGraphStore:
             "INSERT OR IGNORE INTO meta (key, value) VALUES ('schema_version', ?)",
             (SCHEMA_VERSION,),
         )
+        version = self.get_meta("schema_version")
+        if version != SCHEMA_VERSION:
+            self._migrate(version)
+
+    def _migrate(self, version: str | None) -> None:
+        """Version 2 stores index keys in FTS5 as word-segmented text (see ``agentexp.text``).
+        Earlier libraries are re-tokenized from their stored key text."""
+        with self.transaction():
+            self._conn.execute("DELETE FROM keys_fts")
+            rows = self._conn.execute("SELECT unit_id, text FROM keys").fetchall()
+            for unit_id, text in rows:
+                self._conn.execute(
+                    "INSERT INTO keys_fts (text, unit_id) VALUES (?, ?)",
+                    (" ".join(content_words(text)), unit_id),
+                )
+            self.set_meta("schema_version", SCHEMA_VERSION)
 
     def clone(self, path: str | Path = ":memory:") -> SQLiteGraphStore:
         """An independent copy of the whole store, for an evaluation condition or a trial that
@@ -316,7 +332,8 @@ class SQLiteGraphStore:
                     (unit_id, key.kind, key.text, blob),
                 )
                 self._conn.execute(
-                    "INSERT INTO keys_fts (text, unit_id) VALUES (?, ?)", (key.text, unit_id)
+                    "INSERT INTO keys_fts (text, unit_id) VALUES (?, ?)",
+                    (" ".join(content_words(key.text)), unit_id),
                 )
             self._vector_cache = None
 

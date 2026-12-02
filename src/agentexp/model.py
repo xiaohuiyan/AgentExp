@@ -190,14 +190,35 @@ class Precedent(_Record):
     summary: str
 
 
-class Lesson(_Record):
+class _Reasoned(_Record):
+    """What makes guidance transfer beyond the case it came from: a directive alone says what
+    to do, but not how to recognize the problem in a different form or how to decide when the
+    situation differs. Both fields are optional and grounded in the same evidence."""
+
+    analysis: str = ""
+    """The problem behind the guidance: what goes wrong, why (cause or mechanism), and how it
+    shows up, stated generally enough to recognize it in a differently described task."""
+    reasoning: str = ""
+    """How to decide: the signals to check, the alternatives and why they lose, the trade-off,
+    and when the guidance should not be followed."""
+
+    def _reasoned_lines(self) -> list[str]:
+        lines = []
+        if self.analysis.strip():
+            lines.append(f"Why: {self.analysis.strip()}")
+        if self.reasoning.strip():
+            lines.append(f"How to decide: {self.reasoning.strip()}")
+        return lines
+
+
+class Lesson(_Reasoned):
     """Semantic-level guidance: a statement readable without replaying the source episode."""
 
     kind: Literal["lesson"] = "lesson"
     text: str
 
 
-class Procedure(_Record):
+class Procedure(_Reasoned):
     """Procedural-level guidance: reusable steps, parameters, and optionally code."""
 
     kind: Literal["procedure"] = "procedure"
@@ -273,6 +294,29 @@ class Reliability(_Record):
         return self.model_copy(update={"beta": self.beta + weight})
 
 
+class CriterionScore(_Record):
+    """One criterion of a candidate review, scored 1 (poor) to 5 (excellent)."""
+
+    criterion: str
+    score: int = Field(ge=1, le=5)
+    comment: str = ""
+
+
+class Review(_Record):
+    """A model's assessment of a candidate as written: how well it is grounded, actionable,
+    scoped, and explained. Advisory: it is a reading of the text, not evidence that the unit
+    works, so it never changes status or reliability. It describes the version it was given;
+    a unit whose guidance or conditions are later rewritten drops it."""
+
+    score: float = Field(ge=1.0, le=5.0)
+    """The mean of the criterion scores."""
+    criteria: list[CriterionScore] = Field(default_factory=list)
+    feedback: str = ""
+    """What is good about the candidate and what to change, concretely."""
+    reviewer: str | None = None
+    reviewed_at: datetime = Field(default_factory=utcnow)
+
+
 class ExperienceUnit(_Record):
     """E = <g, c, e, r>: guidance, applicability conditions, execution evidence, reliability."""
 
@@ -305,8 +349,11 @@ class ExperienceUnit(_Record):
     """Ids of the units this one absorbed or was merged from, so an error found in one can be
     traced to the units that carry it forward."""
     source: str | None = None
-    """Where the unit entered this library when it was not formed here: ``skills:<dir>`` or
-    ``pack:<file>``. A pack's claims about authorship and evidence come from elsewhere."""
+    """Where the unit entered this library when it was not formed from an episode here:
+    ``skills:<dir>``, ``pack:<file>``, or ``doc:<title>`` for experience learned by reading a
+    document. A pack's claims about authorship and evidence come from elsewhere."""
+    review: Review | None = None
+    """The candidate review it received when formed, if any (see ``Review``)."""
     created_at: datetime = Field(default_factory=utcnow)
     updated_at: datetime = Field(default_factory=utcnow)
 
@@ -317,12 +364,13 @@ class ExperienceUnit(_Record):
     def guidance_text(self) -> str:
         g = self.guidance
         if isinstance(g, Lesson):
-            return g.text
+            return "\n".join([g.text, *g._reasoned_lines()])
         if isinstance(g, Precedent):
             return g.summary
         parts = [g.name.replace("_", " ")]
         if g.description:
             parts.append(g.description)
+        parts.extend(g._reasoned_lines())
         parts.extend(f"{i + 1}. {s}" for i, s in enumerate(g.steps))
         if not g.steps and g.body:
             parts.append(g.body)

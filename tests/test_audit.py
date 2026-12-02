@@ -64,7 +64,7 @@ def test_precedents_may_name_their_case(store, repair_trajectory):
 
 
 def test_long_and_unreachable_units_are_reported(store):
-    long = admit(store, lesson("Check the import path. " * 30, "ModuleNotFoundError at import"))
+    long = admit(store, lesson("Check the import path. " * 60, "ModuleNotFoundError at import"))
     unrelated = admit(store, lesson("Pin the flask version.", "deploying a flask app"))
     findings = audit(store, EMBEDDER, queries=QUERIES)
     assert kinds(findings, long.id) == {"long"}

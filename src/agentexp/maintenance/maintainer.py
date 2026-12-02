@@ -67,6 +67,8 @@ class _RefineOut(BaseModel):
     when: str | None = None
     add_conditions: list[ConditionOut] = []
     revised_text: str | None = None
+    revised_analysis: str | None = None
+    revised_reasoning: str | None = None
     span: tuple[int, int] | None = None
 
 
@@ -83,15 +85,16 @@ Does the failure contradict the guidance under its stated conditions? Answer "co
 if the episode shows the guidance was wrong or applied outside a condition it should have
 stated; "unrelated" if the failure had another cause; "unclear" otherwise. If it contradicts,
 prefer narrowing the conditions (a new "when" and added conditions) over rewriting the guidance;
-give revised_text only if the guidance itself was wrong, and give span: the [start, end] step
-numbers of the failed episode that show it."""
+give revised_text only if the guidance itself was wrong: the directive alone, without its "Why"
+or "How to decide" lines, plus revised_analysis and revised_reasoning where those no longer
+hold. Give span: the [start, end] step numbers of the failed episode that show it."""
 
 
 class Maintainer:
     def __init__(
         self,
         store: GraphStore,
-        embedder: Embedder,
+        embedder: Embedder | None,
         *,
         llm: LLM | None = None,
         policy: MaintenancePolicy | None = None,
@@ -295,8 +298,9 @@ class Maintainer:
             for e in unit.evidence
             if e.role == "supports" and e.trajectory_id != trajectory_id
         ]
+        # Units learned from a document rest on its passages alone, like formed ones.
         unsupported = _precedent_of(unit) == trajectory_id or (
-            not remaining and unit.origin == "agent_formed"
+            not remaining and (unit.origin == "agent_formed" or _from_document(unit))
         )
         if unsupported:
             op = "retire" if unit.status == "admitted" else "reject"
@@ -396,6 +400,8 @@ class Maintainer:
         reason = (
             "authored skill: admitted on its stated conditions"
             if authored
+            else "cited document passages exist; not yet observed in execution"
+            if _from_document(unit)
             else "cited trajectory segments exist"
         )
         if self.llm is not None and self.policy.judge_support and unit.evidence:
@@ -404,7 +410,7 @@ class Maintainer:
                 return decide("defer", "none", why)
             if not supported:
                 return decide("reject", "support", f"evidence does not support it: {why}")
-            reason = why
+            reason = f"{why} (not yet observed in execution)" if _from_document(unit) else why
         for kind, tasks, check in (
             ("paired", self.policy.paired_tasks, self._paired),
             ("collection", self.policy.collection_tasks, self._collection),
@@ -425,6 +431,8 @@ class Maintainer:
         return decide("admit", level, reason)
 
     def _duplicate_of(self, unit: ExperienceUnit) -> ExperienceUnit | None:
+        if self.embedder is None:  # duplicates are found by guidance vectors only
+            return None
         vector = _unit_vector(embed(self.embedder, [unit.guidance_text()])[0])
         for other_id, _ in self.store.search_vectors(vector.tolist(), limit=10):
             other = self.store.get_unit(other_id)
@@ -558,6 +566,8 @@ class Maintainer:
             "when": out.when,
             "add_conditions": [c.model_dump() for c in out.add_conditions],
             "revised_text": out.revised_text,
+            "revised_analysis": out.revised_analysis,
+            "revised_reasoning": out.revised_reasoning,
             "evidence": EvidenceRef(
                 trajectory_id=trajectory.id, step_span=span, role="contradicts"
             ).model_dump(mode="json"),
@@ -1018,13 +1028,21 @@ def _refined(unit: ExperienceUnit, patch: dict[str, Any]) -> ExperienceUnit:
     items = list(unit.conditions.items) + [Condition(**c) for c in patch.get("add_conditions", [])]
     guidance = unit.guidance
     if patch.get("revised_text") and isinstance(guidance, Lesson):
-        guidance = Lesson(text=patch["revised_text"])
+        # The analysis and reasoning are kept unless the revision replaces them too.
+        guidance = guidance.model_copy(
+            update={
+                "text": patch["revised_text"],
+                "analysis": patch.get("revised_analysis") or guidance.analysis,
+                "reasoning": patch.get("revised_reasoning") or guidance.reasoning,
+            }
+        )
     return unit.model_copy(
         update={
             "guidance": guidance,
             "conditions": Conditions(when=patch.get("when") or unit.conditions.when, items=items),
             "evidence": [*unit.evidence, EvidenceRef(**patch["evidence"])],
             "reliability": unit.reliability.observe(supports=False),
+            "review": None,  # it reviewed the text before this revision
         }
     )
 
@@ -1047,3 +1065,7 @@ def _unit_vector(values) -> np.ndarray:
     v = np.asarray(values, dtype=np.float64)
     norm = np.linalg.norm(v)
     return v / norm if norm else v
+
+
+def _from_document(unit: ExperienceUnit) -> bool:
+    return (unit.source or "").startswith("doc:")

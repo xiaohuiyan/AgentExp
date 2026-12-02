@@ -9,17 +9,26 @@ lib.record_outcome(g.usage_id, outcome="success", applied=[...])
 
 from __future__ import annotations
 
-from collections.abc import Sequence
-from dataclasses import dataclass
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
 
 from agentexp import mechanism
 from agentexp.cost import meter
-from agentexp.formation import FormationContext, FormationResult, Former, default_formers, form
+from agentexp.formation import (
+    CandidateReviewer,
+    DocumentFormer,
+    FormationContext,
+    FormationResult,
+    Former,
+    default_formers,
+    form,
+)
+from agentexp.io.documents import Document, DocumentError, is_reading, to_trajectory
 from agentexp.io.packs import export_pack, import_pack
 from agentexp.io.skills import import_skills
-from agentexp.llm.base import LLM, Embedder, HashEmbedder, LLMError
+from agentexp.llm.base import LLM, Embedder, LLMError, embedder_name
 from agentexp.maintenance import Maintainer, MaintenancePlan, MaintenancePolicy, Runner
 from agentexp.maintenance.audit import Finding, audit
 from agentexp.mechanism import Provenance
@@ -64,6 +73,9 @@ from agentexp.utilization import (
     utility_gain,
 )
 
+REVIEWABLE: list[Status] = ["candidate", "deferred", "admitted"]
+"""The statuses ``ExperienceLibrary.review()`` covers by default."""
+
 
 class ExperienceLibrary:
     def __init__(
@@ -97,7 +109,7 @@ class ExperienceLibrary:
         self.llm = llm
         self.runner = runner
         self.policy = policy
-        self.embedder = embedder or HashEmbedder()
+        self.embedder = embedder
         self.formers = list(formers) if formers is not None else default_formers(llm)
         self.adapter = adapter or DirectUse()
         self.retriever_options = retriever_options or {}
@@ -115,13 +127,13 @@ class ExperienceLibrary:
         )
         indexed_with = store.get_meta("embedder")
         if indexed_with is None:
-            store.set_meta("embedder", self.embedder.name)
-        elif indexed_with != self.embedder.name:
+            store.set_meta("embedder", embedder_name(self.embedder))
+        elif indexed_with != embedder_name(self.embedder):
             if not reindex:
                 raise ValueError(
                     f"this library was indexed with the {indexed_with!r} embedder; open it with "
                     f"the same embedder, or pass reindex=True to re-embed with "
-                    f"{self.embedder.name!r}"
+                    f"{embedder_name(self.embedder)!r}"
                 )
             self.reindex()
         self.mechanism = mechanism.register(
@@ -130,12 +142,12 @@ class ExperienceLibrary:
         store.mechanism_id = self.mechanism.id
 
     def reindex(self) -> int:
-        """Rebuild the index keys of admitted units with the current embedder."""
+        """Rebuild the index keys of admitted units with the current embedder (none: lexical)."""
         units = self.store.list_units(status="admitted")
         with self.store.transaction():
             for unit in units:
                 index_unit(self.store, self.embedder, unit)
-            self.store.set_meta("embedder", self.embedder.name)
+            self.store.set_meta("embedder", embedder_name(self.embedder))
         return len(units)
 
     @classmethod
@@ -212,6 +224,7 @@ class ExperienceLibrary:
                 for t in self.store.list_trajectories()
                 if t.id != trajectory.id
                 and "invalidated" not in t.tags
+                and not is_reading(t)
                 and (
                     trajectory.task_family is None
                     or t.task_family == trajectory.task_family
@@ -223,7 +236,50 @@ class ExperienceLibrary:
             ][-20:]
         with meter() as metered:
             result = form(trajectory, self.formers, FormationContext(history=history))
-        result.cost = metered.cost
+        return self._store_formation(trajectory, result, metered.cost)
+
+    def learn_from_document(
+        self,
+        document: Document,
+        *,
+        focus: str = "",
+        task_family: str | None = None,
+        max_units: int = 12,
+        max_windows: int = 20,
+        review: bool = True,
+    ) -> FormationResult:
+        """Read an article or paper and store the candidates learned from it. The document is
+        kept as a reading trajectory (one step per passage) that the candidates cite. Nothing
+        is admitted here; what is learned has not been observed in execution.
+
+        With ``review``, each candidate that passed the formation checks is then reviewed
+        against the passages it cites (one model call each): ``unit.review`` carries a 1-5
+        score per criterion, their mean, and feedback. The review is advisory."""
+        if self.llm is None:
+            raise ValueError("learning from a document needs an LLM")
+        trajectory = to_trajectory(document, task_family=task_family)
+        former = DocumentFormer(self.llm, focus=focus, max_units=max_units)
+        windows = len(former.windows(trajectory))
+        if windows > max_windows:
+            raise DocumentError(
+                f"the document needs {windows} model calls to read (limit {max_windows}); "
+                "pass a shorter excerpt"
+            )
+        with meter() as metered:
+            result = form(trajectory, [former], FormationContext())
+            if review and result.units:
+                known = {trajectory.id: trajectory}
+                result.units, errors = CandidateReviewer(self.llm).review_all(
+                    result.units, lambda i: known.get(i) or self.store.get_trajectory(i)
+                )
+                result.errors += errors
+        return self._store_formation(trajectory, result, metered.cost)
+
+    def _store_formation(
+        self, trajectory: Trajectory, result: FormationResult, cost: Cost
+    ) -> FormationResult:
+        result.cost = cost
+        result.source = trajectory
         self._spend("formation", result.cost)
         with self.store.transaction():
             self.store.put_trajectory(trajectory)
@@ -237,6 +293,67 @@ class ExperienceLibrary:
             for relation in result.relations:
                 self.store.add_relation(relation)
         return result
+
+    def review(
+        self,
+        units: Sequence[ExperienceUnit | str] | None = None,
+        *,
+        status: Status | list[Status] | None = REVIEWABLE,
+        redo: bool = False,
+        limit: int | None = None,
+        progress: Callable[[int, int], None] | None = None,
+    ) -> ReviewRun:
+        """Review units already in the library: score each 1-5 per criterion against the
+        evidence it cites and give feedback (see ``agentexp.formation.review``), one model call
+        per unit. By default every candidate, deferred, and admitted unit that has no review
+        yet; ``redo`` reviews again units that have one. Each review is stored as soon as it is
+        given, as a new version with a ``review`` history record, so an interrupted run keeps
+        what it did. A unit that changed while it was being reviewed is left as it is. The
+        review is advisory: status and reliability are untouched."""
+        if self.llm is None:
+            raise ValueError("reviewing needs an LLM")
+        if units is None:
+            pool = self.store.list_units(status=status)
+            pool.sort(key=lambda u: u.created_at)
+        else:
+            pool = [u for u in (self._unit(x) for x in units) if u is not None]
+        todo = [u for u in pool if redo or u.review is None]
+        if limit is not None:
+            todo = todo[: max(0, limit)]
+        run = ReviewRun(skipped=len(pool) - len(todo))
+        reviewer = CandidateReviewer(self.llm)
+        cache: dict[str, Trajectory | None] = {}
+
+        def lookup(trajectory_id: str) -> Trajectory | None:
+            if trajectory_id not in cache:
+                cache[trajectory_id] = self.store.get_trajectory(trajectory_id)
+            return cache[trajectory_id]
+
+        with meter() as metered:
+            for done, unit in enumerate(todo):
+                review = reviewer.review(unit, lookup)
+                if review is None:
+                    run.errors.append(f"{reviewer.name}: no valid review for {unit.id}")
+                else:
+                    current = self.store.get_unit(unit.id)
+                    if current is None or current.version != unit.version:
+                        run.errors.append(f"{reviewer.name}: {unit.id} changed; not stored")
+                    else:
+                        run.reviewed.append(
+                            self.store.update_unit(
+                                current.model_copy(update={"review": review}),
+                                operation="review",
+                                reason=f"reviewed: {review.score:.1f}/5",
+                            )
+                        )
+                if progress is not None:
+                    progress(done + 1, len(todo))
+        run.cost = metered.cost
+        self._spend("maintenance", run.cost)
+        return run
+
+    def _unit(self, unit: ExperienceUnit | str) -> ExperienceUnit | None:
+        return self.store.get_unit(unit if isinstance(unit, str) else unit.id)
 
     def import_skills(self, path: str | Path) -> list[ExperienceUnit]:
         """Authored skills enter as candidates; ``maintain()`` decides on admission."""
@@ -536,6 +653,17 @@ class ExperienceLibrary:
 
 
 @dataclass
+class ReviewRun:
+    """What ``ExperienceLibrary.review()`` did: the units it reviewed (as stored), how many it
+    skipped as already reviewed, the units left unreviewed, and what it spent."""
+
+    reviewed: list[ExperienceUnit] = field(default_factory=list)
+    skipped: int = 0
+    errors: list[str] = field(default_factory=list)
+    cost: Cost | None = None
+
+
+@dataclass
 class Inspection:
     """One consultation laid open: the query, every retrieved candidate with its score and
     source, the selection (with excluded units and reasons), and the guidance supplied."""
@@ -556,7 +684,7 @@ class _Configured:
         self.policy = settings["policy"]
         self.retriever_options = settings["retriever_options"] or {}
         self.selector_options = settings["selector_options"] or {}
-        self.embedder = settings["embedder"] or HashEmbedder()
+        self.embedder = settings["embedder"]
         self.llm = settings["llm"]
         self.runner = settings["runner"]
         self.sweep_every = max(1, settings["sweep_every"])

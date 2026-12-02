@@ -2,8 +2,10 @@
 prompt, and judges answers that install dependencies as successful."""
 
 import json
+import time
 
 import pytest
+import yaml
 
 pytest.importorskip("fastapi")
 from fastapi.testclient import TestClient  # noqa: E402
@@ -67,6 +69,22 @@ def test_compare_answers_with_and_without_experience(seeded, lib):
     # One consultation recorded; inspection for the funnel records none, and no unit changed.
     assert len(lib.store.list_usage()) == before + 1
     assert lib.units(status="candidate") == []
+    # No family given: the one most supplied units share is suggested for learning.
+    assert data["suggested_family"] == "python-test-repair"
+
+
+def test_disagreeing_verdicts_are_flagged_and_learning_can_skip_admission(seeded, lib):
+    cid = seeded.post("/api/compare", json={"task": TASK}).json()["id"]
+    human = seeded.post("/api/judge", json={"compare_id": cid, "side": "left", "success": True}).json()
+    assert human["conflict"] is False
+    model = seeded.post("/api/judge", json={"compare_id": cid, "side": "left", "auto": True}).json()
+    assert model["success"] is False and model["conflict"] is True
+    learned = seeded.post("/api/learn", json={"compare_id": cid, "maintain": False,
+                                              "task_family": "web-family"}).json()
+    assert learned["formed"] and learned["decisions"] == []
+    units = [lib.get(u["id"]) for u in learned["formed"]]
+    assert {u.status for u in units} == {"candidate"}
+    assert {u.task_family for u in units} == {"web-family"}
 
 
 def test_judging_and_learning_close_the_loop(seeded, lib):
@@ -146,7 +164,15 @@ def test_maintenance_previews_before_applying(client, lib):
 def test_batch_evaluation_runs_on_a_copy(seeded, lib):
     before = sorted((u.id, u.version, u.status) for u in lib.units())
     usage = len(lib.store.list_usage())
-    data = seeded.post("/api/eval", json={"tasks": [{"task": TASK}, {"task": TASK + " again"}]}).json()
+    job = seeded.post("/api/eval", json={"tasks": [{"task": TASK}, {"task": TASK + " again"}]}).json()
+    assert job["status"] == "running" and job["total"] == 4
+    for _ in range(200):
+        job = seeded.get(f"/api/eval/{job['id']}").json()
+        if job["status"] != "running":
+            break
+        time.sleep(0.05)
+    assert job["status"] == "finished" and job["done"] == 4, job["error"]
+    data = job["result"]
     assert data["success"]["a"] == 1.0 and data["success"]["b"] == 0.0
     assert len(data["transitions"]["only_with"]) == 2
     assert sorted((u.id, u.version, u.status) for u in lib.units()) == before
@@ -169,3 +195,228 @@ def test_experience_page_groups_cards_with_their_sources(seeded, lib):
     lessons = seeded.get("/api/experience", params={"form": "semantic", "sort": "recent"}).json()
     assert all(c["form"] == "semantic" for g in lessons["groups"] for c in g["units"])
     assert seeded.get("/api/experience", params={"q": "no such text"}).json()["groups"] == []
+
+
+# --- theory learning ------------------------------------------------------------------------
+
+ARTICLE = """# Fixing test failures
+
+## Dependencies
+
+When tests fail with ModuleNotFoundError, read the declared dependencies before editing code.
+"""
+READ = {
+    "lessons": [{
+        "text": "On ModuleNotFoundError, read the declared dependencies before editing code.",
+        "when": "A Python test run fails with ModuleNotFoundError",
+        "evidence_spans": [[0, 0]],
+        "quote": "read the declared dependencies before editing code",
+    }],
+    "procedures": [],
+}
+
+
+REVIEW = {
+    "scores": [
+        {"criterion": c, "score": 4, "comment": "ok"}
+        for c in ["faithfulness", "actionability", "applicability", "reasoning", "generality"]
+    ],
+    "feedback": "Clear and grounded; state when not to follow it.",
+}
+
+
+@pytest.fixture
+def reading_client():
+    def respond(prompt):
+        return json.dumps(REVIEW if prompt.startswith("You review") else READ)
+
+    lib = ExperienceLibrary.open(":memory:", llm=ScriptedLLM(respond))
+    return lib, TestClient(create_app(lib, lib.llm, provider="scripted"))
+
+
+def test_documents_are_read_from_pasted_text(reading_client):
+    lib, client = reading_client
+    data = client.post("/api/documents", json={"text": ARTICLE, "source": "notes",
+                                               "task_family": "python-test-repair"}).json()
+    assert data["document"]["title"] == "Fixing test failures"
+    assert data["document"]["passages"] == 1
+    assert [d["operation"] for d in data["decisions"]] == ["admit"]
+    unit = data["formed"][0]
+    assert unit["source"] == "doc:Fixing test failures"
+    assert unit["evidence"][0]["document"]["source"] == "notes"
+    assert "quote:" in unit["evidence"][0]["note"]
+    assert unit["review"]["score"] == 4.0 and "when not to follow" in unit["review"]["feedback"]
+    assert len(unit["review"]["criteria"]) == 5
+    assert lib.store.get_trajectory(data["trajectory_id"])
+    cards = client.get("/api/experience").json()["groups"][0]["units"]
+    assert cards[0]["sources"][0]["document"]["title"] == "Fixing test failures"
+
+
+def test_documents_are_read_from_uploaded_files_and_urls(reading_client, monkeypatch):
+    import base64
+
+    from agentexp.web import app as web_app
+
+    lib, client = reading_client
+    upload = {"kind": "file", "filename": "guide.md", "maintain": False,
+              "data_base64": base64.b64encode(ARTICLE.encode()).decode()}
+    data = client.post("/api/documents", json={**upload, "review": False}).json()
+    assert data["formed"][0]["status"] == "candidate" and data["decisions"] == []
+    assert data["formed"][0]["review"] is None
+
+    monkeypatch.setattr(web_app, "fetch_url", lambda url, title=None: web_app.read_text(
+        ARTICLE, title=title, source=url))
+    data = client.post("/api/documents", json={"kind": "url", "url": "https://example.org/a"}).json()
+    assert data["document"]["source"] == "https://example.org/a"
+
+
+def test_existing_experience_is_reviewed_from_the_page(reading_client):
+    lib, client = reading_client
+    client.post("/api/documents", json={"text": ARTICLE, "review": False})
+    data = client.post("/api/review", json={}).json()
+    assert len(data["reviewed"]) == 1 and data["skipped"] == 0 and not data["errors"]
+    assert data["reviewed"][0]["review"]["score"] == 4.0
+    again = client.post("/api/review", json={}).json()
+    assert not again["reviewed"] and again["skipped"] == 1
+    xp = client.get("/api/experience?status=&sort=review").json()
+    assert xp["overview"]["reviewed"] == 1 and xp["overview"]["review"] == 4.0
+    assert xp["groups"][0]["units"][0]["review"]["feedback"]
+
+
+def test_unreadable_documents_are_refused(reading_client):
+    _, client = reading_client
+    assert client.post("/api/documents", json={"text": "  "}).status_code == 422
+    assert client.post("/api/documents", json={"kind": "file"}).status_code == 422
+    bad = {"kind": "file", "filename": "x.txt", "data_base64": "***"}
+    assert client.post("/api/documents", json=bad).status_code == 422
+    url = client.post("/api/documents", json={"kind": "url", "url": "ftp://example.org/a"})
+    assert url.status_code == 422 and "http" in url.json()["detail"]
+
+
+# --- settings ---------------------------------------------------------------------------------
+
+
+def _settings_app(tmp_path, monkeypatch):
+    from agentexp.web.settings import UISettings, key_status
+
+    for name in key_status():  # keys the page sets are restored after the test
+        monkeypatch.setenv(name, "")
+        monkeypatch.delenv(name)
+    built = []
+
+    def factory(settings, reindex):
+        from agentexp.web.settings import default_factory
+
+        monkeypatch.setattr("agentexp.web.settings.build_llm", lambda s: Model(model))
+        lib, llm = default_factory(settings, reindex)
+        built.append((settings, reindex))
+        return lib, llm
+
+    first = str(tmp_path / "first.db")
+    lib = ExperienceLibrary.open(first)
+    settings = UISettings(db=first, llm_provider="deepseek").opened()
+    app = create_app(
+        lib,
+        Model(model),
+        provider="deepseek",
+        settings=settings,
+        factory=factory,
+        config_file=tmp_path / "settings.yaml",
+    )
+    return TestClient(app), built, first
+
+
+def test_settings_are_shown_without_key_values(tmp_path, monkeypatch):
+    c, _, first = _settings_app(tmp_path, monkeypatch)
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-secret")
+    data = c.get("/api/settings").json()
+    assert data["editable"] and data["settings"]["db"] == first and data["db_exists"]
+    assert data["keys"]["OPENAI_API_KEY"] is True and data["keys"]["DEEPSEEK_API_KEY"] is False
+    assert "sk-secret" not in json.dumps(data)
+    assert data["llm_providers"]["deepseek"] == "DEEPSEEK_API_KEY"
+
+
+def test_saving_settings_switches_the_library_and_persists_them(tmp_path, monkeypatch):
+    c, built, first = _settings_app(tmp_path, monkeypatch)
+    c.post("/api/seed", json={})
+    assert c.get("/api/status").json()["stats"]["units"]
+    second = str(tmp_path / "second.db")
+    body = c.get("/api/settings").json()["settings"] | {"db": second, "llm_model": "deepseek-chat"}
+    res = c.post(
+        "/api/settings", json={"settings": body, "api_keys": {"DEEPSEEK_API_KEY": "sk-new"}}
+    )
+    assert res.status_code == 200, res.text
+    data = res.json()
+    assert data["settings"]["recent"][:2] == [second, first]
+    assert data["keys"]["DEEPSEEK_API_KEY"] is True
+    assert "sk-new" not in res.text
+    saved = yaml.safe_load((tmp_path / "settings.yaml").read_text(encoding="utf-8"))
+    assert saved["db"] == second and saved["llm"]["model"] == "deepseek-chat"
+    assert "sk-new" not in json.dumps(saved) and "sk-new" not in (tmp_path / "settings.yaml").read_text()
+    assert not c.get("/api/status").json()["stats"]["units"].get("admitted")  # the new, empty one
+    assert built[-1][0].db == second
+
+
+def test_settings_refuse_unknown_variables_and_missing_folders(tmp_path, monkeypatch):
+    c, _, _ = _settings_app(tmp_path, monkeypatch)
+    body = c.get("/api/settings").json()["settings"]
+    res = c.post("/api/settings", json={"settings": body, "api_keys": {"PATH": "/evil"}})
+    assert res.status_code == 422 and "PATH" in res.json()["detail"]["message"]
+    missing = body | {"db": str(tmp_path / "nope" / "x.db")}
+    res = c.post("/api/settings", json={"settings": missing})
+    assert res.status_code == 422 and res.json()["detail"]["code"] == "db"
+
+
+def test_a_different_embedder_asks_before_reindexing(tmp_path, monkeypatch):
+    from helpers import FakeEmbedder
+
+    c, built, first = _settings_app(tmp_path, monkeypatch)
+    c.post("/api/seed", json={})
+
+    def other(spec):
+        return FakeEmbedder(name="other")
+
+    monkeypatch.setattr("agentexp.llm.specs.embedder_from_spec", other)
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
+    body = c.get("/api/settings").json()["settings"] | {"embedder_provider": "openai"}
+    res = c.post("/api/settings", json={"settings": body})
+    assert res.status_code == 422 and res.json()["detail"]["code"] == "embedder_mismatch"
+    res = c.post("/api/settings", json={"settings": body, "reindex": True})
+    assert res.status_code == 200 and built[-1][1] is True
+    assert c.get("/api/status").json()["embedder"] == "other"
+
+
+def test_testing_the_model_reports_errors_instead_of_failing(tmp_path, monkeypatch):
+    c, _, _ = _settings_app(tmp_path, monkeypatch)
+    body = c.get("/api/settings").json()["settings"]
+    monkeypatch.setattr("agentexp.web.app.build_llm", lambda s: Model(lambda p: "OK"))
+    assert c.post("/api/settings/test", json={"settings": body}).json()["reply"] == "OK"
+
+    def broken(prompt):
+        raise RuntimeError("401 Incorrect API key provided: sk-typo-123")
+
+    monkeypatch.setattr("agentexp.web.app.build_llm", lambda s: ScriptedLLM(broken))
+    keys = {"DEEPSEEK_API_KEY": "sk-typo-123"}
+    data = c.post("/api/settings/test", json={"settings": body, "api_keys": keys}).json()
+    assert not data["ok"] and "401" in data["error"] and "sk-typo-123" not in data["error"]
+
+
+def test_an_embedded_app_has_read_only_settings(client):
+    data = client.get("/api/settings").json()
+    assert not data["editable"] and data["settings"]["llm_provider"] == "scripted"
+    res = client.post("/api/settings", json={"settings": data["settings"]})
+    assert res.status_code == 403
+
+
+def test_a_missing_key_is_named_before_any_client_is_built(tmp_path, monkeypatch):
+    from agentexp.web.settings import SettingsError, UISettings, default_factory
+
+    monkeypatch.delenv("DEEPSEEK_API_KEY", raising=False)
+    with pytest.raises(SettingsError, match="DEEPSEEK_API_KEY") as caught:
+        default_factory(UISettings(db=str(tmp_path / "x.db"), llm_provider="deepseek"))
+    assert caught.value.code == "llm_key"
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "sk-test")
+    with pytest.raises(SettingsError, match="DASHSCOPE_API_KEY"):
+        default_factory(
+            UISettings(db=str(tmp_path / "x.db"), llm_provider="deepseek", embedder_provider="aliyun")
+        )

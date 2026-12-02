@@ -1,0 +1,391 @@
+"""Theory learning: experience learned by reading an article or paper, offline."""
+
+import json
+
+import pytest
+
+from agentexp import ExperienceLibrary
+from agentexp.formation import DocumentFormer, FormationContext, form
+from agentexp.io import documents
+from agentexp.io.documents import (
+    DocumentError,
+    fetch_url,
+    read_bytes,
+    read_html,
+    read_text,
+    segment,
+    to_trajectory,
+)
+from agentexp.llm.base import ScriptedLLM
+
+ARTICLE = """# Repairing Python test failures
+
+## Missing dependencies
+
+When a test run fails with ModuleNotFoundError, the package is usually declared but not
+installed. Read the project's dependency list before changing any code.
+
+Installing the project in editable mode installs every declared dependency at once.
+
+## Flaky tests
+
+Rerun a failing test in isolation before concluding that it is flaky.
+"""
+
+LESSON = {
+    "text": "On ModuleNotFoundError in tests, read the declared dependencies before editing code.",
+    "when": "A Python test run fails with ModuleNotFoundError",
+    "conditions": [{"kind": "task", "statement": "Python project with declared dependencies"}],
+    "evidence_spans": [[0, 0]],
+    "quote": "Read the project's dependency list before changing any code.",
+}
+PROCEDURE = {
+    "name": "install_declared_dependencies",
+    "steps": ["read pyproject.toml", "run pip install -e ."],
+    "when": "Declared dependencies are missing from the environment",
+    "conditions": [
+        {"kind": "permission", "statement": "may install", "key": "permission:write_env"}
+    ],
+    "evidence_spans": [[0, 0]],
+    "quote": "installs every declared dependency at once",
+}
+
+
+CRITERIA = ["faithfulness", "actionability", "applicability", "reasoning", "generality"]
+
+
+def review_of(scores=(5, 4, 4, 2, 3), feedback="Grounded and actionable; add when not to do it."):
+    return {
+        "scores": [
+            {"criterion": c, "score": s, "comment": f"{c} comment"}
+            for c, s in zip(CRITERIA, scores, strict=False)
+        ],
+        "feedback": feedback,
+    }
+
+
+def reader(lessons=(LESSON,), procedures=(PROCEDURE,), review=None):
+    """Answers reading prompts with the items and review prompts with ``review``."""
+    review = review_of() if review is None else review
+
+    def respond(prompt: str) -> str:
+        if prompt.startswith("You review"):
+            return review if isinstance(review, str) else json.dumps(review)
+        return json.dumps({"lessons": list(lessons), "procedures": list(procedures)})
+
+    return ScriptedLLM(respond)
+
+
+# --- reading and segmenting -------------------------------------------------------------------
+
+
+def test_passages_keep_their_section_path():
+    passages = segment(ARTICLE)
+    assert [path for path, _ in passages] == [
+        "Repairing Python test failures > Missing dependencies",
+        "Repairing Python test failures > Flaky tests",
+    ]
+    assert "editable mode" in passages[0][1]
+
+
+def test_long_paragraphs_are_split_near_the_limit():
+    text = " ".join(f"Sentence number {i} says something." for i in range(200))
+    passages = segment(text, max_chars=300)
+    assert len(passages) > 10 and all(len(p) <= 300 for _, p in passages)
+
+
+def test_reading_trajectory_has_one_step_per_passage():
+    doc = read_text(ARTICLE, source="notes.md")
+    assert doc.kind == "markdown" and doc.title == "Repairing Python test failures"
+    trajectory = to_trajectory(doc, task_family="python-test-repair")
+    assert len(trajectory.steps) == 2 and trajectory.outcome == "unknown"
+    assert documents.is_reading(trajectory)
+    assert documents.document_info(trajectory)["source"] == "notes.md"
+    assert trajectory.steps[1].action.endswith("¶1")
+
+
+def test_empty_documents_are_refused():
+    with pytest.raises(DocumentError):
+        read_text("   \n ")
+
+
+def test_html_drops_scripts_and_navigation_and_keeps_headings():
+    html = """<html><head><title>Guide</title><script>var x=1;</script></head><body>
+    <nav>Home | About</nav><h2>Setup</h2><p>Install the  declared
+    dependencies first.</p></body></html>"""
+    doc = read_html(html)
+    assert doc.title == "Guide"
+    assert "var x" not in doc.text and "Home" not in doc.text
+    assert segment(doc.text) == [("Setup", "Install the declared dependencies first.")]
+
+
+def test_pdf_text_is_extracted():
+    pypdf = pytest.importorskip("pypdf")
+    from io import BytesIO
+
+    writer = pypdf.PdfWriter()
+    writer.add_blank_page(width=200, height=200)
+    writer.add_metadata({"/Title": "Empty paper"})
+    buffer = BytesIO()
+    writer.write(buffer)
+    with pytest.raises(DocumentError, match="no extractable text"):
+        read_bytes(buffer.getvalue(), "paper.pdf")
+
+
+def test_uploaded_text_files_are_decoded():
+    doc = read_bytes(ARTICLE.encode("utf-8"), "guide.md")
+    assert doc.source == "guide.md" and doc.kind == "markdown"
+
+
+class _Response:
+    def __init__(self, body: bytes, content_type: str):
+        self.body, self.headers = body, {"Content-Type": content_type}
+
+    def read(self, n=-1):
+        return self.body
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+
+def test_urls_must_be_http_and_arxiv_abstracts_fetch_the_pdf(monkeypatch):
+    with pytest.raises(DocumentError, match="http"):
+        fetch_url("file:///etc/passwd")
+    seen = []
+
+    def urlopen(request, timeout):
+        seen.append(request.full_url)
+        return _Response(b"<html><title>T</title><body><p>Body text here.</p></body></html>",
+                         "text/html; charset=utf-8")
+
+    monkeypatch.setattr(documents.urllib.request, "urlopen", urlopen)
+    doc = fetch_url("https://arxiv.org/abs/2401.00001v2")
+    assert seen == ["https://arxiv.org/pdf/2401.00001v2"]
+    assert doc.kind == "html" and doc.source == "https://arxiv.org/abs/2401.00001v2"
+
+
+# --- the former -------------------------------------------------------------------------------
+
+
+def test_former_cites_passages_and_quotes_them():
+    trajectory = to_trajectory(read_text(ARTICLE))
+    result = form(trajectory, [DocumentFormer(reader())], FormationContext())
+    assert not result.rejected and len(result.units) == 2
+    lesson, procedure = result.units
+    assert lesson.form == "semantic" and procedure.form == "procedural"
+    for unit in result.units:
+        assert unit.status == "candidate" and unit.origin == "imported"
+        assert unit.source == "doc:Repairing Python test failures"
+        assert all(e.derived and e.trajectory_id == trajectory.id for e in unit.evidence)
+        assert unit.reliability.label_source is None
+        assert "not yet observed" in unit.reliability.notes
+
+
+def test_items_carry_analysis_and_reasoning_and_are_deduplicated_by_directive():
+    reasoned = {
+        **LESSON,
+        "analysis": "A ModuleNotFoundError usually means a declared package is not installed.",
+        "reasoning": "Editing code cannot fix a missing package, so check dependencies first.",
+    }
+    reworded = {**reasoned, "analysis": "The same problem, explained differently."}
+    llm = reader([reasoned, reworded], [{**PROCEDURE, "analysis": "Installs everything."}])
+    trajectory = to_trajectory(read_text(ARTICLE))
+    result = form(trajectory, [DocumentFormer(llm)], FormationContext())
+    lesson, procedure = result.units
+    assert lesson.guidance.analysis == reasoned["analysis"]
+    assert "How to decide: Editing code" in lesson.guidance_text()
+    assert procedure.guidance.analysis == "Installs everything."
+    prompt = llm.calls[0].prompt
+    assert '"analysis"' in prompt and "one item per problem" in prompt
+
+
+def test_a_single_span_written_without_its_list_is_read_as_one_span():
+    flat = {**LESSON, "evidence_spans": [0, 0]}
+    trajectory = to_trajectory(read_text(ARTICLE))
+    result = form(trajectory, [DocumentFormer(reader([flat], []))], FormationContext())
+    assert [e.step_span for e in result.units[0].evidence] == [(0, 0)]
+    three = {**LESSON, "evidence_spans": [0, 0, 1]}
+    result = form(trajectory, [DocumentFormer(reader([three], []))], FormationContext())
+    assert not result.units and result.errors
+
+
+def test_a_quote_not_in_the_cited_passage_is_rejected():
+    invented = {**LESSON, "quote": "Always pin every dependency to an exact version."}
+    wrong_passage = {**LESSON, "text": "Another lesson.", "evidence_spans": [[1, 1]]}
+    trajectory = to_trajectory(read_text(ARTICLE))
+    result = form(
+        trajectory, [DocumentFormer(reader([invented, wrong_passage], []))], FormationContext()
+    )
+    assert not result.units
+    assert [r for _, r in result.rejected] == ["the quote is not in the cited passages"] * 2
+
+
+def test_spans_outside_the_document_fail_the_formation_check():
+    trajectory = to_trajectory(read_text(ARTICLE))
+    outside = {**LESSON, "evidence_spans": [[5, 7]]}
+    result = form(trajectory, [DocumentFormer(reader([outside], []))], FormationContext())
+    assert not result.units and "not in trajectory" in result.rejected[0][1]
+
+
+def test_malformed_output_yields_nothing():
+    trajectory = to_trajectory(read_text(ARTICLE))
+    result = form(trajectory, [DocumentFormer(ScriptedLLM(lambda p: "no"))], FormationContext())
+    assert not result.units and result.errors
+
+
+def test_windows_are_read_separately_and_duplicates_dropped():
+    text = "\n\n".join(f"Paragraph {i}. " + "word " * 200 for i in range(12))
+    trajectory = to_trajectory(read_text(text, title="Long"), max_chars=1200)
+    llm = reader([{**LESSON, "quote": "word word word", "evidence_spans": [[0, 0]]}], [])
+    former = DocumentFormer(llm, window_chars=3000, max_units=5)
+    assert len(former.windows(trajectory)) > 1
+    result = form(trajectory, [former], FormationContext())
+    assert len(llm.calls) == len(former.windows(trajectory))
+    assert len(result.units) == 1
+
+
+def test_a_short_document_may_yield_all_of_max_units():
+    lessons = [{**LESSON, "text": f"Lesson number {i}."} for i in range(8)]
+    llm = reader(lessons, [])
+    trajectory = to_trajectory(read_text(ARTICLE))
+    former = DocumentFormer(llm, max_units=7)
+    assert len(former.windows(trajectory)) == 1
+    result = form(trajectory, [former], FormationContext())
+    assert len(result.units) == 7
+    assert "at most 7 items" in llm.calls[0].prompt
+
+
+def test_every_window_gets_a_share_and_unused_room_passes_on():
+    assert DocumentFormer.quota(12, 1) == 12
+    assert DocumentFormer.quota(40, 11) == 4
+    text = "\n\n".join(f"Paragraph {i}. " + "word " * 200 for i in range(12))
+    trajectory = to_trajectory(read_text(text, title="Long"), max_chars=1200)
+    asked = []
+
+    def answer(prompt):
+        asked.append(int(prompt.split("Return at most ")[1].split()[0]))
+        return json.dumps({"lessons": [], "procedures": []})  # nothing: room passes on
+
+    former = DocumentFormer(ScriptedLLM(answer), window_chars=3000, max_units=6)
+    form(trajectory, [former], FormationContext())
+    assert len(asked) == len(former.windows(trajectory)) > 3
+    assert asked[-1] == 6 and asked[0] == -(-6 // len(asked))
+
+
+# --- the library ------------------------------------------------------------------------------
+
+
+def test_library_learns_from_a_document_and_admits_it_as_unobserved():
+    lib = ExperienceLibrary.open(":memory:", llm=reader())
+    result = lib.learn_from_document(read_text(ARTICLE), task_family="python-test-repair")
+    assert result.source is not None and lib.store.get_trajectory(result.source.id)
+    assert all(u.mechanism_id == lib.mechanism.id for u in result.units)
+    assert lib.costs()["formation"].llm_calls == 3  # one reading window, two reviews
+    plan = lib.maintain(result.units, sweep=False)
+    admitted = [d for d in plan.decisions if d.operation == "admit"]
+    assert len(admitted) == 2
+    assert all("not yet observed in execution" in d.reason for d in admitted)
+
+
+def test_units_are_keyed_by_section_not_by_document_title():
+    lib = ExperienceLibrary.open(":memory:", llm=reader())
+    result = lib.learn_from_document(read_text(ARTICLE))
+    lib.maintain(result.units, sweep=False)
+    for unit in result.units:
+        tasks = [k.text for k in lib.store.keys(unit.id) if k.kind == "task"]
+        assert tasks == ["Missing dependencies"]
+    assert documents.passage_section(result.source, 1) == "Flaky tests"
+
+
+def test_reading_trajectories_are_not_history_for_trajectory_formers(repair_trajectory):
+    lib = ExperienceLibrary.open(":memory:", llm=reader())
+    lib.learn_from_document(read_text(ARTICLE), task_family=repair_trajectory.task_family)
+    seen = []
+
+    class Spy:
+        name = "spy"
+
+        def form(self, trajectory, context):
+            seen.extend(context.history)
+            from agentexp.formation import FormationResult
+
+            return FormationResult()
+
+    lib.formers = [Spy()]
+    lib.form(repair_trajectory)
+    assert not any(documents.is_reading(t) for t in seen)
+
+
+def test_invalidating_the_document_withdraws_what_was_learned():
+    lib = ExperienceLibrary.open(":memory:", llm=reader())
+    result = lib.learn_from_document(read_text(ARTICLE))
+    lib.maintain(result.units, sweep=False)
+    lib.invalidate(result.source.id, "retracted paper")
+    assert {lib.get(u.id).status for u in result.units} == {"retired"}
+
+
+def test_learning_needs_a_model_and_a_bounded_document():
+    with pytest.raises(ValueError, match="needs an LLM"):
+        ExperienceLibrary.open(":memory:").learn_from_document(read_text(ARTICLE))
+    lib = ExperienceLibrary.open(":memory:", llm=reader())
+    long = read_text("\n\n".join("word " * 200 for _ in range(400)), title="Huge")
+    with pytest.raises(DocumentError, match="model calls"):
+        lib.learn_from_document(long)
+
+
+# --- review -----------------------------------------------------------------------------------
+
+
+def test_each_candidate_is_reviewed_with_scores_and_feedback():
+    llm = reader()
+    lib = ExperienceLibrary.open(":memory:", llm=llm)
+    result = lib.learn_from_document(read_text(ARTICLE))
+    assert len(result.units) == 2 and not result.errors
+    for unit in result.units:
+        review = unit.review
+        assert review is not None and review.reviewer == "scripted"
+        assert [c.criterion for c in review.criteria] == CRITERIA
+        assert review.score == 3.6
+        assert "add when not to do it" in review.feedback
+        assert unit.status == "candidate"  # advisory: status and reliability untouched
+        assert lib.get(unit.id).review == review  # stored with the unit
+    prompts = [c.prompt for c in llm.calls if c.prompt.startswith("You review")]
+    assert len(prompts) == 2
+    assert "Read the project's dependency list" in prompts[0]  # the cited passage
+    assert "faithfulness" in prompts[0] and "feedback" in prompts[0]
+
+
+def test_rejected_candidates_are_not_reviewed():
+    invented = {**LESSON, "quote": "Always pin every dependency to an exact version."}
+    llm = reader([invented], [])
+    lib = ExperienceLibrary.open(":memory:", llm=llm)
+    result = lib.learn_from_document(read_text(ARTICLE))
+    assert not result.units and result.rejected
+    assert not any(c.prompt.startswith("You review") for c in llm.calls)
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        "not json",
+        review_of(scores=(5, 4, 4)),  # a criterion missing
+        {**review_of(), "feedback": "  "},
+        {"scores": [{"criterion": c, "score": 9} for c in CRITERIA], "feedback": "x"},
+    ],
+)
+def test_an_invalid_review_leaves_the_unit_unreviewed(bad):
+    lib = ExperienceLibrary.open(":memory:", llm=reader(review=bad))
+    result = lib.learn_from_document(read_text(ARTICLE))
+    assert len(result.units) == 2
+    assert all(u.review is None for u in result.units)
+    assert len([e for e in result.errors if e.startswith("review:")]) == 2
+
+
+def test_review_can_be_turned_off():
+    llm = reader()
+    lib = ExperienceLibrary.open(":memory:", llm=llm)
+    result = lib.learn_from_document(read_text(ARTICLE), review=False)
+    assert all(u.review is None for u in result.units) and len(llm.calls) == 1

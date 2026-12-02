@@ -170,8 +170,10 @@ lib = ExperienceLibrary.open(
 ```
 
 `OpenAICompatLLM` works with any OpenAI-compatible endpoint (vLLM, Ollama, hosted gateways).
-The default `HashEmbedder` is offline and deterministic; use a real embedding model for
-paraphrase matching. A library remembers its embedder; switch with `reindex=True`.
+By default there is no embedder: retrieval is BM25 over index keys, offline and deterministic.
+Chinese text is segmented into words (with `jieba` when installed, otherwise character
+bigrams). Pass a real embedding model for paraphrase matching. A library remembers its
+embedder; switch with `reindex=True`.
 
 ## Integrations
 
@@ -198,17 +200,21 @@ libraries; imported units re-enter as candidates.
 ```bash
 pip install "agentexp[ui]"
 DEEPSEEK_API_KEY=... agentexp ui --db demo.db --llm deepseek   # http://127.0.0.1:8765
+agentexp ui        # later: reopens the library and model last used
 ```
 
 A local page shows a real model's answers to the same task without and with experience, side by
 side, and lets you judge them and learn from the run. It also has pages for distilled
-experience, the library, formation and maintenance, a retrieval debugger, and batch evaluation.
+experience, the library, learning from reading (lessons and procedures from an article or paper,
+pasted, uploaded, or fetched by URL), formation and maintenance, a retrieval debugger, batch
+evaluation, and settings for the model, embedder, and library file.
 The interface is available in Chinese and English. See [`src/agentexp/web/README.md`](src/agentexp/web/README.md).
 
 ## Command line
 
 ```bash
 agentexp ingest run.json --format openai --outcome success   # form candidates
+agentexp read paper.pdf --llm deepseek --focus "a coding agent"  # learn from a document
 agentexp maintain --dry-run                                   # see what maintenance would do
 agentexp maintain
 agentexp search "ModuleNotFoundError: No module named 'yaml'"

@@ -107,7 +107,7 @@ def test_retrieval_expands_along_fixed_by(store):
 
 def test_retrieval_returns_nothing_for_an_unrelated_request(store):
     admit(store, lesson("Pin the flask version.", "deploying a flask app"))
-    assert Retriever(store, EMBEDDER).retrieve(Query(task="translate a poem into French")) == []
+    assert Retriever(store, None).retrieve(Query(task="translate a poem into French")) == []
 
 
 # --- selection --------------------------------------------------------------------------------
