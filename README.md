@@ -1,5 +1,7 @@
 # AgentExp
 
+**English** | [简体中文](README.zh-CN.md)
+
 **An experience library for LLM agents — from trajectories to experience.**
 
 An agent that resolved a problem in one episode often repeats the same diagnostic detour in
@@ -227,10 +229,21 @@ The design and its invariants are in [docs/design.md](docs/design.md).
 
 ## Citation
 
-If you use AgentExp, please cite the survey:
+If you use AgentExp, please cite the survey using the BibTeX entry below.
 
-> *From Trajectories to Experience: A Survey of Experience-Driven LLM Agents.*
-> Preprints.org, 2026. https://www.preprints.org/manuscript/202610.0937
+```bibtex
+@misc{yan2026trajectories,
+  title        = {From Trajectories to Experience: A Survey of Experience-Driven {LLM} Agents},
+  author       = {Yan, Xiaohui and Zhang, Yingchen and Liu, Shiyao and
+                  Huang, Xiaofei and Yue, Yuxin and Xia, Zaiyu and Yao, Jiayu and
+                  Chen, Xinjie and Hu, Yun and Li, Furong and Liu, Shenghua and
+                  Fan, Yixing and Li, Zixuan and Zhang, Ruqing and Guo, Jiafeng},
+  year         = {2026},
+  howpublished = {Preprints.org},
+  url          = {https://www.preprints.org/manuscript/202610.0937},
+  note         = {Preprint}
+}
+```
 
 ## License
 
