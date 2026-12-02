@@ -23,6 +23,11 @@ Lessons carried over from running an experience graph inside a multi-agent resea
   take `CheckTask(task, context)`, skip tasks where the unit would not be supplied, repeat each
   arm `check_repeats` times, and defer a candidate when the result is inconclusive
   (`confidence_z`) or no task applies.
+- Evaluation protocols for survey sections 7.3-7.5: `compare_access` (fixed experience reuse),
+  `stream_comparison` and `checkpoint_audit` (sustained improvement), `mechanism_contrast`
+  (improvement of the learning mechanism), `utilization_report` and the four-condition
+  `replay`. `ExperienceLibrary.fork()` and `SQLiteGraphStore.clone()` give each condition its
+  own copy. Example: `examples/05_downstream_eval.py`.
 - Cost accounting: `Cost` (LLM calls and tokens, embeddings, agent runs, time) on each
   consultation's usage event, on `FormationResult` and `MaintenancePlan`, and totalled by
   `ExperienceLibrary.costs()` and `agentexp stats`. Providers report tokens through

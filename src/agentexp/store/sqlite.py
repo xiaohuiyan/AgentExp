@@ -73,6 +73,16 @@ class SQLiteGraphStore:
             (SCHEMA_VERSION,),
         )
 
+    def clone(self, path: str | Path = ":memory:") -> SQLiteGraphStore:
+        """An independent copy of the whole store, for an evaluation condition or a trial that
+        must not touch this one."""
+        if self._depth:
+            raise RuntimeError("cannot clone inside a transaction")
+        copy = SQLiteGraphStore(path)
+        self._conn.backup(copy._conn)
+        copy._vector_cache = None
+        return copy
+
     # --- transactions ---------------------------------------------------------------------
 
     @contextmanager

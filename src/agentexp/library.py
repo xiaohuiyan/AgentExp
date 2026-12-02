@@ -84,6 +84,8 @@ class ExperienceLibrary:
         candidates, consolidation, retirement). ``1`` sweeps after every episode."""
         self.store = store
         self.llm = llm
+        self.runner = runner
+        self.policy = policy
         self.embedder = embedder or HashEmbedder()
         self.formers = list(formers) if formers is not None else default_formers(llm)
         self.adapter = adapter or DirectUse()
@@ -124,6 +126,24 @@ class ExperienceLibrary:
     @classmethod
     def open(cls, path: str | Path = "agentexp.db", **kwargs: Any) -> ExperienceLibrary:
         return cls(SQLiteGraphStore(path), **kwargs)
+
+    def fork(self, path: str | Path = ":memory:", **overrides: Any) -> ExperienceLibrary:
+        """An independent copy of this library: same contents, same configuration unless
+        overridden (``formers``, ``policy``, ``adapter``, ...). Changes to either do not reach
+        the other, so evaluation conditions can start from one shared state."""
+        settings: dict[str, Any] = {
+            "llm": self.llm,
+            "embedder": self.embedder,
+            "formers": self.formers,
+            "adapter": self.adapter,
+            "policy": self.policy,
+            "runner": self.runner,
+            "retriever_options": self.retriever_options,
+            "selector_options": self.selector_options,
+            "sweep_every": self.sweep_every,
+        }
+        settings.update(overrides)
+        return ExperienceLibrary(self.store.clone(str(path)), **settings)
 
     def close(self) -> None:
         self.store.close()

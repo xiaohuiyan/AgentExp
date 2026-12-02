@@ -53,8 +53,10 @@ lifecycle packages, mapping the survey's closed loop:
   `Trajectory`. Imports bypass formation but still enter as candidates.
 - `integrations/mcp_server.py` — `agentexp mcp` serving `exp_consult`, `exp_feedback`,
   `exp_record_trajectory`, `exp_propose`, `exp_show`.
-- `evaluation/` — survey §7.2 intrinsic experience-quality metrics (`IntrinsicQualityEvaluator`,
-  unit- and repository-level); not covered by design.md.
+- `evaluation/` — survey §7: intrinsic quality (§7.2, `IntrinsicQualityEvaluator`), process
+  (§7.3, `process.py`), and downstream protocols (§7.4–7.5, `downstream.py`), design.md §12.
+  Protocols run each condition on `ExperienceLibrary.fork()` and only learn after scoring; an
+  evaluated agent must not change the library.
 
 ### Invariants (enforced by tests; see design.md §2)
 

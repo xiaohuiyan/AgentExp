@@ -1,5 +1,28 @@
-"""Section 7 evaluation suite for AgentExp (starting with §7.2 Intrinsic Experience Quality)."""
+"""Section 7 evaluation suite: intrinsic experience quality (7.2), the utilization process
+(7.3), and downstream effects of fixed reuse and of learning (7.4, 7.5)."""
 
+from agentexp.evaluation.downstream import (
+    FIXED_REPOSITORY,
+    NO_EXPERIENCE,
+    REPOSITORY_UPDATES,
+    AccessReport,
+    AuditReport,
+    Checkpoint,
+    Difference,
+    EvalAgent,
+    EvalTask,
+    LearningConfig,
+    MechanismContrast,
+    RepositoryState,
+    Run,
+    StreamReport,
+    Transitions,
+    Window,
+    checkpoint_audit,
+    compare_access,
+    mechanism_contrast,
+    stream_comparison,
+)
 from agentexp.evaluation.intrinsic import IntrinsicQualityEvaluator
 from agentexp.evaluation.models import (
     ActionabilityResult,
@@ -42,6 +65,13 @@ from agentexp.evaluation.models import (
     ValidityReference,
     ValidityResult,
 )
+from agentexp.evaluation.process import (
+    ReplayReport,
+    SelectionScores,
+    UtilizationReport,
+    replay,
+    utilization_report,
+)
 from agentexp.evaluation.repo_quality import (
     ConflictDetector,
     RequirementMatcher,
@@ -63,6 +93,31 @@ from agentexp.evaluation.unit_quality import (
 )
 
 __all__ = [
+    "FIXED_REPOSITORY",
+    "NO_EXPERIENCE",
+    "REPOSITORY_UPDATES",
+    "AccessReport",
+    "AuditReport",
+    "Checkpoint",
+    "Difference",
+    "EvalAgent",
+    "EvalTask",
+    "LearningConfig",
+    "MechanismContrast",
+    "ReplayReport",
+    "RepositoryState",
+    "Run",
+    "SelectionScores",
+    "StreamReport",
+    "Transitions",
+    "UtilizationReport",
+    "Window",
+    "checkpoint_audit",
+    "compare_access",
+    "mechanism_contrast",
+    "replay",
+    "stream_comparison",
+    "utilization_report",
     "ActionModelIssue",
     "ActionabilityResult",
     "ActionabilitySpec",

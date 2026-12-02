@@ -319,12 +319,9 @@ are advisory and change nothing; the first remedy for an unreachable unit is its
 - **Python facade** — `ExperienceLibrary` (see README).
 - **MCP server** — `agentexp mcp --db exp.db` exposes `exp_consult`, `exp_record_trajectory`,
   `exp_feedback`, `exp_propose`, and `exp_show` to any MCP client.
+- **Evaluation** — `agentexp.evaluation` (section 12).
 - **Planned (v0.2)** — Claude Agent SDK hooks, OpenAI Agents SDK, LangGraph, export of
-  procedures as Agent Skills, and an evaluation harness that maps comparisons to the survey's
-  three improvement claims: fixed experience reuse (with vs. without a frozen library),
-  feedback-driven sustained improvement (closed-loop updates vs. a copy frozen at the start,
-  over a predeclared task stream), and improvement of the learning mechanism (mechanism
-  variants under matched budgets).
+  procedures as Agent Skills.
 
 ## 10. LLM and embedding providers
 
@@ -349,3 +346,31 @@ Each consultation stores its cost on its usage event; `form()` returns it on the
 `FormationResult` and `maintain()` on the `MaintenancePlan`, agent runs for checks included.
 `ExperienceLibrary.costs()` totals consultation, formation, and maintenance spending (the last
 two kept in store metadata by the facade), and `agentexp stats` prints it.
+
+## 12. Evaluation
+
+`agentexp.evaluation` follows section 7 of the survey. Intrinsic quality (7.2) audits units and
+the repository against declared references (`IntrinsicQualityEvaluator`). The other protocols
+map comparisons to the three improvement claims, and each reports what a claim needs rather than
+one score.
+
+An evaluated agent is an `EvalAgent(task, library | None) -> Trajectory`: it may consult the
+library but not change it (a run that changes unit contents is refused). Every condition runs
+on its own `ExperienceLibrary.fork()`, so conditions share a start and nothing reaches the
+library under test. Updating conditions form and maintain from a trajectory only after it is
+scored, so a task is scored before the agent learns from it, and audit runs never feed back.
+`EvalTask.verify` scores a run independently of the agent's own label; `feedback` declares
+whether the learner sees that verdict.
+
+| Protocol | Section | Claim | Reports |
+|---|---|---|---|
+| `utilization_report` | 7.3.1 | (diagnostic) | consultations per gate, retrieved/selected/supplied/applied, proceeding without experience, cost; pool vs. delivery recall and missed consultations against annotations |
+| `replay` | 7.3.3 | (diagnostic) | one decision under the original unit, no unit, a checked replacement, and an irrelevant length-matched unit: net contribution, beyond presence, against replacement |
+| `compare_access` | 7.4.1-7.4.2 | fixed experience reuse | paired difference with standard error; tasks solved in both, only with, only without, neither; costs per condition, with a matched attempt budget for the control; preparation cost and its amortization over a stated number of uses |
+| `stream_comparison` | 7.5.2 | sustained improvement (compatible with, not proof of) | updating vs. frozen copy by window and within task families, regressions, update and run costs, repository state per window |
+| `checkpoint_audit` | 7.5.1 | sustained improvement | configurations from one start (no experience, fixed repository, repository updates, or mechanism variants) audited on shared tasks at common checkpoints with updates off: acquisition, retention, regressions, cost, repository state |
+| `mechanism_contrast` | 7.5.4 | improvement of the learning mechanism | from a shared-start audit: immediate difference before acquisition, each mechanism's gain, difference in differences, area under the checkpoint curve per unit of cost, and who produced the revision |
+
+Internalization (7.4.4) trains the executor and is outside the library. A mechanism changed in
+the middle of a stream is not modeled; mechanism variants are compared from a shared start.
+
