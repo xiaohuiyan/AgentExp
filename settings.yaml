@@ -1,0 +1,15 @@
+# AgentExp settings, read by `agentexp ui` and the web UI's Settings page.
+# Saving on the page rewrites this file. API keys are never stored here: set them in the
+# environment (for example ZHIPUAI_API_KEY) or enter them on the page for this run only.
+db: agentexp.db
+llm:
+  provider: glm
+  model: GLM-5.4
+  base_url: https://open.bigmodel.cn/api/coding/paas/v4
+embedder:
+  provider: bm25
+  model: ''
+  base_url: ''
+judge_support: false
+recent:
+- agentexp.db
