@@ -25,12 +25,17 @@ async function api(path, body, method) {
     headers: { "Content-Type": "application/json" },
     body: body === undefined ? undefined : JSON.stringify(body),
   });
-  const data = await response.json().catch(() => ({}));
+  const raw = await response.text();
+  let data = {};
+  if (raw) {
+    try { data = JSON.parse(raw); } catch { /* non-JSON error page */ }
+  }
   if (!response.ok) {
     const detail = data.detail;
     const message = typeof detail === "string" ? detail
       : detail && detail.message ? detail.message
-      : detail ? JSON.stringify(detail) : response.statusText;
+      : detail ? JSON.stringify(detail)
+      : raw.trim().slice(0, 200) || response.statusText || `HTTP ${response.status}`;
     const error = new Error(message);
     error.code = detail && detail.code;
     throw error;
@@ -76,15 +81,108 @@ async function busy(button, work, note = actionNote(button)) {
   }
 }
 
-// Minimal safe rendering: fenced code blocks and paragraphs.
-function renderText(text) {
-  const parts = String(text || "").split(/```[^\n]*\n?/);
+async function copyText(text) {
+  try {
+    await navigator.clipboard.writeText(String(text || ""));
+    toast(t("common.copied"));
+  } catch {
+    const ta = h("textarea", { style: "position:fixed;opacity:0" }, String(text || ""));
+    document.body.append(ta);
+    ta.select();
+    document.execCommand("copy");
+    ta.remove();
+    toast(t("common.copied"));
+  }
+}
+
+function debounce(fn, ms = 300) {
+  let timer;
+  return (...args) => {
+    clearTimeout(timer);
+    timer = setTimeout(() => fn(...args), ms);
+  };
+}
+
+// Minimal safe Markdown rendering (DOM nodes only, never innerHTML):
+// fenced code blocks with copy button, headings, lists, inline code, and bold.
+function renderInline(text) {
   const out = document.createDocumentFragment();
-  parts.forEach((part, i) => {
-    if (!part.trim()) return;
-    if (i % 2 === 1) out.append(h("pre", {}, part.replace(/\n$/, "")));
-    else part.split(/\n{2,}/).forEach((p) => p.trim() && out.append(h("p", {}, p.trim())));
-  });
+  const re = /`([^`\n]+)`|\*\*([^*\n]+)\*\*/g;
+  let last = 0;
+  let m;
+  while ((m = re.exec(text)) !== null) {
+    if (m.index > last) out.append(text.slice(last, m.index));
+    if (m[1] !== undefined) out.append(h("code", {}, m[1]));
+    else out.append(h("strong", {}, m[2]));
+    last = re.lastIndex;
+  }
+  if (last < text.length) out.append(text.slice(last));
+  return out;
+}
+
+function renderBlocks(text) {
+  const out = document.createDocumentFragment();
+  const lines = text.split("\n");
+  let i = 0;
+  while (i < lines.length) {
+    const line = lines[i];
+    if (!line.trim()) { i++; continue; }
+    const heading = line.match(/^(#{1,4})\s+(.+)$/);
+    if (heading) {
+      out.append(h(`h${Math.min(heading[1].length + 2, 6)}`, { class: "md-h" }, renderInline(heading[2].trim())));
+      i++;
+      continue;
+    }
+    if (/^\s*[-*]\s+/.test(line)) {
+      const items = [];
+      while (i < lines.length && /^\s*[-*]\s+/.test(lines[i])) {
+        items.push(h("li", {}, renderInline(lines[i].replace(/^\s*[-*]\s+/, ""))));
+        i++;
+      }
+      out.append(h("ul", {}, items));
+      continue;
+    }
+    if (/^\s*\d+\.\s+/.test(line)) {
+      const items = [];
+      while (i < lines.length && /^\s*\d+\.\s+/.test(lines[i])) {
+        items.push(h("li", {}, renderInline(lines[i].replace(/^\s*\d+\.\s+/, ""))));
+        i++;
+      }
+      out.append(h("ol", {}, items));
+      continue;
+    }
+    const para = [];
+    while (
+      i < lines.length && lines[i].trim() &&
+      !/^#{1,4}\s+/.test(lines[i]) && !/^\s*[-*]\s+/.test(lines[i]) && !/^\s*\d+\.\s+/.test(lines[i])
+    ) {
+      para.push(lines[i]);
+      i++;
+    }
+    const p = h("p", {});
+    para.forEach((ln, idx) => {
+      if (idx > 0) p.append(h("br"));
+      p.append(renderInline(ln));
+    });
+    out.append(p);
+  }
+  return out;
+}
+
+function renderText(text) {
+  const parts = String(text || "").split(/```([^\n]*)\n?/);
+  const out = document.createDocumentFragment();
+  for (let i = 0; i < parts.length; i += 2) {
+    const prose = parts[i];
+    if (prose && prose.trim()) out.append(renderBlocks(prose));
+    if (i + 2 < parts.length) {
+      const code = parts[i + 2].replace(/\n$/, "");
+      out.append(h("div", { class: "code-block" },
+        h("button", { class: "ghost small code-copy", type: "button", onclick: () => copyText(code) }, t("common.copy")),
+        h("pre", {}, code)));
+      i += 1; // skip language capture group; next loop += 2 lands on following prose
+    }
+  }
   return out;
 }
 
@@ -180,7 +278,7 @@ async function runCompare() {
   const task = $("#cmp-task").value.trim();
   if (!task) return $("#cmp-task").focus();
   const context = contextFrom("cmp");
-  const turn = { task, context, reference: $("#cmp-reference").value, data: null, judgements: {}, learned: null };
+  const turn = { task, context, reference: $("#cmp-reference").value, data: null, judgements: {}, draftFeedback: {}, learned: null };
   turn.el = $("#turn-template").content.firstElementChild.cloneNode(true);
   applyI18n(turn.el);
   state.turns.push(turn);
@@ -192,7 +290,9 @@ async function runCompare() {
   renderHistory();
   scrollToTurn(turn);
   const button = $("#cmp-run");
+  const busyHint = $("#cmp-busy");
   button.disabled = true;
+  busyHint.textContent = t("compare.running");
   try {
     turn.data = await api("/api/compare", { task, ...context });
     $("[data-learn-family]", turn.el).value = turn.data.suggested_family || context.task_family || "";
@@ -201,6 +301,7 @@ async function runCompare() {
     turn.error = err.message;
   } finally {
     button.disabled = false;
+    busyHint.textContent = "";
   }
   renderTurn(turn);
 }
@@ -239,6 +340,11 @@ function renderTurn(turn) {
     const root = $(`[data-side="${side}"]`, el);
     const r = d[side];
     $("[data-meta]", root).textContent = `${fmt(r.seconds, 1)} s · ${tokens(r.cost)} ${t("meta.tokens")}`;
+    const copyBtn = $("[data-copy]", root);
+    if (copyBtn) {
+      copyBtn.classList.toggle("hidden", Boolean(r.error || !r.output));
+      copyBtn.onclick = () => copyText(r.output);
+    }
     $("[data-output]", root).replaceChildren(r.error ? h("p", { class: "error" }, r.error) : renderText(r.output));
     renderJudge(turn, side, $("[data-judge]", root));
   }
@@ -276,7 +382,7 @@ function renderGuidance(turn) {
   $("[data-excluded]", box).replaceChildren(excluded.length ? h("details", { class: "raw" },
     h("summary", {}, `${t("compare.excluded")} (${excluded.length})`),
     excluded.map((x) => h("div", { class: "item" },
-      h("div", {}, badge("excluded"), unitLink(x.unit_id)),
+      h("div", {}, badge(t("retrieval.excluded"), "excluded"), unitLink(x.unit_id)),
       h("div", { class: "sub" }, x.reason),
       h("div", { class: "text" }, short(x.text, 220))))) : "");
 }
@@ -293,19 +399,31 @@ function iconButton(svg, label, attrs) {
 
 function renderJudge(turn, side, root) {
   const verdict = turn.judgements[side];
-  const feedback = h("input", { placeholder: t("compare.feedback") });
-  const send = (button, body) => busy(button, async () => {
-    const res = await api("/api/judge", { compare_id: turn.data.id, side, ...body });
-    turn.judgements[side] = res;
-    if (res.conflict) $("[data-learn-admit]", turn.el).checked = false;
-    renderJudge(turn, side, root);
-    renderConflict(turn);
+  turn.draftFeedback = turn.draftFeedback || {};
+  const feedback = h("input", {
+    placeholder: t("compare.feedback"),
+    value: turn.draftFeedback[side] || "",
+    oninput: (e) => { turn.draftFeedback[side] = e.target.value; },
   });
   const on = (ok) => verdict && verdict.source === "human" && verdict.success === ok ? " on" : "";
   const plain = (key) => t(key).replace(/^[✓✗]\s*/, "");
   const up = iconButton(ICON_UP, plain("compare.success"), { class: `ok${on(true)}`, title: t("compare.success") });
   const down = iconButton(ICON_DOWN, plain("compare.failure"), { class: `no${on(false)}`, title: t("compare.failure") });
   const auto = iconButton(ICON_SPARK, t("compare.auto"), { class: "ghost", title: t("compare.autoHint") });
+  const allButtons = [up, down, auto];
+  const send = (button, body) => busy(button, async () => {
+    allButtons.forEach((b) => { b.disabled = true; });
+    try {
+      const res = await api("/api/judge", { compare_id: turn.data.id, side, ...body });
+      turn.judgements[side] = res;
+      if (!body.auto) turn.draftFeedback[side] = "";
+      if (res.conflict) $("[data-learn-admit]", turn.el).checked = false;
+      renderJudge(turn, side, root);
+      renderConflict(turn);
+    } finally {
+      allButtons.forEach((b) => { b.disabled = false; });
+    }
+  });
   up.addEventListener("click", () => send(up, { success: true, feedback: feedback.value }));
   down.addEventListener("click", () => send(down, { success: false, feedback: feedback.value }));
   auto.addEventListener("click", () => send(auto, { auto: true, reference: turn.reference }));
@@ -353,6 +471,10 @@ function renderLearned(turn) {
 
 function newSession() {
   showTab("compare");
+  state.turns.forEach((turn) => turn.el.remove());
+  state.turns = [];
+  $("#cmp-empty").classList.remove("hidden");
+  renderHistory();
   $("#cmp-task").value = "";
   for (const k of ["executor", "role", "family", "permissions", "reference"]) $(`#cmp-${k}`).value = "";
   updateOptionsCount();
@@ -455,7 +577,7 @@ function renderLibraryReviews(r) {
       h("span", { class: `num ${lv(score)}` }, fmt(score, 1)))));
   const lowest = h("div", { class: "xp-reviews-col" },
     h("div", { class: "label" }, t("xp.lowest")),
-    r.lowest.map((u) => h("div", { class: "low-item", onclick: () => openUnit(u.id) },
+    r.lowest.map((u) => h("button", { class: "low-item", type: "button", onclick: () => openUnit(u.id) },
       h("div", {}, badge(`${fmt(u.score, 1)}/5`, reviewLevel(u.score)), tag("state", u.status), short(u.text, 90)),
       u.feedback ? h("div", { class: "sub muted" }, short(u.feedback, 140)) : "")));
   $("#xp-reviews").replaceChildren(head, h("div", { class: "xp-reviews-body" }, summary, criteria, lowest));
@@ -519,7 +641,7 @@ function experienceCard(u) {
       h("summary", {}, `${t("xp.distilledFrom")} ${u.sources.length} · ${t("xp.formedBy")} ${u.formed_by || u.origin}`,
         u.lineage.length ? ` · ${t("xp.merged", { n: u.lineage.length })}` : ""),
       u.sources.map((src) => h("div", { class: `source ${src.outcome || ""}` },
-        h("div", {}, src.outcome ? badge(src.outcome) : "", src.role === "contradicts" ? badge("contradicts", "bad") : "",
+        h("div", {}, src.outcome ? tag("outcome", src.outcome) : "", src.role === "contradicts" ? tag("role", "contradicts", "bad") : "",
           src.derived ? badge(t("xp.derived")) : "",
           src.document ? `📄 ${src.document.title}` : src.task || src.trajectory_id),
         h("div", { class: "acts" }, src.steps.map((step) => h("div", { class: step.error ? "err" : "" },
@@ -530,11 +652,37 @@ function experienceCard(u) {
 // Review every unit shown on this page's statuses that has no review yet (or all, with redo).
 async function reviewExperience() {
   const redo = $("#xp-redo").checked;
-  const data = await busy($("#xp-review"), () => api("/api/review", { redo }), $("#xp-review-note"));
-  if (!data) return;
-  toast(t("xp.reviewDone", { n: data.reviewed.length, skipped: data.skipped }) +
-    (data.errors.length ? ` · ${t("xp.reviewFailed", { n: data.errors.length })}` : ""), data.errors.length > 0);
-  loadExperience();
+  const button = $("#xp-review");
+  const note = $("#xp-review-note");
+  const progress = $("#xp-review-progress");
+  const job = await busy(button, () => api("/api/review/jobs", { redo }), note);
+  if (!job) return;
+  if (job.status === "finished") {
+    toast(t("xp.reviewDone", { n: job.reviewed, skipped: job.skipped }));
+    return;
+  }
+  button.disabled = true;
+  progress.classList.remove("hidden");
+  try {
+    let current = job;
+    while (current.status === "running") {
+      const pctDone = current.total ? Math.round((current.done / current.total) * 100) : 100;
+      $(".bar span", progress).style.width = `${pctDone}%`;
+      $(":scope > .muted", progress).textContent = t("xp.reviewProgress", current);
+      await new Promise((resolve) => setTimeout(resolve, 600));
+      current = await api(`/api/review/jobs/${encodeURIComponent(current.id)}`);
+    }
+    if (current.status === "failed") throw new Error(current.error);
+    const errCount = (current.errors || []).length;
+    toast(t("xp.reviewDone", { n: current.reviewed, skipped: current.skipped }) +
+      (errCount ? ` · ${t("xp.reviewFailed", { n: errCount })}` : ""), errCount > 0);
+    loadExperience();
+  } catch (err) {
+    toast(`${t("error.generic")}: ${err.message}`, true);
+  } finally {
+    button.disabled = false;
+    progress.classList.add("hidden");
+  }
 }
 
 // --- library -----------------------------------------------------------------------------
@@ -555,12 +703,19 @@ async function loadLibrary() {
 
 function renderLibrary() {
   const rows = state.library || [];
+  const countEl = $("#lib-count");
+  if (countEl) countEl.textContent = state.library ? t("common.count", { n: rows.length }) : "";
   const el = $("#lib-table");
   if (!rows.length) return el.replaceChildren(h("tr", {}, h("td", { class: "muted" }, t("library.empty"))));
   el.replaceChildren(
     h("thead", {}, h("tr", {}, [t("col.status"), t("col.form"), t("col.guidance"), t("col.when"),
       t("col.reliability"), t("col.family")].map((x) => h("th", {}, x)))),
-    h("tbody", {}, rows.map((u) => h("tr", { class: "clickable", onclick: () => openUnit(u.id) },
+    h("tbody", {}, rows.map((u) => h("tr", {
+      class: "clickable",
+      tabindex: "0",
+      onclick: () => openUnit(u.id),
+      onkeydown: (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); openUnit(u.id); } },
+    },
       h("td", {}, tag("state", u.status)), h("td", {}, label("form", u.form)),
       h("td", { class: "text" }, short(u.text), u.flags.length ? h("div", { class: "sub muted" }, u.flags.join(" · ")) : ""),
       h("td", { class: "muted" }, short(u.when, 90)),
@@ -568,7 +723,10 @@ function renderLibrary() {
   );
 }
 
+let lastDrawerTrigger = null;
+
 async function openUnit(id) {
+  lastDrawerTrigger = document.activeElement instanceof HTMLElement ? document.activeElement : null;
   let d;
   try {
     d = await api(`/api/units/${encodeURIComponent(id)}`);
@@ -579,6 +737,29 @@ async function openUnit(id) {
   renderDrawer();
   $("#drawer").classList.remove("hidden");
   $("#drawer-scrim").classList.remove("hidden");
+  $("#drawer-close").focus();
+}
+
+function closeDrawer() {
+  const drawer = $("#drawer");
+  if (drawer.classList.contains("hidden")) return;
+  drawer.classList.add("hidden");
+  $("#drawer-scrim").classList.add("hidden");
+  if (lastDrawerTrigger && document.contains(lastDrawerTrigger)) lastDrawerTrigger.focus();
+  lastDrawerTrigger = null;
+}
+
+async function reviewSingleUnit(id, button) {
+  const data = await busy(button, () => api("/api/review", { unit_ids: [id], redo: true }));
+  if (!data) return;
+  if (data.reviewed && data.reviewed.length && data.reviewed[0].review) {
+    toast(t("xp.reviewOneDone", { score: fmt(data.reviewed[0].review.score, 1) }));
+  } else if (data.errors && data.errors.length) {
+    toast(`${t("error.generic")}: ${data.errors[0]}`, true);
+  }
+  await openUnit(id);
+  if (state.tab === "experience") loadExperience();
+  if (state.tab === "library") loadLibrary();
 }
 
 function renderDrawer() {
@@ -588,41 +769,44 @@ function renderDrawer() {
   const s = d.summary;
   const kv = (pairs) => h("dl", { class: "kv" }, pairs.filter(([, v]) => v !== undefined && v !== null && v !== "")
     .map(([k, v]) => [h("dt", {}, k), h("dd", {}, v)]));
+  const reviewBtn = h("button", { class: "small", type: "button", onclick: (e) => reviewSingleUnit(u.id, e.currentTarget) }, t("xp.reviewOne"));
   $("#drawer-body").replaceChildren(
-    h("div", {}, tag("state", s.status), tag("form", s.form, "accent"), tag("origin", u.origin, "plain"), badge(`${label("misc", "check")}: ${s.check_level}`, "plain"),
+    h("div", { class: "drawer-badges" }, tag("state", s.status), tag("form", s.form, "accent"), tag("origin", u.origin, "plain"), badge(`${label("misc", "check")}: ${s.check_level}`, "plain"),
       ...s.flags.map((f) => badge(f, "flag"))),
+    h("div", { class: "drawer-actions" }, reviewBtn),
+    renderReview(s.review),
     h("h4", {}, t("drawer.guidance")), renderText(d.text),
     h("h4", {}, t("drawer.conditions")),
     h("p", {}, u.conditions.when),
-    u.conditions.items.length ? table([t("col.condition"), "key", ""], u.conditions.items.map((c) => h("tr", {},
-      h("td", {}, c.statement), h("td", { class: "mono" }, c.key || "–"), h("td", {}, c.essential ? badge("essential", "bad") : "")))) : "",
+    u.conditions.items.length ? table([t("col.condition"), t("drawer.key"), ""], u.conditions.items.map((c) => h("tr", {},
+      h("td", {}, c.statement), h("td", { class: "mono" }, c.key || "–"), h("td", {}, c.essential ? badge(t("drawer.essential"), "bad") : "")))) : "",
     h("h4", {}, t("drawer.usage")),
     kv([
       [t("col.reliability"), fmt(s.reliability)],
-      ["utility", `${fmt(d.utility.mean)} (${d.utility.observations} obs)`],
-      ["gain", d.gain.describe],
-      ["retrieved / selected / supplied / applied",
+      [t("drawer.utility"), `${fmt(d.utility.mean)} (${d.utility.observations} obs)`],
+      [t("drawer.gain"), d.gain.describe],
+      [t("drawer.usageCounts"),
         `${d.usage.retrieved} / ${d.usage.selected} / ${d.usage.supplied} / ${d.usage.applied}`],
     ]),
     h("h4", {}, t("drawer.meta")),
     kv([
-      ["id", u.id], ["version", u.version], ["formed_by", u.formed_by], [t("col.family"), u.task_family],
-      ["producers", (u.producers || []).join(", ")], ["mechanism", u.mechanism_id],
-      ["lineage", (u.lineage || []).length ? h("span", {}, u.lineage.map((id) => [unitLink(id), " "])) : ""],
+      [t("drawer.id"), u.id], [t("drawer.version"), u.version], [t("drawer.formedBy"), u.formed_by], [t("col.family"), u.task_family],
+      [t("drawer.producers"), (u.producers || []).join(", ")], [t("drawer.mechanism"), u.mechanism_id],
+      [t("drawer.lineage"), (u.lineage || []).length ? h("span", {}, u.lineage.map((id) => [unitLink(id), " "])) : ""],
     ]),
     h("h4", {}, t("drawer.evidence")),
     h("div", {}, d.evidence.length ? d.evidence.map((e) => renderEvidence(e)) : h("p", { class: "muted" }, t("common.none"))),
     h("h4", {}, t("drawer.keys")),
     h("div", {}, d.keys.map((k) => h("div", { class: "item" }, badge(k.kind, "accent"), short(k.text, 240)))),
     h("h4", {}, t("drawer.relations")),
-    d.relations.length ? table(["type", "", "check"], d.relations.map((r) => {
+    d.relations.length ? table([t("drawer.relType"), "", t("col.check")], d.relations.map((r) => {
       const other = r.src === u.id ? r.dst : r.src;
       return h("tr", {}, h("td", {}, r.src === u.id ? `${r.type} →` : `← ${r.type}`),
         h("td", {}, other.startsWith("exp_") ? unitLink(other) : h("span", { class: "mono" }, other)), h("td", {}, r.check));
     })) : h("p", { class: "muted" }, t("common.none")),
     h("h4", {}, t("drawer.history")),
-    table(["v", t("col.operation"), t("col.check"), t("col.reason"), "mechanism"], d.history.map((x) => h("tr", {},
-      h("td", { class: "num" }, x.version), h("td", {}, badge(x.operation)), h("td", {}, x.check_level),
+    table(["v", t("col.operation"), t("col.check"), t("col.reason"), t("drawer.mechanism")], d.history.map((x) => h("tr", {},
+      h("td", { class: "num" }, x.version), h("td", {}, tag("op", x.operation)), h("td", {}, x.check_level),
       h("td", {}, x.reason), h("td", { class: "mono muted" }, (x.mechanism_id || "").replace("mech_", "").slice(0, 6))))),
   );
 }
@@ -635,8 +819,8 @@ function renderEvidence(e) {
   const [start, end] = e.step_span || [0, e.steps.length - 1];
   if (e.document) return renderPassages(e, start, end);
   return h("div", { class: "item" },
-    h("div", {}, badge(e.role, e.role === "supports" ? "good" : "bad"), e.outcome ? badge(e.outcome) : "",
-      e.derived ? badge("derived") : "", h("span", { class: "muted" }, ` ${e.trajectory_id} · steps ${start}–${end}`)),
+    h("div", {}, tag("role", e.role, e.role === "supports" ? "good" : "bad"), e.outcome ? tag("outcome", e.outcome) : "",
+      e.derived ? badge(t("xp.derived")) : "", h("span", { class: "muted" }, ` ${e.trajectory_id} · ${t("drawer.steps")} ${start}–${end}`)),
     h("div", { class: "text" }, e.task || ""),
     h("div", { class: "steps" }, e.steps.map((step, i) => h("div", { class: `step${i >= start && i <= end ? " cited" : ""}` },
       h("div", { class: "mono" }, `${i}. ${step.action}`),
@@ -648,7 +832,7 @@ function renderPassages(e, start, end) {
   const quote = (e.note || "").replace(/^quote:\s*/, "");
   const doc = e.document;
   return h("div", { class: "item" },
-    h("div", {}, badge(e.role, e.role === "supports" ? "good" : "bad"), e.derived ? badge("derived") : "",
+    h("div", {}, tag("role", e.role, e.role === "supports" ? "good" : "bad"), e.derived ? badge(t("xp.derived")) : "",
       `📄 ${doc.title}`, h("span", { class: "muted" }, ` · ${t("reading.passage")} ${start === end ? start : `${start}–${end}`}`),
       doc.source && /^https?:\/\//.test(doc.source)
         ? h("a", { class: "link", href: doc.source, target: "_blank", rel: "noopener noreferrer" }, doc.source)
@@ -695,6 +879,7 @@ async function learnDocument() {
   if (kind === "file") {
     const file = $("#rd-file").files[0];
     if (!file) return toast(t("reading.needInput"), true);
+    if (file.size > 20 * 1024 * 1024) return toast(t("reading.fileTooLarge"), true);
     body.filename = file.name;
     body.data_base64 = await fileAsBase64(file);
   }
@@ -820,7 +1005,7 @@ function renderPlan() {
   if (!p) return;
   $("#mt-result").replaceChildren(
     h("p", {}, badge(p.applied ? t("maintain.applied_note") : t("maintain.preview_note"), p.applied ? "good" : "flag"),
-      ...Object.entries(p.summary).map(([op, n]) => badge(`${op} ${n}`, op))),
+      ...Object.entries(p.summary).map(([op, n]) => badge(`${label("op", op)} ${n}`, op))),
     p.decisions.length ? decisionsTable(p.decisions) : h("p", { class: "muted" }, t("maintain.empty")),
     ...(p.notes || []).map((n) => h("p", { class: "muted" }, n)),
   );
@@ -840,52 +1025,90 @@ async function runSearch() {
 function renderSearch() {
   const d = state.search;
   if (!d) return;
+  const outcomeKey = (v) => v.replace(/\s+/g, "_");
   $("#rt-result").replaceChildren(
     h("div", { class: "card" }, h("h3", {}, t("retrieval.candidates")),
       d.candidates.length ? table(["#", t("col.outcome"), t("col.score"), t("col.source"), t("col.guidance"), t("col.reason")],
-        d.candidates.map((c, i) => h("tr", { class: "clickable", onclick: () => openUnit(c.id) },
-          h("td", { class: "num" }, i + 1), h("td", {}, badge(c.outcome.replace(" ", "-"), c.outcome === "selected" ? "selected" : c.outcome === "excluded" ? "excluded" : "")),
+        d.candidates.map((c, i) => h("tr", {
+          class: "clickable",
+          tabindex: "0",
+          onclick: () => openUnit(c.id),
+          onkeydown: (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); openUnit(c.id); } },
+        },
+          h("td", { class: "num" }, i + 1),
+          h("td", {}, badge(label("retrieval", outcomeKey(c.outcome)), c.outcome === "selected" ? "selected" : c.outcome === "excluded" ? "excluded" : "")),
           h("td", { class: "num" }, fmt(c.score, 4)), h("td", {}, c.source),
           h("td", { class: "text" }, short(c.text), h("div", { class: "sub muted" }, short(c.when, 100))),
           h("td", { class: "muted" }, c.why || "")))) : h("p", { class: "muted" }, t("retrieval.none"))),
     h("div", { class: "card" }, h("h3", {}, t("retrieval.decision")),
-      h("p", {}, badge(d.decision, d.decision === "use" ? "good" : "flag"), d.reason || "", d.explored ? badge("explored") : ""),
+      h("p", {}, badge(label("retrieval", d.decision), d.decision === "use" ? "good" : "flag"), d.reason || "", d.explored ? badge(t("retrieval.explored")) : ""),
       h("h3", {}, t("retrieval.final")), h("pre", { class: "block" }, d.guidance.rendered || "—")),
   );
 }
 
 // --- batch evaluation ------------------------------------------------------------------------
 
-async function runEval() {
-  const tasks = $("#ev-tasks").value.split("\n").map((line) => line.trim()).filter(Boolean).map((line) => {
-    const [task, reference = ""] = line.split("||").map((s) => s.trim());
-    return { task, reference };
-  });
-  if (!tasks.length) return $("#ev-tasks").focus();
-  const repeats = Number($("#ev-repeats").value) || 1;
+const EVAL_JOB_KEY = "agentexp.evalJob";
+
+async function pollEvalJob(job) {
   const button = $("#ev-run");
-  const job = await busy(button, () => api("/api/eval", { tasks, repeats }));
-  if (!job) return;
-  button.disabled = true;
   const progress = $("#ev-progress");
+  button.disabled = true;
   progress.classList.remove("hidden");
+  sessionStorage.setItem(EVAL_JOB_KEY, job.id);
   try {
     let current = job;
     while (current.status === "running") {
-      $(".bar span", progress).style.width = `${Math.round((current.done / current.total) * 100)}%`;
+      const pctDone = current.total ? Math.round((current.done / current.total) * 100) : 0;
+      $(".bar span", progress).style.width = `${pctDone}%`;
       $(":scope > .muted", progress).textContent = t("eval.progress", current);
       await new Promise((resolve) => setTimeout(resolve, 800));
       current = await api(`/api/eval/${encodeURIComponent(current.id)}`);
     }
+    sessionStorage.removeItem(EVAL_JOB_KEY);
     if (current.status === "failed") throw new Error(current.error);
     state.eval = current.result;
     renderEval();
     refreshStatus();
   } catch (err) {
+    sessionStorage.removeItem(EVAL_JOB_KEY);
     toast(`${t("eval.failed")}: ${err.message}`, true);
   } finally {
     button.disabled = false;
     progress.classList.add("hidden");
+  }
+}
+
+async function runEval() {
+  const tasks = $("#ev-tasks").value.split("\n").map((line) => line.trim()).filter(Boolean).map((line) => {
+    const sep = line.indexOf("||");
+    if (sep === -1) return { task: line, reference: "" };
+    return { task: line.slice(0, sep).trim(), reference: line.slice(sep + 2).trim() };
+  }).filter((x) => x.task);
+  if (!tasks.length) return $("#ev-tasks").focus();
+  const repeats = Number($("#ev-repeats").value) || 1;
+  const button = $("#ev-run");
+  const job = await busy(button, () => api("/api/eval", { tasks, repeats }));
+  if (!job) return;
+  await pollEvalJob(job);
+}
+
+async function resumeEvalIfRunning() {
+  const jobId = sessionStorage.getItem(EVAL_JOB_KEY);
+  if (!jobId) return;
+  try {
+    const job = await api(`/api/eval/${encodeURIComponent(jobId)}`);
+    if (job.status === "running") {
+      pollEvalJob(job);
+    } else {
+      sessionStorage.removeItem(EVAL_JOB_KEY);
+      if (job.status === "finished" && job.result) {
+        state.eval = job.result;
+        renderEval();
+      }
+    }
+  } catch {
+    sessionStorage.removeItem(EVAL_JOB_KEY);
   }
 }
 
@@ -907,14 +1130,14 @@ function renderEval() {
       group("only_with", t("eval.onlyWith")), group("only_without", t("eval.onlyWithout")),
       group("both", t("eval.both")), group("neither", t("eval.neither")))),
     h("div", { class: "card" }, h("h3", {}, t("eval.cost")),
-      table(["", "LLM calls", t("meta.tokens"), t("meta.seconds")], [
+      table(["", t("eval.llmCalls"), t("meta.tokens"), t("meta.seconds")], [
         ["with", d.cost_with], ["without", d.cost_without],
       ].map(([name, c]) => h("tr", {}, h("td", {}, name === "with" ? t("compare.with") : t("compare.without")),
         h("td", { class: "num" }, c.llm_calls), h("td", { class: "num" }, tokens(c)), h("td", { class: "num" }, fmt(c.seconds, 1)))))),
     h("div", { class: "card" }, h("h3", {}, t("eval.runs")),
       table([t("col.task"), "", t("col.success")], d.runs.map((r) => h("tr", {},
         h("td", {}, short(r.task, 120)), h("td", {}, r.condition === "with" ? t("compare.with") : t("compare.without")),
-        h("td", {}, badge(r.success ? "success" : "failure")))))),
+        h("td", {}, tag("outcome", r.success ? "success" : "failure")))))),
   );
 }
 
@@ -1039,8 +1262,6 @@ async function testModel() {
     const r = await api("/api/settings/test", settingsBody());
     out.textContent = r.ok ? t("settings.testOk", { seconds: r.seconds.toFixed(1), reply: r.reply }) : r.error;
     out.className = "setting-note " + (r.ok ? "ok" : "bad");
-    if (r.ok) state.settings.keys = (await api("/api/settings")).keys;  // an entered key is now set
-    renderKeyState();
   } catch (err) {
     out.textContent = err.message;
     out.className = "setting-note bad";
@@ -1086,6 +1307,10 @@ async function saveSettings(reindex) {
 const TABS = ["compare", "reading", "experience", "library", "formation", "retrieval", "eval", "settings"];
 
 function showTab(name) {
+  if (state.tab === "settings" && name !== "settings" && state.settingsDirty) {
+    if (!confirm(t("settings.unsavedLeave"))) return;
+    markDirty(false);
+  }
   document.querySelectorAll(".sidebar [data-tab]").forEach((b) => {
     const active = b.dataset.tab === name;
     b.classList.toggle("active", active);
@@ -1160,14 +1385,19 @@ function init() {
     $("#cmp-options-toggle").setAttribute("aria-expanded", String(open));
   });
   for (const k of ["executor", "role", "family", "permissions", "reference"]) $(`#cmp-${k}`).addEventListener("input", updateOptionsCount);
+  const debouncedLibrary = debounce(loadLibrary, 300);
+  const debouncedExperience = debounce(loadExperience, 300);
   for (const id of ["lib-status", "lib-form"]) $(`#${id}`).addEventListener("change", loadLibrary);
-  for (const id of ["lib-family", "lib-q"]) $(`#${id}`).addEventListener("keydown", (e) => e.key === "Enter" && loadLibrary());
+  for (const id of ["lib-family", "lib-q"]) {
+    $(`#${id}`).addEventListener("input", debouncedLibrary);
+    $(`#${id}`).addEventListener("keydown", (e) => e.key === "Enter" && loadLibrary());
+  }
   $("#lib-refresh").addEventListener("click", loadLibrary);
   for (const id of ["xp-candidates", "xp-form", "xp-sort"]) $(`#${id}`).addEventListener("change", loadExperience);
+  $("#xp-q").addEventListener("input", debouncedExperience);
   $("#xp-q").addEventListener("keydown", (e) => e.key === "Enter" && loadExperience());
   $("#xp-refresh").addEventListener("click", loadExperience);
   $("#xp-review").addEventListener("click", reviewExperience);
-  const closeDrawer = () => { $("#drawer").classList.add("hidden"); $("#drawer-scrim").classList.add("hidden"); };
   $("#drawer-close").addEventListener("click", closeDrawer);
   $("#drawer-scrim").addEventListener("click", closeDrawer);
   document.addEventListener("keydown", (e) => {
@@ -1198,9 +1428,9 @@ function init() {
     state.llmProvider = $("#st-llm-provider").value;
     $("#st-test-result").textContent = ""; renderKeyState(); markDirty();
   });
-  $("#st-emb-provider").addEventListener("change", () => { renderKeyState(); markDirty(); });
-  document.querySelectorAll("#tab-settings input").forEach((el) => el.addEventListener("input", markDirty));
-  $("#st-judge").addEventListener("change", markDirty);
+  $("#st-emb-provider").addEventListener("change", () => { renderKeyState(); markDirty(true); });
+  document.querySelectorAll("#tab-settings input").forEach((el) => el.addEventListener("input", () => markDirty(true)));
+  $("#st-judge").addEventListener("change", () => markDirty(true));
   $("#st-db").addEventListener("input", () => { $("#st-reindex").classList.add("hidden"); });
   $("#st-test").addEventListener("click", testModel);
   $("#st-save").addEventListener("click", () => saveSettings(false));
@@ -1212,6 +1442,7 @@ function init() {
   rerender();
   showTab(state.tab);
   refreshStatus();
+  resumeEvalIfRunning();
 }
 
 init();

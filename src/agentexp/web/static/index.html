@@ -90,6 +90,7 @@
 
     <section id="tab-reading" class="view page hidden">
     <div class="card">
+      <p class="muted" data-i18n="reading.hint"></p>
       <div class="seg" id="rd-kind">
         <button data-kind="text" class="active" data-i18n="reading.kindText"></button>
         <button data-kind="file" data-i18n="reading.kindFile"></button>
@@ -129,7 +130,7 @@
     <section id="tab-experience" class="view page hidden">
     <div class="stats" id="xp-overview"></div>
     <div class="card xp-reviews" id="xp-reviews"></div>
-    <div class="card filters" style="margin-top:14px">
+    <div class="card filters">
       <label class="check"><input type="checkbox" id="xp-candidates"> <span data-i18n="xp.withCandidates"></span></label>
       <select id="xp-form">
         <option value="" data-i18n="library.allForms"></option>
@@ -148,6 +149,7 @@
       <label class="check"><input type="checkbox" id="xp-redo"> <span data-i18n="xp.reviewRedo"></span></label>
       <button id="xp-review" data-i18n="xp.reviewRun"></button>
       <span class="muted" id="xp-review-note" data-busy="xp.reviewBusy"></span>
+      <div class="progress hidden" id="xp-review-progress"><div class="bar"><span></span></div><span class="muted"></span></div>
     </div>
     <div id="xp-groups"></div>
   </section>
@@ -156,17 +158,18 @@
     <div class="card filters">
       <select id="lib-status">
         <option value="" data-i18n="library.allStatus"></option>
-        <option value="admitted">admitted</option><option value="candidate">candidate</option>
-        <option value="deferred">deferred</option><option value="rejected">rejected</option>
-        <option value="retired">retired</option>
+        <option value="admitted" data-i18n="state.admitted"></option><option value="candidate" data-i18n="state.candidate"></option>
+        <option value="deferred" data-i18n="state.deferred"></option><option value="rejected" data-i18n="state.rejected"></option>
+        <option value="retired" data-i18n="state.retired"></option>
       </select>
       <select id="lib-form">
         <option value="" data-i18n="library.allForms"></option>
-        <option value="semantic">semantic</option><option value="procedural">procedural</option>
-        <option value="trajectory">trajectory</option>
+        <option value="semantic" data-i18n="form.semantic"></option><option value="procedural" data-i18n="form.procedural"></option>
+        <option value="trajectory" data-i18n="form.trajectory"></option>
       </select>
       <input id="lib-family" data-i18n-placeholder="common.family">
       <input id="lib-q" data-i18n-placeholder="library.search">
+      <span class="muted" id="lib-count"></span>
       <button id="lib-refresh" data-i18n="common.refresh"></button>
     </div>
     <div class="card table-scroll"><table class="table" id="lib-table"></table></div>
@@ -186,8 +189,8 @@
             </select></label>
           <label class="field"><span data-i18n="formation.outcome"></span>
             <select id="tr-outcome">
-              <option value="unknown">unknown</option><option value="success">success</option>
-              <option value="failure">failure</option><option value="partial">partial</option>
+              <option value="unknown" data-i18n="outcome.unknown"></option><option value="success" data-i18n="outcome.success"></option>
+              <option value="failure" data-i18n="outcome.failure"></option><option value="partial" data-i18n="outcome.partial"></option>
             </select></label>
           <label class="field"><span data-i18n="common.family"></span><input id="tr-family"></label>
           <label class="field"><span data-i18n="formation.task"></span><input id="tr-task"></label>
@@ -337,9 +340,9 @@
 </div>
 
 <div class="drawer-scrim hidden" id="drawer-scrim"></div>
-<aside class="drawer hidden" id="drawer">
+<aside class="drawer hidden" id="drawer" role="dialog" aria-modal="true" aria-labelledby="drawer-title">
   <div class="drawer-head">
-    <span class="drawer-title" data-i18n="drawer.title"></span>
+    <span class="drawer-title" id="drawer-title" data-i18n="drawer.title"></span>
     <button class="icon-btn" id="drawer-close" data-i18n-title="drawer.close"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6L6 18M6 6l12 12"/></svg></button>
   </div>
   <div id="drawer-body"></div>
@@ -366,12 +369,12 @@
         </details>
         <div class="answers hidden" data-answers>
           <section class="answer" data-side="left">
-            <header><span class="answer-label"><i class="dot"></i><span data-i18n="compare.without"></span></span><span class="meta" data-meta></span></header>
+            <header><span class="answer-label"><i class="dot"></i><span data-i18n="compare.without"></span></span><span class="header-right"><span class="meta" data-meta></span><button class="icon-btn copy-btn" type="button" data-copy data-i18n-title="common.copy"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg></button></span></header>
             <div class="output" data-output></div>
             <footer class="judge" data-judge></footer>
           </section>
           <section class="answer with" data-side="right">
-            <header><span class="answer-label"><i class="dot"></i><span data-i18n="compare.with"></span></span><span class="meta" data-meta></span></header>
+            <header><span class="answer-label"><i class="dot"></i><span data-i18n="compare.with"></span></span><span class="header-right"><span class="meta" data-meta></span><button class="icon-btn copy-btn" type="button" data-copy data-i18n-title="common.copy"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg></button></span></header>
             <div class="output" data-output></div>
             <footer class="judge" data-judge></footer>
           </section>

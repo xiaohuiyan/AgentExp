@@ -2,6 +2,8 @@
 prompt, and judges answers that install dependencies as successful."""
 
 import json
+import os
+import threading
 import time
 
 import pytest
@@ -22,16 +24,19 @@ GOOD = "Read pyproject.toml, then run pip install -e . to install the declared d
 BAD = "Wrap the yaml import in try/except so the tests can import the module."
 
 
+_local = threading.local()
+
+
 def model(prompt: str) -> str:
     if prompt.startswith("Decide whether an answer"):
         ok = "pip install" in prompt.split("Answer:", 1)[1]
         return json.dumps({"success": ok, "reason": "installs deps" if ok else "edits code"})
-    return GOOD if "Experience from earlier tasks" in (model.system or "") else BAD
+    return GOOD if "Experience from earlier tasks" in (getattr(_local, "system", None) or "") else BAD
 
 
 class Model(ScriptedLLM):
     def complete(self, prompt, *, system=None, max_tokens=None):
-        model.system = system
+        _local.system = system
         return super().complete(prompt, system=system, max_tokens=max_tokens)
 
 
@@ -289,6 +294,21 @@ def test_existing_experience_is_reviewed_from_the_page(reading_client):
     assert xp["groups"][0]["units"][0]["review"]["feedback"]
 
 
+def test_review_job_runs_in_background_and_reports_progress(reading_client):
+    _, client = reading_client
+    client.post("/api/documents", json={"text": ARTICLE, "review": False})
+    job = client.post("/api/review/jobs", json={}).json()
+    assert job["total"] == 1
+    for _ in range(100):
+        job = client.get(f"/api/review/jobs/{job['id']}").json()
+        if job["status"] != "running":
+            break
+        time.sleep(0.02)
+    assert job["status"] == "finished" and job["done"] == 1 and job["reviewed"] == 1
+    again = client.post("/api/review/jobs", json={}).json()
+    assert again["status"] == "finished" and again["total"] == 0 and again["skipped"] == 1
+
+
 def test_unreadable_documents_are_refused(reading_client):
     _, client = reading_client
     assert client.post("/api/documents", json={"text": "  "}).status_code == 422
@@ -402,9 +422,11 @@ def test_testing_the_model_reports_errors_instead_of_failing(tmp_path, monkeypat
         raise RuntimeError("401 Incorrect API key provided: sk-typo-123")
 
     monkeypatch.setattr("agentexp.web.app.build_llm", lambda s: ScriptedLLM(broken))
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "sk-original-good")
     keys = {"DEEPSEEK_API_KEY": "sk-typo-123"}
     data = c.post("/api/settings/test", json={"settings": body, "api_keys": keys}).json()
     assert not data["ok"] and "401" in data["error"] and "sk-typo-123" not in data["error"]
+    assert os.environ.get("DEEPSEEK_API_KEY") == "sk-original-good"
 
 
 def test_an_embedded_app_has_read_only_settings(client):

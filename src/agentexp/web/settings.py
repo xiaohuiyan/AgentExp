@@ -11,7 +11,8 @@ from __future__ import annotations
 
 import json
 import os
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -262,6 +263,29 @@ def apply_keys(keys: dict[str, str]) -> None:
             raise SettingsError(f"not an API key variable: {name}")
         if value.strip():
             os.environ[name] = value.strip()
+
+
+@contextmanager
+def temporary_keys(keys: dict[str, str]) -> Iterator[None]:
+    """Temporarily set entered API keys for a connection test, restoring the environment after."""
+    allowed = set(key_status())
+    previous: dict[str, str | None] = {}
+    for name, value in keys.items():
+        if name not in allowed:
+            raise SettingsError(f"not an API key variable: {name}")
+        if value.strip():
+            previous[name] = os.environ.get(name)
+    try:
+        for name, value in keys.items():
+            if value.strip():
+                os.environ[name] = value.strip()
+        yield
+    finally:
+        for name, old in previous.items():
+            if old is None:
+                os.environ.pop(name, None)
+            else:
+                os.environ[name] = old
 
 
 # --- building -----------------------------------------------------------------------------

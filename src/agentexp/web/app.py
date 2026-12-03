@@ -14,6 +14,7 @@ import math
 import threading
 import time
 from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Literal
 
@@ -49,6 +50,7 @@ from agentexp.web.settings import (
     config_path,
     key_status,
     save_settings,
+    temporary_keys,
 )
 
 STATIC = Path(__file__).parent / "static"
@@ -201,12 +203,14 @@ def create_app(
     rt = Runtime(library, llm, provider, settings or UISettings.describe(library, llm, provider))
     sessions: OrderedDict[str, dict[str, Any]] = OrderedDict()
     jobs: OrderedDict[str, dict[str, Any]] = OrderedDict()
+    review_jobs: OrderedDict[str, dict[str, Any]] = OrderedDict()
 
     def respond(data: Any) -> JSONResponse:
         return JSONResponse(_finite(data))
 
     def session(compare_id: str) -> dict[str, Any]:
-        found = sessions.get(compare_id)
+        with lock:
+            found = sessions.get(compare_id)
         if found is None:
             raise HTTPException(404, f"no comparison {compare_id}")
         return found
@@ -266,17 +270,17 @@ def create_app(
     def test_model(body: SettingsIn) -> JSONResponse:
         """One short call to the model the settings name, to check provider, model, and key."""
         try:
-            apply_keys(body.api_keys)
-            llm = build_llm(body.settings)
+            with temporary_keys(body.api_keys):
+                llm = build_llm(body.settings)
+                started = time.perf_counter()
+                try:
+                    reply = complete(llm, "Reply with the single word OK.")
+                except Exception as exc:  # provider errors: auth, network, unknown model
+                    error = _scrub(f"{type(exc).__name__}: {exc}", body.api_keys)
+                    return respond({"ok": False, "error": error[:500]})
         except SettingsError as exc:
             message = _scrub(str(exc), body.api_keys)
             raise HTTPException(422, {"code": exc.code, "message": message}) from exc
-        started = time.perf_counter()
-        try:
-            reply = complete(llm, "Reply with the single word OK.")
-        except Exception as exc:  # provider errors: auth, network, unknown model
-            error = _scrub(f"{type(exc).__name__}: {exc}", body.api_keys)
-            return respond({"ok": False, "error": error[:500]})
         return respond(
             {"ok": True, "reply": reply.strip()[:200], "seconds": time.perf_counter() - started}
         )
@@ -320,21 +324,31 @@ def create_app(
             event = rt.library.store.get_usage(guidance.usage_id)
             supplied_units = [rt.library.get(i.unit_id) for i in guidance.items]
             suggested = body.task_family or _common_family([u for u in supplied_units if u])
-        left = rt.agent.answer(body.task)
-        right = rt.agent.answer(body.task, guidance.render() or None)
+            excluded = [
+                {"unit_id": uid, "reason": reason, "text": _text_of(rt.library, uid)}
+                for uid, reason in inspection.selection.excluded
+            ]
+            agent = rt.agent
+        rendered_guidance = guidance.render() or None
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            left_fut = pool.submit(agent.answer, body.task)
+            right_fut = pool.submit(agent.answer, body.task, rendered_guidance)
+            left = left_fut.result()
+            right = right_fut.result()
         compare_id = new_id("cmp")
-        sessions[compare_id] = {
-            "task": body.task,
-            "family": body.task_family or None,
-            "answers": {"left": left, "right": right},
-            "usage_id": guidance.usage_id,
-            "supplied": guidance.unit_ids(),
-            "judgements": {},
-            "verdicts": {"left": {}, "right": {}},
-            "learned": False,
-        }
-        while len(sessions) > MAX_SESSIONS:
-            sessions.popitem(last=False)
+        with lock:
+            sessions[compare_id] = {
+                "task": body.task,
+                "family": body.task_family or None,
+                "answers": {"left": left, "right": right},
+                "usage_id": guidance.usage_id,
+                "supplied": guidance.unit_ids(),
+                "judgements": {},
+                "verdicts": {"left": {}, "right": {}},
+                "learned": False,
+            }
+            while len(sessions) > MAX_SESSIONS:
+                sessions.popitem(last=False)
         return respond(
             {
                 "id": compare_id,
@@ -349,10 +363,7 @@ def create_app(
                         "retrieved": len(event.retrieved) if event else 0,
                         "selected": len(event.selected) if event else 0,
                         "supplied": len(guidance.items),
-                        "excluded": [
-                            {"unit_id": uid, "reason": reason, "text": _text_of(rt.library, uid)}
-                            for uid, reason in inspection.selection.excluded
-                        ],
+                        "excluded": excluded,
                     },
                 },
             }
@@ -360,41 +371,45 @@ def create_app(
 
     @app.post("/api/judge")
     def judge(body: JudgeIn) -> JSONResponse:
-        s = session(body.compare_id)
-        answer: Answer = s["answers"][body.side]
+        with lock:
+            s = session(body.compare_id)
+            answer: Answer = s["answers"][body.side]
+            task = s["task"]
+            agent = rt.agent
         success, reason, source, cost = body.success, body.feedback, "human", Cost()
         if body.auto:
-            verdict, cost = rt.agent.judge(s["task"], answer.output, body.reference)
+            verdict, cost = agent.judge(task, answer.output, body.reference)
             if verdict is None:
                 raise HTTPException(502, "the model gave no usable verdict")
             success, reason, source = verdict.success, verdict.reason, "model"
         if success is None:
             raise HTTPException(422, "give success or ask for an automatic verdict")
-        s["judgements"][body.side] = {"success": success, "feedback": reason, "source": source}
-        # A person and the model may disagree on the same answer; learning then proceeds on
-        # the latest verdict, but the page flags it so the units can wait for review.
-        verdicts = s["verdicts"][body.side]
-        verdicts[source] = success
-        s["judgements"][body.side]["conflict"] = len(set(verdicts.values())) > 1
-        if body.side == "right" and s["usage_id"]:
-            with lock:
+        with lock:
+            s["judgements"][body.side] = {"success": success, "feedback": reason, "source": source}
+            # A person and the model may disagree on the same answer; learning then proceeds on
+            # the latest verdict, but the page flags it so the units can wait for review.
+            verdicts = s["verdicts"][body.side]
+            verdicts[source] = success
+            s["judgements"][body.side]["conflict"] = len(set(verdicts.values())) > 1
+            if body.side == "right" and s["usage_id"]:
                 rt.library.record_outcome(
                     s["usage_id"],
                     outcome="success" if success else "failure",
                     applied=s["supplied"],
                 )
-        return respond({"side": body.side, **s["judgements"][body.side], "cost": cost.model_dump()})
+            payload = {"side": body.side, **s["judgements"][body.side], "cost": cost.model_dump()}
+        return respond(payload)
 
     @app.post("/api/learn")
     def learn(body: LearnIn) -> JSONResponse:
-        s = session(body.compare_id)
-        if s["learned"]:
-            raise HTTPException(409, "already learned from this comparison")
-        if not s["judgements"]:
-            raise HTTPException(422, "judge at least one side first")
         formed: list[ExperienceUnit] = []
         rejected: list[dict[str, str]] = []
         with lock:
+            s = session(body.compare_id)
+            if s["learned"]:
+                raise HTTPException(409, "already learned from this comparison")
+            if not s["judgements"]:
+                raise HTTPException(422, "judge at least one side first")
             for side in ("left", "right"):  # the right attempt is formed with the left in view
                 judged = s["judgements"].get(side)
                 if judged is None:
@@ -534,6 +549,75 @@ def create_app(
                 "cost": cost.model_dump(),
             }
         )
+
+    @app.post("/api/review/jobs")
+    def start_review_job(body: ReviewIn) -> JSONResponse:
+        """Start reviewing units in the background; poll ``/api/review/jobs/{job_id}`` for
+        progress."""
+        with lock:
+            if rt.library.llm is None:
+                raise HTTPException(422, "reviewing needs a model; configure one in Settings")
+            pool = (
+                [u for u in (rt.library.get(i) for i in body.unit_ids) if u is not None]
+                if body.unit_ids
+                else rt.library.units(status=REVIEWABLE)
+            )
+            pool.sort(key=lambda u: u.created_at)
+            todo = [u.id for u in pool if body.redo or u.review is None][: body.limit]
+            skipped = len(pool) - len(todo)
+            job_id = new_id("rev")
+            job: dict[str, Any] = {
+                "id": job_id,
+                "status": "finished" if not todo else "running",
+                "done": 0,
+                "total": len(todo),
+                "skipped": skipped,
+                "reviewed": 0,
+                "errors": [],
+                "cost": Cost().model_dump(),
+                "error": None,
+            }
+            review_jobs[job_id] = job
+            while len(review_jobs) > MAX_JOBS:
+                review_jobs.popitem(last=False)
+            snapshot = dict(job)
+
+        if not todo:
+            return respond(snapshot)
+
+        def work() -> None:
+            reviewed_count = 0
+            errors: list[str] = []
+            cost = Cost()
+            try:
+                for unit_id in todo:
+                    with lock:
+                        run = rt.library.review([unit_id], redo=True)
+                    reviewed_count += len(run.reviewed)
+                    errors += run.errors
+                    cost = cost + (run.cost or Cost())
+                    with lock:
+                        job["done"] += 1
+                        job["reviewed"] = reviewed_count
+                        job["errors"] = list(errors)
+                        job["cost"] = cost.model_dump()
+                with lock:
+                    job["status"] = "finished"
+            except Exception as exc:
+                with lock:
+                    job["status"] = "failed"
+                    job["error"] = f"{type(exc).__name__}: {exc}"
+
+        threading.Thread(target=work, name=job_id, daemon=True).start()
+        return respond(snapshot)
+
+    @app.get("/api/review/jobs/{job_id}")
+    def get_review_job(job_id: str) -> JSONResponse:
+        with lock:
+            job = review_jobs.get(job_id)
+            if job is None:
+                raise HTTPException(404, f"no review job {job_id}")
+            return respond(dict(job))
 
     @app.get("/api/units")
     def units(
@@ -683,32 +767,43 @@ def create_app(
             answer = agent.answer(task.task, guidance.render() if guidance else None)
             verdict, _ = agent.judge(task.task, answer.output, references[task.id])
             outcome = "unknown" if verdict is None else "success" if verdict.success else "failure"
-            job["done"] += 1
+            with lock:
+                job["done"] += 1
             return agent.trajectory(task.task, answer, outcome, feedback_source="model")
 
         def work() -> None:
+            copy = None
             try:
                 with lock:
                     copy = rt.library.fork()
                 report = compare_access(run, copy, tasks, repeats=body.repeats)
-                copy.close()
-                job["result"] = _report(report, {t.id: t.task for t in tasks})
-                job["status"] = "finished"
+                result = _report(report, {t.id: t.task for t in tasks})
+                with lock:
+                    job["result"] = result
+                    job["status"] = "finished"
             except Exception as exc:  # reported to the page; the library is untouched
-                job["status"], job["error"] = "failed", f"{type(exc).__name__}: {exc}"
+                with lock:
+                    job["status"] = "failed"
+                    job["error"] = f"{type(exc).__name__}: {exc}"
+            finally:
+                if copy is not None:
+                    copy.close()
 
-        jobs[job_id] = job
-        while len(jobs) > MAX_JOBS:
-            jobs.popitem(last=False)
+        with lock:
+            jobs[job_id] = job
+            while len(jobs) > MAX_JOBS:
+                jobs.popitem(last=False)
+            snapshot = dict(job)
         threading.Thread(target=work, name=job_id, daemon=True).start()
-        return respond(job)
+        return respond(snapshot)
 
     @app.get("/api/eval/{job_id}")
     def evaluation(job_id: str) -> JSONResponse:
-        job = jobs.get(job_id)
-        if job is None:
-            raise HTTPException(404, f"no evaluation {job_id}")
-        return respond(job)
+        with lock:
+            job = jobs.get(job_id)
+            if job is None:
+                raise HTTPException(404, f"no evaluation {job_id}")
+            return respond(dict(job))
 
     app.mount("/static", StaticFiles(directory=STATIC), name="static")
     return app
