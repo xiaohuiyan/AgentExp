@@ -23,7 +23,7 @@ agentexp ui --db demo.db               # model defaults to glm (GLM-5.4)
 |---|---|---|
 | `--db` | last used, else `agentexp.db` | SQLite library file; created if missing |
 | `--llm` | last used (required the first time) | `provider[:model][@base_url]` |
-| `--embedder` | last used, else `bm25` | `bm25` (no vectors), `openai[:model]`, `aliyun`, `zhipu`, `st[:model]` |
+| `--embedder` | last used, else `bm25` | `bm25` (no vectors), `aliyun[:model]`, `zhipu[:model]`, `openai:<model>`, `st:<model>` |
 | `--config` | `settings.yaml` in the working directory | settings file read and saved (or `AGENTEXP_SETTINGS`) |
 | `--host` | `127.0.0.1` | interface to bind |
 | `--port` | `8765` | port |
@@ -310,7 +310,7 @@ app = create_app(ExperienceLibrary.open("demo.db", llm=llm), llm, provider="deep
 Embedded this way the settings page is read-only. Pass `settings=` and `factory=` (for example
 `agentexp.web.settings.default_factory`) to let it switch libraries and models.
 
-## Layout
+## Code layout
 
 ```
 web/

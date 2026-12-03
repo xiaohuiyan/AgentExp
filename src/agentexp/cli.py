@@ -460,7 +460,7 @@ def ui(
     port: Annotated[int, typer.Option(help="Port to serve on.")] = 8765,
 ) -> None:
     """Serve the web UI: compare answers with and without experience side by side, and
-    inspect formation, the library, retrieval, and maintenance. Options given here override
+    inspect formation, the library, quality, and retrieval. Options given here override
     the settings saved from the UI's settings page."""
     try:
         import uvicorn

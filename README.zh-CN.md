@@ -73,7 +73,7 @@ with lib.episode(task, context, mode="closed_loop") as ep:   # 也可用 mode="f
 
 | 功能 | 模块 | 调用方式与职责 |
 |---|---|---|
-| 形成 | `agentexp.formation` | `lib.form()` 提出候选经验，支持先例、纠错、流程、反思、对比和泛化等提取方式。 |
+| 形成 | `agentexp.formation` | `lib.form()` 提出候选经验，支持先例、纠错、流程、反思、对比和泛化等提取方式；`lib.learn_from_document()` 从文章或论文中学习经验。 |
 | 组织 | `agentexp.organization` | 自动维护索引键和带类型的关系。 |
 | 利用 | `agentexp.utilization` | `lib.utilize()` 负责触发、筛选、适配和应用。 |
 | 维护 | `agentexp.maintenance` | `lib.maintain()` 负责纳入、合并、修订和退役。 |
@@ -105,7 +105,21 @@ tail = guidance.render_reminders()        # 附加到后续每次请求的末尾
 
 检索优先考虑当前子目标和已观察到的症状。同一任务各次查询共用的任务描述按一半权重计入。经验单元可以设置 `reminder`，提醒智能体在后续各轮继续遵循某项要求。使用事件会记录提供给智能体的经验版本和适配后的文本。
 
-`lib.audit(queries)` 或 `agentexp audit --queries held_out.jsonl` 会标出过长的经验、与来源案例或留出查询绑定的经验，以及未进入任何查询候选集的经验。若经验一直未被检索到，可以检查其索引键。
+`lib.assess(queries=held_out)`（或 `agentexp assess --queries held_out.jsonl`）从三个角度评估经验质量，结果并列给出：结构诊断（过长的经验、与来源案例或留出查询绑定的经验、没有任何查询能检索到的经验）；模型评审（`review="missing"`：为每条经验给出 1-5 分和反馈，评审结果与经验单元分开存储）；以及对照你事先声明的参照（`reference=`）做的综述 §7.2 审计。评估不会修改任何经验单元。经验一直未被检索到时，应检查它的索引键，而不是让它退役。
+
+### 项目
+
+项目把在同一处（一个代码仓库、一个服务）完成的工作和从中学到的经验归在一起。在项目中产生的轨迹，以及由它形成的经验单元，都带有项目 id；不属于任何项目的经验称为*通用经验*。在项目中查询时，先排该项目的经验，再排通用经验，最后是其他项目的经验（`scope_weights`，默认 1.0 / 0.85 / 0.6）。项目只影响排序，不会排除任何经验。
+
+```python
+api = lib.create_project("billing-api", description="the billing service")
+guidance = lib.utilize(task, history, Context(project=api.id))
+lib.set_project(unit_id, None)      # 把经验改为通用经验（有版本记录，可回滚）
+```
+
+### 从文档中学习
+
+`lib.learn_from_document(read_file("paper.pdf"), focus="a coding agent")`（`read_file` 在 `agentexp.io.documents` 中；命令行用 `agentexp read`）让模型分段阅读文章或论文，只保留智能体能据此行动的指导。每条经验都要引用来源段落，并逐字摘录其中一句；摘录不在引用段落中的候选会被拒绝。这些经验以候选状态进入经验库，并标记为尚未在执行中验证。
 
 ## 图存储
 
@@ -138,7 +152,7 @@ lib = ExperienceLibrary.open(
 
 ## 集成
 
-**MCP。** `agentexp mcp --db exp.db` 向 MCP 客户端提供 `exp_consult`、`exp_feedback`、`exp_record_trajectory`、`exp_propose` 和 `exp_show`。
+**MCP。** `agentexp mcp --db exp.db` 向 MCP 客户端提供 `exp_consult`、`exp_feedback`、`exp_record_trajectory`、`exp_propose` 和 `exp_show`。`exp_consult` 和 `exp_record_trajectory` 接受智能体所在的 `project`（名称或 id）。
 
 ```bash
 claude mcp add agentexp -- agentexp mcp --db ~/.agentexp/exp.db
@@ -160,23 +174,27 @@ DEEPSEEK_API_KEY=... agentexp ui --db demo.db --llm deepseek   # http://127.0.0.
 agentexp ui        # 之后：直接打开上次使用的经验库和模型
 ```
 
-本地网页会把同一任务交给真实模型作答两次，一次不用经验，一次使用经验，并左右分栏对比。你可以判定结果，再让经验库从这次运行中学习。另有提炼的经验、经验库、从资料中学习（从粘贴、上传或网址获取的文章/论文中提炼经验教训和操作流程）、从轨迹中提炼、检索调试、批量评估页面，以及设置页（模型、向量模型、经验库文件），界面支持中英文切换。详见 [`src/agentexp/web/README.md`](src/agentexp/web/README.md)。
+本地网页会把同一任务交给真实模型作答两次，一次不用经验，一次使用经验，并左右分栏对比。你可以判定结果，再让经验库从这次运行中学习。会话保存在经验库中，并像桌面聊天客户端一样按项目分组。其他页面展示学到的经验、每条经验单元及其历史，以及经验质量（模型评审、结构诊断和 §7.2 审计）。你还可以从文章或论文（粘贴、上传或通过网址获取）、已存储的轨迹或 Agent Skills 中学习经验。此外还有检索调试、批量评估，以及设置页（模型、向量模型、经验库文件）。界面支持中英文切换。详见 [`src/agentexp/web/README.md`](src/agentexp/web/README.md)。
 
 ## 命令行
 
 ```bash
 agentexp ingest run.json --format openai --outcome success   # 形成候选经验
-agentexp read paper.pdf --llm deepseek --focus "编码智能体"   # 从文档中学习经验
+agentexp read paper.pdf --llm deepseek --focus "编码智能体" --project billing-api   # 从文档中学习经验
+agentexp projects --add billing-api --description "the billing service"
 agentexp maintain --dry-run                                   # 预览维护计划
 agentexp maintain
 agentexp search "ModuleNotFoundError: No module named 'yaml'"
-agentexp audit --queries held_out.jsonl                      # 检查过长、绑定案例或无法检索的经验
+agentexp assess --queries held_out.jsonl                     # 检查过长、绑定案例或无法检索的经验
+agentexp assess --review missing --llm deepseek              # 让模型评审每条经验
 agentexp show exp_1234abcd
+agentexp list --status admitted
 agentexp import-skills ./skills
+agentexp export pack.jsonl && agentexp import-pack pack.jsonl --project billing-api
 agentexp stats
 ```
 
-可以通过 `--llm anthropic`（或 `openai:<model>@<base_url>`）和 `--embedder` 配置模型。
+`--llm` 可选 `glm[:model]`（默认 GLM-5.4）、`deepseek[:model]`、`anthropic[:model]` 或 `openai:<model>@<base_url>`；不指定时，经验形成使用启发式规则。`--embedder` 可选 `bm25`（默认，不使用向量）、`aliyun[:model]`、`zhipu[:model]`、`openai:<model>` 或 `st:<sentence-transformers 模型>`。
 
 ## 路线图
 

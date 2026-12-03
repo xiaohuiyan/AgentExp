@@ -2,6 +2,24 @@
 
 ## Unreleased (0.1.0)
 
+- Projects: `Project` records (`create_project`, `projects`, `delete_project`), trajectories
+  and units scoped to a project, and `Context.project`, which ranks the project's units first,
+  then general units, then other projects' (`scope_weights`); scope never excludes.
+  `set_project()` rescopes a unit as a versioned update. `agentexp projects`, `--project` on
+  `read` and `import-pack`, and a `project` argument on the MCP `exp_consult` and
+  `exp_record_trajectory`.
+- Learning from documents: `learn_from_document()` / `agentexp read` reads an article or paper
+  (text, Markdown, PDF, HTML, or a URL) as a reading trajectory and forms candidates that cite
+  passages and quote them verbatim, optionally reviewed by the model.
+- Web UI (`agentexp ui`): answers with and without experience side by side, verdicts and
+  learning from a run, sessions grouped by project, the experience overview and all units,
+  experience quality, learning from documents, trajectories, and Agent Skills, a retrieval
+  debugger, batch evaluation, and settings. Chinese and English.
+- GLM, DeepSeek, and Aliyun providers; the web UI uses `glm` (GLM-5.4) by default.
+- Removed: allocation of shared experience among several agents (survey section 5.2.3):
+  `Context.role`, `role:<name>` conditions, `AllocationPolicy`, per-recipient blocking
+  (`block_per_recipient`), and `compare_placement`. Usage events stored with a role still load.
+
 Lessons carried over from running an experience graph inside a multi-agent research system:
 
 - `ExperienceUnit.title`: a short label of what each unit is about, written by LLM formers (or
@@ -49,12 +67,8 @@ Lessons carried over from running an experience graph inside a multi-agent resea
   the registry, and `mechanism_contrast` reports the changed parts of the spec, the producer,
   and whether each configuration's mechanism formed the units along the stream, and refuses
   two configurations running the same mechanism.
-- Allocation of shared experience to recipients (survey section 5.2.3): `Context.role` and
-  `role:<name>` conditions; `AllocationPolicy` (selector option `allocation`) by role, by
-  granularity per role, and by producer model or family; `ExperienceUnit.producers` recorded
-  at formation and merged on absorption; per-recipient utility; maintenance blocks a unit for
-  a role or executor where its gain is confidently none (`block_per_recipient`); and
-  `compare_placement` to evaluate which roles should receive experience.
+- `ExperienceUnit.producers`: the executor models whose trajectories a unit was formed from,
+  recorded at formation and merged on absorption (provenance).
 - Evaluation protocols for survey sections 7.3-7.5: `compare_access` (fixed experience reuse),
   `stream_comparison` and `checkpoint_audit` (sustained improvement), `mechanism_contrast`
   (improvement of the learning mechanism), `utilization_report` and the four-condition
@@ -79,7 +93,12 @@ Lessons carried over from running an experience graph inside a multi-agent resea
   episodes; `maintain(sweep=False)` skips deferred candidates, consolidation, and retirement.
 - Admission with `judge_support=True` defers a candidate when the support judge gives no
   verdict or the provider fails, instead of admitting it unjudged.
-- `audit()` / `agentexp audit --queries`: long, case-bound, and unreachable units.
+- `assess()` / `agentexp assess`: one entry for experience quality, reported side by side with
+  no composite score: structural diagnostics (long, case-bound, and unreachable units, with
+  `--queries`), the model's review (1-5 scores and feedback per unit, stored as `Review`
+  records keyed by a content hash, never written onto units), and the survey §7.2 audit against
+  a declared `QualityReference`. Replaces `audit()` / `agentexp audit`. Assessing changes no
+  unit.
 - The rendered block states that the agent's instructions and the task's requirements take
   precedence over experience.
 

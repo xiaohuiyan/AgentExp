@@ -86,7 +86,7 @@ The library separates the survey's four lifecycle functions:
 
 | Function | Package | Calls |
 |---|---|---|
-| Formation | `agentexp.formation` | `lib.form()`; precedent, corrective, procedure, reflective, contrastive, and generalizing formers |
+| Formation | `agentexp.formation` | `lib.form()`; precedent, corrective, procedure, reflective, contrastive, and generalizing formers; `lib.learn_from_document()` reads an article or paper |
 | Organization | `agentexp.organization` | automatic: index keys and typed relations |
 | Utilization | `agentexp.utilization` | `lib.utilize()`: triggering, selection, adaptation, application |
 | Maintenance | `agentexp.maintenance` | `lib.maintain()`: admission, consolidation, refinement, retirement |
@@ -139,6 +139,27 @@ pool), the model's review (`review="missing"`: 1-5 scores and feedback per unit,
 from the units), and the survey §7.2 audit against a reference you declare (`reference=`).
 It changes no unit. Disuse is a reason to check a unit's index keys, not to retire it.
 
+### Projects
+
+A project groups the work done in one place (a repository, a service) and the experience
+learned there. Trajectories made in a project, and the units formed from them, carry its id;
+units without one are *general*. A consultation in a project ranks that project's units first,
+then general units, then other projects' (`scope_weights`, default 1.0 / 0.85 / 0.6). Scope
+only weighs the ranking; it never excludes a unit.
+
+```python
+api = lib.create_project("billing-api", description="the billing service")
+guidance = lib.utilize(task, history, Context(project=api.id))
+lib.set_project(unit_id, None)      # make a unit general (versioned, can be rolled back)
+```
+
+### Learning from documents
+
+`lib.learn_from_document(read_file("paper.pdf"), focus="a coding agent")` (`read_file` is in
+`agentexp.io.documents`; on the command line, `agentexp read`) has a model read an article or
+paper in windows and keep only guidance an agent can act on. Each unit cites its passages and quotes one verbatim; a quote that is not in the cited passages
+rejects it. The units enter as candidates, marked as not yet observed in execution.
+
 ## Graph storage
 
 One typed property graph holds trajectories, experience units, and relations, each recorded
@@ -181,7 +202,8 @@ embedder; switch with `reindex=True`.
 ## Integrations
 
 **MCP.** `agentexp mcp --db exp.db` serves `exp_consult`, `exp_feedback`,
-`exp_record_trajectory`, `exp_propose`, and `exp_show` to any MCP client:
+`exp_record_trajectory`, `exp_propose`, and `exp_show` to any MCP client. `exp_consult` and
+`exp_record_trajectory` take the `project` (name or id) the agent works in:
 
 ```bash
 claude mcp add agentexp -- agentexp mcp --db ~/.agentexp/exp.db
@@ -207,28 +229,36 @@ agentexp ui        # later: reopens the library and model last used
 ```
 
 A local page shows a real model's answers to the same task without and with experience, side by
-side, and lets you judge them and learn from the run. It also has pages for distilled
-experience, the library, learning from reading (lessons and procedures from an article or paper,
-pasted, uploaded, or fetched by URL), formation, a retrieval debugger, batch
-evaluation, and settings for the model, embedder, and library file.
-The interface is available in Chinese and English. See [`src/agentexp/web/README.md`](src/agentexp/web/README.md).
+side, and lets you judge them and learn from the run. Sessions are kept in the library and
+grouped by project, as in a desktop chat client. Other pages show the experience learned, every
+unit with its history, and experience quality (the model's review, structural diagnostics, and
+the §7.2 audit). You can also learn from an article or paper (pasted, uploaded, or fetched by
+URL), from stored trajectories, or from Agent Skills. The remaining pages are a retrieval
+debugger, batch evaluation, and settings for the model, embedder, and library file. The
+interface is available in Chinese and English. See [`src/agentexp/web/README.md`](src/agentexp/web/README.md).
 
 ## Command line
 
 ```bash
 agentexp ingest run.json --format openai --outcome success   # form candidates
-agentexp read paper.pdf --llm deepseek --focus "a coding agent"  # learn from a document
+agentexp read paper.pdf --llm deepseek --focus "a coding agent" --project billing-api
+agentexp projects --add billing-api --description "the billing service"
 agentexp maintain --dry-run                                   # see what maintenance would do
 agentexp maintain
 agentexp search "ModuleNotFoundError: No module named 'yaml'"
 agentexp assess --queries held_out.jsonl                     # long, case-bound, unreachable units
 agentexp assess --review missing --llm deepseek              # the model's review of each unit
 agentexp show exp_1234abcd
+agentexp list --status admitted
 agentexp import-skills ./skills
+agentexp export pack.jsonl && agentexp import-pack pack.jsonl --project billing-api
 agentexp stats
 ```
 
-Pass `--llm anthropic` (or `openai:<model>@<base_url>`) and `--embedder` to use models.
+`--llm` takes `glm[:model]` (GLM-5.4 by default), `deepseek[:model]`, `anthropic[:model]`, or
+`openai:<model>@<base_url>`; without it, formation is heuristic. `--embedder` takes `bm25` (the
+default: no vectors), `aliyun[:model]`, `zhipu[:model]`, `openai:<model>`, or
+`st:<sentence-transformers model>`.
 
 ## Roadmap
 
