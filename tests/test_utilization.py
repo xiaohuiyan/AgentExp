@@ -2,17 +2,22 @@ import json
 
 from helpers import EMBEDDER, admit, env_check_lesson, install_procedure
 
+from agentexp import ExperienceLibrary
 from agentexp.llm import ScriptedLLM
+from agentexp.maintenance import MaintenancePolicy
 from agentexp.model import (
     Condition,
     Conditions,
     ExperienceUnit,
     Lesson,
+    Procedure,
     Relation,
     Reliability,
     Step,
     UsageEvent,
 )
+from agentexp.organization import index_unit
+from agentexp.store import SQLiteGraphStore
 from agentexp.utilization import (
     AnyTrigger,
     ApplicabilityChecker,
@@ -22,6 +27,7 @@ from agentexp.utilization import (
     ErrorTrigger,
     GuidanceSpecialization,
     Judge,
+    LoopTrigger,
     ManualTrigger,
     Query,
     Retriever,
@@ -30,6 +36,7 @@ from agentexp.utilization import (
     TriggerState,
     utility,
 )
+from agentexp.utilization.selection import gain_weight
 
 IMPORT_QUERY = Query(
     task="Make the failing tests of the inventory service pass",
@@ -483,3 +490,175 @@ def test_a_pitfall_is_found_by_the_action_about_to_be_taken(store):
     before_acting = retriever.retrieve(Query(task=task, next_action="rm -rf workspace"))
     assert pitfall.id not in by_task
     assert before_acting[0].unit.id == pitfall.id
+
+
+# --- dependencies, alternatives, relevance, and the in-episode loop ----------------------------
+
+
+def _requiring(store, permissions="permission:write_env"):
+    main = admit(store, lesson("Run the migration script.", "ModuleNotFoundError while deploying"))
+    helper = admit(
+        store,
+        ExperienceUnit(
+            guidance=Lesson(text="Install the migration tool."),
+            conditions=Conditions(
+                when="before the migration script",
+                items=[Condition(kind="permission", statement="may install", key=permissions)],
+            ),
+        ),
+    )
+    store.add_relation(Relation(type="requires", src=main.id, dst=helper.id))
+    return main, helper
+
+
+def test_a_unit_whose_requirement_cannot_be_supplied_is_not_supplied(store):
+    main, helper = _requiring(store)
+    pool = Retriever(store, EMBEDDER).retrieve(IMPORT_QUERY)
+    selection = Selector(store).select(pool, Context(permissions=[]))
+    assert main.id not in [s.unit.id for s in selection.items]
+    assert any(i == main.id and why.startswith(f"requires {helper.id}") for i, why in
+               selection.excluded)
+
+
+def test_a_unit_enters_with_its_requirements_or_not_at_all(store):
+    main, helper = _requiring(store)
+    pool = Retriever(store, EMBEDDER).retrieve(IMPORT_QUERY)
+    one = Selector(store, max_units=1).select(pool, Context())
+    assert main.id not in [s.unit.id for s in one.items]
+    two = Selector(store, max_units=2).select(pool, Context())
+    assert {s.unit.id for s in two.items} == {main.id, helper.id}
+
+
+def test_a_judge_keeping_a_unit_keeps_its_requirement_chosen_separately(store):
+    main, helper = _requiring(store)
+    pool = Retriever(store, EMBEDDER, expand_types=()).retrieve(IMPORT_QUERY)
+    pool.sort(key=lambda c: c.unit.id != helper.id)  # the helper is chosen on its own first
+    pool[0].score, pool[1].score = 1.0, 0.5
+
+    def answer(prompt):
+        ref = "E1" if "[E1] lesson" in prompt and prompt.index("Run the migration") < prompt.index(
+            "Install the migration"
+        ) else "E2"
+        return json.dumps({"selected": [{"ref": ref, "guidance": "Run it."}]})
+
+    selection = Selector(store, judge=Judge(ScriptedLLM(answer))).select(
+        pool, Context(), IMPORT_QUERY
+    )
+    assert [s.unit.id for s in selection.items] == [main.id, helper.id]
+
+
+def test_identical_guidance_is_delivered_once_without_an_embedder(store):
+    admit(store, lesson("Check the lock file.", "ModuleNotFoundError after a merge"))
+    admit(store, lesson("check the lock file", "ModuleNotFoundError after a merge"))
+    pool = Retriever(store, None).retrieve(IMPORT_QUERY)
+    assert len(pool) == 2 and len(Selector(store).select(pool, Context()).items) == 1
+
+
+def test_an_alternative_is_reached_and_only_one_of_the_two_is_supplied(store, repair_trajectory):
+    install = admit(store, install_procedure(repair_trajectory.id))
+    vendor = admit(store, lesson("Copy the wheel into vendor/.", "offline build"))
+    store.add_relation(Relation(type="alternative_to", src=vendor.id, dst=install.id))
+    pool = Retriever(store, None).retrieve(IMPORT_QUERY)
+    assert vendor.id in [c.unit.id for c in pool]
+    read_only = Selector(store).select(pool, Context(permissions=[]))
+    assert [s.unit.id for s in read_only.items] == [vendor.id]
+    writable = Selector(store).select(pool, Context(permissions=["write_env"]))
+    assert len(writable.items) == 1
+
+
+def test_min_relevance_leaves_a_poor_match_out(store):
+    unit = admit(store, lesson("Rotate the signing keys yearly.", "tests of key rotation"))
+    pool = Retriever(store, None).retrieve(IMPORT_QUERY)
+    assert Selector(store).select(pool, Context()).items
+    strict = Selector(store, min_relevance=0.5).select(pool, Context())
+    assert not strict.items and strict.excluded[0][0] == unit.id
+
+
+def test_a_procedure_is_delivered_with_preconditions_parameters_and_end(store):
+    unit = admit(
+        store,
+        ExperienceUnit(
+            guidance=Procedure(
+                name="deploy",
+                steps=["push {tag}"],
+                params={"tag": "release tag"},
+                preconditions=["the build passed"],
+                termination="the health check is green",
+            ),
+            conditions=Conditions(when="ModuleNotFoundError while deploying"),
+        ),
+    )
+    pool = Retriever(store, None).retrieve(IMPORT_QUERY)
+    text = DirectUse().adapt(Selector(store).select(pool, Context()), IMPORT_QUERY, Context())
+    for part in ("the build passed", "{tag}: release tag", "Done when: the health check"):
+        assert part in text.render()
+    assert "the build passed" not in unit.guidance_text()  # the index keys stay lean
+
+
+def test_gain_of_the_executor_ranks_when_it_has_enough_data(store):
+    record = {"sufficient": True, "gain": -1.0}
+    record["executors"] = {"m": {"sufficient": True, "gain": 1.0},
+                           "n": {"sufficient": False, "gain": 1.0}}
+    store.set_meta("gain:u", json.dumps(record))
+    assert gain_weight(store, "u", "m") == 1.0
+    assert gain_weight(store, "u", "n") == gain_weight(store, "u") == 0.0
+
+
+def test_loop_trigger_fires_once_per_run_of_identical_steps():
+    step = Step(action="submit form", observation="saved")
+    trigger = LoopTrigger()
+    decide = lambda n: trigger.decide(TriggerState(task="t", history=[step] * n)).consult  # noqa: E731
+    assert [decide(n) for n in (2, 3, 4)] == [False, True, False]
+
+
+def test_everything_excluded_searches_once_past_the_pool(repair_trajectory):
+    lib = ExperienceLibrary(SQLiteGraphStore(":memory:"), retriever_options={"pool_size": 1})
+    store = lib.store
+    for unit in (install_procedure(repair_trajectory.id), lesson(
+        "Read the traceback.", "inventory tests fail")):
+        store.put_unit(unit.model_copy(update={"status": "admitted"}))
+        index_unit(store, None, unit)
+    inspection = lib.inspect(
+        IMPORT_QUERY.task, [Step(action="pytest", error=IMPORT_QUERY.symptoms[0])],
+        Context(permissions=[]),
+    )
+    assert inspection.selection.searches == 2 and len(inspection.selection.items) == 1
+
+
+def test_an_episode_marks_repeats_and_revises_within_a_budget(store):
+    admit(store, lesson("Check the lock file.", "ModuleNotFoundError after a merge"))
+    llm = ScriptedLLM(
+        lambda prompt: json.dumps(
+            {"items": [{"unit_id": prompt.split("unit_id: ")[1].split()[0], "text": "Check it."}]}
+        )
+    )
+    lib = ExperienceLibrary(store, llm=llm)
+    episode = lib.episode("Fix the ModuleNotFoundError after the merge", mode="frozen")
+    first = episode.consult()
+    again = episode.consult()
+    assert not first.items[0].repeated and again.items[0].repeated
+    revised = episode.revise(again, "there is no lock file")
+    assert revised.items[0].text == "Check it." and revised.usage_id == again.usage_id
+    episode.revise(revised, "still wrong")
+    spent = episode.revise(revised, "still wrong")
+    assert spent.is_empty() and "budget" in spent.reason
+    event = store.get_usage(again.usage_id)
+    assert len(event.revisions) == 2 and event.cost.llm_calls == 2
+    unit_id = first.unit_ids()[0]
+    lib.retire(unit_id, "wrong")
+    lib.purge(unit_id, "wrong")
+    assert all(not r.supplied_text for r in store.get_usage(again.usage_id).revisions)
+
+
+def test_maintenance_asks_how_an_admitted_unit_relates_to_others(store, repair_trajectory):
+    store.put_trajectory(repair_trajectory)
+    old = admit(store, lesson("Export DEPLOY_ENV first.", "ModuleNotFoundError while deploying"))
+    new = env_check_lesson(repair_trajectory.id)
+    store.put_unit(new)
+    answer = json.dumps({"relations": [{"ref": "N1", "type": "requires"}]})
+    lib = ExperienceLibrary(
+        store, llm=ScriptedLLM(lambda _: answer), policy=MaintenancePolicy(judge_relations=True)
+    )
+    lib.maintain([new], sweep=False)
+    [relation] = store.relations(new.id, types=["requires"])
+    assert relation.dst == old.id and relation.check == "llm_judged"

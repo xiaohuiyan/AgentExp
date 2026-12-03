@@ -1971,6 +1971,7 @@ function fillSettings() {
   $("#st-emb-url").value = s.embedder_base_url;
   $("#st-db").value = s.db;
   $("#st-judge").checked = s.judge_support;
+  $("#st-judge-selection").checked = s.judge_selection;
   $("#st-llm-key").value = "";
   $("#st-emb-key").value = "";
   $("#st-reindex").classList.add("hidden");
@@ -2040,6 +2041,7 @@ function settingsBody(reindex = false) {
       embedder_model: $("#st-emb-model").value.trim(),
       embedder_base_url: $("#st-emb-url").value.trim(),
       judge_support: $("#st-judge").checked,
+      judge_selection: $("#st-judge-selection").checked,
     },
     api_keys: keys,
     reindex,
@@ -2255,6 +2257,7 @@ function init() {
   $("#st-emb-provider").addEventListener("change", () => { renderKeyState(); markDirty(true); });
   document.querySelectorAll("#tab-settings input").forEach((el) => el.addEventListener("input", () => markDirty(true)));
   $("#st-judge").addEventListener("change", () => markDirty(true));
+  $("#st-judge-selection").addEventListener("change", () => markDirty(true));
   $("#st-db").addEventListener("input", () => { $("#st-reindex").classList.add("hidden"); });
   $("#st-test").addEventListener("click", testModel);
   $("#st-save").addEventListener("click", () => saveSettings(false));

@@ -10,6 +10,7 @@ from typing import Literal
 from agentexp.llm.base import Embedder, embed
 from agentexp.model import ExperienceUnit, RelationType
 from agentexp.store.base import GraphStore
+from agentexp.text import content_words
 from agentexp.utilization.context import Query
 
 RRF_K = 60
@@ -44,6 +45,10 @@ class Candidate:
     unit: ExperienceUnit
     score: float
     source: str = "match"
+    relevance: float = 0.0
+    """How well the unit matches on its own, unlike ``score``, which only orders the pool:
+    the larger of its best vector similarity and the share of the request's words (of its
+    focus or of its task, whichever is higher) that its index keys contain."""
 
 
 class Retriever:
@@ -65,7 +70,12 @@ class Retriever:
         *,
         pool_size: int = 20,
         min_similarity: float = 0.3,
-        expand_types: Sequence[RelationType] = ("fixed_by", "requires", "implemented_by"),
+        expand_types: Sequence[RelationType] = (
+            "fixed_by",
+            "requires",
+            "implemented_by",
+            "alternative_to",
+        ),
         max_hops: int = 1,
         search_budget: int = 40,
         context_weight: float = 0.5,
@@ -104,6 +114,7 @@ class Retriever:
         else:
             vectors = [None] * len(texts)
         fused: dict[str, float] = {}
+        similarity: dict[str, float] = {}
         # In a project, matches ranked past the pool are still read: the project's own units
         # may rank there, behind other projects' units that scope weighting moves down.
         limit = self.pool_size * 2 if self.project is None else max(
@@ -120,10 +131,13 @@ class Retriever:
                     if hit[1] >= self.min_similarity
                 ]
             )
+            for unit_id, value in similar:
+                similarity[unit_id] = max(similarity.get(unit_id, 0.0), value)
             for ranking in (lexical, similar):
                 for rank, (unit_id, _) in enumerate(ranking):
                     fused[unit_id] = fused.get(unit_id, 0.0) + weight / (RRF_K + rank + 1)
 
+        words = [set(content_words(text)) for text, _ in texts]
         pool: list[Candidate] = []
         inspected = 0
         for unit_id, score in sorted(fused.items(), key=lambda kv: kv[1], reverse=True):
@@ -137,9 +151,14 @@ class Retriever:
             if full and unit.project != self.project:
                 continue  # past a full pool, only the project's own units can still enter
             weighted = score * scope_weight(unit, self.project, self.scope_weights)
-            pool.append(Candidate(unit=unit, score=weighted))
+            relevance = max(similarity.get(unit_id, 0.0), self._coverage(unit_id, words))
+            pool.append(Candidate(unit=unit, score=weighted, relevance=relevance))
         pool.sort(key=lambda c: c.score, reverse=True)
         return self._expand(pool[: self.pool_size], inspected)
+
+    def _coverage(self, unit_id: str, requests: list[set[str]]) -> float:
+        keyed = {w for key in self.store.keys(unit_id) for w in content_words(key.text)}
+        return max((len(words & keyed) / len(words) for words in requests if words), default=0.0)
 
     def _expand(self, pool: list[Candidate], inspected: int) -> list[Candidate]:
         if not self.expand_types or not pool:
@@ -149,19 +168,29 @@ class Retriever:
         for _ in range(self.max_hops):
             next_frontier: list[Candidate] = []
             for parent in frontier:
-                for rel in self.store.relations(parent.unit.id, types=self.expand_types):
-                    if rel.dst in seen or inspected >= self.search_budget:
+                types = self._neighbors(parent.unit.id)
+                for dst in types:
+                    if dst in seen or inspected >= self.search_budget:
                         continue
                     inspected += 1
-                    seen.add(rel.dst)
-                    unit = self.store.get_unit(rel.dst)
+                    seen.add(dst)
+                    unit = self.store.get_unit(dst)
                     if self._usable(unit):
                         child = Candidate(
                             unit=unit,
                             score=parent.score * 0.8,
-                            source=f"via {rel.type} from {parent.unit.id}",
+                            source=f"via {types[dst]} from {parent.unit.id}",
                         )
                         pool.append(child)
                         next_frontier.append(child)
             frontier = next_frontier
         return pool
+
+    def _neighbors(self, unit_id: str) -> dict[str, RelationType]:
+        """Related units to expand to, with the relation reaching them. ``alternative_to``
+        holds both ways; the others are followed from source to target."""
+        found = {r.dst: r.type for r in self.store.relations(unit_id, types=self.expand_types)}
+        if "alternative_to" in self.expand_types:
+            for r in self.store.relations(unit_id, types=["alternative_to"], direction="in"):
+                found.setdefault(r.src, r.type)
+        return found

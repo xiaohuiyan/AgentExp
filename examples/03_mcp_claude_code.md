@@ -48,10 +48,15 @@ The server sends these instructions to the client; you can repeat them in `CLAUD
 
 - Call `exp_consult` at the start of a task, after an unexpected error, and before an action
   that is hard to undo. Check what it returns against current observations; current
-  observations take precedence.
+  observations take precedence. Reuse the returned `episode_id` for later consultations of
+  the same task.
 - When the task ends, call `exp_feedback` with each `usage_id`, the outcome, and the
   `unit_ids` you actually followed.
-- Then call `exp_record_trajectory` with your actions, observations, and the outcome.
+- Then call `exp_record_trajectory` with your actions, observations, the outcome, and the
+  `episode_id`.
+
+With `agentexp mcp --llm <spec>`, `exp_revise` re-adapts supplied guidance after feedback;
+add `--judge` to let the model decide which retrieved experience fits.
 
 If one library serves several repositories, also tell the agent to pass the `project` (name or
 id) it works in to `exp_consult` and `exp_record_trajectory`: that project's experience ranks

@@ -496,8 +496,8 @@ def create_app(
                 project = project_ref(body.project)
         context = Context(project=project)
         with lock:
-            inspection = rt.library.inspect(body.task, context=context)
-            guidance = rt.library.utilize(body.task, context=context)
+            inspection = rt.library.consult_inspected(body.task, context=context)
+            guidance = inspection.guidance
             event = rt.library.store.get_usage(guidance.usage_id)
             supplied_units = [rt.library.get(i.unit_id) for i in guidance.items]
             suggested = _common_family([u for u in supplied_units if u])
