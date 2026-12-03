@@ -1,4 +1,5 @@
-"""Offline audit of admitted units: problems that do not break anything but weaken reuse.
+"""Structural diagnostics of admitted units: problems that do not break anything but weaken
+reuse, found by deterministic checks without a model or a reference.
 
 - ``long``: guidance that crowds the delivery budget;
 - ``bound``: guidance or conditions that copy a long run from the task they were learned in, or
@@ -10,7 +11,10 @@
   Disuse is a reason to check its index keys, not to retire it: retrieval may never have
   offered it.
 
-Findings are advisory; nothing is written.
+Each finding bears on a question the review and the §7.2 audit also ask: ``long`` on
+actionability within a delivery budget, ``bound`` on generality, ``unreachable`` on coverage
+(guidance that is stored but never offered covers nothing). Findings are advisory; nothing is
+written.
 """
 
 from __future__ import annotations
@@ -68,16 +72,16 @@ def _source_tasks(store: GraphStore, unit: ExperienceUnit) -> list[str]:
     return tasks
 
 
-def audit(
+def diagnose(
     store: GraphStore,
-    embedder: Embedder,
+    embedder: Embedder | None,
     *,
     queries: Sequence[str] = (),
-    max_chars: int = 400,
+    max_chars: int = 1200,
     bound_weight: int = 8,
     retriever_options: dict[str, Any] | None = None,
 ) -> list[Finding]:
-    """Audit the admitted units. ``queries`` is a representative set of task requests, ideally
+    """Diagnose the admitted units. ``queries`` is a representative set of task requests, ideally
     held out from the trajectories the units were formed from; without it the ``unreachable``
     check and the query part of ``bound`` are skipped."""
     units = store.list_units(status="admitted")

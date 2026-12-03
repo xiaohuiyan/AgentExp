@@ -6,6 +6,8 @@ a precedent is trajectory-level, a lesson semantic-level, and a procedure proced
 
 from __future__ import annotations
 
+import hashlib
+import json
 import uuid
 from datetime import UTC, datetime
 from typing import Annotated, Any, Literal
@@ -190,14 +192,35 @@ class Precedent(_Record):
     summary: str
 
 
-class Lesson(_Record):
+class _Reasoned(_Record):
+    """What makes guidance transfer beyond the case it came from: a directive alone says what
+    to do, but not how to recognize the problem in a different form or how to decide when the
+    situation differs. Both fields are optional and grounded in the same evidence."""
+
+    analysis: str = ""
+    """The problem behind the guidance: what goes wrong, why (cause or mechanism), and how it
+    shows up, stated generally enough to recognize it in a differently described task."""
+    reasoning: str = ""
+    """How to decide: the signals to check, the alternatives and why they lose, the trade-off,
+    and when the guidance should not be followed."""
+
+    def _reasoned_lines(self) -> list[str]:
+        lines = []
+        if self.analysis.strip():
+            lines.append(f"Why: {self.analysis.strip()}")
+        if self.reasoning.strip():
+            lines.append(f"How to decide: {self.reasoning.strip()}")
+        return lines
+
+
+class Lesson(_Reasoned):
     """Semantic-level guidance: a statement readable without replaying the source episode."""
 
     kind: Literal["lesson"] = "lesson"
     text: str
 
 
-class Procedure(_Record):
+class Procedure(_Reasoned):
     """Procedural-level guidance: reusable steps, parameters, and optionally code."""
 
     kind: Literal["procedure"] = "procedure"
@@ -273,6 +296,41 @@ class Reliability(_Record):
         return self.model_copy(update={"beta": self.beta + weight})
 
 
+class CriterionScore(_Record):
+    """One criterion of a review, scored 1 (poor) to 5 (excellent)."""
+
+    criterion: str
+    score: int = Field(ge=1, le=5)
+    comment: str = ""
+
+
+class Review(_Record):
+    """A model's reading of a unit as written, scored per criterion against the evidence it
+    cites (see ``agentexp.evaluation.review``). An evaluation record, kept apart from the unit:
+    it is not evidence that the unit works, so it never changes the unit, its status, or its
+    reliability. It describes the guidance and conditions it was given (``content_hash``), and
+    stops applying once they are rewritten."""
+
+    id: str = Field(default_factory=lambda: new_id("rev"))
+    unit_id: str
+    unit_version: int
+    """The unit's version when reviewed, for the record; applicability follows the content."""
+    content_hash: str
+    """``ExperienceUnit.content_hash()`` of what was reviewed."""
+    rubric: int = 2
+    """Rubric version. 1 is the rubric before it was aligned with the survey's §7.2 questions;
+    its ``faithfulness`` scores are kept under ``evidential_support``."""
+    score: float = Field(ge=1.0, le=5.0)
+    """The mean of the criterion scores."""
+    criteria: list[CriterionScore] = Field(default_factory=list)
+    feedback: str = ""
+    """What is good about the unit and what to change, concretely."""
+    reviewer: str | None = None
+    mechanism_id: str | None = None
+    """The learning mechanism active in the library when the review was stored."""
+    reviewed_at: datetime = Field(default_factory=utcnow)
+
+
 class ExperienceUnit(_Record):
     """E = <g, c, e, r>: guidance, applicability conditions, execution evidence, reliability."""
 
@@ -305,24 +363,48 @@ class ExperienceUnit(_Record):
     """Ids of the units this one absorbed or was merged from, so an error found in one can be
     traced to the units that carry it forward."""
     source: str | None = None
-    """Where the unit entered this library when it was not formed here: ``skills:<dir>`` or
-    ``pack:<file>``. A pack's claims about authorship and evidence come from elsewhere."""
+    """Where the unit entered this library when it was not formed from an episode here:
+    ``skills:<dir>``, ``pack:<file>``, or ``doc:<title>`` for experience learned by reading a
+    document. A pack's claims about authorship and evidence come from elsewhere."""
     created_at: datetime = Field(default_factory=utcnow)
     updated_at: datetime = Field(default_factory=utcnow)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _drop_legacy_review(cls, data: Any) -> Any:
+        """Units stored before reviews became separate records carried one inline; the store
+        moves it to its own record (schema 3), and old history snapshots still hold it."""
+        if isinstance(data, dict) and "review" in data:
+            data = {k: v for k, v in data.items() if k != "review"}
+        return data
 
     @property
     def form(self) -> Form:
         return _FORM_OF_KIND[self.guidance.kind]
 
+    def content_hash(self) -> str:
+        """A digest of the guidance and conditions: what a review reads, and what a rewrite
+        changes. Status, reliability, evidence, and version do not enter it."""
+        payload = json.dumps(
+            {
+                "guidance": self.guidance.model_dump(mode="json"),
+                "conditions": self.conditions.model_dump(mode="json"),
+            },
+            sort_keys=True,
+            ensure_ascii=False,
+        )
+        return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
+
     def guidance_text(self) -> str:
         g = self.guidance
         if isinstance(g, Lesson):
-            return g.text
+            return "\n".join([g.text, *g._reasoned_lines()])
         if isinstance(g, Precedent):
             return g.summary
         parts = [g.name.replace("_", " ")]
         if g.description:
             parts.append(g.description)
+        parts.extend(g._reasoned_lines())
         parts.extend(f"{i + 1}. {s}" for i, s in enumerate(g.steps))
         if not g.steps and g.body:
             parts.append(g.body)

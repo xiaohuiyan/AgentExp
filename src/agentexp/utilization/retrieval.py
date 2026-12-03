@@ -23,10 +23,10 @@ class Candidate:
 
 class Retriever:
     """Hybrid lexical (FTS5/BM25) and vector matching over index keys, fused by reciprocal
-    rank, then expanded along typed relations. Expansion reaches, for example, the correction
-    linked to a matched failure even when the correction's own description does not resemble
-    the request. ``search_budget`` caps how many units are inspected; the delivery budget is
-    the selector's.
+    rank, then expanded along typed relations. With no embedder the match is lexical alone.
+    Expansion reaches, for example, the correction linked to a matched failure even when the
+    correction's own description does not resemble the request. ``search_budget`` caps how
+    many units are inspected; the delivery budget is the selector's.
 
     When the query has a focus (subgoal, symptoms, a request for help), the focus decides and
     the task counts at ``context_weight``: the task is the same for every consultation of an
@@ -36,7 +36,7 @@ class Retriever:
     def __init__(
         self,
         store: GraphStore,
-        embedder: Embedder,
+        embedder: Embedder | None,
         *,
         pool_size: int = 20,
         min_similarity: float = 0.3,
@@ -67,15 +67,22 @@ class Retriever:
         focus = query.focus_text()
         texts = [(focus, 1.0), (query.task, self.context_weight)] if focus else [(query.task, 1.0)]
         texts = [(text, weight) for text, weight in texts if text.strip() and weight > 0]
-        vectors = embed(self.embedder, [text for text, _ in texts]) if texts else []
+        if texts and self.embedder is not None:
+            vectors: list[list[float] | None] = embed(self.embedder, [text for text, _ in texts])
+        else:
+            vectors = [None] * len(texts)
         fused: dict[str, float] = {}
         for (text, weight), vector in zip(texts, vectors, strict=True):
             lexical = self.store.search_lexical(text, limit=self.pool_size * 2)
-            similar = [
-                hit
-                for hit in self.store.search_vectors(vector, limit=self.pool_size * 2)
-                if hit[1] >= self.min_similarity
-            ]
+            similar = (
+                []
+                if vector is None
+                else [
+                    hit
+                    for hit in self.store.search_vectors(vector, limit=self.pool_size * 2)
+                    if hit[1] >= self.min_similarity
+                ]
+            )
             for ranking in (lexical, similar):
                 for rank, (unit_id, _) in enumerate(ranking):
                     fused[unit_id] = fused.get(unit_id, 0.0) + weight / (RRF_K + rank + 1)

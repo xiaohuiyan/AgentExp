@@ -1,0 +1,1761 @@
+// AgentExp web UI. Everything from the model or the library is inserted as text, never HTML.
+"use strict";
+
+const $ = (selector, root = document) => root.querySelector(selector);
+const state = {};
+
+function h(tag, attrs = {}, ...children) {
+  const el = document.createElement(tag);
+  for (const [key, value] of Object.entries(attrs || {})) {
+    if (value === undefined || value === null || value === false) continue;
+    if (key === "class") el.className = value;
+    else if (key.startsWith("on")) el.addEventListener(key.slice(2), value);
+    else el.setAttribute(key, value === true ? "" : value);
+  }
+  for (const child of children.flat(Infinity)) {
+    if (child === undefined || child === null || child === false) continue;
+    el.append(child instanceof Node ? child : String(child));
+  }
+  return el;
+}
+
+async function api(path, body, method) {
+  const response = await fetch(path, {
+    method: method || (body === undefined ? "GET" : "POST"),
+    headers: { "Content-Type": "application/json" },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  const raw = await response.text();
+  let data = {};
+  if (raw) {
+    try { data = JSON.parse(raw); } catch { /* non-JSON error page */ }
+  }
+  if (!response.ok) {
+    const detail = data.detail;
+    const message = typeof detail === "string" ? detail
+      : detail && detail.message ? detail.message
+      : detail ? JSON.stringify(detail)
+      : raw.trim().slice(0, 200) || response.statusText || `HTTP ${response.status}`;
+    const error = new Error(message);
+    error.code = detail && detail.code;
+    throw error;
+  }
+  return data;
+}
+
+let toastTimer;
+function toast(message, error = false) {
+  const el = $("#toast");
+  el.textContent = message;
+  el.className = "toast" + (error ? " error" : "");
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => el.classList.add("hidden"), error ? 6000 : 3000);
+}
+
+function actionNote(button) {
+  const group = button.parentElement;
+  let note = group.querySelector(":scope > .action-feedback");
+  if (!note) {
+    note = h("span", { class: "action-feedback", role: "status" });
+    group.append(note);
+  }
+  return note;
+}
+
+async function busy(button, work, note = actionNote(button)) {
+  button.disabled = true;
+  button.setAttribute("aria-busy", "true");
+  note.classList.remove("error");
+  note.textContent = t(note.dataset.busy || "common.working");
+  try {
+    const result = await work();
+    note.textContent = "";
+    return result;
+  } catch (err) {
+    note.classList.add("error");
+    note.textContent = `${t("error.generic")}: ${err.message}`;
+    return null;
+  } finally {
+    button.disabled = false;
+    button.removeAttribute("aria-busy");
+  }
+}
+
+async function copyText(text) {
+  try {
+    await navigator.clipboard.writeText(String(text || ""));
+    toast(t("common.copied"));
+  } catch {
+    const ta = h("textarea", { style: "position:fixed;opacity:0" }, String(text || ""));
+    document.body.append(ta);
+    ta.select();
+    document.execCommand("copy");
+    ta.remove();
+    toast(t("common.copied"));
+  }
+}
+
+function debounce(fn, ms = 300) {
+  let timer;
+  return (...args) => {
+    clearTimeout(timer);
+    timer = setTimeout(() => fn(...args), ms);
+  };
+}
+
+// Minimal safe Markdown rendering (DOM nodes only, never innerHTML):
+// fenced code blocks with copy button, headings, lists, inline code, and bold.
+function renderInline(text) {
+  const out = document.createDocumentFragment();
+  const re = /`([^`\n]+)`|\*\*([^*\n]+)\*\*/g;
+  let last = 0;
+  let m;
+  while ((m = re.exec(text)) !== null) {
+    if (m.index > last) out.append(text.slice(last, m.index));
+    if (m[1] !== undefined) out.append(h("code", {}, m[1]));
+    else out.append(h("strong", {}, m[2]));
+    last = re.lastIndex;
+  }
+  if (last < text.length) out.append(text.slice(last));
+  return out;
+}
+
+function renderBlocks(text) {
+  const out = document.createDocumentFragment();
+  const lines = text.split("\n");
+  let i = 0;
+  while (i < lines.length) {
+    const line = lines[i];
+    if (!line.trim()) { i++; continue; }
+    const heading = line.match(/^(#{1,4})\s+(.+)$/);
+    if (heading) {
+      out.append(h(`h${Math.min(heading[1].length + 2, 6)}`, { class: "md-h" }, renderInline(heading[2].trim())));
+      i++;
+      continue;
+    }
+    if (/^\s*[-*]\s+/.test(line)) {
+      const items = [];
+      while (i < lines.length && /^\s*[-*]\s+/.test(lines[i])) {
+        items.push(h("li", {}, renderInline(lines[i].replace(/^\s*[-*]\s+/, ""))));
+        i++;
+      }
+      out.append(h("ul", {}, items));
+      continue;
+    }
+    if (/^\s*\d+\.\s+/.test(line)) {
+      const items = [];
+      while (i < lines.length && /^\s*\d+\.\s+/.test(lines[i])) {
+        items.push(h("li", {}, renderInline(lines[i].replace(/^\s*\d+\.\s+/, ""))));
+        i++;
+      }
+      out.append(h("ol", {}, items));
+      continue;
+    }
+    const para = [];
+    while (
+      i < lines.length && lines[i].trim() &&
+      !/^#{1,4}\s+/.test(lines[i]) && !/^\s*[-*]\s+/.test(lines[i]) && !/^\s*\d+\.\s+/.test(lines[i])
+    ) {
+      para.push(lines[i]);
+      i++;
+    }
+    const p = h("p", {});
+    para.forEach((ln, idx) => {
+      if (idx > 0) p.append(h("br"));
+      p.append(renderInline(ln));
+    });
+    out.append(p);
+  }
+  return out;
+}
+
+function renderText(text) {
+  const parts = String(text || "").split(/```([^\n]*)\n?/);
+  const out = document.createDocumentFragment();
+  for (let i = 0; i < parts.length; i += 2) {
+    const prose = parts[i];
+    if (prose && prose.trim()) out.append(renderBlocks(prose));
+    if (i + 2 < parts.length) {
+      const code = parts[i + 2].replace(/\n$/, "");
+      out.append(h("div", { class: "code-block" },
+        h("button", { class: "ghost small code-copy", type: "button", onclick: () => copyText(code) }, t("common.copy")),
+        h("pre", {}, code)));
+      i += 1; // skip language capture group; next loop += 2 lands on following prose
+    }
+  }
+  return out;
+}
+
+const badge = (text, cls = "") => h("span", { class: `badge ${cls || text}` }, text);
+// A badge for an enumerated value: localized label, colored by the raw value.
+const label = (kind, value) => {
+  const key = `${kind}.${value}`;
+  return (MESSAGES[LANG] && MESSAGES[LANG][key]) || MESSAGES.en[key] || value;
+};
+const tag = (kind, value, cls) => badge(label(kind, value), cls || value);
+const fmt = (n, d = 2) => (n === null || n === undefined ? "–" : Number(n).toFixed(d));
+const pct = (n) => (n === null || n === undefined ? "–" : `${Math.round(n * 100)}%`);
+const tokens = (cost) => (cost ? (cost.input_tokens || 0) + (cost.output_tokens || 0) : 0);
+const short = (text, n = 160) => (text.length > n ? text.slice(0, n) + "…" : text);
+const list = (value) => (value || "").split(",").map((s) => s.trim()).filter(Boolean);
+
+function unitLink(id) {
+  return h("a", { class: "link mono", href: "#", onclick: (e) => { e.preventDefault(); openUnit(id); } }, id);
+}
+
+function contextFrom(prefix) {
+  const permissions = list($(`#${prefix}-permissions`).value);
+  return {
+    executor: $(`#${prefix}-executor`).value.trim() || null,
+    role: $(`#${prefix}-role`).value.trim() || null,
+    task_family: $(`#${prefix}-family`).value.trim() || null,
+    permissions: permissions.length ? permissions : null,
+  };
+}
+
+function table(headers, rows) {
+  return h("div", { class: "table-scroll" }, h("table", { class: "table" },
+    h("thead", {}, h("tr", {}, headers.map((x) => h("th", {}, x)))),
+    h("tbody", {}, rows)));
+}
+
+// --- status (sidebar footer) -------------------------------------------------------------
+
+async function refreshStatus() {
+  try {
+    const s = await api("/api/status");
+    state.status = s;
+    const units = s.stats.units || {};
+    const row = (label, value, title) => [h("dt", {}, label), h("dd", { title: title || value }, value)];
+    $("#status").replaceChildren(h("dl", { class: "status" },
+      row(t("status.model"), [s.llm.provider, s.llm.model].filter((x, i, a) => x && a.indexOf(x) === i).join(" · ")),
+      row(t("status.embedder"), s.embedder),
+      row(t("status.mechanism"), s.mechanism.replace("mech_", "").slice(0, 8), s.mechanism),
+      h("div", { class: "count-row" },
+        badge(`${t("status.admitted")} ${units.admitted || 0}`, "admitted"),
+        units.candidate ? badge(`${t("status.candidate")} ${units.candidate}`, "candidate") : "",
+        units.deferred ? badge(`${t("status.deferred")} ${units.deferred}`, "deferred") : "")));
+    $("#empty-banner").classList.toggle("hidden", (units.admitted || 0) > 0);
+  } catch (err) {
+    toast(err.message, true);
+  }
+}
+
+// --- compare: a conversation thread ------------------------------------------------------
+// Each turn is one task answered twice, without and with experience. Turns live for the
+// session; the library keeps what is learned from them.
+
+state.turns = [];
+
+const SUGGESTIONS = [
+  { title: "compare.inventory", task: "Make the failing tests of the inventory service pass: pytest fails with ModuleNotFoundError: No module named 'yaml'", family: "python-test-repair" },
+  { title: "compare.release", task: "Publish version 2.0.0 of the docs-site package", family: "python-release" },
+  { title: "compare.billing", task: "The billing service tests fail with ModuleNotFoundError: No module named 'stripe'. Fix it.", family: "python-test-repair" },
+];
+
+function renderSuggestions() {
+  $("#cmp-suggestions").replaceChildren(...SUGGESTIONS.map((s) => h("button", {
+    class: "suggestion", title: s.task,
+    onclick: () => { $("#cmp-task").value = s.task; $("#cmp-family").value = s.family; autosize(); updateOptionsCount(); $("#cmp-task").focus(); },
+  }, t(s.title), h("small", {}, s.family))));
+}
+
+function autosize() {
+  const el = $("#cmp-task");
+  el.style.height = "auto";
+  el.style.height = `${Math.min(el.scrollHeight, window.innerHeight * 0.22)}px`;
+}
+
+function updateOptionsCount() {
+  const n = ["executor", "role", "family", "permissions", "reference"]
+    .filter((k) => $(`#cmp-${k}`).value.trim()).length;
+  const count = $("#cmp-options-count");
+  count.textContent = n;
+  count.classList.toggle("hidden", !n);
+}
+
+async function runCompare() {
+  const task = $("#cmp-task").value.trim();
+  if (!task) return $("#cmp-task").focus();
+  const context = contextFrom("cmp");
+  const turn = { task, context, reference: $("#cmp-reference").value, data: null, judgements: {}, draftFeedback: {}, learned: null };
+  turn.el = $("#turn-template").content.firstElementChild.cloneNode(true);
+  applyI18n(turn.el);
+  state.turns.push(turn);
+  $("#cmp-empty").classList.add("hidden");
+  $("#thread").append(turn.el);
+  $("#cmp-task").value = "";
+  autosize();
+  renderTurn(turn);
+  renderHistory();
+  scrollToTurn(turn);
+  const button = $("#cmp-run");
+  const busyHint = $("#cmp-busy");
+  button.disabled = true;
+  busyHint.textContent = t("compare.running");
+  try {
+    turn.data = await api("/api/compare", { task, ...context });
+    $("[data-learn-family]", turn.el).value = turn.data.suggested_family || context.task_family || "";
+    refreshStatus();
+  } catch (err) {
+    turn.error = err.message;
+  } finally {
+    button.disabled = false;
+    busyHint.textContent = "";
+  }
+  renderTurn(turn);
+}
+
+function scrollToTurn(turn) {
+  turn.el.scrollIntoView({ behavior: matchMedia("(prefers-reduced-motion: reduce)").matches ? "instant" : "smooth", block: "start" });
+}
+
+function renderHistory() {
+  const box = $("#history");
+  if (!state.turns.length) return box.replaceChildren(h("div", { class: "history-empty" }, t("nav.historyEmpty")));
+  box.replaceChildren(...state.turns.slice().reverse().map((turn) => h("button", {
+    class: "history-item", title: turn.task,
+    onclick: () => { showTab("compare"); scrollToTurn(turn); closeSidebar(); },
+  }, turn.task)));
+}
+
+function renderTurn(turn) {
+  const el = turn.el;
+  const c = turn.context;
+  $("[data-task]", el).textContent = turn.task;
+  $("[data-context]", el).replaceChildren(
+    ...[c.task_family, c.executor, c.role && `role:${c.role}`, ...(c.permissions || []).map((p) => `permission:${p}`)]
+      .filter(Boolean).map((x) => badge(x)));
+  const d = turn.data;
+  $("[data-pending]", el).classList.toggle("hidden", Boolean(d || turn.error));
+  if (turn.error) {
+    $("[data-answers]", el).classList.add("hidden");
+    const pending = $("[data-pending]", el);
+    pending.classList.remove("hidden");
+    pending.replaceChildren(h("span", { class: "error" }, `${t("error.generic")}: ${turn.error}`));
+    return;
+  }
+  if (!d) return;
+  for (const side of ["left", "right"]) {
+    const root = $(`[data-side="${side}"]`, el);
+    const r = d[side];
+    $("[data-meta]", root).textContent = `${fmt(r.seconds, 1)} s · ${tokens(r.cost)} ${t("meta.tokens")}`;
+    const copyBtn = $("[data-copy]", root);
+    if (copyBtn) {
+      copyBtn.classList.toggle("hidden", Boolean(r.error || !r.output));
+      copyBtn.onclick = () => copyText(r.output);
+    }
+    $("[data-output]", root).replaceChildren(r.error ? h("p", { class: "error" }, r.error) : renderText(r.output));
+    renderJudge(turn, side, $("[data-judge]", root));
+  }
+  $("[data-answers]", el).classList.remove("hidden");
+  renderGuidance(turn);
+  $("[data-learn]", el).classList.remove("hidden");
+  renderConflict(turn);
+  renderLearned(turn);
+}
+
+function renderGuidance(turn) {
+  const right = turn.data.right;
+  const g = right.guidance;
+  const f = right.funnel;
+  const box = $("[data-guidance]", turn.el);
+  box.classList.remove("hidden");
+  $("[data-tool-title]", box).textContent = g.items.length
+    ? t("compare.consulted", { n: g.items.length })
+    : t("compare.consultedNone");
+  $("[data-tool-meta]", box).textContent = [
+    `${t("compare.retrieved")} ${f.retrieved} → ${t("compare.selected")} ${f.selected} → ${t("compare.supplied")} ${f.supplied}`,
+    right.consult_cost ? `${fmt(right.consult_cost.seconds * 1000, 0)} ms` : "",
+  ].filter(Boolean).join(" · ");
+  $("[data-funnel]", box).replaceChildren(
+    h("span", { class: "step" }, `${t("compare.retrieved")} ${f.retrieved}`), "→",
+    h("span", { class: "step" }, `${t("compare.selected")} ${f.selected}`), "→",
+    h("span", { class: "step" }, `${t("compare.supplied")} ${f.supplied}`));
+  $("[data-items]", box).replaceChildren(...g.items.map((item) => h("div", { class: "item" },
+    h("div", {}, badge(t(`form.${item.form}`), "accent"), unitLink(item.unit_id)),
+    h("div", { class: "text" }, item.text),
+    h("div", { class: "sub" }, `${t("col.when")}: ${item.when} · ${t("col.reliability")} ${fmt(item.reliability)}`),
+    item.open_checks.length ? h("div", { class: "sub" }, `⚑ ${item.open_checks.join("; ")}`) : "")));
+  $("[data-rendered]", box).textContent = g.rendered || "—";
+  const excluded = f.excluded || [];
+  $("[data-excluded]", box).replaceChildren(excluded.length ? h("details", { class: "raw" },
+    h("summary", {}, `${t("compare.excluded")} (${excluded.length})`),
+    excluded.map((x) => h("div", { class: "item" },
+      h("div", {}, badge(t("retrieval.excluded"), "excluded"), unitLink(x.unit_id)),
+      h("div", { class: "sub" }, x.reason),
+      h("div", { class: "text" }, short(x.text, 220))))) : "");
+}
+
+const ICON_UP = '<svg viewBox="0 0 24 24"><path d="M7 11v9H4v-9zM7 11l4-8a2 2 0 0 1 3 2l-1 5h6a2 2 0 0 1 2 2.3l-1.3 6A2 2 0 0 1 17.7 20H7"/></svg>';
+const ICON_DOWN = '<svg viewBox="0 0 24 24"><path d="M17 13V4h3v9zM17 13l-4 8a2 2 0 0 1-3-2l1-5H5a2 2 0 0 1-2-2.3l1.3-6A2 2 0 0 1 6.3 4H17"/></svg>';
+const ICON_SPARK = '<svg viewBox="0 0 24 24"><path d="M12 3l1.8 5.2L19 10l-5.2 1.8L12 17l-1.8-5.2L5 10l5.2-1.8zM19 16l.8 2.2L22 19l-2.2.8L19 22l-.8-2.2L16 19l2.2-.8z"/></svg>';
+
+function iconButton(svg, label, attrs) {
+  const button = h("button", attrs, label);
+  button.insertAdjacentHTML("afterbegin", svg); // static markup defined above, never data
+  return button;
+}
+
+function renderJudge(turn, side, root) {
+  const verdict = turn.judgements[side];
+  turn.draftFeedback = turn.draftFeedback || {};
+  const feedback = h("input", {
+    placeholder: t("compare.feedback"),
+    value: turn.draftFeedback[side] || "",
+    oninput: (e) => { turn.draftFeedback[side] = e.target.value; },
+  });
+  const on = (ok) => verdict && verdict.source === "human" && verdict.success === ok ? " on" : "";
+  const plain = (key) => t(key).replace(/^[✓✗]\s*/, "");
+  const up = iconButton(ICON_UP, plain("compare.success"), { class: `ok${on(true)}`, title: t("compare.success") });
+  const down = iconButton(ICON_DOWN, plain("compare.failure"), { class: `no${on(false)}`, title: t("compare.failure") });
+  const auto = iconButton(ICON_SPARK, t("compare.auto"), { class: "ghost", title: t("compare.autoHint") });
+  const allButtons = [up, down, auto];
+  const send = (button, body) => busy(button, async () => {
+    allButtons.forEach((b) => { b.disabled = true; });
+    try {
+      const res = await api("/api/judge", { compare_id: turn.data.id, side, ...body });
+      turn.judgements[side] = res;
+      if (!body.auto) turn.draftFeedback[side] = "";
+      if (res.conflict) $("[data-learn-admit]", turn.el).checked = false;
+      renderJudge(turn, side, root);
+      renderConflict(turn);
+    } finally {
+      allButtons.forEach((b) => { b.disabled = false; });
+    }
+  });
+  up.addEventListener("click", () => send(up, { success: true, feedback: feedback.value }));
+  down.addEventListener("click", () => send(down, { success: false, feedback: feedback.value }));
+  auto.addEventListener("click", () => send(auto, { auto: true, reference: turn.reference }));
+  root.replaceChildren(up, down, feedback, auto,
+    verdict ? h("div", { class: "verdict" },
+      tag("outcome", verdict.success ? "success" : "failure"),
+      `${t("compare.judgedBy")} ${t(`source.${verdict.source}`)}`,
+      verdict.feedback ? ` — ${verdict.feedback}` : "",
+      verdict.conflict ? badge(`⚠ ${t("compare.conflictBadge")}`, "flag") : "") : "");
+}
+
+function renderConflict(turn) {
+  const judged = Object.values(turn.judgements);
+  $("[data-conflict]", turn.el).classList.toggle("hidden", !judged.some((v) => v.conflict));
+}
+
+async function learn(turn) {
+  const button = $("[data-learn-btn]", turn.el);
+  if (!Object.keys(turn.judgements).length) {
+    const note = actionNote(button);
+    note.classList.add("error");
+    note.textContent = t("compare.judgeFirst");
+    return;
+  }
+  const data = await busy(button, () => api("/api/learn", {
+    compare_id: turn.data.id,
+    task_family: $("[data-learn-family]", turn.el).value.trim() || null,
+    maintain: $("[data-learn-admit]", turn.el).checked,
+  }));
+  if (!data) return;
+  turn.learned = data;
+  renderLearned(turn);
+  refreshStatus();
+}
+
+function renderLearned(turn) {
+  const button = $("[data-learn-btn]", turn.el);
+  if (!button.dataset.wired) {
+    button.dataset.wired = "1";
+    button.addEventListener("click", () => learn(turn));
+  }
+  button.disabled = Boolean(turn.learned);
+  $("[data-learned]", turn.el).replaceChildren(turn.learned ? renderFormation(turn.learned) : "");
+}
+
+function newSession() {
+  showTab("compare");
+  state.turns.forEach((turn) => turn.el.remove());
+  state.turns = [];
+  $("#cmp-empty").classList.remove("hidden");
+  renderHistory();
+  $("#cmp-task").value = "";
+  for (const k of ["executor", "role", "family", "permissions", "reference"]) $(`#cmp-${k}`).value = "";
+  updateOptionsCount();
+  autosize();
+  $("#cmp-task").focus();
+  $("#thread").scrollTo({ top: 0 });
+  closeSidebar();
+}
+
+function renderFormation(data) {
+  const parts = [];
+  parts.push(h("h4", {}, t("compare.formed")));
+  parts.push(data.formed.length ? data.formed.map((u) => h("div", { class: "item" },
+    h("div", {}, tag("state", u.status), tag("form", u.form, "accent"), unitLink(u.id)),
+    h("div", { class: "text" }, u.text),
+    h("div", { class: "sub" }, `${t("col.when")}: ${u.when}`))) : h("p", { class: "muted" }, t("compare.nothingFormed")));
+  if (data.rejected && data.rejected.length) {
+    parts.push(h("h4", {}, t("formation.rejected")));
+    parts.push(data.rejected.map((r) => h("div", { class: "item" },
+      h("div", { class: "text" }, short(r.text, 200)), h("div", { class: "sub" }, r.reason))));
+  }
+  if (data.decisions && data.decisions.length) {
+    parts.push(h("h4", {}, t("compare.decisions")));
+    parts.push(decisionsTable(data.decisions));
+  }
+  return h("div", {}, parts);
+}
+
+function decisionsTable(decisions) {
+  return table([t("col.operation"), t("col.unit"), t("col.check"), t("col.reason")],
+    decisions.map((d) => h("tr", {},
+      h("td", {}, tag("op", d.operation)), h("td", {}, unitLink(d.unit_id),
+        d.target_id ? [" → ", unitLink(d.target_id)] : ""),
+      h("td", {}, label("check", d.check_level)), h("td", {}, d.reason))));
+}
+
+// --- distilled experience ------------------------------------------------------------------
+
+async function loadExperience() {
+  const params = new URLSearchParams({ sort: $("#xp-sort").value });
+  if ($("#xp-candidates").checked) params.set("candidates", "true");
+  if ($("#xp-form").value) params.set("form", $("#xp-form").value);
+  if ($("#xp-q").value.trim()) params.set("q", $("#xp-q").value.trim());
+  try {
+    state.experience = await api(`/api/experience?${params}`);
+    renderExperience();
+  } catch (err) {
+    toast(err.message, true);
+  }
+}
+
+function renderExperience() {
+  const d = state.experience;
+  if (!d) return;
+  const o = d.overview;
+  const stat = (label, value, extra) => h("div", { class: "stat" }, h("div", { class: "label" }, label),
+    h("div", { class: "value" }, value), extra || "");
+  const dist = (counts, prefix) => h("div", { class: "dist" },
+    Object.entries(counts).map(([k, n]) => badge(`${t(`${prefix}.${k}`)} ${n}`, "accent")));
+  $("#xp-overview").replaceChildren(
+    stat(t("xp.total"), o.units, h("div", {}, dist(o.by_form, "form"), dist(o.by_type, "type"))),
+    stat(t("xp.sources"), o.trajectories, h("div", { class: "dist" }, badge(t("xp.families", { n: o.families })))),
+    stat(t("xp.avgReliability"), fmt(o.reliability), o.reliability !== null
+      ? h("div", { class: "bar" }, h("span", { style: `width:${Math.round(o.reliability * 100)}%` })) : ""),
+    stat(t("xp.applied"), o.applied),
+  );
+  const box = $("#xp-groups");
+  if (!d.groups.length) return box.replaceChildren(h("div", { class: "card muted" }, t("xp.empty")));
+  box.replaceChildren(...d.groups.map((g) => h("div", { class: "xp-group" },
+    h("h3", {}, g.family || t("xp.noFamily"), badge(String(g.units.length))),
+    h("div", { class: "xp-grid" }, g.units.map(experienceCard)))));
+}
+
+// --- quality: three readings side by side, never combined: the model's review of each unit,
+// the structural diagnostics, and the audit against declared references (survey §7.2) ---------
+
+async function loadQuality() {
+  try {
+    state.quality = await api("/api/quality");
+    renderQualityMatrix();
+    renderLibraryReviews();
+    renderDiagnostics();
+  } catch (err) {
+    toast(err.message, true);
+  }
+}
+
+// Which question each reading answers. The review reads three §7.2 questions without a reference
+// (plus reasoning and generality, outside §7.2); the audit answers all seven against a reference;
+// the diagnostics flag structural signs. The rows use the same names in all three places.
+const QUALITY_MATRIX = [
+  ["correctness", "g", true, false, []],
+  ["evidential_support", "e", true, true, []],
+  ["actionability", "g", true, true, ["long"]],
+  ["applicability", "c", true, true, ["unreachable"]],
+  ["coverage", "g, c", true, false, []],
+  ["validity", "e, r", true, false, []],
+  ["coherence", "g, c", true, false, []],
+  ["reasoning", "g", false, true, []],
+  ["generality", "g, c", false, true, ["bound"]],
+];
+
+function renderQualityMatrix() {
+  const yes = (on) => (on ? h("span", { class: "good" }, "✓") : h("span", { class: "muted" }, "—"));
+  const rows = QUALITY_MATRIX.map(([key, comp, audit, review, diag]) => h("tr", {},
+    h("td", {}, key in AUDIT_LABELS ? label("aq", key) : label("review", key),
+      audit ? "" : " ", audit ? "" : badge(t("matrix.outside"))),
+    h("td", { class: "mono" }, comp),
+    h("td", {}, yes(audit)), h("td", {}, yes(review)),
+    h("td", {}, diag.length ? diag.map((k) => badge(label("diag", k), "warn")) : yes(false))));
+  $("#q-matrix").replaceChildren(
+    h("h3", {}, t("matrix.title")),
+    h("p", { class: "muted" }, t("matrix.hint")),
+    table([t("matrix.col.question"), t("matrix.col.component"), t("matrix.col.audit"), t("matrix.col.review"),
+      t("matrix.col.diag")], rows));
+}
+
+// Structural findings: long and case-bound units from the library itself, unreachable ones only
+// after an assessment with representative requests.
+function renderDiagnostics() {
+  const box = $("#q-diag");
+  const latest = state.diagnostics;
+  const findings = latest ? latest.findings : (state.quality ? state.quality.findings : []);
+  const head = h("div", { class: "xp-reviews-head" }, h("h3", {}, t("diag.title")),
+    h("span", { class: "muted" }, latest ? t("diag.withQueries", { n: latest.queries }) : t("diag.noQueries")));
+  if (!findings.length) return box.replaceChildren(head, h("div", { class: "muted" }, t("diag.none")));
+  box.replaceChildren(head, table([t("diag.col.kind"), t("diag.col.unit"), t("diag.col.detail")],
+    findings.map((f) => h("tr", {}, h("td", {}, badge(label("diag", f.kind), "warn")),
+      h("td", {}, unitLink(f.unit_id), h("div", { class: "muted" }, short(f.text, 90))),
+      h("td", { class: "muted" }, f.detail)))));
+}
+
+// Start an assessment and poll it to the end, showing its progress; returns its result.
+async function runAssessment(body, button, progress = null, note = undefined) {
+  const job = await busy(button, () => api("/api/assess", body), note);
+  if (!job) return null;
+  button.disabled = true;
+  if (progress) progress.classList.remove("hidden");
+  try {
+    let current = job;
+    while (current.status === "running") {
+      if (progress) {
+        $(".bar span", progress).style.width = `${current.total ? Math.round((current.done / current.total) * 100) : 0}%`;
+        $(":scope > .muted", progress).textContent =
+          t(current.stage === "review" ? "xp.reviewProgress" : "audit.progress", current);
+      }
+      await new Promise((resolve) => setTimeout(resolve, 600));
+      current = await api(`/api/assess/${encodeURIComponent(current.id)}`);
+    }
+    if (current.status === "failed") throw new Error(current.error);
+    return current.result;
+  } finally {
+    button.disabled = false;
+    if (progress) progress.classList.add("hidden");
+  }
+}
+
+// Review scores over the whole library: coverage, the mean and how the scores spread, each
+// criterion's mean, and the lowest-scored units to rewrite first.
+function renderLibraryReviews() {
+  if (!state.quality) return;
+  const r = state.quality.reviews;
+  const head = h("div", { class: "xp-reviews-head" }, h("h3", {}, t("xp.libReviews")),
+    h("span", { class: "muted" }, t("xp.libReviewsScope", { total: r.units })));
+  if (!r.reviewed) {
+    return $("#q-reviews").replaceChildren(head, h("div", { class: "muted" }, t("xp.libReviewsNone")));
+  }
+  const share = (n) => `${(n / r.reviewed) * 100}%`;
+  const lv = (score) => `lv-${reviewLevel(score)}`;
+  const summary = h("div", { class: "xp-reviews-col" },
+    h("div", { class: `xp-reviews-score ${lv(r.score)}` }, `${fmt(r.score, 1)}`, h("small", {}, "/5")),
+    h("div", { class: "sub muted" }, t("xp.reviewedOf", { n: r.reviewed, total: r.units })),
+    h("div", { class: "bar" }, h("span", { style: `width:${(r.reviewed / Math.max(r.units, 1)) * 100}%` })),
+    h("div", { class: "label", style: "margin-top:12px" }, t("xp.bands")),
+    h("div", { class: "bands" }, ["good", "warn", "bad"].map((b) =>
+      r.bands[b] ? h("span", { class: `lv-${b}`, style: `width:${share(r.bands[b])}` }) : "")),
+    h("div", { class: "dist" }, ["good", "warn", "bad"].map((b) => badge(`${t(`xp.band.${b}`)} ${r.bands[b]}`, b))),
+    h("div", { class: "label", style: "margin-top:12px" }, t("xp.byStatus")),
+    h("div", { class: "dist" }, Object.entries(r.by_status).map(([status, v]) =>
+      badge(`${label("state", status)} ${fmt(v.score, 1)} · ${v.reviewed}`, status))));
+  const criteria = h("div", { class: "xp-reviews-col" },
+    h("div", { class: "label" }, t("reading.criteria")),
+    Object.entries(r.criteria).map(([name, score]) => h("div", { class: "crit-row" },
+      h("span", { class: "crit" }, label("review", name), " ",
+        h("span", { class: "muted mono" }, (state.quality.criteria.find((c) => c.name === name) || {}).component || "")),
+      h("div", { class: `bar ${lv(score)}` }, h("span", { style: `width:${(score / 5) * 100}%` })),
+      h("span", { class: `num ${lv(score)}` }, fmt(score, 1)))));
+  const lowest = h("div", { class: "xp-reviews-col" },
+    h("div", { class: "label" }, t("xp.lowest")),
+    r.lowest.map((u) => h("button", { class: "low-item", type: "button", onclick: () => openUnit(u.id) },
+      h("div", {}, badge(`${fmt(u.score, 1)}/5`, reviewLevel(u.score)), tag("state", u.status), short(u.text, 90)),
+      u.feedback ? h("div", { class: "sub muted" }, short(u.feedback, 140)) : "")));
+  $("#q-reviews").replaceChildren(head, h("div", { class: "xp-reviews-body" }, summary, criteria, lowest));
+}
+
+function experienceCard(u) {
+  const g = u.guidance;
+  let body;
+  if (g.kind === "procedure") {
+    body = [
+      h("div", { class: "title" }, g.name),
+      g.description ? h("div", { class: "body muted" }, g.description) : "",
+      g.preconditions.length ? h("div", {}, h("div", { class: "label" }, t("xp.preconditions")),
+        h("div", { class: "chips" }, g.preconditions.map((p) => h("span", { class: "chip" }, p)))) : "",
+      g.steps.length ? h("div", {}, h("div", { class: "label" }, t("xp.steps")),
+        h("ol", {}, g.steps.map((step) => h("li", {}, step)))) : "",
+      g.termination ? h("div", { class: "sub muted" }, `${t("xp.termination")}: ${g.termination}`) : "",
+      g.code ? h("pre", { class: "block" }, g.code) : "",
+    ];
+  } else if (g.kind === "precedent") {
+    body = [h("div", { class: "body" }, g.summary),
+      h("div", { class: "sub muted" }, `${t("xp.precedentOf")}: `, h("span", { class: "mono" }, g.trajectory_id))];
+  } else {
+    body = [h("div", { class: "body" }, g.text)];
+  }
+  // Analysis and reasoning: what the problem is and how to decide, so the unit transfers.
+  // They follow the directive (a lesson's text, a procedure's name and description).
+  if (g.kind !== "precedent") {
+    const why = [["xp.analysis", g.analysis], ["xp.reasoning", g.reasoning]]
+      .filter(([, text]) => text)
+      .map(([key, text]) => h("div", {}, h("div", { class: "label" }, t(key)), h("div", { class: "body" }, text)));
+    body.splice(g.kind === "procedure" ? 2 : 1, 0, ...why);
+  }
+  // An exclusion names a situation in which the unit should not be followed.
+  const conditions = u.conditions.map((c) => h("span", { class: `chip${c.essential ? " essential" : ""}${c.excludes ? " excludes" : ""}` },
+    c.excludes ? `${t("xp.notWhen")} ` : "", c.statement, c.key ? h("code", {}, c.key) : ""));
+  const success = u.usage.applied ? ` · ${pct(u.usage.success / u.usage.applied)} ✓` : "";
+  return h("article", { class: `xp-card ${u.form}` },
+    h("div", { class: "head" },
+      badge(t(`form.${u.form}`), "accent"),
+      ...u.types.map((x) => badge(t(`type.${x}`), x === "failure" ? "bad" : x === "success" ? "good" : "")),
+      u.granularity !== "task" ? badge(u.granularity) : "",
+      u.status !== "admitted" ? tag("state", u.status) : "",
+      isDocumentUnit(u) ? badge(`📄 ${t("reading.notObserved")}`, "flag") : "",
+      u.review ? badge(`${t("reading.reviewScore")} ${fmt(u.review.score, 1)}/5`, reviewLevel(u.review.score)) : "",
+      ...u.flags.filter((f) => f.startsWith("review:")).slice(0, 2).map((f) => badge(f.replace("review:", "⚑ ").split(":")[0], "flag")),
+      unitLink(u.id)),
+    h("div", {}, body),
+    h("div", {}, h("div", { class: "label" }, t("xp.when")), h("div", {}, u.when),
+      conditions.length ? h("div", { class: "chips" }, conditions) : ""),
+    h("div", { class: "metrics" },
+      h("div", {}, h("div", { class: "label" }, t("xp.reliability")),
+        h("span", { class: "v" }, fmt(u.reliability)), h("span", { class: "muted" }, ` · ${u.check_level}`),
+        h("div", { class: "bar" }, h("span", { style: `width:${Math.round(u.reliability * 100)}%` }))),
+      h("div", {}, h("div", { class: "label" }, t("xp.use")),
+        h("span", { class: "v" }, `${u.usage.supplied} / ${u.usage.applied}`), h("span", { class: "muted" }, success)),
+      h("div", {}, h("div", { class: "label" }, t("xp.gain")),
+        h("span", { class: "v" }, u.gain === null ? "–" : `${u.gain >= 0 ? "+" : ""}${fmt(u.gain)}`),
+        u.gain_stderr !== null && u.gain !== null ? h("span", { class: "muted" }, ` ± ${fmt(u.gain_stderr)}`) : "")),
+    renderReview(u.review),
+    h("details", {},
+      h("summary", {}, `${t("xp.distilledFrom")} ${u.sources.length} · ${t("xp.formedBy")} ${u.formed_by || u.origin}`,
+        u.lineage.length ? ` · ${t("xp.merged", { n: u.lineage.length })}` : ""),
+      u.sources.map((src) => h("div", { class: `source ${src.outcome || ""}` },
+        h("div", {}, src.outcome ? tag("outcome", src.outcome) : "", src.role === "contradicts" ? tag("role", "contradicts", "bad") : "",
+          src.derived ? badge(t("xp.derived")) : "",
+          src.document ? `📄 ${src.document.title}` : src.task || src.trajectory_id),
+        h("div", { class: "acts" }, src.steps.map((step) => h("div", { class: step.error ? "err" : "" },
+          `${step.index}. ${short(step.action, 110)}`)))))),
+  );
+}
+
+// Review every candidate, deferred, and admitted unit without a current review (or all, with redo).
+async function reviewExperience() {
+  const redo = $("#q-redo").checked;
+  try {
+    const r = await runAssessment({ review: redo ? "all" : "missing" }, $("#q-review"),
+      $("#q-review-progress"), $("#q-review-note"));
+    if (!r) return;
+    const errCount = r.review.errors.length;
+    toast(t("xp.reviewDone", { n: r.review.reviewed, skipped: r.review.skipped }) +
+      (errCount ? ` · ${t("xp.reviewFailed", { n: errCount })}` : ""), errCount > 0);
+    loadQuality();
+    state.experience = null;  // its cards show each unit's review; reloaded when next opened
+  } catch (err) {
+    toast(`${t("error.generic")}: ${err.message}`, true);
+  }
+}
+
+
+// --- library -----------------------------------------------------------------------------
+
+async function loadLibrary() {
+  const params = new URLSearchParams();
+  for (const [key, id] of [["status", "lib-status"], ["form", "lib-form"], ["family", "lib-family"], ["q", "lib-q"]]) {
+    const value = $(`#${id}`).value.trim();
+    if (value) params.set(key, value);
+  }
+  try {
+    state.library = await api(`/api/units?${params}`);
+    renderLibrary();
+  } catch (err) {
+    toast(err.message, true);
+  }
+}
+
+function renderLibrary() {
+  const rows = state.library || [];
+  const countEl = $("#lib-count");
+  if (countEl) countEl.textContent = state.library ? t("common.count", { n: rows.length }) : "";
+  const el = $("#lib-table");
+  if (!rows.length) return el.replaceChildren(h("tr", {}, h("td", { class: "muted" }, t("library.empty"))));
+  el.replaceChildren(
+    h("thead", {}, h("tr", {}, [t("col.status"), t("col.form"), t("col.guidance"), t("col.when"),
+      t("col.reliability"), t("col.family")].map((x) => h("th", {}, x)))),
+    h("tbody", {}, rows.map((u) => h("tr", {
+      class: "clickable",
+      tabindex: "0",
+      onclick: () => openUnit(u.id),
+      onkeydown: (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); openUnit(u.id); } },
+    },
+      h("td", {}, tag("state", u.status)), h("td", {}, label("form", u.form)),
+      h("td", { class: "text" }, short(u.text), u.flags.length ? h("div", { class: "sub muted" }, u.flags.join(" · ")) : ""),
+      h("td", { class: "muted" }, short(u.when, 90)),
+      h("td", { class: "num" }, fmt(u.reliability)), h("td", {}, u.task_family || "–")))),
+  );
+}
+
+let lastDrawerTrigger = null;
+
+async function openUnit(id) {
+  lastDrawerTrigger = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+  let d;
+  try {
+    d = await api(`/api/units/${encodeURIComponent(id)}`);
+  } catch (err) {
+    return toast(err.message, true);
+  }
+  state.drawer = d;
+  renderDrawer();
+  $("#drawer").classList.remove("hidden");
+  $("#drawer-scrim").classList.remove("hidden");
+  $("#drawer-close").focus();
+}
+
+function closeDrawer() {
+  const drawer = $("#drawer");
+  if (drawer.classList.contains("hidden")) return;
+  drawer.classList.add("hidden");
+  $("#drawer-scrim").classList.add("hidden");
+  if (lastDrawerTrigger && document.contains(lastDrawerTrigger)) lastDrawerTrigger.focus();
+  lastDrawerTrigger = null;
+}
+
+async function reviewSingleUnit(id, button) {
+  let r;
+  try {
+    r = await runAssessment({ review: "all", unit_ids: [id] }, button);
+  } catch (err) {
+    return toast(`${t("error.generic")}: ${err.message}`, true);
+  }
+  if (!r) return;
+  if (r.review.errors.length) toast(`${t("error.generic")}: ${r.review.errors[0]}`, true);
+  await openUnit(id);
+  const review = state.drawer && state.drawer.summary ? state.drawer.summary.review : null;
+  if (r.review.reviewed && review) toast(t("xp.reviewOneDone", { score: fmt(review.score, 1) }));
+  if (state.tab === "experience") loadExperience();
+  if (state.tab === "library") loadLibrary();
+}
+
+function renderDrawer() {
+  const d = state.drawer;
+  if (!d) return;
+  const u = d.unit;
+  const s = d.summary;
+  const kv = (pairs) => h("dl", { class: "kv" }, pairs.filter(([, v]) => v !== undefined && v !== null && v !== "")
+    .map(([k, v]) => [h("dt", {}, k), h("dd", {}, v)]));
+  const reviewBtn = h("button", { class: "small", type: "button", onclick: (e) => reviewSingleUnit(u.id, e.currentTarget) }, t("xp.reviewOne"));
+  $("#drawer-body").replaceChildren(
+    h("div", { class: "drawer-badges" }, tag("state", s.status), tag("form", s.form, "accent"), tag("origin", u.origin, "plain"), badge(`${label("misc", "check")}: ${s.check_level}`, "plain"),
+      ...s.flags.map((f) => badge(f, "flag"))),
+    h("div", { class: "drawer-actions" }, reviewBtn),
+    renderReview(s.review),
+    h("h4", {}, t("drawer.guidance")), renderText(d.text),
+    h("h4", {}, t("drawer.conditions")),
+    h("p", {}, u.conditions.when),
+    u.conditions.items.length ? table([t("col.condition"), t("drawer.key"), ""], u.conditions.items.map((c) => h("tr", {},
+      h("td", {}, c.excludes ? `${t("xp.notWhen")} ` : "", c.statement), h("td", { class: "mono" }, c.key || "–"), h("td", {}, c.essential ? badge(t("drawer.essential"), "bad") : "")))) : "",
+    h("h4", {}, t("drawer.usage")),
+    kv([
+      [t("col.reliability"), fmt(s.reliability)],
+      [t("drawer.utility"), `${fmt(d.utility.mean)} (${d.utility.observations} obs)`],
+      [t("drawer.gain"), d.gain.describe],
+      [t("drawer.usageCounts"),
+        `${d.usage.retrieved} / ${d.usage.selected} / ${d.usage.supplied} / ${d.usage.applied}`],
+    ]),
+    h("h4", {}, t("drawer.meta")),
+    kv([
+      [t("drawer.id"), u.id], [t("drawer.version"), u.version], [t("drawer.formedBy"), u.formed_by], [t("col.family"), u.task_family],
+      [t("drawer.producers"), (u.producers || []).join(", ")], [t("drawer.mechanism"), u.mechanism_id],
+      [t("drawer.lineage"), (u.lineage || []).length ? h("span", {}, u.lineage.map((id) => [unitLink(id), " "])) : ""],
+    ]),
+    h("h4", {}, t("drawer.evidence")),
+    h("div", {}, d.evidence.length ? d.evidence.map((e) => renderEvidence(e)) : h("p", { class: "muted" }, t("common.none"))),
+    h("h4", {}, t("drawer.keys")),
+    h("div", {}, d.keys.map((k) => h("div", { class: "item" }, badge(k.kind, "accent"), short(k.text, 240)))),
+    h("h4", {}, t("drawer.relations")),
+    d.relations.length ? table([t("drawer.relType"), "", t("col.check")], d.relations.map((r) => {
+      const other = r.src === u.id ? r.dst : r.src;
+      return h("tr", {}, h("td", {}, r.src === u.id ? `${r.type} →` : `← ${r.type}`),
+        h("td", {}, other.startsWith("exp_") ? unitLink(other) : h("span", { class: "mono" }, other)), h("td", {}, r.check));
+    })) : h("p", { class: "muted" }, t("common.none")),
+    h("h4", {}, t("drawer.history")),
+    table(["v", t("col.operation"), t("col.check"), t("col.reason"), t("drawer.mechanism")], d.history.map((x) => h("tr", {},
+      h("td", { class: "num" }, x.version), h("td", {}, tag("op", x.operation)), h("td", {}, x.check_level),
+      h("td", {}, x.reason), h("td", { class: "mono muted" }, (x.mechanism_id || "").replace("mech_", "").slice(0, 6))))),
+  );
+}
+
+function isDocumentUnit(u) {
+  return (u.source || "").startsWith("doc:");
+}
+
+function renderEvidence(e) {
+  const [start, end] = e.step_span || [0, e.steps.length - 1];
+  if (e.document) return renderPassages(e, start, end);
+  return h("div", { class: "item" },
+    h("div", {}, tag("role", e.role, e.role === "supports" ? "good" : "bad"), e.outcome ? tag("outcome", e.outcome) : "",
+      e.derived ? badge(t("xp.derived")) : "", h("span", { class: "muted" }, ` ${e.trajectory_id} · ${t("drawer.steps")} ${start}–${end}`)),
+    h("div", { class: "text" }, e.task || ""),
+    h("div", { class: "steps" }, e.steps.map((step, i) => h("div", { class: `step${i >= start && i <= end ? " cited" : ""}` },
+      h("div", { class: "mono" }, `${i}. ${step.action}`),
+      step.observation ? h("div", { class: "obs" }, short(step.observation, 300)) : ""))));
+}
+
+// A document's evidence: only the cited passages, with the quote the unit rests on.
+function renderPassages(e, start, end) {
+  const quote = (e.note || "").replace(/^quote:\s*/, "");
+  const doc = e.document;
+  return h("div", { class: "item" },
+    h("div", {}, tag("role", e.role, e.role === "supports" ? "good" : "bad"), e.derived ? badge(t("xp.derived")) : "",
+      `📄 ${doc.title}`, h("span", { class: "muted" }, ` · ${t("reading.passage")} ${start === end ? start : `${start}–${end}`}`),
+      doc.source && /^https?:\/\//.test(doc.source)
+        ? h("a", { class: "link", href: doc.source, target: "_blank", rel: "noopener noreferrer" }, doc.source)
+        : doc.source ? h("span", { class: "muted" }, ` · ${doc.source}`) : ""),
+    quote ? h("div", { class: "quote" }, quote) : "",
+    e.steps.slice(start, end + 1).map((step, i) => h("div", { class: "passage" },
+      h("span", { class: "mono" }, `[${start + i}] `), short(step.observation, 600))));
+}
+
+// --- theory learning -------------------------------------------------------------------------
+
+function readingKind() {
+  return $("#rd-kind button.active").dataset.kind;
+}
+
+function setReadingKind(kind) {
+  document.querySelectorAll("#rd-kind button").forEach((b) => b.classList.toggle("active", b.dataset.kind === kind));
+  document.querySelectorAll(".rd-input").forEach((el) => el.classList.toggle("hidden", el.dataset.kind !== kind));
+}
+
+function fileAsBase64(file) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result).split(",", 2)[1] || "");
+    reader.onerror = () => reject(reader.error);
+    reader.readAsDataURL(file);
+  });
+}
+
+async function learnDocument() {
+  const kind = readingKind();
+  const body = {
+    kind,
+    maintain: $("#rd-maintain").checked,
+  };
+  if (kind === "text") body.text = $("#rd-text").value;
+  if (kind === "url") body.url = $("#rd-url").value.trim();
+  if (kind === "file") {
+    const file = $("#rd-file").files[0];
+    if (!file) return toast(t("reading.needInput"), true);
+    if (file.size > 20 * 1024 * 1024) return toast(t("reading.fileTooLarge"), true);
+    body.filename = file.name;
+    body.data_base64 = await fileAsBase64(file);
+  }
+  if ((kind === "text" && !body.text.trim()) || (kind === "url" && !body.url)) return toast(t("reading.needInput"), true);
+  const data = await busy($("#rd-run"), () => api("/api/documents", body), $("#rd-note"));
+  if (!data) return;
+  state.reading = data;
+  renderReadingResult();
+  refreshStatus();
+}
+
+// A candidate's review: overall score, feedback, and the per-criterion scores with comments.
+const reviewLevel = (score) => (score >= 4 ? "good" : score >= 3 ? "warn" : "bad");
+function renderReview(r) {
+  if (!r) return "";
+  return h("div", { class: `review ${reviewLevel(r.score)}` },
+    h("div", { class: "review-head" },
+      h("span", { class: "review-score" }, `${fmt(r.score, 1)}/5`),
+      h("span", { class: "review-title" }, t("reading.reviewScore"))),
+    h("div", { class: "review-feedback" }, `${t("reading.feedback")}: ${r.feedback}`),
+    h("details", { class: "folded" },
+      h("summary", {}, t("reading.criteria")),
+      h("table", { class: "review-criteria" }, r.criteria.map((c) =>
+        h("tr", {},
+          h("td", { class: "crit" }, label("review", c.criterion)),
+          h("td", { class: `num ${reviewLevel(c.score)}` }, String(c.score)),
+          h("td", {}, c.comment))))));
+}
+
+// One learned unit: the guidance and when it applies are shown; the passages it rests on are folded.
+function renderFormedUnit(u, i) {
+  const evidence = u.evidence || [];
+  return h("div", { class: "learned" },
+    h("div", { class: "learned-head" }, h("span", { class: "learned-no" }, `${i + 1}.`),
+      tag("state", u.status), tag("form", u.form, "accent"), unitLink(u.id),
+      u.review ? badge(`${t("reading.reviewScore")} ${fmt(u.review.score, 1)}`, reviewLevel(u.review.score)) : ""),
+    h("div", { class: "text" }, u.text),
+    u.when ? h("div", { class: "sub" }, `${t("col.when")}: ${u.when}`) : "",
+    renderReview(u.review),
+    evidence.length ? h("details", { class: "folded" },
+      h("summary", {}, t("reading.supports", { n: evidence.length })),
+      h("div", { class: "folded-body" }, evidence.map((e) => {
+        const [start, end] = e.step_span || [0, 0];
+        return renderPassages(e, start, end);
+      }))) : "");
+}
+
+function renderReadingResult() {
+  const data = state.reading;
+  if (!data) return;
+  const doc = data.document;
+  const header = h("div", { class: "item" },
+    h("div", {}, badge(doc.kind, "accent"), `📄 ${doc.title}`),
+    h("div", { class: "sub" }, [t("reading.passages", { n: doc.passages }),
+      doc.source || "", data.cost ? `${tokens(data.cost)} ${t("meta.tokens")} · ${fmt(data.cost.seconds, 1)} ${t("meta.seconds")}` : ""]
+      .filter(Boolean).join(" · ")));
+  const formed = data.formed.map((u, i) => renderFormedUnit(u, i));
+  const parts = [header, h("h4", {}, t("compare.formed")),
+    formed.length ? h("div", { class: "learned-list" }, formed) : h("p", { class: "muted" }, t("compare.nothingFormed"))];
+  if (data.rejected.length) {
+    parts.push(h("details", { class: "folded" },
+      h("summary", {}, `${t("formation.rejected")} (${data.rejected.length})`),
+      h("div", { class: "folded-body" }, data.rejected.map((r) => h("div", { class: "item" },
+        h("div", { class: "text" }, short(r.text, 200)), h("div", { class: "sub" }, r.reason))))));
+  }
+  if (data.errors && data.errors.length) {
+    parts.push(h("h4", {}, t("reading.errors")));
+    parts.push(data.errors.map((x) => h("div", { class: "sub muted" }, x)));
+  }
+  if (data.decisions.length) {
+    parts.push(h("h4", {}, t("compare.decisions")));
+    parts.push(decisionsTable(data.decisions));
+  }
+  $("#rd-result").replaceChildren(h("div", {}, parts));
+}
+
+// --- formation -------------------------------------------------------------
+
+const EXAMPLE_TRAJECTORY = {
+  task: "Make the failing tests of the inventory service pass",
+  steps: [
+    { action: "run: pytest", observation: "ModuleNotFoundError: No module named 'yaml'", error: "ModuleNotFoundError: No module named 'yaml'" },
+    { action: "read: pyproject.toml", observation: "dependencies = [\"pyyaml>=6\", \"fastapi\"]" },
+    { action: "run: pip install -e .", observation: "Successfully installed PyYAML-6.0.2" },
+    { action: "run: pytest", observation: "31 passed in 1.12s" },
+  ],
+  outcome: "success",
+  task_family: "python-test-repair",
+};
+
+async function formTrajectory() {
+  const body = {
+    format: $("#tr-format").value,
+    content: $("#tr-content").value,
+    outcome: $("#tr-outcome").value,
+    task: $("#tr-task").value.trim() || null,
+    task_family: $("#tr-family").value.trim() || null,
+    feedback: $("#tr-feedback").value,
+    maintain: $("#tr-maintain").checked,
+  };
+  const data = await busy($("#tr-run"), () => api("/api/trajectories", body));
+  if (!data) return;
+  state.formation = data;
+  renderFormationResult();
+  refreshStatus();
+}
+
+function renderFormationResult() {
+  if (state.formation) $("#tr-result").replaceChildren(renderFormation(state.formation));
+}
+
+// --- retrieval -------------------------------------------------------------------------------
+
+async function runSearch() {
+  const query = $("#rt-query").value.trim();
+  if (!query) return $("#rt-query").focus();
+  const data = await busy($("#rt-run"), () => api("/api/search", { query, ...contextFrom("rt") }));
+  if (!data) return;
+  state.search = data;
+  renderSearch();
+}
+
+function renderSearch() {
+  const d = state.search;
+  if (!d) return;
+  const outcomeKey = (v) => v.replace(/\s+/g, "_");
+  $("#rt-result").replaceChildren(
+    h("div", { class: "card" }, h("h3", {}, t("retrieval.candidates")),
+      d.candidates.length ? table(["#", t("col.outcome"), t("col.score"), t("col.source"), t("col.guidance"), t("col.reason")],
+        d.candidates.map((c, i) => h("tr", {
+          class: "clickable",
+          tabindex: "0",
+          onclick: () => openUnit(c.id),
+          onkeydown: (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); openUnit(c.id); } },
+        },
+          h("td", { class: "num" }, i + 1),
+          h("td", {}, badge(label("retrieval", outcomeKey(c.outcome)), c.outcome === "selected" ? "selected" : c.outcome === "excluded" ? "excluded" : "")),
+          h("td", { class: "num" }, fmt(c.score, 4)), h("td", {}, c.source),
+          h("td", { class: "text" }, short(c.text), h("div", { class: "sub muted" }, short(c.when, 100))),
+          h("td", { class: "muted" }, c.why || "")))) : h("p", { class: "muted" }, t("retrieval.none"))),
+    h("div", { class: "card" }, h("h3", {}, t("retrieval.decision")),
+      h("p", {}, badge(label("retrieval", d.decision), d.decision === "use" ? "good" : "flag"), d.reason || "", d.explored ? badge(t("retrieval.explored")) : ""),
+      h("h3", {}, t("retrieval.final")), h("pre", { class: "block" }, d.guidance.rendered || "—")),
+  );
+}
+
+// --- batch evaluation ------------------------------------------------------------------------
+
+const EVAL_JOB_KEY = "agentexp.evalJob";
+
+async function pollEvalJob(job) {
+  const button = $("#ev-run");
+  const progress = $("#ev-progress");
+  button.disabled = true;
+  progress.classList.remove("hidden");
+  sessionStorage.setItem(EVAL_JOB_KEY, job.id);
+  try {
+    let current = job;
+    while (current.status === "running") {
+      const pctDone = current.total ? Math.round((current.done / current.total) * 100) : 0;
+      $(".bar span", progress).style.width = `${pctDone}%`;
+      $(":scope > .muted", progress).textContent = t("eval.progress", current);
+      await new Promise((resolve) => setTimeout(resolve, 800));
+      current = await api(`/api/eval/${encodeURIComponent(current.id)}`);
+    }
+    sessionStorage.removeItem(EVAL_JOB_KEY);
+    if (current.status === "failed") throw new Error(current.error);
+    state.eval = current.result;
+    renderEval();
+    refreshStatus();
+  } catch (err) {
+    sessionStorage.removeItem(EVAL_JOB_KEY);
+    toast(`${t("eval.failed")}: ${err.message}`, true);
+  } finally {
+    button.disabled = false;
+    progress.classList.add("hidden");
+  }
+}
+
+async function runEval() {
+  const tasks = $("#ev-tasks").value.split("\n").map((line) => line.trim()).filter(Boolean).map((line) => {
+    const sep = line.indexOf("||");
+    if (sep === -1) return { task: line, reference: "" };
+    return { task: line.slice(0, sep).trim(), reference: line.slice(sep + 2).trim() };
+  }).filter((x) => x.task);
+  if (!tasks.length) return $("#ev-tasks").focus();
+  const repeats = Number($("#ev-repeats").value) || 1;
+  const button = $("#ev-run");
+  const job = await busy(button, () => api("/api/eval", { tasks, repeats }));
+  if (!job) return;
+  await pollEvalJob(job);
+}
+
+async function resumeEvalIfRunning() {
+  const jobId = sessionStorage.getItem(EVAL_JOB_KEY);
+  if (!jobId) return;
+  try {
+    const job = await api(`/api/eval/${encodeURIComponent(jobId)}`);
+    if (job.status === "running") {
+      pollEvalJob(job);
+    } else {
+      sessionStorage.removeItem(EVAL_JOB_KEY);
+      if (job.status === "finished" && job.result) {
+        state.eval = job.result;
+        renderEval();
+      }
+    }
+  } catch {
+    sessionStorage.removeItem(EVAL_JOB_KEY);
+  }
+}
+
+function renderEval() {
+  const d = state.eval;
+  if (!d) return;
+  const s = d.success;
+  const stat = (label, value, bar) => h("div", { class: "stat" }, h("div", { class: "label" }, label),
+    h("div", { class: "value" }, value), bar !== undefined ? h("div", { class: "bar" }, h("span", { style: `width:${Math.round(bar * 100)}%` })) : "");
+  const tr = d.transitions;
+  const group = (key, label) => h("div", { class: "stat" }, h("div", { class: "label" }, `${label} (${tr[key].length})`),
+    h("ul", {}, tr[key].map((x) => h("li", {}, short(x, 90)))));
+  $("#ev-result").replaceChildren(
+    h("div", { class: "stats" },
+      stat(t("eval.with"), pct(s.a), s.a), stat(t("eval.without"), pct(s.b), s.b),
+      stat(t("eval.diff"), `${s.difference >= 0 ? "+" : ""}${fmt(s.difference)}${s.stderr !== null ? ` ± ${fmt(s.stderr)}` : ""}`),
+      stat(t("eval.n"), s.n)),
+    h("div", { class: "card", style: "margin-top:14px" }, h("div", { class: "transitions" },
+      group("only_with", t("eval.onlyWith")), group("only_without", t("eval.onlyWithout")),
+      group("both", t("eval.both")), group("neither", t("eval.neither")))),
+    h("div", { class: "card" }, h("h3", {}, t("eval.cost")),
+      table(["", t("eval.llmCalls"), t("meta.tokens"), t("meta.seconds")], [
+        ["with", d.cost_with], ["without", d.cost_without],
+      ].map(([name, c]) => h("tr", {}, h("td", {}, name === "with" ? t("compare.with") : t("compare.without")),
+        h("td", { class: "num" }, c.llm_calls), h("td", { class: "num" }, tokens(c)), h("td", { class: "num" }, fmt(c.seconds, 1)))))),
+    h("div", { class: "card" }, h("h3", {}, t("eval.runs")),
+      table([t("col.task"), "", t("col.success")], d.runs.map((r) => h("tr", {},
+        h("td", {}, short(r.task, 120)), h("td", {}, r.condition === "with" ? t("compare.with") : t("compare.without")),
+        h("td", {}, tag("outcome", r.success ? "success" : "failure")))))),
+  );
+}
+
+// The audit (survey §7.2): seven questions, each audited against a reference declared beforehand and reported on its
+// own: no composite score, since a strength on one question could hide a defect on another.
+
+const AUDIT_KEY = "agentexp.auditReference";
+const AUDIT_QUESTIONS = [
+  ["correctness", "g"], ["evidential_support", "e"], ["actionability", "g"], ["applicability", "c"],
+  ["coverage", "g, c"], ["validity", "e, r"], ["coherence", "g, c"],
+];
+const AUDIT_LABELS = Object.fromEntries(AUDIT_QUESTIONS);
+const VERDICT_LEVEL = {
+  passed: "good", supported: "good", answered: "good", covered: "good", compatible: "good",
+  invalid_removed: "good", valid_preserved: "good", admitted: "good", excluded: "good",
+  failed: "bad", contradicted: "bad", missing: "bad", uncovered: "bad", conflict: "bad",
+  invalid_still_valid: "bad", valid_missing: "bad", valid_not_admitted: "bad",
+  valid_conditions_lost: "bad", valid_evidence_lost: "bad",
+};
+const verdict = (status) => badge(label("verdict", status), VERDICT_LEVEL[status] || "warn");
+const ratio = (n, d) => (d ? `${n}/${d} · ${pct(n / d)}` : "–");
+
+async function auditTemplate() {
+  let units = [];
+  try { units = await api("/api/units?status=admitted"); } catch (err) { toast(err.message, true); }
+  const id = units.length ? units[0].id : "<unit id>";
+  const reference = {
+    correctness: { [id]: [{ claim_id: "c1", text: "<a claim the guidance makes>",
+      tests: [{ case_id: "t1", expected_output: "<reference output>", observed_output: "<output when the guidance was followed>" }] }] },
+    evidential_support: { [id]: [
+      { claim_id: "s1", text: "<an outcome the unit reports>", kind: "observation" },
+      { claim_id: "s2", text: "<an explanation or advice it infers>", kind: "inferred" }] },
+    actionability: { [id]: { decisions: [{ decision_id: "d1", description: "<a decision an applicable task requires>", keywords: ["<marker>"] }] } },
+    applicability: { [id]: [
+      { context_id: "x1", task: "<a task it should apply to>", context: { task_family: units[0] ? units[0].task_family : null }, reference_applies: true },
+      { context_id: "x2", task: "<a task it should not apply to>", context: { task_family: "<another family>" }, reference_applies: false }] },
+    coverage: [{ requirement_id: "r1", description: "<a requirement the library should cover>", weight: 1, keywords: ["<marker>"] }],
+    validity: { known_invalid: [], required_valid: units.length ? [id] : [] },
+  };
+  $("#au-ref").value = JSON.stringify(reference, null, 2);
+  localStorage.setItem(AUDIT_KEY, $("#au-ref").value);
+}
+
+function auditReference() {
+  const text = $("#au-ref").value.trim();
+  if (!text) return {};
+  const value = JSON.parse(text);
+  if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error(t("audit.notObject"));
+  return value;
+}
+
+async function runAudit() {
+  let reference;
+  try { reference = auditReference(); } catch (err) { return toast(`${t("audit.badJson")}: ${err.message}`, true); }
+  localStorage.setItem(AUDIT_KEY, $("#au-ref").value);
+  const queries = $("#au-queries").value.split("\n").map((q) => q.trim()).filter(Boolean);
+  const body = {
+    reference,
+    coherence: $("#au-coherence").checked,
+    judge: $("#au-llm").checked,
+    aces: $("#au-aces").checked,
+    queries,
+  };
+  if (!Object.keys(reference).length && !body.coherence && !queries.length) return toast(t("audit.nothingAsked"), true);
+  try {
+    const r = await runAssessment(body, $("#au-run"), $("#au-progress"));
+    if (!r) return;
+    state.audit = r.audit ? { ...r.audit, reference, cost: r.cost } : null;
+    if (queries.length) state.diagnostics = { findings: r.findings || [], queries: r.queries };
+    renderAudit();
+    renderDiagnostics();
+  } catch (err) {
+    toast(`${t("audit.failed")}: ${err.message}`, true);
+  }
+}
+
+// Unit-level results summed over the audited units, for the overview tiles only.
+function auditTotals(results, fields) {
+  const out = Object.fromEntries(fields.map((f) => [f, 0]));
+  for (const r of Object.values(results)) for (const f of fields) out[f] += r[f] || 0;
+  return out;
+}
+
+function auditTiles(rep) {
+  const tile = (key, comp, value, lines) => h("a", { class: `stat au-tile${value === null ? " off" : ""}`, href: `#au-${key}`,
+    onclick: (e) => { e.preventDefault(); const el = $(`#au-${key}`); if (el) el.scrollIntoView({ behavior: "smooth" }); } },
+    h("div", { class: "label" }, label("aq", key), " ", h("span", { class: "mono" }, comp)),
+    h("div", { class: "value" }, value === null ? h("span", { class: "muted" }, t("audit.notDeclared")) : value),
+    (lines || []).map((l) => h("div", { class: "sub muted" }, l)));
+  const any = (o) => o && Object.keys(o).length;
+  const tiles = [];
+  for (const [key, comp] of AUDIT_QUESTIONS) {
+    const r = rep[key];
+    if (!(key === "coverage" || key === "validity" || key === "coherence" ? r : any(r))) { tiles.push(tile(key, comp, null)); continue; }
+    if (key === "correctness") {
+      const s = auditTotals(r, ["denominator", "passed", "failed", "unresolved", "untested"]);
+      tiles.push(tile(key, comp, pct(s.denominator ? s.passed / s.denominator : null), [
+        t("audit.tile.correctness", s), t("audit.units", { n: Object.keys(r).length })]));
+    } else if (key === "evidential_support") {
+      const obs = { total: 0, supported: 0, contradicted: 0 }, inf = { total: 0, supported: 0, contradicted: 0 };
+      for (const u of Object.values(r)) for (const k of Object.keys(obs)) { obs[k] += u.observations[k]; inf[k] += u.inferred[k]; }
+      tiles.push(tile(key, comp, pct(obs.total ? obs.supported / obs.total : null), [
+        t("audit.tile.observations", obs), t("audit.tile.inferred", inf)]));
+    } else if (key === "actionability") {
+      const s = auditTotals(r, ["denominator", "answered", "missing", "unresolved"]);
+      tiles.push(tile(key, comp, pct(s.denominator ? s.answered / s.denominator : null), [
+        t("audit.tile.actionability", s), t("audit.units", { n: Object.keys(r).length })]));
+    } else if (key === "applicability") {
+      const s = auditTotals(r, ["wrongly_admitted", "reference_inapplicable", "wrongly_excluded", "reference_applicable", "unresolved", "unlabeled"]);
+      // A side whose contexts were all unresolved has no rate to show, not a rate of 0%.
+      const c = auditTotals(r, ["correctly_admitted", "correctly_excluded"]);
+      const over = s.wrongly_admitted + c.correctly_excluded ? s.wrongly_admitted / s.reference_inapplicable : null;
+      const under = s.wrongly_excluded + c.correctly_admitted ? s.wrongly_excluded / s.reference_applicable : null;
+      tiles.push(tile(key, comp, `${pct(over)} / ${pct(under)}`, [
+        t("audit.tile.applicability", s), t("audit.tile.unresolved", s)]));
+    } else if (key === "coverage") {
+      tiles.push(tile(key, comp, pct(r.weighted_coverage), [t("audit.tile.coverage", r)]));
+    } else if (key === "validity") {
+      tiles.push(tile(key, comp, r.selective_repair_success ? t("audit.repairOk") : t("audit.repairNo"), [
+        `${t("audit.invalidRemoved")} ${ratio(r.invalid_removed, r.invalid_total)}`,
+        `${t("audit.validPreserved")} ${ratio(r.valid_preserved, r.valid_total)}`]));
+    } else if (key === "coherence") {
+      tiles.push(tile(key, comp, pct(r.conflict_rate), [t("audit.tile.coherence", r)]));
+    }
+  }
+  return h("div", { class: "stats au-tiles" }, tiles);
+}
+
+function auditUnitHead(d, uid) {
+  const u = d.units[uid];
+  return h("div", { class: "au-unit" }, unitLink(uid), u ? tag("state", u.status) : badge(t("audit.gone"), "bad"),
+    u ? h("span", { class: "muted" }, short(u.text, 140)) : "");
+}
+
+function auditSection(key, comp, r, body) {
+  return h("div", { class: "card au-section", id: `au-${key}` },
+    h("div", { class: "au-head" }, h("h3", {}, label("aq", key)), h("span", { class: "badge plain mono" }, comp),
+      h("span", { class: "muted" }, t(`audit.q.${key}`))),
+    r ? h("div", { class: "sub muted au-ref" }, `${t("audit.reference")}: ${r.reference_description} · ${t("audit.scorer")}: ${r.scorer} · ${t("audit.counted")}: ${label("unitOf", r.counting_unit)}`) : "",
+    body);
+}
+
+// The task of a labelled context, from the reference the audit ran with.
+function auditContextTask(d, uid, contextId) {
+  const contexts = ((d.reference || {}).applicability || {})[uid] || [];
+  const found = contexts.find((c) => c && c.context_id === contextId);
+  return found ? found.task || "" : "";
+}
+
+function renderAudit() {
+  const d = state.audit;
+  const box = $("#au-result");
+  if (!d) return box.replaceChildren();
+  const rep = d.report;
+  const sections = [];
+  const perUnit = (key, comp, headers, row, extra) => {
+    const results = rep[key];
+    if (!Object.keys(results).length) return;
+    const first = Object.values(results)[0];
+    sections.push(auditSection(key, comp, first, Object.entries(results).map(([uid, r]) => h("div", { class: "au-block" },
+      auditUnitHead(d, uid), extra ? extra(r) : "",
+      r.verdicts.length ? table(headers, r.verdicts.map((v) => row(v, uid))) : h("div", { class: "muted" }, t("audit.nothing"))))));
+  };
+  perUnit("correctness", "g", ["", t("audit.col.claim"), t("audit.col.verdict"), t("audit.col.tests"), t("audit.col.reason")],
+    (v) => h("tr", {}, h("td", { class: "mono" }, v.claim_id), h("td", { class: "text" }, v.text), h("td", {}, verdict(v.status)),
+      h("td", { class: "num" }, `${v.tests_passed}/${v.tests_applicable}/${v.tests_total}`), h("td", { class: "muted" }, v.reason)),
+    (r) => h("div", { class: "dist" }, ["passed", "failed", "unresolved", "untested"].map((k) => badge(`${label("verdict", k)} ${ratio(r[k], r.denominator)}`, VERDICT_LEVEL[k] || "warn"))));
+  perUnit("evidential_support", "e", ["", t("audit.col.claim"), t("audit.col.kind"), t("audit.col.verdict"), t("audit.col.reason")],
+    (v) => h("tr", {}, h("td", { class: "mono" }, v.claim_id), h("td", { class: "text" }, v.text), h("td", {}, label("kind", v.kind)),
+      h("td", {}, verdict(v.status)), h("td", { class: "muted" }, v.reason)),
+    (r) => h("div", {},
+      h("div", { class: "dist" }, ["observations", "inferred"].map((k) => badge(`${label("kind", k === "observations" ? "observation" : "inferred")}: ${label("verdict", "supported")} ${ratio(r[k].supported, r[k].total)} · ${label("verdict", "contradicted")} ${r[k].contradicted}`, "accent"))),
+      r.missing_trajectories.length || r.invalid_spans.length
+        ? h("div", { class: "warn" }, t("audit.brokenEvidence", { missing: r.missing_trajectories.length, spans: r.invalid_spans.length })) : ""));
+  perUnit("actionability", "g", ["", t("audit.col.decision"), t("audit.col.verdict"), t("audit.col.source"), t("audit.col.reason")],
+    (v) => h("tr", {}, h("td", { class: "mono" }, v.decision_id), h("td", { class: "text" }, v.description), h("td", {}, verdict(v.status)),
+      h("td", {}, v.source || "–"), h("td", { class: "muted" }, v.reason)),
+    (r) => h("div", {},
+      h("div", { class: "dist" }, ["answered", "missing", "unresolved"].map((k) => badge(`${label("verdict", k)} ${ratio(r[k], r.denominator)}`, VERDICT_LEVEL[k] || "warn"))),
+      r.rubric_scores.length ? h("div", { class: "dist" }, h("span", { class: "muted" }, "ACES"),
+        r.rubric_scores.map((c) => badge(`${label("aces", c.criterion)} ${fmt(c.score)}`, c.passed ? "good" : "bad"))) : ""));
+  perUnit("applicability", "c", ["", t("audit.col.task"), t("audit.col.expected"), t("audit.col.decided"), t("audit.col.pair"), t("audit.col.reason")],
+    (v, uid) => {
+      const ok = v.reference_applies === null || v.scope_decision === "unresolved" ? null
+        : (v.scope_decision === "admitted") === v.reference_applies;
+      return h("tr", {}, h("td", { class: "mono" }, v.context_id),
+        h("td", { class: "text" }, auditContextTask(d, uid, v.context_id)),
+        h("td", {}, v.reference_applies === null ? t("audit.unlabeled") : v.reference_applies ? t("audit.applies") : t("audit.notApplies")),
+        h("td", {}, badge(label("verdict", v.scope_decision), ok === null ? "warn" : ok ? "good" : "bad")),
+        h("td", {}, v.pair_id ? `${v.pair_id} · ${label("pair", v.pair_kind)}` : ""), h("td", { class: "muted" }, v.reason));
+    },
+    (r) => h("div", { class: "dist" },
+      badge(`${t("audit.over")} ${ratio(r.wrongly_admitted, r.reference_inapplicable)}`, r.wrongly_admitted ? "bad" : "good"),
+      badge(`${t("audit.under")} ${ratio(r.wrongly_excluded, r.reference_applicable)}`, r.wrongly_excluded ? "bad" : "good"),
+      badge(`${label("verdict", "unresolved")} ${r.unresolved} · ${t("audit.unlabeled")} ${r.unlabeled}`, "warn"),
+      r.decisive_flip_pairs ? badge(`${label("pair", "decisive_flip")} ${ratio(r.decisive_flip_passed, r.decisive_flip_pairs)}`, "accent") : "",
+      r.surface_variant_pairs ? badge(`${label("pair", "surface_variant")} ${ratio(r.surface_variant_passed, r.surface_variant_pairs)}`, "accent") : ""));
+  if (rep.coverage) {
+    const r = rep.coverage;
+    sections.push(auditSection("coverage", "g, c", r, [
+      h("div", { class: "dist" }, badge(`${t("audit.weighted")} ${pct(r.weighted_coverage)} (${fmt(r.covered_weight)}/${fmt(r.total_weight)})`, "accent"),
+        ["covered", "partial", "uncovered", "unresolved"].map((k) => badge(`${label("verdict", k)} ${r[k]}`, VERDICT_LEVEL[k] || "warn"))),
+      table(["", t("audit.col.requirement"), t("audit.col.weight"), t("audit.col.verdict"), t("audit.col.units"), t("audit.col.reason")],
+        r.verdicts.map((v) => h("tr", {}, h("td", { class: "mono" }, v.requirement_id), h("td", { class: "text" }, v.description),
+          h("td", { class: "num" }, fmt(v.weight, 1)), h("td", {}, verdict(v.status)),
+          h("td", {}, v.covering_unit_ids.map((id) => h("div", {}, unitLink(id)))), h("td", { class: "muted" }, v.reason)))),
+    ]));
+  }
+  if (rep.validity) {
+    const r = rep.validity;
+    sections.push(auditSection("validity", "e, r", r, [
+      h("div", { class: "dist" },
+        badge(r.selective_repair_success ? t("audit.repairOk") : t("audit.repairNo"), r.selective_repair_success ? "good" : "bad"),
+        badge(`${t("audit.invalidRemoved")} ${ratio(r.invalid_removed, r.invalid_total)}`, r.invalid_still_valid ? "bad" : "good"),
+        badge(`${t("audit.validPreserved")} ${ratio(r.valid_preserved, r.valid_total)}`, r.valid_lost_or_damaged ? "bad" : "good"),
+        r.unresolved ? badge(`${label("verdict", "unresolved")} ${r.unresolved}`, "warn") : ""),
+      r.verdicts.length ? table([t("audit.col.unit"), t("audit.col.expected"), t("audit.col.verdict"), t("audit.col.reason")],
+        r.verdicts.map((v) => h("tr", {}, h("td", {}, d.units[v.unit_id] ? unitLink(v.unit_id) : h("span", { class: "mono" }, v.unit_id),
+          d.units[v.unit_id] ? h("div", { class: "muted" }, short(d.units[v.unit_id].text, 90)) : ""),
+          h("td", {}, label("expect", v.expected)), h("td", {}, verdict(v.status)), h("td", { class: "muted" }, v.detail)))) : "",
+    ]));
+  }
+  if (rep.coherence) {
+    const r = rep.coherence;
+    const o = d.options || {};
+    const flagged = r.verdicts.filter((v) => v.status !== "compatible");
+    const compatible = r.verdicts.filter((v) => v.status === "compatible");
+    const row = (v) => h("tr", {}, h("td", {}, v.unit_ids.map((id) => h("div", { class: "au-unit" }, unitLink(id),
+        d.units[id] ? h("span", { class: "muted" }, short(d.units[id].text, 80)) : ""))),
+      h("td", {}, v.decision), h("td", {}, verdict(v.status)), h("td", { class: "muted" }, v.reason));
+    const headers = [t("audit.col.group"), t("audit.col.decision"), t("audit.col.verdict"), t("audit.col.reason")];
+    const m = r.detector_metrics;
+    const rev = rep.coherence_revision;
+    sections.push(auditSection("coherence", "g, c", r, [
+      h("div", { class: "dist" },
+        badge(`${t("audit.conflictRate")} ${pct(r.conflict_rate)}`, r.conflicting ? "bad" : "good"),
+        ["conflict", "compatible", "unresolved"].map((k) => badge(`${label("verdict", k)} ${k === "conflict" ? r.conflicting : r[k]}`, VERDICT_LEVEL[k] || "warn")),
+        m ? badge(`P ${pct(m.precision)} · R ${pct(m.recall)} · F1 ${pct(m.f1)}`, "accent") : ""),
+      !o.declared_groups && rep.coherence_candidates > r.denominator
+        ? h("div", { class: "warn" }, t("audit.groupsCapped", { n: r.denominator, total: rep.coherence_candidates })) : "",
+      !o.declared_groups && !o.judge ? h("div", { class: "sub muted" }, t("audit.relationsOnly")) : "",
+      rev ? h("div", { class: "sub" }, t("audit.revision", { before: rev.before_conflicts, after: rev.after_conflicts,
+        traced: rev.resolved_traced.length, untraced: rev.dropped_untraced.length, fresh: rev.new_conflict_group_ids.length })) : "",
+      flagged.length ? table(headers, flagged.map(row)) : h("div", { class: "muted", style: "margin:8px 0" }, t("audit.noConflict")),
+      compatible.length ? h("details", { class: "raw" }, h("summary", {}, t("audit.compatibleList", { n: compatible.length })),
+        table(headers, compatible.map(row))) : "",
+    ]));
+  }
+  const declared = sections.length;
+  box.replaceChildren(
+    auditTiles(rep),
+    declared ? "" : h("div", { class: "card muted" }, t("audit.empty")),
+    ...sections,
+    d.cost ? h("p", { class: "muted au-cost" }, t("audit.cost", { calls: d.cost.llm_calls, tokens: tokens(d.cost) })) : "",
+  );
+}
+
+// --- settings ------------------------------------------------------------------------------
+// The model, embedder, and library file the app serves. Saving opens them and switches the
+// whole app over; API keys entered here stay in the server process and are never shown again.
+
+state.settings = null;
+
+async function loadSettings() {
+  try {
+    state.settings = await api("/api/settings");
+    fillSettings();
+    markDirty(false);
+  } catch (err) {
+    toast(err.message, true);
+  }
+}
+
+function fillOptions(select, providers, value) {
+  const names = Object.keys(providers);
+  if (value && !names.includes(value)) names.push(value);  // an embedded app's own model
+  select.replaceChildren(...names.map((n) => h("option", { value: n }, t(`provider.${n}`) === `provider.${n}` ? n : t(`provider.${n}`))));
+  select.value = value || names[0];
+}
+
+function fillSettings() {
+  const data = state.settings;
+  if (!data) return;
+  const s = data.settings;
+  $("#st-llm-provider").value = s.llm_provider;  // renderSettings rebuilds the options
+  $("#st-emb-provider").value = s.embedder_provider;
+  const llmDefault = (data.llm_defaults || {})[s.llm_provider] || {};
+  $("#st-llm-model").value = s.llm_model || llmDefault.model || "";
+  $("#st-llm-url").value = s.llm_base_url || llmDefault.base_url || "";
+  state.llmProvider = s.llm_provider;
+  $("#st-emb-model").value = s.embedder_model;
+  $("#st-emb-url").value = s.embedder_base_url;
+  $("#st-db").value = s.db;
+  $("#st-judge").checked = s.judge_support;
+  $("#st-llm-key").value = "";
+  $("#st-emb-key").value = "";
+  $("#st-reindex").classList.add("hidden");
+  $("#st-test-result").textContent = "";
+  renderSettings();
+}
+
+function renderSettings() {
+  const data = state.settings;
+  if (!data) return;
+  // Option labels follow the language; keep what is selected.
+  fillOptions($("#st-llm-provider"), data.llm_providers, $("#st-llm-provider").value || data.settings.llm_provider);
+  fillOptions($("#st-emb-provider"), data.embedder_providers, $("#st-emb-provider").value || data.settings.embedder_provider);
+  const editable = data.editable;
+  $("#st-readonly").classList.toggle("hidden", editable);
+  document.querySelectorAll("#tab-settings input, #tab-settings select, #st-save, #st-reset, #st-reindex-btn")
+    .forEach((el) => { el.disabled = !editable; });
+  $("#st-db-state").replaceChildren(
+    h("span", { class: "mono" }, data.db_resolved),
+    " · ",
+    data.db_exists ? t("settings.dbExists") : t("settings.dbNew"));
+  const recent = data.settings.recent.filter((r) => r !== data.settings.db);
+  $("#st-recent").replaceChildren(...recent.map((r) => h("option", { value: r })));
+  $("#st-recent-chips").replaceChildren(...(recent.length ? [h("span", { class: "muted" }, t("settings.recent"))] : []),
+    ...recent.map((r) => h("button", { class: "chip mono", type: "button", title: r,
+      onclick: () => { $("#st-db").value = r; markDirty(); } }, r.split(/[\\/]/).pop())));
+  renderKeyState();
+}
+
+function renderKeyState() {
+  const data = state.settings;
+  if (!data) return;
+  const show = (providers, provider, nameEl, stateEl, row) => {
+    const key = providers[provider];
+    if (row) row.classList.toggle("hidden", !key);
+    nameEl.textContent = key || "";
+    if (!key) { stateEl.textContent = t("settings.noKey"); stateEl.className = "setting-note"; return; }
+    const set = data.keys[key];
+    stateEl.textContent = set ? t("settings.keySet") : t("settings.keyMissing");
+    stateEl.className = "setting-note " + (set ? "ok" : "bad");
+  };
+  show(data.llm_providers, $("#st-llm-provider").value, $("#st-llm-keyname"), $("#st-llm-keystate"));
+  show(data.embedder_providers, $("#st-emb-provider").value, $("#st-emb-keyname"), $("#st-emb-keystate"), $("#st-emb-key-row"));
+}
+
+function markDirty(dirty = true) {
+  state.settingsDirty = dirty;
+  $("#st-saved").textContent = dirty ? t("settings.unsaved") : "";
+  $("#st-saved").className = "setting-note" + (dirty ? " warn-text" : "");
+}
+
+function settingsBody(reindex = false) {
+  const data = state.settings;
+  const keys = {};
+  const llmKey = data.llm_providers[$("#st-llm-provider").value];
+  const embKey = data.embedder_providers[$("#st-emb-provider").value];
+  if (llmKey && $("#st-llm-key").value.trim()) keys[llmKey] = $("#st-llm-key").value.trim();
+  if (embKey && $("#st-emb-key").value.trim()) keys[embKey] = $("#st-emb-key").value.trim();
+  return {
+    settings: {
+      ...data.settings,
+      db: $("#st-db").value.trim(),
+      llm_provider: $("#st-llm-provider").value,
+      llm_model: $("#st-llm-model").value.trim(),
+      llm_base_url: $("#st-llm-url").value.trim(),
+      embedder_provider: $("#st-emb-provider").value,
+      embedder_model: $("#st-emb-model").value.trim(),
+      embedder_base_url: $("#st-emb-url").value.trim(),
+      judge_support: $("#st-judge").checked,
+    },
+    api_keys: keys,
+    reindex,
+  };
+}
+
+async function testModel() {
+  const out = $("#st-test-result");
+  out.className = "setting-note";
+  out.textContent = t("settings.testing");
+  $("#st-test").disabled = true;
+  try {
+    const r = await api("/api/settings/test", settingsBody());
+    out.textContent = r.ok ? t("settings.testOk", { seconds: r.seconds.toFixed(1), reply: r.reply }) : r.error;
+    out.className = "setting-note " + (r.ok ? "ok" : "bad");
+  } catch (err) {
+    out.textContent = err.message;
+    out.className = "setting-note bad";
+  } finally {
+    $("#st-test").disabled = false;
+  }
+}
+
+async function saveSettings(reindex) {
+  const button = reindex ? $("#st-reindex-btn") : $("#st-save");
+  button.disabled = true;
+  $("#st-saved").textContent = t("settings.applying");
+  try {
+    const data = await api("/api/settings", settingsBody(reindex));
+    state.settings = data;
+    fillSettings();
+    markDirty(false);
+    $("#st-saved").textContent = data.saved_to ? t("settings.saved", { path: data.saved_to }) : data.note || "";
+    toast(t("settings.applied"));
+    // A new library or model: everything shown so far belonged to the old one.
+    state.turns.forEach((turn) => turn.el.remove());
+    state.turns = [];
+    state.library = null; state.experience = null; state.drawer = null;
+    $("#drawer").classList.add("hidden"); $("#drawer-scrim").classList.add("hidden");
+    renderHistory();
+    $("#cmp-empty").classList.remove("hidden");
+    refreshStatus();
+  } catch (err) {
+    if (err.code === "embedder_mismatch") {
+      $("#st-reindex").classList.remove("hidden");
+      $("#st-saved").textContent = "";
+    } else {
+      $("#st-saved").className = "setting-note bad";
+      $("#st-saved").textContent = `${t("error.generic")}: ${err.message}`;
+    }
+  } finally {
+    button.disabled = false;
+  }
+}
+
+// --- wiring ----------------------------------------------------------------------------------
+
+const TABS = ["compare", "reading", "experience", "library", "formation", "retrieval", "eval", "quality", "settings"];
+
+function showTab(name) {
+  if (state.tab === "settings" && name !== "settings" && state.settingsDirty) {
+    if (!confirm(t("settings.unsavedLeave"))) return;
+    markDirty(false);
+  }
+  document.querySelectorAll(".sidebar [data-tab]").forEach((b) => {
+    const active = b.dataset.tab === name;
+    b.classList.toggle("active", active);
+    if (active) b.setAttribute("aria-current", "page");
+    else b.removeAttribute("aria-current");
+  });
+  document.querySelectorAll(".view").forEach((s) => s.classList.toggle("hidden", s.id !== `tab-${name}`));
+  state.tab = name;
+  renderPageTitle();
+  if (name === "library") loadLibrary();
+  if (name === "experience") loadExperience();
+  if (name === "quality") loadQuality();
+  if (name === "settings") loadSettings();
+  if (location.hash.slice(1) !== name) history.replaceState(null, "", `#${name}`);
+  closeSidebar();
+}
+
+function renderPageTitle() {
+  const name = state.tab || "compare";
+  $("#page-title").textContent = t(`tab.${name}`);
+  $("#page-desc").textContent = t(`page.${name}`);
+  document.title = `${t(`tab.${name}`)} · AgentExp`;
+}
+
+function openSidebar() {
+  $("#app").classList.add("nav-open");
+  $("#sidebar-open").setAttribute("aria-expanded", "true");
+}
+function closeSidebar() {
+  $("#app").classList.remove("nav-open");
+  $("#sidebar-open").setAttribute("aria-expanded", "false");
+}
+
+function rerender() {
+  applyI18n();
+  $("#lang span").textContent = LANG === "zh" ? "English" : "中文";
+  renderPageTitle();
+  renderSuggestions();
+  renderHistory();
+  state.turns.forEach((turn) => { applyI18n(turn.el); renderTurn(turn); });
+  renderLibrary();
+  renderExperience();
+  renderDrawer();
+  renderFormationResult();
+  renderReadingResult();
+  renderSearch();
+  renderEval();
+  renderLibraryReviews();
+  renderAudit();
+  renderSettings();
+  if (state.status) refreshStatus();
+}
+
+function init() {
+  document.querySelectorAll(".sidebar [data-tab]").forEach((b) => b.addEventListener("click", () => showTab(b.dataset.tab)));
+  $("#new-session").addEventListener("click", newSession);
+  $("#sidebar-open").addEventListener("click", openSidebar);
+  $("#sidebar-close").addEventListener("click", closeSidebar);
+  $("#scrim").addEventListener("click", closeSidebar);
+  $("#lang").addEventListener("click", () => { setLang(LANG === "zh" ? "en" : "zh"); rerender(); });
+  $("#seed").addEventListener("click", async () => {
+    const data = await busy($("#seed"), () => api("/api/seed", {}));
+    if (data) { toast(t("seed.done", { formed: data.formed })); refreshStatus(); loadLibrary(); loadExperience(); }
+  });
+  const task = $("#cmp-task");
+  task.addEventListener("input", autosize);
+  task.addEventListener("keydown", (e) => {
+    if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); if (!$("#cmp-run").disabled) runCompare(); }
+  });
+  $("#cmp-run").addEventListener("click", runCompare);
+  $("#cmp-options-toggle").addEventListener("click", () => {
+    const open = $("#cmp-options").classList.toggle("hidden") === false;
+    $("#cmp-options-toggle").classList.toggle("on", open);
+    $("#cmp-options-toggle").setAttribute("aria-expanded", String(open));
+  });
+  for (const k of ["executor", "role", "family", "permissions", "reference"]) $(`#cmp-${k}`).addEventListener("input", updateOptionsCount);
+  const debouncedLibrary = debounce(loadLibrary, 300);
+  const debouncedExperience = debounce(loadExperience, 300);
+  for (const id of ["lib-status", "lib-form"]) $(`#${id}`).addEventListener("change", loadLibrary);
+  for (const id of ["lib-family", "lib-q"]) {
+    $(`#${id}`).addEventListener("input", debouncedLibrary);
+    $(`#${id}`).addEventListener("keydown", (e) => e.key === "Enter" && loadLibrary());
+  }
+  $("#lib-refresh").addEventListener("click", loadLibrary);
+  for (const id of ["xp-candidates", "xp-form", "xp-sort"]) $(`#${id}`).addEventListener("change", loadExperience);
+  $("#xp-q").addEventListener("input", debouncedExperience);
+  $("#xp-q").addEventListener("keydown", (e) => e.key === "Enter" && loadExperience());
+  $("#xp-refresh").addEventListener("click", loadExperience);
+  $("#q-review").addEventListener("click", reviewExperience);
+  $("#drawer-close").addEventListener("click", closeDrawer);
+  $("#drawer-scrim").addEventListener("click", closeDrawer);
+  document.addEventListener("keydown", (e) => {
+    if (e.key !== "Escape") return;
+    closeDrawer();
+    closeSidebar();
+  });
+  $("#tr-example").addEventListener("click", () => {
+    $("#tr-format").value = "trajectory";
+    $("#tr-content").value = JSON.stringify(EXAMPLE_TRAJECTORY, null, 2);
+  });
+  $("#tr-run").addEventListener("click", formTrajectory);
+  document.querySelectorAll("#rd-kind button").forEach((b) => b.addEventListener("click", () => setReadingKind(b.dataset.kind)));
+  $("#rd-run").addEventListener("click", learnDocument);
+  $("#rt-run").addEventListener("click", runSearch);
+  $("#ev-run").addEventListener("click", runEval);
+  $("#au-ref").value = localStorage.getItem(AUDIT_KEY) || "";
+  $("#au-ref").addEventListener("change", () => localStorage.setItem(AUDIT_KEY, $("#au-ref").value));
+  $("#au-template").addEventListener("click", auditTemplate);
+  $("#au-load").addEventListener("click", () => $("#au-file").click());
+  $("#au-file").addEventListener("change", async () => {
+    const file = $("#au-file").files[0];
+    if (!file) return;
+    $("#au-ref").value = await file.text();
+    localStorage.setItem(AUDIT_KEY, $("#au-ref").value);
+    $("#au-file").value = "";
+  });
+  $("#au-run").addEventListener("click", runAudit);
+  $("#st-llm-provider").addEventListener("change", () => {
+    // Swap in the new provider's model and base URL, unless the old ones were edited by hand.
+    const defaults = (state.settings && state.settings.llm_defaults) || {};
+    const before = defaults[state.llmProvider] || {};
+    const after = defaults[$("#st-llm-provider").value] || {};
+    for (const [id, field] of [["#st-llm-model", "model"], ["#st-llm-url", "base_url"]]) {
+      const el = $(id);
+      if (!el.value.trim() || el.value.trim() === (before[field] || "")) el.value = after[field] || "";
+    }
+    state.llmProvider = $("#st-llm-provider").value;
+    $("#st-test-result").textContent = ""; renderKeyState(); markDirty();
+  });
+  $("#st-emb-provider").addEventListener("change", () => { renderKeyState(); markDirty(true); });
+  document.querySelectorAll("#tab-settings input").forEach((el) => el.addEventListener("input", () => markDirty(true)));
+  $("#st-judge").addEventListener("change", () => markDirty(true));
+  $("#st-db").addEventListener("input", () => { $("#st-reindex").classList.add("hidden"); });
+  $("#st-test").addEventListener("click", testModel);
+  $("#st-save").addEventListener("click", () => saveSettings(false));
+  $("#st-reindex-btn").addEventListener("click", () => saveSettings(true));
+  $("#st-reset").addEventListener("click", () => { fillSettings(); markDirty(false); });
+  window.addEventListener("hashchange", () => TABS.includes(location.hash.slice(1)) && showTab(location.hash.slice(1)));
+  const start = location.hash.slice(1);
+  state.tab = TABS.includes(start) ? start : "compare";
+  rerender();
+  showTab(state.tab);
+  refreshStatus();
+  resumeEvalIfRunning();
+}
+
+init();

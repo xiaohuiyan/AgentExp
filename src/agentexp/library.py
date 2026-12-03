@@ -10,17 +10,28 @@ lib.record_outcome(g.usage_id, outcome="success", applied=[...])
 from __future__ import annotations
 
 from collections.abc import Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
 from agentexp import mechanism
 from agentexp.cost import meter
-from agentexp.formation import FormationContext, FormationResult, Former, default_formers, form
+from agentexp.evaluation import quality
+from agentexp.evaluation.models import CoherenceResult, QualityReference
+from agentexp.evaluation.review import current_reviews, review_units
+from agentexp.formation import (
+    DocumentFormer,
+    FormationContext,
+    FormationResult,
+    Former,
+    default_formers,
+    form,
+)
+from agentexp.io.documents import Document, DocumentError, is_reading, to_trajectory
 from agentexp.io.packs import export_pack, import_pack
 from agentexp.io.skills import import_skills
-from agentexp.llm.base import LLM, Embedder, HashEmbedder, LLMError
+from agentexp.llm.base import LLM, Embedder, LLMError, embedder_name
 from agentexp.maintenance import Maintainer, MaintenancePlan, MaintenancePolicy, Runner
-from agentexp.maintenance.audit import Finding, audit
 from agentexp.mechanism import Provenance
 from agentexp.model import (
     Cost,
@@ -34,6 +45,7 @@ from agentexp.model import (
     Relation,
     RelationCheck,
     RelationType,
+    Review,
     Status,
     Step,
     Trajectory,
@@ -51,6 +63,7 @@ from agentexp.utilization import (
     FeedbackRevision,
     Query,
     Retriever,
+    Selection,
     Selector,
     SituatedGuidance,
     Trigger,
@@ -95,7 +108,7 @@ class ExperienceLibrary:
         self.llm = llm
         self.runner = runner
         self.policy = policy
-        self.embedder = embedder or HashEmbedder()
+        self.embedder = embedder
         self.formers = list(formers) if formers is not None else default_formers(llm)
         self.adapter = adapter or DirectUse()
         self.retriever_options = retriever_options or {}
@@ -113,13 +126,13 @@ class ExperienceLibrary:
         )
         indexed_with = store.get_meta("embedder")
         if indexed_with is None:
-            store.set_meta("embedder", self.embedder.name)
-        elif indexed_with != self.embedder.name:
+            store.set_meta("embedder", embedder_name(self.embedder))
+        elif indexed_with != embedder_name(self.embedder):
             if not reindex:
                 raise ValueError(
                     f"this library was indexed with the {indexed_with!r} embedder; open it with "
                     f"the same embedder, or pass reindex=True to re-embed with "
-                    f"{self.embedder.name!r}"
+                    f"{embedder_name(self.embedder)!r}"
                 )
             self.reindex()
         self.mechanism = mechanism.register(
@@ -128,12 +141,12 @@ class ExperienceLibrary:
         store.mechanism_id = self.mechanism.id
 
     def reindex(self) -> int:
-        """Rebuild the index keys of admitted units with the current embedder."""
+        """Rebuild the index keys of admitted units with the current embedder (none: lexical)."""
         units = self.store.list_units(status="admitted")
         with self.store.transaction():
             for unit in units:
                 index_unit(self.store, self.embedder, unit)
-            self.store.set_meta("embedder", self.embedder.name)
+            self.store.set_meta("embedder", embedder_name(self.embedder))
         return len(units)
 
     @classmethod
@@ -210,6 +223,7 @@ class ExperienceLibrary:
                 for t in self.store.list_trajectories()
                 if t.id != trajectory.id
                 and "invalidated" not in t.tags
+                and not is_reading(t)
                 and (
                     trajectory.task_family is None
                     or t.task_family == trajectory.task_family
@@ -221,7 +235,49 @@ class ExperienceLibrary:
             ][-20:]
         with meter() as metered:
             result = form(trajectory, self.formers, FormationContext(history=history))
-        result.cost = metered.cost
+        return self._store_formation(trajectory, result, metered.cost)
+
+    def learn_from_document(
+        self,
+        document: Document,
+        *,
+        focus: str = "",
+        task_family: str | None = None,
+        max_units: int = 12,
+        max_windows: int = 20,
+        review: bool = True,
+    ) -> FormationResult:
+        """Read an article or paper and store the candidates learned from it. The document is
+        kept as a reading trajectory (one step per passage) that the candidates cite. Nothing
+        is admitted here; what is learned has not been observed in execution.
+
+        With ``review``, each stored candidate is then reviewed against the passages it cites
+        (one model call each; see ``assess``). Reviews are kept apart from the units and
+        their cost counts as evaluation, not formation."""
+        if self.llm is None:
+            raise ValueError("learning from a document needs an LLM")
+        trajectory = to_trajectory(document, task_family=task_family)
+        former = DocumentFormer(self.llm, focus=focus, max_units=max_units)
+        windows = len(former.windows(trajectory))
+        if windows > max_windows:
+            raise DocumentError(
+                f"the document needs {windows} model calls to read (limit {max_windows}); "
+                "pass a shorter excerpt"
+            )
+        with meter() as metered:
+            result = form(trajectory, [former], FormationContext())
+        result = self._store_formation(trajectory, result, metered.cost)
+        if review and result.units:
+            run = review_units(self.store, self.llm, result.units)
+            result.errors += run.errors
+            self._spend("evaluation", run.cost)
+        return result
+
+    def _store_formation(
+        self, trajectory: Trajectory, result: FormationResult, cost: Cost
+    ) -> FormationResult:
+        result.cost = cost
+        result.source = trajectory
         self._spend("formation", result.cost)
         with self.store.transaction():
             self.store.put_trajectory(trajectory)
@@ -235,6 +291,63 @@ class ExperienceLibrary:
             for relation in result.relations:
                 self.store.add_relation(relation)
         return result
+
+    def assess(
+        self,
+        units: Sequence[ExperienceUnit | str] | None = None,
+        *,
+        status: Status | list[Status] | None = None,
+        review: quality.ReviewMode = "none",
+        diagnostics: bool = True,
+        queries: Sequence[str] = (),
+        reference: QualityReference | dict[str, Any] | None = None,
+        coherence: bool = False,
+        judge: bool = False,
+        aces: bool = False,
+        max_groups: int | None = None,
+        before_coherence: CoherenceResult | None = None,
+        progress: quality.Progress | None = None,
+    ) -> quality.QualityReport:
+        """Read experience quality three ways, reported side by side and never combined (see
+        ``agentexp.evaluation.quality``): the model's review of each unit, the structural
+        diagnostics, and the audit against ``reference``, declared beforehand.
+
+        ``review="missing"`` reviews the units without a current review and ``"all"`` every
+        one of them (one model call each); each review is stored as its own record. Nothing
+        else is written: no unit, status, or reliability changes. ``queries``, a
+        representative set of requests, enables the unreachable check; ``coherence`` checks
+        candidate pairs when the reference declares no groups; ``judge`` lets the model
+        settle open audit items and ``aces`` adds the ACES rubric to actionability."""
+        if isinstance(reference, dict):
+            reference = QualityReference.model_validate(reference)
+        report = quality.assess(
+            self.store,
+            llm=self.llm,
+            embedder=self.embedder,
+            retriever_options=self.retriever_options,
+            units=units,
+            status=status,
+            review=review,
+            diagnostics=diagnostics,
+            queries=queries,
+            reference=reference,
+            coherence=coherence,
+            judge=judge,
+            aces=aces,
+            max_groups=max_groups,
+            before_coherence=before_coherence,
+            progress=progress,
+        )
+        self._spend("evaluation", report.cost)
+        return report
+
+    def review_of(self, unit_id: str) -> Review | None:
+        """The unit's latest review that still applies to its guidance and conditions."""
+        unit = self.get(unit_id)
+        return current_reviews(self.store, [unit]).get(unit_id) if unit else None
+
+    def _unit(self, unit: ExperienceUnit | str) -> ExperienceUnit | None:
+        return self.store.get_unit(unit if isinstance(unit, str) else unit.id)
 
     def import_skills(self, path: str | Path) -> list[ExperienceUnit]:
         """Authored skills enter as candidates; ``maintain()`` decides on admission."""
@@ -283,8 +396,9 @@ class ExperienceLibrary:
 
     def costs(self) -> dict[str, Cost]:
         """What the library has spent so far: on consultations (from their usage events), on
-        formation, and on maintenance (recorded by this facade's ``form`` and ``maintain``).
-        Set them against the task benefit to judge whether experience pays off."""
+        formation, on maintenance (recorded by this facade's ``form`` and ``maintain``), and on
+        evaluation (``assess`` and the reviews of ``learn_from_document``). Set the first three
+        against the task benefit to judge whether experience pays off."""
         consultation = sum(
             (e.cost for e in self.store.list_usage() if e.cost is not None), Cost()
         )
@@ -292,6 +406,7 @@ class ExperienceLibrary:
             "consultation": consultation,
             "formation": self._spent("formation"),
             "maintenance": self._spent("maintenance"),
+            "evaluation": self._spent("evaluation"),
         }
 
     def _spent(self, kind: str) -> Cost:
@@ -308,16 +423,6 @@ class ExperienceLibrary:
         due = count >= self.sweep_every
         self.store.set_meta("episodes_since_sweep", "0" if due else str(count))
         return due
-
-    def audit(self, queries: Sequence[str] = (), **options: Any) -> list[Finding]:
-        """Advisory offline checks: over-long, case-bound, and unreachable units."""
-        return audit(
-            self.store,
-            self.embedder,
-            queries=queries,
-            retriever_options=self.retriever_options,
-            **options,
-        )
 
     def retire(self, unit_id: str, reason: str) -> ExperienceUnit:
         return self.maintainer.retire(unit_id, reason)
@@ -413,6 +518,27 @@ class ExperienceLibrary:
         )
         self.store.put_usage(event)
         return guidance.model_copy(update={"usage_id": event.id})
+
+    def inspect(
+        self,
+        task: str,
+        history: Sequence[Step] = (),
+        context: Context | None = None,
+        *,
+        subgoal: str | None = None,
+    ) -> Inspection:
+        """What a consultation would retrieve, select, exclude (and why), and supply, for
+        inspection and debugging. Records no usage and does not advance the exploration
+        schedule, so it ranks with observed gain as a regular turn would."""
+        context = context or Context()
+        query = Query.from_history(task, history, subgoal=subgoal)
+        candidates = self._retriever().retrieve(query)
+        options = {**self.selector_options, "explore_every": 0}
+        selection = Selector(self.store, **options).select(candidates, context, query)
+        guidance = self.adapter.adapt(selection, query, context)
+        return Inspection(
+            query=query, candidates=candidates, selection=selection, guidance=guidance
+        )
 
     def revise(
         self,
@@ -512,6 +638,17 @@ class ExperienceLibrary:
         }
 
 
+@dataclass
+class Inspection:
+    """One consultation laid open: the query, every retrieved candidate with its score and
+    source, the selection (with excluded units and reasons), and the guidance supplied."""
+
+    query: Query
+    candidates: list[Candidate]
+    selection: Selection
+    guidance: SituatedGuidance
+
+
 class _Configured:
     """Settings seen as a library, to compute a mechanism spec before building one."""
 
@@ -522,7 +659,7 @@ class _Configured:
         self.policy = settings["policy"]
         self.retriever_options = settings["retriever_options"] or {}
         self.selector_options = settings["selector_options"] or {}
-        self.embedder = settings["embedder"] or HashEmbedder()
+        self.embedder = settings["embedder"]
         self.llm = settings["llm"]
         self.runner = settings["runner"]
         self.sweep_every = max(1, settings["sweep_every"])

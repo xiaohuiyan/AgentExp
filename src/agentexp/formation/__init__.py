@@ -7,6 +7,7 @@ from collections.abc import Sequence
 from agentexp.formation.base import FormationContext, FormationResult, Former
 from agentexp.formation.checks import check_candidate
 from agentexp.formation.corrective import CorrectiveFormer
+from agentexp.formation.document import DocumentFormer
 from agentexp.formation.lesson import (
     ContrastiveLessonFormer,
     GeneralizingLessonFormer,
@@ -81,6 +82,7 @@ def _with_producers(
 __all__ = [
     "ContrastiveLessonFormer",
     "CorrectiveFormer",
+    "DocumentFormer",
     "FormationContext",
     "FormationResult",
     "Former",

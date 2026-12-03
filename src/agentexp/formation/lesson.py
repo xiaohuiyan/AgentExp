@@ -7,9 +7,12 @@ from pydantic import BaseModel
 
 from agentexp.formation.base import (
     CONDITION_KEY_HELP,
+    REASONING_HELP,
     ConditionOut,
     FormationContext,
     FormationResult,
+    ReasonedOut,
+    Spans,
     outcome_types,
 )
 from agentexp.llm.base import LLM, complete_json
@@ -26,19 +29,26 @@ from agentexp.model import (
 )
 
 _RULES = """Each lesson must:
-- say what to do, avoid, or check, in a sentence readable without these trajectories;
+- be about one problem or decision, complete on its own: "text" says what to do, avoid, or
+  check, in one or two sentences readable without these trajectories;
 - state when it applies, scoped no wider than the evidence supports (one success does not show
   that every similar failure has the same cause);
 - cite the supporting step spans [start, end] (0-based, inclusive).
+{reasoning_help}
 {key_help}
-Return at most {n} lessons. If nothing reusable can be learned, return an empty list."""
+Return at most {n} lessons, one per distinct problem. If nothing reusable can be learned, return
+an empty list."""
 
 
-class _LessonOut(BaseModel):
+def _rules(n: int) -> str:
+    return _RULES.format(key_help=CONDITION_KEY_HELP, reasoning_help=REASONING_HELP, n=n)
+
+
+class _LessonOut(ReasonedOut):
     text: str
     when: str
     conditions: list[ConditionOut] = []
-    evidence_spans: list[StepSpan] = []
+    evidence_spans: Spans = []
     types: list[ExperienceType] = []
     granularity: Granularity = "task"
 
@@ -52,7 +62,7 @@ class _Cite(BaseModel):
     span: StepSpan
 
 
-class _MultiLessonOut(BaseModel):
+class _MultiLessonOut(ReasonedOut):
     text: str
     when: str
     conditions: list[ConditionOut] = []
@@ -73,7 +83,7 @@ def _lesson_unit(
     formed_by: str,
 ) -> ExperienceUnit:
     return ExperienceUnit(
-        guidance=Lesson(text=out.text),
+        guidance=Lesson(text=out.text, analysis=out.analysis, reasoning=out.reasoning),
         conditions=Conditions(when=out.when, items=[c.to_condition() for c in out.conditions]),
         evidence=evidence,
         reliability=Reliability(label_source=trajectory.label_source()),
@@ -99,7 +109,7 @@ class ReflectiveLessonFormer:
         prompt = (
             "Form reusable experience for an LLM agent from this task trajectory.\n\n"
             f"{trajectory.render()}\n\n"
-            + _RULES.format(key_help=CONDITION_KEY_HELP, n=self.max_lessons)
+            + _rules(self.max_lessons)
         )
         out = complete_json(self.llm, prompt, _LessonsOut)
         if out is None:
@@ -142,7 +152,7 @@ class ContrastiveLessonFormer:
             f"Attempt A ({trajectory.outcome}):\n{trajectory.render()}\n\n"
             f"Attempt B ({other.outcome}):\n{other.render()}\n\n"
             "Make sure the difference you name is not explained by a different environment or "
-            "task difficulty.\n" + _RULES.format(key_help=CONDITION_KEY_HELP, n=self.max_lessons)
+            "task difficulty.\n" + _rules(self.max_lessons)
         )
         return _multi(
             self.llm, prompt, labels, trajectory, self.name, ["comparative"], self.max_lessons
@@ -176,7 +186,7 @@ class GeneralizingLessonFormer:
             "These trajectories come from related tasks. State lessons that several of them "
             'support. Cite evidence as {"trajectory": "T1", "span": [start, end]}, citing '
             "every trajectory that supports a lesson.\n\n"
-            f"{body}\n\n" + _RULES.format(key_help=CONDITION_KEY_HELP, n=self.max_lessons)
+            f"{body}\n\n" + _rules(self.max_lessons)
         )
         return _multi(self.llm, prompt, labels, trajectory, self.name, [], self.max_lessons)
 

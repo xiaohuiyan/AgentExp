@@ -15,6 +15,7 @@ from agentexp.model import (
     Procedure,
     Relation,
     Reliability,
+    Review,
     Step,
     Trajectory,
 )
@@ -41,6 +42,7 @@ __all__ = [
     "Query",
     "Relation",
     "Reliability",
+    "Review",
     "SituatedGuidance",
     "Step",
     "Trajectory",

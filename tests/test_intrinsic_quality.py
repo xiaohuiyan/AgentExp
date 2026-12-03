@@ -13,6 +13,7 @@ from agentexp.evaluation import (
     CorrectnessClaimSpec,
     IntrinsicQualityEvaluator,
     LabeledContext,
+    QualityReference,
     RequiredDecision,
     RequirementSpec,
     UnitGroup,
@@ -605,7 +606,7 @@ def test_coherence_revision_flags_untraced_drop(mem_store: SQLiteGraphStore):
 
 
 # ---------------------------------------------------------------------------
-# Facade: IntrinsicQualityEvaluator.evaluate_all & Markdown Report
+# Facade: IntrinsicQualityEvaluator.evaluate & Markdown Report
 # ---------------------------------------------------------------------------
 
 
@@ -636,8 +637,8 @@ def test_intrinsic_quality_evaluator_end_to_end(mem_store: SQLiteGraphStore):
     )
 
     evaluator = IntrinsicQualityEvaluator(mem_store)
-    report = evaluator.evaluate_all(
-        correctness_specs={
+    reference = QualityReference(
+        correctness={
             unit.id: [
                 CorrectnessClaimSpec(
                     claim_id="c1",
@@ -646,7 +647,7 @@ def test_intrinsic_quality_evaluator_end_to_end(mem_store: SQLiteGraphStore):
                 )
             ]
         },
-        support_specs={
+        evidential_support={
             unit.id: [
                 AuditedClaim(
                     claim_id="obs1",
@@ -656,7 +657,7 @@ def test_intrinsic_quality_evaluator_end_to_end(mem_store: SQLiteGraphStore):
                 )
             ]
         },
-        actionability_specs={
+        actionability={
             unit.id: ActionabilitySpec(
                 executor="agent",
                 tools=["pip", "pytest"],
@@ -669,7 +670,7 @@ def test_intrinsic_quality_evaluator_end_to_end(mem_store: SQLiteGraphStore):
                 ],
             )
         },
-        applicability_specs={
+        applicability={
             unit.id: [
                 LabeledContext(
                     context_id="ctx1",
@@ -685,7 +686,7 @@ def test_intrinsic_quality_evaluator_end_to_end(mem_store: SQLiteGraphStore):
                 ),
             ]
         },
-        coverage_requirements=[
+        coverage=[
             RequirementSpec(
                 requirement_id="req1",
                 description="Resolve missing Python dependencies",
@@ -693,9 +694,9 @@ def test_intrinsic_quality_evaluator_end_to_end(mem_store: SQLiteGraphStore):
                 keywords=["dependency", "requests"],
             )
         ],
-        validity_reference=ValidityReference(known_invalid=[], required_valid=[unit.id]),
-        run_coherence=True,
+        validity=ValidityReference(known_invalid=[], required_valid=[unit.id]),
     )
+    report = evaluator.evaluate(reference, coherence=True)
 
     assert report.correctness[unit.id].passed_rate == pytest.approx(1.0)
     assert report.evidential_support[unit.id].observations.supported_rate == pytest.approx(1.0)

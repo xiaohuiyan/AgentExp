@@ -3,7 +3,6 @@ offline use."""
 
 from __future__ import annotations
 
-import hashlib
 import json
 import re
 import time
@@ -11,11 +10,9 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from typing import Protocol, TypeVar
 
-import numpy as np
 from pydantic import BaseModel, ValidationError
 
 from agentexp.cost import record_embedding, record_llm_call
-from agentexp.text import content_words
 
 T = TypeVar("T", bound=BaseModel)
 
@@ -55,8 +52,17 @@ def complete(llm: LLM, prompt: str, *, system: str | None = None) -> str:
         record_llm_call(llm, time.perf_counter() - started)
 
 
+LEXICAL = "bm25"
+"""Name recorded for a library without an embedder: retrieval is BM25 over index keys only."""
+
+
+def embedder_name(embedder: Embedder | None) -> str:
+    return embedder.name if embedder is not None else LEXICAL
+
+
 def embed(embedder: Embedder, texts: Sequence[str]) -> list[list[float]]:
-    """Embed and report the call to any open cost meter."""
+    """Embed and report the call to any open cost meter. Without an embedder (lexical
+    retrieval) nothing calls this."""
     started = time.perf_counter()
     try:
         return embedder.embed(texts)
@@ -128,26 +134,3 @@ class ScriptedLLM:
         if index >= len(self.responses):
             raise LLMError("ScriptedLLM has no response left")
         return self.responses[index]
-
-
-@dataclass
-class HashEmbedder:
-    """Feature-hashed bag of words and bigrams. Deterministic and offline; a stand-in for a
-    real embedding model, good enough to match error signatures and shared wording."""
-
-    dim: int = 256
-    name: str = "hash"
-
-    def embed(self, texts: Sequence[str]) -> list[list[float]]:
-        return [self._embed_one(t) for t in texts]
-
-    def _embed_one(self, text: str) -> list[float]:
-        vec = np.zeros(self.dim, dtype=np.float64)
-        words = content_words(text)
-        features = [(w, 1.0) for w in words]
-        features += [(f"{a} {b}", 0.5) for a, b in zip(words, words[1:], strict=False)]
-        for feature, weight in features:
-            h = int.from_bytes(hashlib.blake2b(feature.encode(), digest_size=8).digest(), "big")
-            vec[h % self.dim] += weight if (h >> 40) & 1 else -weight
-        norm = np.linalg.norm(vec)
-        return (vec / norm if norm else vec).tolist()

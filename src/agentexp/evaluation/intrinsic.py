@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Sequence
 from typing import TYPE_CHECKING
 
 from agentexp.evaluation.models import (
@@ -18,6 +18,7 @@ from agentexp.evaluation.models import (
     EvidentialSupportResult,
     IntrinsicQualityReport,
     LabeledContext,
+    QualityReference,
     RequirementSpec,
     UnitGroup,
     ValidityReference,
@@ -27,6 +28,7 @@ from agentexp.evaluation.repo_quality import (
     ConflictDetector,
     RequirementMatcher,
     audit_coherence_revision,
+    candidate_groups,
     evaluate_coherence,
     evaluate_coverage,
     evaluate_validity,
@@ -188,6 +190,7 @@ class IntrinsicQualityEvaluator:
         *,
         detector: ConflictDetector | None = None,
         reference_description: str = "unit groups with overlapping conditions",
+        progress: Callable[[], None] | None = None,
     ) -> CoherenceResult:
         return evaluate_coherence(
             self.store,
@@ -195,6 +198,7 @@ class IntrinsicQualityEvaluator:
             detector=detector,
             llm=self.llm,
             reference_description=reference_description,
+            progress=progress,
         )
 
     def coherence_revision(
@@ -204,56 +208,73 @@ class IntrinsicQualityEvaluator:
 
     # --- Combined runner --------------------------------------------------------------------
 
-    def evaluate_all(
+    def evaluate(
         self,
+        reference: QualityReference,
         *,
-        correctness_specs: Mapping[str, Sequence[CorrectnessClaimSpec]] | None = None,
-        support_specs: Mapping[str, Sequence[AuditedClaim]] | None = None,
-        actionability_specs: Mapping[str, ActionabilitySpec] | None = None,
-        applicability_specs: Mapping[str, Sequence[LabeledContext]] | None = None,
-        coverage_requirements: Sequence[RequirementSpec] | None = None,
-        validity_reference: ValidityReference | None = None,
-        coherence_groups: Sequence[UnitGroup] | None = None,
+        coherence: bool = False,
+        include_aces_rubric: bool = False,
+        max_groups: int | None = None,
         before_coherence: CoherenceResult | None = None,
-        run_coherence: bool = False,
+        progress: Callable[[int, int], None] | None = None,
     ) -> IntrinsicQualityReport:
-        """Run all configured audits and assemble a separate-per-question report."""
-        correctness_res = {
-            uid: self.correctness(uid, specs)
-            for uid, specs in (correctness_specs or {}).items()
-        }
-        support_res = {
-            uid: self.evidential_support(uid, claims)
-            for uid, claims in (support_specs or {}).items()
-        }
-        actionability_res = {
-            uid: self.actionability(uid, spec)
-            for uid, spec in (actionability_specs or {}).items()
-        }
-        applicability_res = {
-            uid: self.applicability(uid, ctxs)
-            for uid, ctxs in (applicability_specs or {}).items()
-        }
-        coverage_res = (
-            self.coverage(coverage_requirements) if coverage_requirements is not None else None
+        """Audit every question ``reference`` declares, each on its own. Coherence is audited
+        over the declared groups, or, with ``coherence`` and none declared, over candidate
+        pairs found in the library (at most ``max_groups`` of them). ``before_coherence``
+        adds a revision audit against an earlier coherence result. ``progress(done, total)``
+        is called after each unit, repository question, and coherence group."""
+        groups = reference.coherence
+        candidates = None
+        if groups is None and coherence:
+            groups = candidate_groups(self.store)
+            candidates = len(groups)
+            if max_groups is not None:
+                groups = groups[:max_groups]
+        total = sum(
+            len(specs)
+            for specs in (
+                reference.correctness,
+                reference.evidential_support,
+                reference.actionability,
+                reference.applicability,
+            )
         )
-        validity_res = self.validity(validity_reference) if validity_reference is not None else None
+        total += (reference.coverage is not None) + (reference.validity is not None)
+        total += len(groups or [])
+        done = 0
 
-        coherence_res: CoherenceResult | None = None
-        if coherence_groups is not None or run_coherence:
-            coherence_res = self.coherence(coherence_groups)
+        def step() -> None:
+            nonlocal done
+            done += 1
+            if progress is not None:
+                progress(done, total)
 
-        revision_res: CoherenceRevisionAudit | None = None
-        if before_coherence is not None and coherence_res is not None:
-            revision_res = self.coherence_revision(before_coherence, coherence_res)
-
-        return IntrinsicQualityReport(
-            correctness=correctness_res,
-            evidential_support=support_res,
-            actionability=actionability_res,
-            applicability=applicability_res,
-            coverage=coverage_res,
-            validity=validity_res,
-            coherence=coherence_res,
-            coherence_revision=revision_res,
-        )
+        report = IntrinsicQualityReport(coherence_candidates=candidates)
+        for uid, claims in reference.correctness.items():
+            report.correctness[uid] = self.correctness(uid, claims)
+            step()
+        for uid, supports in reference.evidential_support.items():
+            report.evidential_support[uid] = self.evidential_support(uid, supports)
+            step()
+        for uid, spec in reference.actionability.items():
+            report.actionability[uid] = self.actionability(
+                uid, spec, include_aces_rubric=include_aces_rubric
+            )
+            step()
+        for uid, contexts in reference.applicability.items():
+            report.applicability[uid] = self.applicability(uid, contexts)
+            step()
+        if reference.coverage is not None:
+            report.coverage = self.coverage(reference.coverage)
+            step()
+        if reference.validity is not None:
+            report.validity = self.validity(reference.validity)
+            step()
+        if groups is not None:
+            report.coherence = self.coherence(groups, progress=step)
+            # A revision audit compares like with like: the same scorer.
+            if before_coherence is not None and before_coherence.scorer == report.coherence.scorer:
+                report.coherence_revision = self.coherence_revision(
+                    before_coherence, report.coherence
+                )
+        return report

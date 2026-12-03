@@ -1,0 +1,515 @@
+"""The web UI's API, offline: a scripted model answers differently with experience in its
+prompt, and judges answers that install dependencies as successful."""
+
+import json
+import os
+import threading
+import time
+
+import pytest
+import yaml
+
+pytest.importorskip("fastapi")
+from fastapi.testclient import TestClient  # noqa: E402
+
+from agentexp import ExperienceLibrary  # noqa: E402
+from agentexp.llm.base import ScriptedLLM  # noqa: E402
+from agentexp.web import create_app  # noqa: E402
+
+TASK = (
+    "Make the failing tests of the inventory service pass: pytest fails with "
+    "ModuleNotFoundError: No module named 'yaml'"
+)
+GOOD = "Read pyproject.toml, then run pip install -e . to install the declared dependencies."
+BAD = "Wrap the yaml import in try/except so the tests can import the module."
+
+
+_local = threading.local()
+
+
+def model(prompt: str) -> str:
+    if prompt.startswith("Decide whether an answer"):
+        ok = "pip install" in prompt.split("Answer:", 1)[1]
+        return json.dumps({"success": ok, "reason": "installs deps" if ok else "edits code"})
+    return GOOD if "Experience from earlier tasks" in (getattr(_local, "system", None) or "") else BAD
+
+
+class Model(ScriptedLLM):
+    def complete(self, prompt, *, system=None, max_tokens=None):
+        _local.system = system
+        return super().complete(prompt, system=system, max_tokens=max_tokens)
+
+
+@pytest.fixture
+def lib():
+    return ExperienceLibrary.open(":memory:")
+
+
+@pytest.fixture
+def client(lib):
+    return TestClient(create_app(lib, Model(model), provider="scripted"))
+
+
+@pytest.fixture
+def seeded(client):
+    assert client.post("/api/seed").json()["formed"] > 0
+    return client
+
+
+def test_the_page_and_status_are_served(client):
+    assert "AgentExp" in client.get("/").text
+    assert client.get("/static/app.js").status_code == 200
+    status = client.get("/api/status").json()
+    assert status["llm"]["provider"] == "scripted" and status["mechanism"].startswith("mech_")
+
+
+def test_compare_answers_with_and_without_experience(seeded, lib):
+    before = len(lib.store.list_usage())
+    data = seeded.post("/api/compare", json={"task": TASK}).json()
+    assert data["left"]["output"] == BAD and data["right"]["output"] == GOOD
+    guidance = data["right"]["guidance"]
+    assert guidance["items"] and "Experience from earlier tasks" in guidance["rendered"]
+    funnel = data["right"]["funnel"]
+    assert funnel["retrieved"] >= funnel["selected"] >= funnel["supplied"] > 0
+    # One consultation recorded; inspection for the funnel records none, and no unit changed.
+    assert len(lib.store.list_usage()) == before + 1
+    assert lib.units(status="candidate") == []
+    # No family given: the one most supplied units share is suggested for learning.
+    assert data["suggested_family"] == "python-test-repair"
+
+
+def test_disagreeing_verdicts_are_flagged_and_learning_can_skip_admission(seeded, lib):
+    cid = seeded.post("/api/compare", json={"task": TASK}).json()["id"]
+    human = seeded.post("/api/judge", json={"compare_id": cid, "side": "left", "success": True}).json()
+    assert human["conflict"] is False
+    model = seeded.post("/api/judge", json={"compare_id": cid, "side": "left", "auto": True}).json()
+    assert model["success"] is False and model["conflict"] is True
+    learned = seeded.post("/api/learn", json={"compare_id": cid, "maintain": False,
+                                              "task_family": "web-family"}).json()
+    assert learned["formed"] and learned["decisions"] == []
+    units = [lib.get(u["id"]) for u in learned["formed"]]
+    assert {u.status for u in units} == {"candidate"}
+    assert {u.task_family for u in units} == {"web-family"}
+
+
+def test_judging_and_learning_close_the_loop(seeded, lib):
+    data = seeded.post("/api/compare", json={"task": TASK, "task_family": "python-test-repair"}).json()
+    cid = data["id"]
+    assert seeded.post("/api/learn", json={"compare_id": cid}).status_code == 422
+
+    right = seeded.post("/api/judge", json={"compare_id": cid, "side": "right", "success": True,
+                                            "feedback": "installed the declared package"}).json()
+    assert right["success"] and right["source"] == "human"
+    event = lib.store.list_usage()[-1]
+    assert event.outcome == "success" and event.applied == event.supplied
+
+    left = seeded.post("/api/judge", json={"compare_id": cid, "side": "left", "auto": True}).json()
+    assert left["success"] is False and left["source"] == "model"
+
+    learned = seeded.post("/api/learn", json={"compare_id": cid}).json()
+    assert learned["formed"] and learned["decisions"]
+    assert lib.store.list_usage()[-1].trajectory_id is not None
+    assert seeded.post("/api/learn", json={"compare_id": cid}).status_code == 409
+
+
+def test_search_inspects_without_recording_use(seeded, lib):
+    before = len(lib.store.list_usage())
+    data = seeded.post("/api/search", json={"query": TASK}).json()
+    assert data["candidates"] and data["decision"] == "use"
+    assert {c["outcome"] for c in data["candidates"]} <= {"selected", "excluded", "not reached"}
+    assert data["guidance"]["rendered"]
+    assert len(lib.store.list_usage()) == before
+
+
+def test_unit_details_show_keys_evidence_and_history(seeded):
+    units = seeded.get("/api/units", params={"status": "admitted"}).json()
+    assert units and all(u["status"] == "admitted" for u in units)
+    detail = seeded.get(f"/api/units/{units[0]['id']}").json()
+    assert detail["keys"] and detail["history"] and detail["summary"]["id"] == units[0]["id"]
+    assert all(e["steps"] for e in detail["evidence"])
+    assert seeded.get("/api/units/exp_missing").status_code == 404
+
+
+def test_trajectories_are_formed_from_pasted_json(client, lib):
+    trajectory = {
+        "task": "Make the failing tests pass",
+        "steps": [
+            {"action": "run: pytest", "observation": "ModuleNotFoundError: No module named 'yaml'",
+             "error": "ModuleNotFoundError: No module named 'yaml'"},
+            {"action": "run: pip install -e .", "observation": "installed"},
+            {"action": "run: pytest", "observation": "3 passed"},
+        ],
+        "outcome": "success",
+    }
+    data = client.post("/api/trajectories", json={"content": json.dumps(trajectory)}).json()
+    assert data["formed"] and lib.store.get_trajectory(data["trajectory_id"])
+    messages = [
+        {"role": "user", "content": "Fix the tests"},
+        {"role": "assistant", "content": None, "tool_calls": [{"id": "1", "type": "function",
+         "function": {"name": "bash", "arguments": "{\"cmd\": \"pytest\"}"}}]},
+        {"role": "tool", "tool_call_id": "1", "content": "3 passed"},
+    ]
+    ok = client.post("/api/trajectories", json={"format": "openai", "content": json.dumps(messages),
+                                                "outcome": "success"})
+    assert ok.status_code == 200
+    bad = client.post("/api/trajectories", json={"content": "not json"})
+    assert bad.status_code == 422
+
+
+def test_maintenance_previews_before_applying(client, lib):
+    client.post("/api/trajectories", json={"content": json.dumps({
+        "task": "t", "outcome": "success",
+        "steps": [{"action": "run: pip install -e .", "observation": "ok"}]}), "maintain": False})
+    preview = client.post("/api/maintain", json={"dry_run": True}).json()
+    assert preview["applied"] is False and lib.units(status="admitted") == []
+    applied = client.post("/api/maintain", json={"dry_run": False}).json()
+    assert applied["applied"] is True
+
+
+def test_batch_evaluation_runs_on_a_copy(seeded, lib):
+    before = sorted((u.id, u.version, u.status) for u in lib.units())
+    usage = len(lib.store.list_usage())
+    job = seeded.post("/api/eval", json={"tasks": [{"task": TASK}, {"task": TASK + " again"}]}).json()
+    assert job["status"] == "running" and job["total"] == 4
+    for _ in range(200):
+        job = seeded.get(f"/api/eval/{job['id']}").json()
+        if job["status"] != "running":
+            break
+        time.sleep(0.05)
+    assert job["status"] == "finished" and job["done"] == 4, job["error"]
+    data = job["result"]
+    assert data["success"]["a"] == 1.0 and data["success"]["b"] == 0.0
+    assert len(data["transitions"]["only_with"]) == 2
+    assert sorted((u.id, u.version, u.status) for u in lib.units()) == before
+    assert len(lib.store.list_usage()) == usage
+
+
+def _finish(client, path, job):
+    for _ in range(200):
+        job = client.get(f"{path}/{job['id']}").json()
+        if job["status"] != "running":
+            break
+        time.sleep(0.05)
+    assert job["status"] == "finished", job["error"]
+    return job
+
+
+def test_assessment_audits_each_declared_question_on_a_copy(seeded, lib):
+    before = sorted((u.id, u.version, u.status) for u in lib.units())
+    usage = len(lib.store.list_usage())
+    unit = next(u for u in lib.units(status="admitted") if u.form == "semantic")
+    reference = {
+        "evidential_support": {
+            unit.id: [{"claim_id": "s1", "text": "ModuleNotFoundError", "kind": "observation"}]
+        },
+        "actionability": {
+            unit.id: {
+                "decisions": [
+                    {"decision_id": "d1", "description": "what to run", "keywords": ["install"]},
+                    {"decision_id": "d2", "description": "which version", "keywords": ["semver"]},
+                ]
+            }
+        },
+        "coverage": [
+            {"requirement_id": "r1", "description": "install deps", "keywords": ["install"]},
+            {"requirement_id": "r2", "description": "roll back", "keywords": ["rollback"]},
+        ],
+        "validity": {"known_invalid": ["exp_gone"], "required_valid": [unit.id]},
+    }
+    body = {"reference": reference, "coherence": True, "queries": ["Rotate TLS certificates"]}
+    job = seeded.post("/api/assess", json=body).json()
+    assert job["status"] == "running"
+    result = _finish(seeded, "/api/assess", job)["result"]
+    assert result["review"]["reviewed"] == 0 and result["queries"] == 1
+    assert {f["kind"] for f in result["findings"]} >= {"unreachable"}
+    data = result["audit"]
+    report = data["report"]
+    # Declared questions are audited, the others are not, and nothing is collapsed.
+    assert report["correctness"] == {} and report["applicability"] == {}
+    action = report["actionability"][unit.id]
+    assert (action["answered"], action["missing"], action["answered_rate"]) == (1, 1, 0.5)
+    assert report["evidential_support"][unit.id]["observations"]["total"] == 1
+    assert report["coverage"]["covered"] == 1 and report["coverage"]["uncovered"] == 1
+    assert report["validity"]["selective_repair_success"] is True
+    # Coherence runs without a reference, over discovered pairs, by relations alone.
+    assert report["coherence"]["scorer"] == "relations" and report["coherence"]["denominator"] > 0
+    assert data["units"][unit.id]["status"] == "admitted"
+    assert result["cost"]["llm_calls"] == 0
+    # A second audit compares coherence with the first.
+    job = seeded.post("/api/assess", json={"coherence": True}).json()
+    again = _finish(seeded, "/api/assess", job)["result"]
+    assert again["audit"]["report"]["coherence_revision"]["before_conflicts"] == 0
+    assert sorted((u.id, u.version, u.status) for u in lib.units()) == before
+    assert len(lib.store.list_usage()) == usage
+
+
+def test_assessment_refuses_a_malformed_reference(seeded):
+    res = seeded.post("/api/assess", json={"reference": {"corectness": {}}})
+    assert res.status_code == 422 and "corectness" in res.json()["detail"]
+    res = seeded.post("/api/assess", json={"reference": {"correctness": {"exp_nope": []}}})
+    assert res.status_code == 422 and "exp_nope" in res.json()["detail"]
+
+
+def test_experience_page_groups_cards_with_their_sources(seeded, lib):
+    data = seeded.get("/api/experience").json()
+    admitted = lib.units(status="admitted")
+    assert data["overview"]["units"] == len(admitted) > 0
+    assert data["overview"]["trajectories"] >= 2
+    cards = [c for g in data["groups"] for c in g["units"]]
+    assert {c["id"] for c in cards} == {u.id for u in admitted}
+    assert {g["family"] for g in data["groups"]} >= {"python-test-repair"}
+    procedure = next(c for c in cards if c["form"] == "procedural")
+    assert procedure["guidance"]["steps"]
+    for card in cards:
+        assert card["sources"] and all(s["task"] and s["steps"] for s in card["sources"])
+        assert set(card["usage"]) == {"supplied", "applied", "success"}
+    lessons = seeded.get("/api/experience", params={"form": "semantic", "sort": "recent"}).json()
+    assert all(c["form"] == "semantic" for g in lessons["groups"] for c in g["units"])
+    assert seeded.get("/api/experience", params={"q": "no such text"}).json()["groups"] == []
+
+
+# --- theory learning ------------------------------------------------------------------------
+
+ARTICLE = """# Fixing test failures
+
+## Dependencies
+
+When tests fail with ModuleNotFoundError, read the declared dependencies before editing code.
+"""
+READ = {
+    "lessons": [{
+        "text": "On ModuleNotFoundError, read the declared dependencies before editing code.",
+        "when": "A Python test run fails with ModuleNotFoundError",
+        "evidence_spans": [[0, 0]],
+        "quote": "read the declared dependencies before editing code",
+    }],
+    "procedures": [],
+}
+
+
+REVIEW = {
+    "scores": [
+        {"criterion": c, "score": 4, "comment": "ok"}
+        for c in [
+            "evidential_support",
+            "actionability",
+            "applicability",
+            "reasoning",
+            "generality",
+        ]
+    ],
+    "feedback": "Clear and grounded; state when not to follow it.",
+}
+
+
+@pytest.fixture
+def reading_client():
+    def respond(prompt):
+        return json.dumps(REVIEW if prompt.startswith("You review") else READ)
+
+    lib = ExperienceLibrary.open(":memory:", llm=ScriptedLLM(respond))
+    return lib, TestClient(create_app(lib, lib.llm, provider="scripted"))
+
+
+def test_documents_are_read_from_pasted_text(reading_client):
+    lib, client = reading_client
+    data = client.post("/api/documents", json={"text": ARTICLE, "source": "notes",
+                                               "task_family": "python-test-repair"}).json()
+    assert data["document"]["title"] == "Fixing test failures"
+    assert data["document"]["passages"] == 1
+    assert [d["operation"] for d in data["decisions"]] == ["admit"]
+    unit = data["formed"][0]
+    assert unit["source"] == "doc:Fixing test failures"
+    assert unit["evidence"][0]["document"]["source"] == "notes"
+    assert "quote:" in unit["evidence"][0]["note"]
+    assert unit["review"]["score"] == 4.0 and "when not to follow" in unit["review"]["feedback"]
+    assert len(unit["review"]["criteria"]) == 5
+    assert lib.store.get_trajectory(data["trajectory_id"])
+    cards = client.get("/api/experience").json()["groups"][0]["units"]
+    assert cards[0]["sources"][0]["document"]["title"] == "Fixing test failures"
+
+
+def test_documents_are_read_from_uploaded_files_and_urls(reading_client, monkeypatch):
+    import base64
+
+    from agentexp.web import app as web_app
+
+    lib, client = reading_client
+    upload = {"kind": "file", "filename": "guide.md", "maintain": False,
+              "data_base64": base64.b64encode(ARTICLE.encode()).decode()}
+    data = client.post("/api/documents", json={**upload, "review": False}).json()
+    assert data["formed"][0]["status"] == "candidate" and data["decisions"] == []
+    assert data["formed"][0]["review"] is None
+    assert client.get("/api/experience").json()["groups"] == []
+    assert client.get("/api/experience?candidates=true").json()["overview"]["units"] == 1
+
+    monkeypatch.setattr(web_app, "fetch_url", lambda url, title=None: web_app.read_text(
+        ARTICLE, title=title, source=url))
+    data = client.post("/api/documents", json={"kind": "url", "url": "https://example.org/a"}).json()
+    assert data["document"]["source"] == "https://example.org/a"
+
+
+def test_existing_experience_is_reviewed_from_the_page(reading_client):
+    lib, client = reading_client
+    client.post("/api/documents", json={"text": ARTICLE, "review": False})
+    [unit] = lib.units()
+    job = client.post("/api/assess", json={"review": "missing"}).json()
+    assert job["stage"] == "review" and job["total"] == 1
+    result = _finish(client, "/api/assess", job)["result"]
+    assert result["review"] == {"reviewed": 1, "skipped": 0, "errors": []}
+    assert result["audit"] is None and result["cost"]["llm_calls"] == 1
+    assert lib.get(unit.id) == unit  # the review is a record; the unit is untouched
+    job = client.post("/api/assess", json={"review": "missing"}).json()
+    again = _finish(client, "/api/assess", job)
+    assert again["result"]["review"]["reviewed"] == 0 and again["result"]["review"]["skipped"] == 1
+    xp = client.get("/api/experience?candidates=true&sort=review").json()
+    assert xp["overview"]["reviewed"] == 1 and xp["overview"]["review"] == 4.0
+    assert xp["groups"][0]["units"][0]["review"]["feedback"]
+    quality = client.get("/api/quality").json()
+    reviews = quality["reviews"]
+    assert reviews["units"] == 1 and reviews["reviewed"] == 1 and reviews["score"] == 4.0
+    assert reviews["bands"] == {"good": 1, "warn": 0, "bad": 0}
+    assert len(reviews["criteria"]) == 5 and reviews["lowest"][0]["feedback"]
+    assert [c["survey"] for c in quality["criteria"]] == [True, True, True, False, False]
+    assert client.get(f"/api/units/{unit.id}").json()["summary"]["review"]["score"] == 4.0
+
+
+def test_unreadable_documents_are_refused(reading_client):
+    _, client = reading_client
+    assert client.post("/api/documents", json={"text": "  "}).status_code == 422
+    assert client.post("/api/documents", json={"kind": "file"}).status_code == 422
+    bad = {"kind": "file", "filename": "x.txt", "data_base64": "***"}
+    assert client.post("/api/documents", json=bad).status_code == 422
+    url = client.post("/api/documents", json={"kind": "url", "url": "ftp://example.org/a"})
+    assert url.status_code == 422 and "http" in url.json()["detail"]
+
+
+# --- settings ---------------------------------------------------------------------------------
+
+
+def _settings_app(tmp_path, monkeypatch):
+    from agentexp.web.settings import UISettings, key_status
+
+    for name in key_status():  # keys the page sets are restored after the test
+        monkeypatch.setenv(name, "")
+        monkeypatch.delenv(name)
+    built = []
+
+    def factory(settings, reindex):
+        from agentexp.web.settings import default_factory
+
+        monkeypatch.setattr("agentexp.web.settings.build_llm", lambda s: Model(model))
+        lib, llm = default_factory(settings, reindex)
+        built.append((settings, reindex))
+        return lib, llm
+
+    first = str(tmp_path / "first.db")
+    lib = ExperienceLibrary.open(first)
+    settings = UISettings(db=first, llm_provider="deepseek").opened()
+    app = create_app(
+        lib,
+        Model(model),
+        provider="deepseek",
+        settings=settings,
+        factory=factory,
+        config_file=tmp_path / "settings.yaml",
+    )
+    return TestClient(app), built, first
+
+
+def test_settings_are_shown_without_key_values(tmp_path, monkeypatch):
+    c, _, first = _settings_app(tmp_path, monkeypatch)
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-secret")
+    data = c.get("/api/settings").json()
+    assert data["editable"] and data["settings"]["db"] == first and data["db_exists"]
+    assert data["keys"]["OPENAI_API_KEY"] is True and data["keys"]["DEEPSEEK_API_KEY"] is False
+    assert "sk-secret" not in json.dumps(data)
+    assert data["llm_providers"]["deepseek"] == "DEEPSEEK_API_KEY"
+
+
+def test_saving_settings_switches_the_library_and_persists_them(tmp_path, monkeypatch):
+    c, built, first = _settings_app(tmp_path, monkeypatch)
+    c.post("/api/seed", json={})
+    assert c.get("/api/status").json()["stats"]["units"]
+    second = str(tmp_path / "second.db")
+    body = c.get("/api/settings").json()["settings"] | {"db": second, "llm_model": "deepseek-chat"}
+    res = c.post(
+        "/api/settings", json={"settings": body, "api_keys": {"DEEPSEEK_API_KEY": "sk-new"}}
+    )
+    assert res.status_code == 200, res.text
+    data = res.json()
+    assert data["settings"]["recent"][:2] == [second, first]
+    assert data["keys"]["DEEPSEEK_API_KEY"] is True
+    assert "sk-new" not in res.text
+    saved = yaml.safe_load((tmp_path / "settings.yaml").read_text(encoding="utf-8"))
+    assert saved["db"] == second and saved["llm"]["model"] == "deepseek-chat"
+    assert "sk-new" not in json.dumps(saved) and "sk-new" not in (tmp_path / "settings.yaml").read_text()
+    assert not c.get("/api/status").json()["stats"]["units"].get("admitted")  # the new, empty one
+    assert built[-1][0].db == second
+
+
+def test_settings_refuse_unknown_variables_and_missing_folders(tmp_path, monkeypatch):
+    c, _, _ = _settings_app(tmp_path, monkeypatch)
+    body = c.get("/api/settings").json()["settings"]
+    res = c.post("/api/settings", json={"settings": body, "api_keys": {"PATH": "/evil"}})
+    assert res.status_code == 422 and "PATH" in res.json()["detail"]["message"]
+    missing = body | {"db": str(tmp_path / "nope" / "x.db")}
+    res = c.post("/api/settings", json={"settings": missing})
+    assert res.status_code == 422 and res.json()["detail"]["code"] == "db"
+
+
+def test_a_different_embedder_asks_before_reindexing(tmp_path, monkeypatch):
+    from helpers import FakeEmbedder
+
+    c, built, first = _settings_app(tmp_path, monkeypatch)
+    c.post("/api/seed", json={})
+
+    def other(spec):
+        return FakeEmbedder(name="other")
+
+    monkeypatch.setattr("agentexp.llm.specs.embedder_from_spec", other)
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
+    body = c.get("/api/settings").json()["settings"] | {"embedder_provider": "openai"}
+    res = c.post("/api/settings", json={"settings": body})
+    assert res.status_code == 422 and res.json()["detail"]["code"] == "embedder_mismatch"
+    res = c.post("/api/settings", json={"settings": body, "reindex": True})
+    assert res.status_code == 200 and built[-1][1] is True
+    assert c.get("/api/status").json()["embedder"] == "other"
+
+
+def test_testing_the_model_reports_errors_instead_of_failing(tmp_path, monkeypatch):
+    c, _, _ = _settings_app(tmp_path, monkeypatch)
+    body = c.get("/api/settings").json()["settings"]
+    monkeypatch.setattr("agentexp.web.app.build_llm", lambda s: Model(lambda p: "OK"))
+    assert c.post("/api/settings/test", json={"settings": body}).json()["reply"] == "OK"
+
+    def broken(prompt):
+        raise RuntimeError("401 Incorrect API key provided: sk-typo-123")
+
+    monkeypatch.setattr("agentexp.web.app.build_llm", lambda s: ScriptedLLM(broken))
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "sk-original-good")
+    keys = {"DEEPSEEK_API_KEY": "sk-typo-123"}
+    data = c.post("/api/settings/test", json={"settings": body, "api_keys": keys}).json()
+    assert not data["ok"] and "401" in data["error"] and "sk-typo-123" not in data["error"]
+    assert os.environ.get("DEEPSEEK_API_KEY") == "sk-original-good"
+
+
+def test_an_embedded_app_has_read_only_settings(client):
+    data = client.get("/api/settings").json()
+    assert not data["editable"] and data["settings"]["llm_provider"] == "scripted"
+    res = client.post("/api/settings", json={"settings": data["settings"]})
+    assert res.status_code == 403
+
+
+def test_a_missing_key_is_named_before_any_client_is_built(tmp_path, monkeypatch):
+    from agentexp.web.settings import SettingsError, UISettings, default_factory
+
+    monkeypatch.delenv("DEEPSEEK_API_KEY", raising=False)
+    with pytest.raises(SettingsError, match="DEEPSEEK_API_KEY") as caught:
+        default_factory(UISettings(db=str(tmp_path / "x.db"), llm_provider="deepseek"))
+    assert caught.value.code == "llm_key"
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "sk-test")
+    with pytest.raises(SettingsError, match="DASHSCOPE_API_KEY"):
+        default_factory(
+            UISettings(db=str(tmp_path / "x.db"), llm_provider="deepseek", embedder_provider="aliyun")
+        )

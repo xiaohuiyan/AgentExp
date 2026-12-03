@@ -368,14 +368,15 @@ def evaluate_coherence(
     detector: ConflictDetector | None = None,
     llm: LLM | None = None,
     reference_description: str = "unit groups with overlapping conditions",
+    progress: Callable[[], None] | None = None,
 ) -> CoherenceResult:
     """Audit repository coherence across unit groups with overlapping conditions (§7.2.2).
 
     Distinguishes true conflicts from permitted alternatives or condition-separated rules.
     Computes ConInstruct-style precision, recall, and F1 when ``ground_truth_conflict`` is
-    annotated on any group.
+    annotated on any group. ``progress`` is called once after each group is judged.
     """
-    audit_groups = list(groups) if groups is not None else _discover_candidate_groups(store)
+    audit_groups = list(groups) if groups is not None else candidate_groups(store)
     scorer = (
         "custom_detector"
         if detector is not None
@@ -384,70 +385,9 @@ def evaluate_coherence(
 
     verdicts: list[GroupCoherenceVerdict] = []
     for group in audit_groups:
-        if not group.conditions_overlap:
-            verdicts.append(
-                GroupCoherenceVerdict(
-                    group_id=group.group_id,
-                    unit_ids=list(group.unit_ids),
-                    decision=group.decision,
-                    status="compatible",
-                    ground_truth_conflict=group.ground_truth_conflict,
-                    reason="conditions do not overlap; rules are separated by scope",
-                )
-            )
-            continue
-
-        resolved_units: list[ExperienceUnit] = []
-        missing_ids: list[str] = []
-        for uid in group.unit_ids:
-            u = store.get_unit(uid)
-            if u is None:
-                missing_ids.append(uid)
-            else:
-                resolved_units.append(u)
-
-        if missing_ids:
-            verdicts.append(
-                GroupCoherenceVerdict(
-                    group_id=group.group_id,
-                    unit_ids=list(group.unit_ids),
-                    decision=group.decision,
-                    status="unresolved",
-                    ground_truth_conflict=group.ground_truth_conflict,
-                    reason=f"units missing from store: {missing_ids}",
-                )
-            )
-            continue
-
-        admitted_units = [u for u in resolved_units if u.status == "admitted"]
-        if len(admitted_units) < 2:
-            verdicts.append(
-                GroupCoherenceVerdict(
-                    group_id=group.group_id,
-                    unit_ids=list(group.unit_ids),
-                    decision=group.decision,
-                    status="compatible",
-                    ground_truth_conflict=group.ground_truth_conflict,
-                    reason="fewer than two units remain admitted",
-                )
-            )
-            continue
-
-        if detector is not None:
-            coh_status, reason = detector(admitted_units, group, store)
-        else:
-            coh_status, reason = _default_conflict_check(admitted_units, group, store, llm)
-
-        verdicts.append(
-            GroupCoherenceVerdict(
-                group_id=group.group_id,
-                unit_ids=list(group.unit_ids),
-                decision=group.decision,
-                status=coh_status,
-                ground_truth_conflict=group.ground_truth_conflict,
-                reason=reason,
-            )
-        )
+        verdicts.append(_judge_group(store, group, detector, llm))
+        if progress is not None:
+            progress()
 
     detector_metrics = _compute_detector_metrics(verdicts)
 
@@ -463,8 +403,49 @@ def evaluate_coherence(
     )
 
 
-def _discover_candidate_groups(store: GraphStore) -> list[UnitGroup]:
-    """Build candidate overlapping-condition pairs from admitted units and graph relations."""
+def _judge_group(
+    store: GraphStore,
+    group: UnitGroup,
+    detector: ConflictDetector | None,
+    llm: LLM | None,
+) -> GroupCoherenceVerdict:
+    def verdict(status: CoherenceStatus, reason: str) -> GroupCoherenceVerdict:
+        return GroupCoherenceVerdict(
+            group_id=group.group_id,
+            unit_ids=list(group.unit_ids),
+            decision=group.decision,
+            status=status,
+            ground_truth_conflict=group.ground_truth_conflict,
+            reason=reason,
+        )
+
+    if not group.conditions_overlap:
+        return verdict("compatible", "conditions do not overlap; rules are separated by scope")
+
+    resolved_units: list[ExperienceUnit] = []
+    missing_ids: list[str] = []
+    for uid in group.unit_ids:
+        u = store.get_unit(uid)
+        if u is None:
+            missing_ids.append(uid)
+        else:
+            resolved_units.append(u)
+    if missing_ids:
+        return verdict("unresolved", f"units missing from store: {missing_ids}")
+
+    admitted_units = [u for u in resolved_units if u.status == "admitted"]
+    if len(admitted_units) < 2:
+        return verdict("compatible", "fewer than two units remain admitted")
+
+    if detector is not None:
+        return verdict(*detector(admitted_units, group, store))
+    return verdict(*_default_conflict_check(admitted_units, group, store, llm))
+
+
+def candidate_groups(store: GraphStore) -> list[UnitGroup]:
+    """Candidate overlapping-condition pairs of admitted units: pairs joined by a conflict
+    relation first, then pairs sharing a task family or most of their ``when`` words. This is
+    what ``evaluate_coherence`` audits when no groups are declared."""
     admitted = store.list_units(status="admitted")
     by_id = {u.id: u for u in admitted}
     seen_pairs: set[tuple[str, str]] = set()

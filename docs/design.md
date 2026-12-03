@@ -50,6 +50,14 @@ Where guidance comes from is recorded as `origin`: `agent_formed`, `human_author
 trajectories; they enter the library through import and admission, never through formation,
 and usually carry no recorded evidence.
 
+Articles and papers are written-down experience too: what others did and found. Reading one is
+an episode of its own, so a document enters as a **reading trajectory**, one step per passage
+with the passage text as its observation (`tags=["document"]`, outcome `unknown`). Units
+learned from it cite passage spans like any other evidence, so invariant 4 holds unchanged;
+they are recorded as `origin="imported"`, `source="doc:<title>"`, and carry no outcome label,
+because nothing read has yet been observed to work. Their use is then measured like any
+other unit's, and the reading trajectory can be invalidated like any other source.
+
 ## 2. Lifecycle
 
 The library implements the four lifecycle functions of the survey as separate packages:
@@ -130,8 +138,9 @@ ExperienceUnit
   types ⊆ {success, failure, comparative, corrective}
   granularity = task | subtask | step
   guidance  (g): Precedent(trajectory_id, step_span, summary)
-               | Lesson(text)
-               | Procedure(name, steps, params, preconditions, termination, code?)
+               | Lesson(text, analysis, reasoning)
+               | Procedure(name, steps, params, preconditions, termination, code?,
+                           analysis, reasoning)
   conditions (c): Conditions(when, items: [Condition(kind, statement, essential)])
                   kind = task | environment | tool | permission | executor
   evidence  (e): [EvidenceRef(trajectory_id, step_span, role = supports | contradicts, derived)]
@@ -140,7 +149,8 @@ ExperienceUnit
   reminder?        one line restated at the end of each request while the unit is in use
   status = candidate | deferred | admitted | rejected | retired
   origin = agent_formed | human_authored | imported
-  source?          where it entered when not formed here: skills:<dir> | pack:<file>
+  source?          where it entered when not formed from an episode here:
+                   skills:<dir> | pack:<file> | doc:<title>
   lineage          ids of the units it absorbed or was merged from
   producers        executor models whose trajectories it was formed from
   mechanism_id?    the learning mechanism it was formed under (section 13); none if imported
@@ -165,7 +175,9 @@ embedding neighbor, and an LLM-proposed dependency have different evidential sup
 Node kinds: `experience` and `trajectory`. Access points — task descriptions, condition
 descriptions, observed symptoms (error signatures), and guidance text — are *index keys*
 attached to a unit; they play the role of the survey's access-point layer without being
-separate nodes.
+separate nodes. A unit learned from a document is keyed by the sections of the passages it
+cites, not by the reading trajectory's task (`Read: <title>`): that task is shared by
+everything learned from the document and would file every unit under any mention of its title.
 
 | Group | Relation types | Use |
 |---|---|---|
@@ -187,8 +199,10 @@ nestable transactions (nested levels are savepoints).
 The default `SQLiteGraphStore` needs no external service: one file (or `":memory:"` for
 tests), `units` / `trajectories` / `relations` / `history` / `keys` / `usage` tables with JSON
 payloads, an FTS5 table over key text, and exact cosine search over key vectors with numpy.
-Lexical search and the hashing embedder drop function words, which would otherwise match
-nearly every key.
+Retrieval is BM25 over index keys by default: a library has no embedder unless one is given,
+and then keys carry no vectors. Key text is tokenized by `agentexp.text.content_words` before
+it reaches FTS5 (function words dropped; CJK runs segmented into words by `jieba` when it is
+installed, otherwise into character bigrams). A version-1 library is re-tokenized on open.
 
 Other backends (Neo4j, Kuzu, a vector database for large libraries) implement the same
 protocol.
@@ -209,11 +223,38 @@ protocol.
 LLM-backed formers ask for structured output and validate it; malformed output yields no
 candidates rather than a guess. `agentexp.formation.checks` enforces invariants 4 and 5.
 
+A directive alone ("run X before Y") helps only a task that looks like the one it came from.
+What transfers is the understanding behind it, so lessons and procedures carry two optional
+fields beside the directive: `analysis`, the problem behind it (what goes wrong, why, and how
+it shows up, in general terms), and `reasoning`, the decision process (the signals to check,
+the alternatives and why they lose, the trade-off, and when not to follow it). LLM-backed
+formers ask for both, grounded in the same evidence as the directive, and ask for one complete
+unit per problem rather than one per observation. `guidance_text()` renders them as `Why:` and
+`How to decide:` lines after the directive, so retrieval, selection budgets, support checks, and
+adaptation see them like the rest of the guidance. Consolidation carries them into the merged
+unit; refinement that revises a directive keeps them unless it replaces them.
+
 Import paths do not go through formation: `import_skills()` reads Agent Skills folders
 (`SKILL.md` with YAML front matter) as `human_authored` procedural candidates, and
 `import_pack()` reads JSONL packs exported by another library. A pack's claims about authorship
 and evidence come from a library this one cannot check, so unless `trust_packs` is set its
 units are admitted only on a paired or collection check and otherwise stay deferred.
+
+Learning from reading (`agentexp.io.documents`, `ExperienceLibrary.learn_from_document()`)
+does go through formation, with one former only. `DocumentFormer` reads the reading trajectory
+in windows of consecutive passages (each asked for what is left of `max_units` shared evenly by
+the windows still to read, so every part of a long document gets its share and a short one read
+in one window may yield all of `max_units`) and proposes lessons and procedures an agent can act on, not
+summaries of findings; a reported result becomes a conditional recommendation scoped to the
+document's setting. Each item cites passage spans and quotes one of them verbatim; an item whose
+quote is not in the passages it cites is dropped. Each candidate that passes the formation
+checks is then reviewed after it is stored (on by default, `review=False` turns it off): the
+model's review of section 12, whose calls count as evaluation cost, not formation. A document that would take more than
+`max_windows` model calls is refused rather than truncated. Reading trajectories are excluded
+from the history that trajectory formers compare against. Admission passes them on the support
+check (with `judge_support`, the judge reads the cited passages) and records that they are not
+yet observed in execution; maintenance treats a unit left without passages, after
+`invalidate()`, like a formed unit left without evidence.
 
 ## 7. Utilization
 
@@ -326,11 +367,9 @@ runner, a paired check confirms it first, and a check that finds a gain keeps th
 success rate when applied only flags the unit for review. With `block_per_recipient` (the
 default), a unit whose gain is confidently none for one role or executor alone, under the same
 thresholds, is flagged `blocked_for:<role|executor>:<name>` and no longer supplied there, while
-other recipients keep receiving it; a rollback lifts the block. `audit(queries)`
-reports such units as `unreachable` over a representative query set, together with `long`
-guidance and `bound` units, whose guidance or conditions copy a long run from their source
-task (not abstracted from it) or from a held-out query (leaked into the library). Findings
-are advisory and change nothing; the first remedy for an unreachable unit is its index keys.
+other recipients keep receiving it; a rollback lifts the block. The structural diagnostics of
+section 12 report such units as `unreachable` over a representative query set; the first remedy
+for one is its index keys.
 
 Retirement has three tiers (survey section 6.4), which save different costs and keep different
 routes back:
@@ -394,8 +433,9 @@ same reuse budget with `compare_access`, and watch for a rise-then-decline with
 
 `LLM` and `Embedder` are small protocols. Shipped implementations: `AnthropicLLM`,
 `OpenAICompatLLM` (OpenAI and any compatible endpoint), `OpenAICompatEmbedder`,
-`SentenceTransformerEmbedder` (optional extra), and the deterministic `ScriptedLLM` and
-`HashEmbedder` used by the tests and the offline quickstart.
+`SentenceTransformerEmbedder` (optional extra), and the deterministic `ScriptedLLM` used by
+the tests. No embedder (`"bm25"`) is the default and needs no model or network; the test
+suite's `FakeEmbedder` exercises the vector path.
 
 ## 11. Cost accounting
 
@@ -420,6 +460,40 @@ two kept in store metadata by the facade), and `agentexp stats` prints it.
 the repository against declared references (`IntrinsicQualityEvaluator`). The other protocols
 map comparisons to the three improvement claims, and each reports what a claim needs rather than
 one score.
+
+**Quality assessment.** `ExperienceLibrary.assess()` (CLI `agentexp assess`, web
+`POST /api/assess`; `evaluation/quality.py`) is the one entry for reading experience quality.
+It reports three readings side by side and never combines them, since a strength on one could
+hide a defect on another and a 1-5 reading is not a rate over a reference:
+
+- the **audit** (`intrinsic.py`): the seven §7.2 questions, each only against a
+  `QualityReference` declared beforehand and independently of the units (claims and tests,
+  required decisions, labeled contexts, requirements, validity lists; coherence may find its own
+  candidate groups). A question without a reference is not audited, and the report says so.
+- the **review** (`review.py`): the model reads each unit next to the evidence it cites
+  (passages of a document, or the action, observation, and error of execution steps under the
+  task and its outcome; a unit citing none is reviewed as such) and scores it 1-5, with a
+  comment each, on the three §7.2 questions it can read without a reference, under the same
+  names (`evidential_support` — e, `actionability` — g, `applicability` — c), plus
+  `reasoning` and `generality`, which lie outside §7.2, and gives feedback saying what to fix.
+  A review not given in valid form (a criterion missing or unknown, a score outside 1-5, empty
+  feedback) is left out and noted in `errors`.
+- the **diagnostics** (`diagnostics.py`): deterministic structural checks over admitted units:
+  `long` guidance, `bound` units whose guidance or conditions copy a long run from their source
+  task (not abstracted from it) or from a held-out query (leaked into the library), and, given a
+  representative query set, `unreachable` units no query brings into the candidate pool.
+
+Assessing changes no unit: no status, reliability, version, or history. The only records it
+writes are reviews, kept apart from the units (`Review`, store table `reviews`) and keyed by a
+hash of the unit's guidance and conditions: a review keeps applying through admission and other
+status changes and stops applying once a rewrite changes what it read (`current_reviews`).
+Reviews accumulate rather than overwrite; `review="missing"` reviews units without a current
+review, `"all"` reviews again. Admission, retrieval, and maintenance never consult them. They
+travel in JSONL packs with their units (without the exporter's mechanism id) and are removed by
+`purge`. Model calls count as evaluation cost (`costs()["evaluation"]`). Since this all lies
+outside the lifecycle packages, it is no part of the learning mechanism's id. Rubric 1 (inline
+`unit.review`, schema 2) is migrated into records with `faithfulness` renamed
+`evidential_support`.
 
 An evaluated agent is an `EvalAgent(task, library | None) -> Trajectory`: it may consult the
 library but not change it (a run that changes unit contents is refused). Every condition runs

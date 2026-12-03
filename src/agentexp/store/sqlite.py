@@ -3,6 +3,7 @@ over key vectors with numpy. Needs no external service."""
 
 from __future__ import annotations
 
+import json
 import sqlite3
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
@@ -12,12 +13,14 @@ import numpy as np
 
 from agentexp.model import (
     CheckLevel,
+    CriterionScore,
     ExperienceUnit,
     Form,
     HistoryRecord,
     Origin,
     Relation,
     RelationType,
+    Review,
     Status,
     Trajectory,
     UsageEvent,
@@ -26,7 +29,10 @@ from agentexp.model import (
 from agentexp.store.base import Direction, IndexKey
 from agentexp.text import content_words
 
-SCHEMA_VERSION = "1"
+SCHEMA_VERSION = "3"
+
+_RUBRIC_1 = {"faithfulness": "evidential_support"}
+"""Criteria renamed when the review rubric was aligned with the survey's §7.2 questions."""
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT);
@@ -53,6 +59,8 @@ CREATE TABLE IF NOT EXISTS usage_units (
     usage_id TEXT, unit_id TEXT, PRIMARY KEY (usage_id, unit_id)
 );
 CREATE INDEX IF NOT EXISTS usage_units_unit ON usage_units (unit_id);
+CREATE TABLE IF NOT EXISTS reviews (id TEXT PRIMARY KEY, unit_id TEXT, data TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS reviews_unit ON reviews (unit_id);
 """
 
 
@@ -73,6 +81,57 @@ class SQLiteGraphStore:
             "INSERT OR IGNORE INTO meta (key, value) VALUES ('schema_version', ?)",
             (SCHEMA_VERSION,),
         )
+        version = self.get_meta("schema_version")
+        if version != SCHEMA_VERSION:
+            self._migrate(version)
+
+    def _migrate(self, version: str | None) -> None:
+        """Version 2 stores index keys in FTS5 as word-segmented text (see ``agentexp.text``);
+        earlier libraries are re-tokenized from their stored key text. Version 3 keeps reviews
+        as their own records; a review stored inside a unit moves to the ``reviews`` table."""
+        before = int(version) if version and version.isdigit() else 1
+        with self.transaction():
+            if before < 2:
+                self._conn.execute("DELETE FROM keys_fts")
+                rows = self._conn.execute("SELECT unit_id, text FROM keys").fetchall()
+                for unit_id, text in rows:
+                    self._conn.execute(
+                        "INSERT INTO keys_fts (text, unit_id) VALUES (?, ?)",
+                        (" ".join(content_words(text)), unit_id),
+                    )
+            if before < 3:
+                self._move_inline_reviews()
+            self.set_meta("schema_version", SCHEMA_VERSION)
+
+    def _move_inline_reviews(self) -> None:
+        for (raw,) in self._conn.execute("SELECT data FROM units").fetchall():
+            data = json.loads(raw)
+            inline = data.get("review")
+            if not inline:
+                continue
+            unit = ExperienceUnit.model_validate(data)
+            criteria = [
+                CriterionScore.model_validate(
+                    {**c, "criterion": _RUBRIC_1.get(c["criterion"], c["criterion"])}
+                )
+                for c in inline.get("criteria", [])
+            ]
+            self.put_review(
+                Review(
+                    unit_id=unit.id,
+                    unit_version=unit.version,
+                    content_hash=unit.content_hash(),
+                    rubric=1,
+                    score=inline["score"],
+                    criteria=criteria,
+                    feedback=inline.get("feedback", ""),
+                    reviewer=inline.get("reviewer"),
+                    reviewed_at=inline.get("reviewed_at") or unit.updated_at,
+                )
+            )
+            self._conn.execute(
+                "UPDATE units SET data = ? WHERE id = ?", (unit.model_dump_json(), unit.id)
+            )
 
     def clone(self, path: str | Path = ":memory:") -> SQLiteGraphStore:
         """An independent copy of the whole store, for an evaluation condition or a trial that
@@ -211,8 +270,8 @@ class SQLiteGraphStore:
         return [HistoryRecord.model_validate_json(r[0]) for r in rows]
 
     def purge_unit(self, unit_id: str, reason: str) -> HistoryRecord:
-        """Erase a unit: its content, history snapshots, index keys, relations, and the text
-        adapted from it in usage events. One tombstone history record remains."""
+        """Erase a unit: its content, history snapshots, index keys, relations, reviews, and the
+        text adapted from it in usage events. One tombstone history record remains."""
         unit = self.get_unit(unit_id)
         if unit is None:
             raise KeyError(f"no unit {unit_id}")
@@ -235,6 +294,7 @@ class SQLiteGraphStore:
             self._conn.execute("DELETE FROM keys WHERE unit_id = ?", (unit_id,))
             self._conn.execute("DELETE FROM keys_fts WHERE unit_id = ?", (unit_id,))
             self._conn.execute("DELETE FROM relations WHERE src = ? OR dst = ?", (unit_id, unit_id))
+            self._conn.execute("DELETE FROM reviews WHERE unit_id = ?", (unit_id,))
             self._conn.execute(
                 "INSERT INTO history (unit_id, version, data) VALUES (?, ?, ?)",
                 (unit_id, tombstone.version, tombstone.model_dump_json()),
@@ -316,7 +376,8 @@ class SQLiteGraphStore:
                     (unit_id, key.kind, key.text, blob),
                 )
                 self._conn.execute(
-                    "INSERT INTO keys_fts (text, unit_id) VALUES (?, ?)", (key.text, unit_id)
+                    "INSERT INTO keys_fts (text, unit_id) VALUES (?, ?)",
+                    (" ".join(content_words(key.text)), unit_id),
                 )
             self._vector_cache = None
 
@@ -384,6 +445,25 @@ class SQLiteGraphStore:
                 matrix = np.zeros((0, 0), dtype=np.float32)
             self._vector_cache = (ids, matrix)
         return self._vector_cache
+
+    # --- reviews --------------------------------------------------------------------------
+
+    def put_review(self, review: Review) -> None:
+        with self.transaction():
+            self._conn.execute(
+                """INSERT INTO reviews (id, unit_id, data) VALUES (?, ?, ?)
+                   ON CONFLICT (id) DO NOTHING""",
+                (review.id, review.unit_id, review.model_dump_json()),
+            )
+
+    def reviews(self, unit_id: str | None = None) -> list[Review]:
+        if unit_id is None:
+            rows = self._conn.execute("SELECT data FROM reviews ORDER BY rowid")
+        else:
+            rows = self._conn.execute(
+                "SELECT data FROM reviews WHERE unit_id = ? ORDER BY rowid", (unit_id,)
+            )
+        return [Review.model_validate_json(r[0]) for r in rows]
 
     # --- usage ----------------------------------------------------------------------------
 

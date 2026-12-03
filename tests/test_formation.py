@@ -15,9 +15,11 @@ from agentexp.model import (
     Conditions,
     EvidenceRef,
     ExperienceUnit,
+    Feedback,
     Lesson,
     Precedent,
     Procedure,
+    Step,
     Trajectory,
 )
 
@@ -112,6 +114,8 @@ def test_reflective_former_maps_llm_lessons(repair_trajectory: Trajectory):
                     "lessons": [
                         {
                             "text": "Check declared dependencies and the active environment before changing application logic.",
+                            "analysis": "An import failure usually means a declared package is not installed.",
+                            "reasoning": "Editing code cannot fix a missing package; check the environment first.",
                             "when": "tests fail during import in a comparable setup",
                             "conditions": [
                                 {
@@ -136,6 +140,11 @@ def test_reflective_former_maps_llm_lessons(repair_trajectory: Trajectory):
     result = form(repair_trajectory, [ReflectiveLessonFormer(llm=llm)])
     [unit] = result.units
     assert unit.guidance.text.startswith("Check declared dependencies")
+    assert unit.guidance.analysis.startswith("An import failure")
+    assert unit.guidance_text().splitlines()[1:] == [
+        "Why: An import failure usually means a declared package is not installed.",
+        "How to decide: Editing code cannot fix a missing package; check the environment first.",
+    ]
     assert unit.evidence == [
         EvidenceRef(trajectory_id=repair_trajectory.id, step_span=(0, 2), derived=True)
     ]
@@ -253,3 +262,32 @@ def test_heuristic_formers_mark_environment_changes(repair_trajectory: Trajector
 def test_heuristic_procedure_is_named_after_its_task(repair_trajectory: Trajectory):
     [unit] = ProcedureFormer().form(repair_trajectory, FormationContext()).units
     assert unit.guidance_text().splitlines()[0] == repair_trajectory.task
+
+
+def test_single_turn_answers_form_a_precedent_of_the_answer_not_a_procedure():
+    answer = Trajectory(
+        task="Fix the failing import",
+        steps=[Step(action="answer", observation="Wrap the import in try/except.")],
+        output="Wrap the import in try/except.",
+        outcome="failure",
+        feedback=[Feedback(source="human", value=0.0, text="hides the missing dependency")],
+    )
+    succeeded = answer.model_copy(update={"outcome": "success"})
+    assert ProcedureFormer().form(succeeded, FormationContext()).units == []
+    [unit] = PrecedentFormer().form(answer, FormationContext()).units
+    assert "Answer: Wrap the import" in unit.guidance.summary
+    assert "Steps:" not in unit.guidance.summary
+    assert unit.guidance.summary.endswith("Feedback: hides the missing dependency")
+
+
+def test_guidance_without_analysis_renders_as_before():
+    assert Lesson(text="Pin it.").model_dump()["analysis"] == ""
+    unit = ExperienceUnit(guidance=Lesson(text="Pin it."), conditions=Conditions(when="w"))
+    assert unit.guidance_text() == "Pin it."
+    old = ExperienceUnit.model_validate(
+        {"guidance": {"kind": "lesson", "text": "Pin it."}, "conditions": {"when": "w"}}
+    )
+    assert old.guidance.reasoning == ""
+    procedure = Procedure(name="ship", description="d", steps=["a"], analysis="Because.")
+    unit = ExperienceUnit(guidance=procedure, conditions=Conditions(when="w"))
+    assert unit.guidance_text() == "ship\nd\nWhy: Because.\n1. a"

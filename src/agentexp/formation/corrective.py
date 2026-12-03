@@ -4,13 +4,13 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from pydantic import BaseModel
-
 from agentexp.formation.base import (
     CONDITION_KEY_HELP,
+    REASONING_HELP,
     ConditionOut,
     FormationContext,
     FormationResult,
+    ReasonedOut,
     modifies_environment,
     normalize_error,
     write_permission,
@@ -28,7 +28,7 @@ from agentexp.model import (
 )
 
 
-class _CorrectionOut(BaseModel):
+class _CorrectionOut(ReasonedOut):
     text: str
     when: str
     conditions: list[ConditionOut] = []
@@ -123,6 +123,7 @@ class CorrectiveFormer:
             [write_permission(essential=False)] if modifies_environment(fixing) else []
         )
         derived = False
+        analysis = reasoning = ""
         confirm = steps[repair.confirm_step].action
         if self.llm is not None:
             prompt = (
@@ -133,15 +134,19 @@ class CorrectiveFormer:
                 f"Error (step {repair.error_step}): {repair.error}\n"
                 f"Change that resolved it (step {repair.fix_step}): {fixing}\n"
                 f"Confirmation (step {repair.confirm_step}): {confirm}\n\n"
+                f"{REASONING_HELP} Here the analysis explains why the error occurred and why "
+                "the change resolved it; the reasoning, how to tell this cause from others that "
+                "produce the same error.\n\n"
                 f"{CONDITION_KEY_HELP}"
             )
             out = complete_json(self.llm, prompt, _CorrectionOut)
             if out is not None:
                 text, when = out.text, out.when
+                analysis, reasoning = out.analysis, out.reasoning
                 conditions = [c.to_condition() for c in out.conditions]
                 derived = True
         fix = ExperienceUnit(
-            guidance=Lesson(text=text),
+            guidance=Lesson(text=text, analysis=analysis, reasoning=reasoning),
             conditions=Conditions(when=when, items=conditions),
             evidence=[
                 EvidenceRef(

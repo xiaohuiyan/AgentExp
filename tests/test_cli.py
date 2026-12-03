@@ -32,19 +32,19 @@ def test_ingest_maintain_search_show(tmp_path, repair_trajectory):
     assert stats["costs"]["formation"]["seconds"] > 0
 
 
-def test_audit_reads_queries_as_lines_or_jsonl(tmp_path, repair_trajectory):
+def test_assess_reads_queries_as_lines_or_jsonl(tmp_path, repair_trajectory):
     db = str(tmp_path / "exp.db")
     path = tmp_path / "traj.json"
     path.write_text(repair_trajectory.model_dump_json(), encoding="utf-8")
     invoke("ingest", str(path), "--db", db)
     invoke("maintain", "--db", db)
-    assert "unreachable" not in invoke("audit", "--db", db)
+    assert "unreachable" not in invoke("assess", "--db", db)
     queries = tmp_path / "queries.jsonl"
     queries.write_text(
         'Deploy the flask app to staging\n{"prompt": "Rotate the TLS certificates"}\n',
         encoding="utf-8",
     )
-    out = invoke("audit", "--db", db, "--queries", str(queries))
+    out = invoke("assess", "--db", db, "--queries", str(queries))
     assert "unreachable" in out and "over 2 queries" in out
 
 
@@ -90,3 +90,84 @@ def test_export_and_import_pack(tmp_path, repair_trajectory):
     assert "unit" in invoke("export", pack, "--db", db)
     out = invoke("import-pack", pack, "--db", str(tmp_path / "b.db"))
     assert '"trajectory": 1' in out
+
+
+def test_ui_defaults_to_glm_and_needs_its_key(tmp_path, monkeypatch):
+    for name in ("ZHIPUAI_API_KEY", "GLM_API_KEY", "ZAI_API_KEY"):
+        monkeypatch.delenv(name, raising=False)
+    config = str(tmp_path / "settings.yaml")
+    result = runner.invoke(app, ["ui", "--db", str(tmp_path / "x.db"), "--config", config])
+    assert result.exit_code != 0 and "ZHIPUAI_API_KEY" in result.output
+
+
+def test_ui_starts_from_saved_settings_and_options_override_them(tmp_path, monkeypatch):
+    import uvicorn
+
+    from agentexp.llm.base import ScriptedLLM
+    from agentexp.web.settings import UISettings, save_settings
+
+    config = tmp_path / "settings.yaml"
+    saved_db = str(tmp_path / "saved.db")
+    save_settings(
+        UISettings(db=saved_db, llm_provider="deepseek", llm_model="m1", llm_base_url=""), config
+    )
+    served = []
+    monkeypatch.setattr(uvicorn, "run", lambda app, **kw: served.append(app))
+    monkeypatch.setattr(
+        "agentexp.web.settings.build_llm", lambda s: served.append(s) or ScriptedLLM(lambda p: "")
+    )
+    result = runner.invoke(app, ["ui", "--config", str(config)])
+    assert result.exit_code == 0, result.output
+    assert served[0].llm_spec == "deepseek:m1" and served[0].db == saved_db
+    other = str(tmp_path / "other.db")
+    result = runner.invoke(app, ["ui", "--config", str(config), "--db", other, "--llm", "glm"])
+    assert result.exit_code == 0, result.output
+    assert served[2].llm_spec == "glm" and served[2].db == other
+    assert served[2].recent[:2] == [other, saved_db]
+
+
+def test_read_learns_from_a_document(tmp_path, monkeypatch):
+    from agentexp import cli
+    from agentexp.llm.base import ScriptedLLM
+
+    assert runner.invoke(app, ["read", "x.md", "--db", str(tmp_path / "x.db")]).exit_code != 0
+    lesson = {
+        "text": "Read the declared dependencies before editing code.",
+        "when": "Tests fail with ModuleNotFoundError",
+        "evidence_spans": [[0, 0]],
+        "quote": "read the declared dependencies",
+    }
+    review = {
+        "scores": [
+            {"criterion": c, "score": 3}
+            for c in [
+                "evidential_support",
+                "actionability",
+                "applicability",
+                "reasoning",
+                "generality",
+            ]
+        ],
+        "feedback": "Say when not to follow it.",
+    }
+
+    def respond(prompt):
+        return json.dumps(review if prompt.startswith("You review") else {"lessons": [lesson]})
+
+    monkeypatch.setattr(cli, "_llm", lambda spec: ScriptedLLM(respond))
+    doc = tmp_path / "notes.md"
+    doc.write_text("# Notes\n\nFirst read the declared dependencies.\n", encoding="utf-8")
+    out = invoke("read", str(doc), "--db", str(tmp_path / "x.db"), "--llm", "scripted")
+    assert "'Notes' (1 passages): 1 candidates" in out
+    assert "review 3.0/5" in out and "feedback: Say when not to follow it." in out
+    db = str(tmp_path / "x.db")
+    out = invoke("assess", "--db", db, "--llm", "scripted", "--review", "missing")
+    assert "reviewed 0, skipped 1 with a current review" in out
+    out = invoke("assess", "--db", db, "--llm", "scripted", "--review", "all")
+    assert "reviewed 1" in out and "review 3.0/5" in out
+    assert "evidential_support  (e)  3.00" in out
+    assert " 3.0  " in invoke("list", "--db", str(tmp_path / "x.db"))
+    missing = runner.invoke(
+        app, ["read", str(tmp_path / "none.md"), "--db", str(tmp_path / "x.db"), "--llm", "s"]
+    )
+    assert missing.exit_code != 0

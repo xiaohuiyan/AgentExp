@@ -82,6 +82,8 @@ class ConditionFate(BaseModel):
 
 class _NewUnit(BaseModel):
     text: str
+    analysis: str = ""
+    reasoning: str = ""
     when: str
     conditions: list[ConditionOut] = []
 
@@ -105,7 +107,9 @@ class RegionProposal(BaseModel):
 _PROMPT = """These experience units of one task family overlap. Restate them as fewer units:
 usually one unit with the shared guidance, plus a unit for each exception or recovery that does
 not hold in general. Keep every prerequisite, parameter, and recovery step that changes what
-the agent does; do not drop a case because it is rare.
+the agent does; do not drop a case because it is rare. Where the originals explain why
+(analysis) or how to decide (reasoning), carry that explanation into the new unit, merged and
+without repetition; do not add explanation the originals do not give.
 
 Units:
 {units}
@@ -113,8 +117,8 @@ Units:
 {help}
 
 Return JSON with:
-- "units": the new units, each {{"text", "when", "conditions": [{{"kind", "statement",
-  "essential", "key"}}]}};
+- "units": the new units, each {{"text", "analysis", "reasoning", "when", "conditions":
+  [{{"kind", "statement", "essential", "key"}}]}};
 - "conditions": for EVERY condition of EVERY original unit, {{"source": unit id, "statement":
   the original statement, "fate": "preserved" | "changed" | "omitted", "into": index of the
   new unit or null, "note": why, required unless preserved}};
@@ -335,7 +339,7 @@ def _build(
         lineage = [i for u in sources for i in (u.id, *u.lineage)]
         units.append(
             ExperienceUnit(
-                guidance=Lesson(text=new.text),
+                guidance=Lesson(text=new.text, analysis=new.analysis, reasoning=new.reasoning),
                 conditions=Conditions(
                     when=new.when, items=[c.to_condition() for c in new.conditions]
                 ),

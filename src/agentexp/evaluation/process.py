@@ -26,6 +26,7 @@ from agentexp.llm.base import embed
 from agentexp.maintenance.checks import Runner
 from agentexp.model import Cost, ExperienceUnit, Lesson
 from agentexp.store.base import GraphStore
+from agentexp.text import content_words
 from agentexp.utilization.adaptation import SituatedGuidance
 from agentexp.utilization.context import Context, Query
 from agentexp.utilization.selection import Selected, Selection
@@ -235,11 +236,20 @@ def _irrelevant(library: ExperienceLibrary, unit: ExperienceUnit) -> ExperienceU
     if not others:
         raise ValueError("no other admitted unit to build an irrelevant control from; pass one")
     texts = [unit.guidance_text(), *(u.guidance_text() for u in others)]
-    vectors = np.asarray(embed(library.embedder, texts), dtype=np.float64)
-    norms = np.linalg.norm(vectors, axis=1)
-    norms[norms == 0] = 1.0
-    vectors /= norms[:, None]
-    farthest = others[int(np.argmin(vectors[1:] @ vectors[0]))]
+    if library.embedder is None:  # lexical: the least shared content words
+        words = set(content_words(texts[0]))
+
+        def shared(other: ExperienceUnit) -> float:
+            other_words = set(content_words(other.guidance_text()))
+            return len(words & other_words) / max(1, len(words | other_words))
+
+        farthest = min(others, key=shared)
+    else:
+        vectors = np.asarray(embed(library.embedder, texts), dtype=np.float64)
+        norms = np.linalg.norm(vectors, axis=1)
+        norms[norms == 0] = 1.0
+        vectors /= norms[:, None]
+        farthest = others[int(np.argmin(vectors[1:] @ vectors[0]))]
     text = _match_length(farthest.guidance_text(), len(unit.guidance_text()))
     return ExperienceUnit(
         guidance=Lesson(text=text),

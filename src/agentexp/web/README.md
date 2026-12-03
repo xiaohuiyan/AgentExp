@@ -1,0 +1,275 @@
+# AgentExp Web UI
+
+A local web interface for watching the experience lifecycle work: formation, storage, indexing,
+retrieval, and utilization. Its main page puts one task side by side, answered by a real model
+**without** experience (left) and **with** situated guidance from the library (right). You can
+then judge both answers and let the library learn from the run.
+
+The backend is FastAPI. The frontend is a static single page shipped inside the package (no Node
+build, no CDN), so it works offline apart from the model calls. The interface is available in
+Chinese and English.
+
+## Run it
+
+```bash
+pip install "agentexp[ui]"            # fastapi + uvicorn; or: uv sync --extra all
+
+export ZHIPUAI_API_KEY=...             # Zhipu GLM Coding Plan key
+agentexp ui --db demo.db               # model defaults to glm (GLM-5.4)
+# AgentExp UI on http://127.0.0.1:8765  (library demo.db, model glm:GLM-5.4)
+```
+
+| Option | Default | Meaning |
+|---|---|---|
+| `--db` | last used, else `agentexp.db` | SQLite library file; created if missing |
+| `--llm` | last used (required the first time) | `provider[:model][@base_url]` |
+| `--embedder` | last used, else `bm25` | `bm25` (no vectors), `openai[:model]`, `aliyun`, `zhipu`, `st[:model]` |
+| `--config` | `settings.yaml` in the working directory | settings file read and saved (or `AGENTEXP_SETTINGS`) |
+| `--host` | `127.0.0.1` | interface to bind |
+| `--port` | `8765` | port |
+
+The comparison needs a real model. The default is `glm` (GLM-5.4 on the Zhipu Coding Plan),
+so set `ZHIPUAI_API_KEY` or pass `--llm` to use another provider. After the first run,
+`agentexp ui` alone reopens the library, model, and embedder last used, and you can change them
+on the **Settings** page. Options given on the command line override the saved settings.
+
+The saved settings live in `settings.yaml` (the repository ships one with the defaults). The
+UI reads its fields as the defaults of the Settings page, and saving on the page rewrites it:
+
+```yaml
+db: agentexp.db
+llm:
+  provider: glm
+  model: GLM-5.4
+  base_url: https://open.bigmodel.cn/api/coding/paas/v4
+embedder:
+  provider: bm25
+  model: ''
+  base_url: ''
+judge_support: false
+recent: []
+```
+
+A model or base URL left out takes the provider's default (GLM-5.4 on the BigModel Coding Plan
+endpoint for `glm`, `deepseek-chat` on `https://api.deepseek.com` for `deepseek`); the Settings
+page fills those in and swaps them when you change provider. An empty value also means the
+provider's default.
+
+API keys are read from the environment on the server and never reach the browser or the file:
+
+| `--llm` | Key |
+|---|---|
+| `glm` (default, GLM-5.4) | `ZHIPUAI_API_KEY` |
+| `deepseek` | `DEEPSEEK_API_KEY` |
+| `anthropic` | `ANTHROPIC_API_KEY` |
+| `openai:<model>@<base_url>` | `OPENAI_API_KEY` (any OpenAI-compatible endpoint) |
+
+The default `bm25` needs no model or network: matching is by keyword (BM25), with Chinese text
+segmented into words. Choose an embedding model if you want paraphrases to match.
+
+If the library is empty, a banner offers to **load examples**. This adds the survey's running
+example (a missing-dependency test failure, its failed attempt, and a release task) and admits
+the units formed from it. No model is needed for this step.
+
+## Layout
+
+An app shell like a desktop chat client: a **sidebar** on the left (navigation grouped as
+Experience / Experience acquisition / Experience debugging, the comparisons of this session, and the library status:
+model, embedder, mechanism id, admitted and candidate counts, language switch), and the
+current page on the right. Light and dark follow the system; below 900 px the sidebar
+becomes a drawer.
+
+## Pages
+
+1. **Compare** (the main page) is a conversation thread with a composer at the bottom.
+   - Type a task and press Enter (Shift+Enter for a new line). *Context* opens the optional
+     executor, role, task family, permissions, and reference answer; the chip shows how many
+     are set. Example tasks are offered on an empty thread.
+   - Each turn shows the task, then a collapsible *Consulted the library* step with the funnel
+     *retrieved → selected → supplied*, each supplied unit with its conditions and reliability,
+     the exact text placed in the prompt, and why each other candidate was excluded.
+   - The two answers sit side by side, without and with experience, with time and tokens.
+     Mark each 👍/👎 with feedback, or **auto-judge** with the model against the reference.
+   - **Learn** stores both runs as trajectories, forms candidates, and runs
+     admission on them. The task family is suggested from the supplied units, and admission
+     can be skipped so the new units wait as candidates.
+   - When a person and the model disagree on the same answer, the turn flags it and unchecks
+     admission.
+   - Earlier turns stay in the thread and in the sidebar's session list; *New comparison*
+     clears the composer.
+2. **Experience overview**: what the library has learned, as cards grouped by task family.
+   Only admitted units are shown (the units an agent can be supplied); *Include candidates*
+   adds those waiting for admission. Units in any other status are under *All units*.
+   - Lessons, procedures (preconditions, steps, completion criterion, code), and precedents.
+   - Applicability conditions, with the essential ones highlighted.
+   - Reliability, supplied/applied counts, and utility gain.
+   - The source trajectories and the cited steps each unit was distilled from.
+   - The review score (1-5) on each card with its feedback and per-criterion scores; cards
+     can be sorted by it. Library-wide scores and reviewing are on the **Quality** page.
+3. **All units**: a filterable table of every unit, in any status (deferred, rejected, and
+   retired included), for checking what maintenance did.
+   - The detail drawer shows guidance, evidence linked to trajectory steps, version history
+     with the mechanism id, relations, index keys, usage, and gain.
+4. **Quality**: three readings (`ExperienceLibrary.assess`), reported side by side and never
+   combined. A table at the top shows which §7.2 question each one answers; a question has the
+   same name in all three places.
+   - *The model's review* (advisory): how well each unit is written, read next to the evidence
+     it cites. Library review scores over every candidate, deferred, and admitted unit: how
+     many are reviewed, the mean score, how the scores spread (≥4 / 3-4 / <3), the mean of
+     each criterion, the mean per status, and the lowest-scored units with their feedback,
+     which open in the detail drawer. *Review unscored experience* reviews every unit without
+     a review (one model call each), or all of them again with *Re-review scored units*.
+     It scores evidential support, actionability, and applicability (the §7.2 questions it can
+     read without a reference) plus reasoning and generality (outside §7.2). Reviews are stored
+     as their own records and change no unit; a review stops applying once the unit's guidance
+     or conditions are rewritten.
+   - *Structural diagnostics* (advisory, no model calls): over-long and case-bound admitted
+     units; unreachable ones too when the audit runs with representative requests.
+   - *Audit against declared references* (survey §7.2, `IntrinsicQualityEvaluator`): whether
+     experience holds against references declared beforehand and independently of the units.
+     Paste or load a reference JSON (*Insert template* shows the format): claims with tests
+     (correctness), claims marked observation or inferred (evidential support), required
+     decisions (actionability), labeled contexts (applicability), all keyed by unit id; and
+     for the library, weighted requirements (coverage), known-invalid and required-valid
+     lists (validity), and unit groups (coherence). A question without a reference is not
+     audited; coherence, if checked, finds candidate pairs itself. Each question is reported
+     on its own, with its reference, scorer, counting unit, rates, and a verdict per item;
+     there is no composite score. The checks are deterministic unless *Let the model judge
+     open items* is on (one call per item; at most 50 discovered coherence groups). Coherence
+     is compared with the previous audit of the same library and scorer. The audit runs in
+     the background on a copy of the library; the reference is kept in the browser.
+     Representative requests entered below the reference add the unreachable diagnostic.
+5. **Learn from materials** (theory learning): experience from an article or paper.
+   - Paste the text, upload a `.txt` / `.md` / `.pdf` / `.html` file, or give a URL (an arXiv
+     abstract page is fetched as its PDF). PDF needs `pypdf`, which the `ui` extra installs.
+   - The document becomes a reading trajectory, one step per passage. The model reads it in
+     windows and keeps only guidance an agent can act on; the API also takes a stated *focus*
+     ("who the experience is for").
+   - Each unit cites its passages and quotes one verbatim; a quote that is not in the cited
+     passages rejects it. The result shows the cited passages and quotes, rejected candidates,
+     admission decisions, and cost.
+   - With the API's `review` (on by default), every candidate that passed the checks is
+     reviewed against its cited passages, one model call each: a 1-5 score on evidential
+     support, actionability, applicability, reasoning, and generality (with a comment each),
+     their mean, and feedback on what to fix. The review is advisory and does not affect
+     admission.
+   - These units are admitted as *not yet observed in execution* and badged so on their cards;
+     their use is measured on the comparison page like any other unit's.
+6. **Distill from trajectories** accepts a trajectory (AgentExp JSON, OpenAI messages, or Anthropic messages)
+   and shows the candidates and check results.
+7. **Retrieval**: a retrieval debugger. For a query and context it shows:
+   - every candidate with its score and where it came from (a direct match, or reached through a
+     typed relation);
+   - the outcome of selection for each candidate and the reason;
+   - the final text the agent would receive.
+8. **Batch evaluation** (open `/#eval` directly): one task per line, optionally `task || reference`.
+   - Runs `compare_access` in the background on a copy of the library, with a progress bar,
+     and reports success rates, the paired difference with its standard error, the four
+     transition counts, and cost.
+
+9. **Settings** (at the bottom of the sidebar): the library file, the model, and the embedder.
+   - **Library**: the SQLite file (relative paths are relative to the folder the UI was started
+     in; a new name creates a new library), recently opened files, and whether admission asks
+     the model to check that the cited segments support each candidate.
+   - **Model**: provider, model name, base URL, and API key. *Test connection* makes one
+     short call and shows the reply or the provider's error.
+   - **Embedder**: provider, model name, base URL, and API key. A library indexed with another
+     embedder is not opened silently: the page offers to rebuild the index with the new one.
+   - *Save and apply* opens the library and model and switches the whole app to them. If
+     anything fails, the app keeps serving what it had. Comparisons of the previous setup are
+     cleared; a running batch evaluation finishes on its own copy.
+   - Settings are read from and saved without keys to `settings.yaml`. An API key entered on the page
+     is set in the server process for this run only: it is never written to disk, never sent
+     back to the page (the page only shows whether each key variable is set), and is removed
+     from provider error messages.
+   - When the app is embedded with `create_app(...)` and no factory, the page is read-only.
+
+The language follows the browser until you switch it in the sidebar.
+
+## What changes the library
+
+The UI follows the library's invariants (see [`docs/design.md`](../../../docs/design.md)):
+
+- **Comparing, searching, and browsing never write units.**
+  - A comparison records one usage event for the right-hand side.
+  - Judging it reports the outcome. Every supplied unit counts as applied, because the
+    single-turn agent sees all of them.
+  - The retrieval page and the experience page record nothing.
+- **Learning happens only when you ask.** This means *Learn* on a comparison, *Read and learn*, *Run formation*,
+  or *Load examples*. New units enter as candidates and only maintenance
+  admits them.
+  - A run can be learned once, and only after it has been judged.
+  - The two sides share an attempt group, so a success/failure pair can form contrastive
+    lessons.
+- **Batch evaluation and the quality audit run on `ExperienceLibrary.fork()`.** The library
+  you are viewing is unchanged afterwards. Reviewing stores each review as its own record and
+  changes no unit.
+- **All model calls are metered**, so their cost shows up in `agentexp stats` and in the
+  library's cost report.
+
+## Security
+
+The UI has no authentication. Anyone who can reach it can read the library and spend your API
+credits. It binds to `127.0.0.1` by default, and `agentexp ui` warns when `--host` is anything
+else. Model output and unit text are always inserted as text, never as HTML. The settings page
+can open any SQLite file the server can reach and sets API key variables (only those listed
+above) in the server process, so the same caution applies. *Learn from
+reading* fetches the URLs you enter from the server (http and https only, up to 20 MB), so on a
+shared host it can reach whatever the server can.
+
+## HTTP API
+
+The page uses only these JSON endpoints. Interactive docs are at `/api/docs`.
+
+| Method | Path | Purpose |
+|---|---|---|
+| GET | `/api/status` | provider, model, embedder, mechanism id, counts, cost |
+| POST | `/api/seed` | load the example trajectories and admit what forms |
+| POST | `/api/compare` | answer a task without and with experience |
+| POST | `/api/judge` | record a manual or model verdict for each side |
+| POST | `/api/learn` | form (and optionally admit) candidates from a judged comparison |
+| POST | `/api/trajectories` | form candidates from pasted JSON (`trajectory`, `openai`, `anthropic`) |
+| POST | `/api/documents` | learn from a document (`kind`: `text`, `file` as base64, or `url`) |
+| GET | `/api/trajectories/{id}` | one stored trajectory |
+| POST | `/api/maintain` | maintenance plan (`dry_run`) or apply it (`sweep` for the whole library) |
+| GET | `/api/units` | unit list (`status`, `form`, `family`, `q`) |
+| GET | `/api/units/{id}` | unit detail: history, relations, keys, usage, evidence |
+| GET | `/api/experience` | distilled experience cards and overview (`status`, `form`, `family`, `q`, `sort`) |
+| GET | `/api/quality` | stored review scores over every candidate, deferred, and admitted unit; the criteria; long and case-bound findings |
+| POST | `/api/assess` | start an assessment (`review`: `none`/`missing`/`all`, `unit_ids`; `reference`, `coherence`, `judge`, `aces`, `max_groups`; `queries`); returns a job |
+| GET | `/api/assess/{job}` | progress (`stage`, `done` / `total`) and, when finished, the review counts, the audit with rates and the units it names, and the findings |
+| POST | `/api/search` | retrieval and selection trace without recording usage |
+| POST | `/api/eval` | start a batch with/without comparison on a fork; returns a job |
+| GET | `/api/eval/{job}` | progress (`done` / `total`) and, when finished, the report |
+| GET | `/api/settings` | current settings, whether each key variable is set, providers |
+| POST | `/api/settings` | open the library and model the settings name and switch to them (`reindex` to re-embed) |
+| POST | `/api/settings/test` | one short call to the model the settings name |
+
+You can embed the app in your own process:
+
+```python
+from agentexp import ExperienceLibrary
+from agentexp.llm.deepseek import DeepSeekLLM
+from agentexp.web import create_app
+
+llm = DeepSeekLLM()
+app = create_app(ExperienceLibrary.open("demo.db", llm=llm), llm, provider="deepseek")
+# uvicorn.run(app, host="127.0.0.1", port=8765)
+```
+
+Embedded this way the settings page is read-only. Pass `settings=` and `factory=` (for example
+`agentexp.web.settings.default_factory`) to let it switch libraries and models.
+
+## Layout
+
+```
+web/
+  app.py      FastAPI app and endpoints (one lock serializes library access)
+  agent.py    single-turn answer agent, LLM judge, run → Trajectory
+  seed.py     example trajectories for an empty library
+  settings.py settings model, saving without keys, key handling, factory that opens a setup
+  static/     index.html, app.js, i18n.js (zh/en strings), style.css
+```
+
+Tests are in `tests/test_web.py`. They use `ScriptedLLM` and an in-memory library, so they run
+offline: `uv run pytest tests/test_web.py`.

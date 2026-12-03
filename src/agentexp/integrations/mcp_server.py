@@ -113,11 +113,19 @@ class ExperienceTools:
         form: Literal["lesson", "procedure"] = "lesson",
         steps: list[str] | None = None,
         name: str | None = None,
+        analysis: str = "",
+        reasoning: str = "",
     ) -> dict[str, Any]:
         carrier = (
-            Procedure(name=name or "procedure", description=guidance, steps=steps or [])
+            Procedure(
+                name=name or "procedure",
+                description=guidance,
+                steps=steps or [],
+                analysis=analysis,
+                reasoning=reasoning,
+            )
             if form == "procedure"
-            else Lesson(text=guidance)
+            else Lesson(text=guidance, analysis=analysis, reasoning=reasoning)
         )
         evidence = (
             [
@@ -146,6 +154,7 @@ class ExperienceTools:
         unit = self.library.get(unit_id)
         if unit is None:
             return {"error": f"no unit {unit_id}"}
+        review = self.library.review_of(unit_id)
         return {
             "unit": unit.model_dump(mode="json"),
             "history": [
@@ -163,6 +172,7 @@ class ExperienceTools:
                 for r in self.library.store.relations(unit_id, direction="both")
             ],
             "usage": usage_counts(self.library.store, unit_id),
+            "review": review.model_dump(mode="json") if review else None,
         }
 
 
@@ -229,7 +239,9 @@ def create_server(library: ExperienceLibrary, *, auto_maintain: bool = True):
     @server.tool(
         name="exp_propose",
         description="Propose one piece of experience. Cite the trajectory (and step span) it "
-        "comes from; candidates without evidence are rejected.",
+        "comes from; candidates without evidence are rejected. Give the analysis (what goes "
+        "wrong and why) and reasoning (how to decide, alternatives, when not to follow it) so "
+        "the experience transfers to differently described tasks.",
     )
     def exp_propose(
         guidance: str,
@@ -239,8 +251,12 @@ def create_server(library: ExperienceLibrary, *, auto_maintain: bool = True):
         form: Literal["lesson", "procedure"] = "lesson",
         steps: list[str] | None = None,
         name: str | None = None,
+        analysis: str = "",
+        reasoning: str = "",
     ) -> dict[str, Any]:
-        return tools.propose(guidance, when, trajectory_id, step_span, form, steps, name)
+        return tools.propose(
+            guidance, when, trajectory_id, step_span, form, steps, name, analysis, reasoning
+        )
 
     @server.tool(
         name="exp_show",

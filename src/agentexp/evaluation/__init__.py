@@ -1,6 +1,10 @@
 """Section 7 evaluation suite: intrinsic experience quality (7.2), the utilization process
-(7.3), and downstream effects of fixed reuse and of learning (7.4, 7.5)."""
+(7.3), and downstream effects of fixed reuse and of learning (7.4, 7.5).
 
+Experience quality is read three ways and reported side by side by ``assess`` (``quality.py``):
+the model's review, the structural diagnostics, and the audit against declared references."""
+
+from agentexp.evaluation.diagnostics import Finding, diagnose
 from agentexp.evaluation.downstream import (
     FIXED_REPOSITORY,
     NO_EXPERIENCE,
@@ -54,6 +58,7 @@ from agentexp.evaluation.models import (
     IntrinsicQualityReport,
     LabeledContext,
     PairKind,
+    QualityReference,
     RequiredDecision,
     RequirementCoverageVerdict,
     RequirementSpec,
@@ -74,13 +79,25 @@ from agentexp.evaluation.process import (
     replay,
     utilization_report,
 )
+from agentexp.evaluation.quality import QualityReport, ReviewMode, assess
 from agentexp.evaluation.repo_quality import (
     ConflictDetector,
     RequirementMatcher,
     audit_coherence_revision,
+    candidate_groups,
     evaluate_coherence,
     evaluate_coverage,
     evaluate_validity,
+)
+from agentexp.evaluation.review import (
+    COMPONENTS,
+    CRITERIA,
+    REVIEWABLE,
+    SURVEY_QUESTIONS,
+    Reviewer,
+    ReviewRun,
+    current_reviews,
+    review_units,
 )
 from agentexp.evaluation.unit_quality import (
     ClaimRunner,
@@ -95,6 +112,20 @@ from agentexp.evaluation.unit_quality import (
 )
 
 __all__ = [
+    "COMPONENTS",
+    "CRITERIA",
+    "REVIEWABLE",
+    "SURVEY_QUESTIONS",
+    "Finding",
+    "QualityReference",
+    "QualityReport",
+    "ReviewMode",
+    "ReviewRun",
+    "Reviewer",
+    "assess",
+    "current_reviews",
+    "diagnose",
+    "review_units",
     "PlacementReport",
     "compare_placement",
     "FIXED_REPOSITORY",
@@ -172,6 +203,7 @@ __all__ = [
     "audit_coherence_revision",
     "evaluate_actionability",
     "evaluate_applicability",
+    "candidate_groups",
     "evaluate_coherence",
     "evaluate_correctness",
     "evaluate_coverage",

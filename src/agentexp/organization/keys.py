@@ -8,12 +8,17 @@ by its applicability conditions, by the tasks behind its evidence, and by the sy
 
 from __future__ import annotations
 
+from agentexp.io.documents import is_reading, passage_section
 from agentexp.llm.base import Embedder, embed
 from agentexp.model import ExperienceUnit, Precedent, StepSpan
 from agentexp.store.base import GraphStore, IndexKey, KeyKind
 
 
-def index_keys(store: GraphStore, embedder: Embedder, unit: ExperienceUnit) -> list[IndexKey]:
+def index_keys(
+    store: GraphStore, embedder: Embedder | None, unit: ExperienceUnit
+) -> list[IndexKey]:
+    """Keys for ``unit``. Without an embedder the keys carry no vectors and are matched by BM25
+    only."""
     texts: list[tuple[KeyKind, str]] = [("guidance", unit.guidance_text())]
     condition = "; ".join([unit.conditions.when] + [c.statement for c in unit.conditions.items])
     texts.append(("condition", condition))
@@ -29,9 +34,18 @@ def index_keys(store: GraphStore, embedder: Embedder, unit: ExperienceUnit) -> l
         trajectory = store.get_trajectory(trajectory_id)
         if trajectory is None:
             continue
+        start, end = span if span else (0, len(trajectory.steps) - 1)
+        if is_reading(trajectory):
+            # A reading trajectory's task ("Read: <title>") is shared by everything learned
+            # from the document, so it would file every unit under every mention of the title.
+            # The sections of the cited passages say what this unit is about.
+            for index in range(start, min(end, len(trajectory.steps) - 1) + 1):
+                section = passage_section(trajectory, index)
+                if section and section not in tasks:
+                    tasks.append(section)
+            continue
         if trajectory.task not in tasks:
             tasks.append(trajectory.task)
-        start, end = span if span else (0, len(trajectory.steps) - 1)
         for index, error in trajectory.errors():
             if start <= index <= end and error not in symptoms:
                 symptoms.append(error)
@@ -40,12 +54,16 @@ def index_keys(store: GraphStore, embedder: Embedder, unit: ExperienceUnit) -> l
     if tags:
         texts.append(("tag", " ".join(tags)))
 
-    vectors = embed(embedder, [text for _, text in texts])
+    vectors: list[list[float] | None] = (
+        embed(embedder, [text for _, text in texts])
+        if embedder is not None
+        else [None] * len(texts)
+    )
     return [
         IndexKey(kind=kind, text=text, vector=vector)
         for (kind, text), vector in zip(texts, vectors, strict=True)
     ]
 
 
-def index_unit(store: GraphStore, embedder: Embedder, unit: ExperienceUnit) -> None:
+def index_unit(store: GraphStore, embedder: Embedder | None, unit: ExperienceUnit) -> None:
     store.put_keys(unit.id, index_keys(store, embedder, unit))

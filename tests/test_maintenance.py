@@ -181,6 +181,21 @@ def test_llm_refinement_narrows_conditions_and_records_the_counterexample(store,
     assert refined.reliability.beta == 2
 
 
+def test_a_revised_directive_keeps_its_analysis_unless_replaced():
+    from agentexp.maintenance.maintainer import _refined
+
+    unit = ExperienceUnit(
+        guidance=Lesson(text="Old.", analysis="The cause.", reasoning="The choice."),
+        conditions=Conditions(when="w"),
+    )
+    evidence = EvidenceRef(trajectory_id="t", step_span=(0, 0), role="contradicts")
+    patch = {"revised_text": "New.", "evidence": evidence.model_dump()}
+    kept = _refined(unit, patch).guidance
+    assert (kept.text, kept.analysis, kept.reasoning) == ("New.", "The cause.", "The choice.")
+    replaced = _refined(unit, {**patch, "revised_reasoning": "Another choice."}).guidance
+    assert (replaced.analysis, replaced.reasoning) == ("The cause.", "Another choice.")
+
+
 def test_authored_units_are_flagged_not_rewritten(store):
     skill = ExperienceUnit(
         guidance=Lesson(text="Run the linter before committing."),

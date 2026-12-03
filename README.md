@@ -132,9 +132,12 @@ of an episode shares, counts at half weight. A unit's optional `reminder` is for
 agent must keep applying turn after turn, which guidance placed ahead of the work does not
 hold. Usage events record each supplied unit's version and the adapted text the agent read.
 
-`lib.audit(queries)` (or `agentexp audit --queries held_out.jsonl`) reports over-long units,
-units bound to their source case or to a held-out query, and units no query brings into the
-candidate pool. Disuse is a reason to check a unit's index keys, not to retire it.
+`lib.assess(queries=held_out)` (or `agentexp assess --queries held_out.jsonl`) reads
+experience quality three ways, side by side: structural diagnostics (over-long units, units
+bound to their source case or to a held-out query, units no query brings into the candidate
+pool), the model's review (`review="missing"`: 1-5 scores and feedback per unit, stored apart
+from the units), and the survey §7.2 audit against a reference you declare (`reference=`).
+It changes no unit. Disuse is a reason to check a unit's index keys, not to retire it.
 
 ## Graph storage
 
@@ -170,8 +173,10 @@ lib = ExperienceLibrary.open(
 ```
 
 `OpenAICompatLLM` works with any OpenAI-compatible endpoint (vLLM, Ollama, hosted gateways).
-The default `HashEmbedder` is offline and deterministic; use a real embedding model for
-paraphrase matching. A library remembers its embedder; switch with `reindex=True`.
+By default there is no embedder: retrieval is BM25 over index keys, offline and deterministic.
+Chinese text is segmented into words (with `jieba` when installed, otherwise character
+bigrams). Pass a real embedding model for paraphrase matching. A library remembers its
+embedder; switch with `reindex=True`.
 
 ## Integrations
 
@@ -193,14 +198,31 @@ procedural experience ([`examples/02_import_skills.py`](examples/02_import_skill
 **Packs.** `lib.export_pack("pack.jsonl")` / `lib.import_pack(...)` share experience between
 libraries; imported units re-enter as candidates.
 
+## Web UI
+
+```bash
+pip install "agentexp[ui]"
+DEEPSEEK_API_KEY=... agentexp ui --db demo.db --llm deepseek   # http://127.0.0.1:8765
+agentexp ui        # later: reopens the library and model last used
+```
+
+A local page shows a real model's answers to the same task without and with experience, side by
+side, and lets you judge them and learn from the run. It also has pages for distilled
+experience, the library, learning from reading (lessons and procedures from an article or paper,
+pasted, uploaded, or fetched by URL), formation, a retrieval debugger, batch
+evaluation, and settings for the model, embedder, and library file.
+The interface is available in Chinese and English. See [`src/agentexp/web/README.md`](src/agentexp/web/README.md).
+
 ## Command line
 
 ```bash
 agentexp ingest run.json --format openai --outcome success   # form candidates
+agentexp read paper.pdf --llm deepseek --focus "a coding agent"  # learn from a document
 agentexp maintain --dry-run                                   # see what maintenance would do
 agentexp maintain
 agentexp search "ModuleNotFoundError: No module named 'yaml'"
-agentexp audit --queries held_out.jsonl                      # long, case-bound, unreachable units
+agentexp assess --queries held_out.jsonl                     # long, case-bound, unreachable units
+agentexp assess --review missing --llm deepseek              # the model's review of each unit
 agentexp show exp_1234abcd
 agentexp import-skills ./skills
 agentexp stats

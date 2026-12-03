@@ -134,7 +134,7 @@ lib = ExperienceLibrary.open(
 )
 ```
 
-`OpenAICompatLLM` 支持 OpenAI 兼容端点，包括 vLLM、Ollama 和托管网关。默认的 `HashEmbedder` 可离线使用，结果确定。如需匹配语义相同但措辞不同的文本，可以配置嵌入模型。经验库会记录当前使用的嵌入器，切换时用 `reindex=True` 重新建立索引。
+`OpenAICompatLLM` 支持 OpenAI 兼容端点，包括 vLLM、Ollama 和托管网关。默认不使用向量模型：经验按 BM25 关键词检索，可离线使用，结果确定；中文按词切分（安装 `jieba` 后使用其分词，否则按字的二元组）。如需匹配语义相同但措辞不同的文本，可以配置嵌入模型。经验库会记录当前使用的嵌入器，切换时用 `reindex=True` 重新建立索引。
 
 ## 集成
 
@@ -152,10 +152,21 @@ claude mcp add agentexp -- agentexp mcp --db ~/.agentexp/exp.db
 
 **经验包。** 使用 `lib.export_pack("pack.jsonl")` 和 `lib.import_pack(...)` 在经验库之间共享经验。导入的经验以候选状态进入目标经验库。
 
+## Web UI
+
+```bash
+pip install "agentexp[ui]"
+DEEPSEEK_API_KEY=... agentexp ui --db demo.db --llm deepseek   # http://127.0.0.1:8765
+agentexp ui        # 之后：直接打开上次使用的经验库和模型
+```
+
+本地网页会把同一任务交给真实模型作答两次，一次不用经验，一次使用经验，并左右分栏对比。你可以判定结果，再让经验库从这次运行中学习。另有提炼的经验、经验库、从资料中学习（从粘贴、上传或网址获取的文章/论文中提炼经验教训和操作流程）、从轨迹中提炼、检索调试、批量评估页面，以及设置页（模型、向量模型、经验库文件），界面支持中英文切换。详见 [`src/agentexp/web/README.md`](src/agentexp/web/README.md)。
+
 ## 命令行
 
 ```bash
 agentexp ingest run.json --format openai --outcome success   # 形成候选经验
+agentexp read paper.pdf --llm deepseek --focus "编码智能体"   # 从文档中学习经验
 agentexp maintain --dry-run                                   # 预览维护计划
 agentexp maintain
 agentexp search "ModuleNotFoundError: No module named 'yaml'"
