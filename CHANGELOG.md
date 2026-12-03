@@ -32,6 +32,11 @@
   learning from a run, sessions grouped by project, the experience overview and all units,
   experience quality, learning from documents, trajectories, and Agent Skills, a retrieval
   debugger, batch evaluation, and settings. Chinese and English.
+- Web search (`agentexp.search`, design.md section 14): a `WebSearch` protocol and
+  `TavilySearch` (`TAVILY_API_KEY`), metered as `search_calls` / `search_seconds` in `Cost`.
+  The web UI's comparison adds a third answer, with experience and web search results, cited
+  as [n]; it is turned on in Settings (`search` in `settings.yaml`). Search results never
+  become experience, and the third answer is judged but not learned from.
 - GLM, DeepSeek, and Aliyun providers; the web UI uses `glm` (GLM-5.4) by default.
 - Removed: allocation of shared experience among several agents (survey section 5.2.3):
   `Context.role`, `role:<name>` conditions, `AllocationPolicy`, per-recipient blocking

@@ -234,6 +234,7 @@ async function refreshStatus() {
     $("#status").replaceChildren(h("dl", { class: "status" },
       row(t("status.model"), [s.llm.provider, s.llm.model].filter((x, i, a) => x && a.indexOf(x) === i).join(" · ")),
       row(t("status.embedder"), s.embedder),
+      s.search ? row(t("status.search"), s.search) : "",
       row(t("status.mechanism"), s.mechanism.replace("mech_", "").slice(0, 8), s.mechanism),
       h("div", { class: "count-row" },
         badge(`${t("status.admitted")} ${units.admitted || 0}`, "admitted"),
@@ -577,7 +578,10 @@ function renderTurn(turn) {
     return;
   }
   if (!d) return;
-  for (const side of ["left", "right"]) {
+  const sides = d.web ? ["left", "right", "web"] : ["left", "right"];
+  $("[data-side=\"web\"]", el).classList.toggle("hidden", !d.web);
+  $("[data-answers]", el).classList.toggle("three", Boolean(d.web));
+  for (const side of sides) {
     const root = $(`[data-side="${side}"]`, el);
     const r = d[side];
     $("[data-meta]", root).textContent = `${fmt(r.seconds, 1)} s · ${tokens(r.cost)} ${t("meta.tokens")}`;
@@ -589,6 +593,7 @@ function renderTurn(turn) {
     $("[data-output]", root).replaceChildren(r.error ? h("p", { class: "error" }, r.error) : renderText(r.output));
     renderJudge(turn, side, $("[data-judge]", root));
   }
+  if (d.web) renderSources(d.web, $("[data-sources]", el));
   $("[data-answers]", el).classList.remove("hidden");
   renderGuidance(turn);
   $("[data-learn]", el).classList.remove("hidden");
@@ -628,6 +633,33 @@ function renderGuidance(turn) {
       h("div", {}, badge(t("retrieval.excluded"), "excluded"), unitLink(x.unit_id)),
       h("div", { class: "sub" }, x.reason),
       h("div", { class: "text" }, short(x.text, 220))))) : "");
+}
+
+// The web search behind the third answer: its query and the pages handed to the model,
+// numbered as the answer cites them.
+function renderSources(web, box) {
+  const s = web.search || {};
+  const results = s.results || [];
+  box.classList.toggle("hidden", Boolean(s.error));
+  if (s.error) return box.replaceChildren();
+  box.replaceChildren(
+    h("summary", {}, results.length ? t("compare.sources", { n: results.length }) : t("compare.sourcesNone"),
+      s.seconds ? ` · ${fmt(s.seconds * 1000, 0)} ms` : ""),
+    h("div", { class: "sub" }, `${t("compare.searchQuery")}: ${s.query || ""}`),
+    h("ol", { class: "source-list" }, results.map((r) => h("li", {},
+      h("a", { href: safeUrl(r.url), target: "_blank", rel: "noopener noreferrer" }, r.title || r.url),
+      h("div", { class: "sub mono" }, r.url),
+      r.content ? h("div", { class: "text" }, short(r.content, 280)) : ""))),
+    h("p", { class: "hint" }, t("compare.webNotLearned")));
+}
+
+function safeUrl(url) {
+  try {
+    const u = new URL(url);
+    return u.protocol === "http:" || u.protocol === "https:" ? u.href : "#";
+  } catch {
+    return "#";
+  }
 }
 
 const ICON_UP = '<svg viewBox="0 0 24 24"><path d="M7 11v9H4v-9zM7 11l4-8a2 2 0 0 1 3 2l-1 5h6a2 2 0 0 1 2 2.3l-1.3 6A2 2 0 0 1 17.7 20H7"/></svg>';
@@ -1972,6 +2004,9 @@ function fillSettings() {
   $("#st-db").value = s.db;
   $("#st-judge").checked = s.judge_support;
   $("#st-judge-selection").checked = s.judge_selection;
+  $("#st-search-provider").value = s.search_provider || "";
+  $("#st-search-results").value = s.search_max_results;
+  $("#st-search-key").value = "";
   $("#st-llm-key").value = "";
   $("#st-emb-key").value = "";
   $("#st-reindex").classList.add("hidden");
@@ -1985,6 +2020,9 @@ function renderSettings() {
   // Option labels follow the language; keep what is selected.
   fillOptions($("#st-llm-provider"), data.llm_providers, $("#st-llm-provider").value || data.settings.llm_provider);
   fillOptions($("#st-emb-provider"), data.embedder_providers, $("#st-emb-provider").value || data.settings.embedder_provider);
+  // "" (off) is a real choice here, so fall back to the saved one only before the options exist.
+  const search = $("#st-search-provider");
+  fillOptions(search, data.search_providers, search.options.length ? search.value : data.settings.search_provider || "");
   const editable = data.editable;
   $("#st-readonly").classList.toggle("hidden", editable);
   document.querySelectorAll("#tab-settings input, #tab-settings select, #st-save, #st-reset, #st-reindex-btn")
@@ -2015,6 +2053,9 @@ function renderKeyState() {
   };
   show(data.llm_providers, $("#st-llm-provider").value, $("#st-llm-keyname"), $("#st-llm-keystate"));
   show(data.embedder_providers, $("#st-emb-provider").value, $("#st-emb-keyname"), $("#st-emb-keystate"), $("#st-emb-key-row"));
+  const searchOn = Boolean($("#st-search-provider").value);
+  $("#st-search-count-row").classList.toggle("hidden", !searchOn);
+  show(data.search_providers, $("#st-search-provider").value, $("#st-search-keyname"), $("#st-search-keystate"), $("#st-search-key-row"));
 }
 
 function markDirty(dirty = true) {
@@ -2030,6 +2071,9 @@ function settingsBody(reindex = false) {
   const embKey = data.embedder_providers[$("#st-emb-provider").value];
   if (llmKey && $("#st-llm-key").value.trim()) keys[llmKey] = $("#st-llm-key").value.trim();
   if (embKey && $("#st-emb-key").value.trim()) keys[embKey] = $("#st-emb-key").value.trim();
+  const searchKey = data.search_providers[$("#st-search-provider").value];
+  if (searchKey && $("#st-search-key").value.trim()) keys[searchKey] = $("#st-search-key").value.trim();
+  const results = Math.round(Number($("#st-search-results").value));
   return {
     settings: {
       ...data.settings,
@@ -2042,6 +2086,8 @@ function settingsBody(reindex = false) {
       embedder_base_url: $("#st-emb-url").value.trim(),
       judge_support: $("#st-judge").checked,
       judge_selection: $("#st-judge-selection").checked,
+      search_provider: $("#st-search-provider").value,
+      search_max_results: results >= 1 && results <= 10 ? results : 5,
     },
     api_keys: keys,
     reindex,
@@ -2255,6 +2301,7 @@ function init() {
     $("#st-test-result").textContent = ""; renderKeyState(); markDirty();
   });
   $("#st-emb-provider").addEventListener("change", () => { renderKeyState(); markDirty(true); });
+  $("#st-search-provider").addEventListener("change", () => { renderKeyState(); markDirty(true); });
   document.querySelectorAll("#tab-settings input").forEach((el) => el.addEventListener("input", () => markDirty(true)));
   $("#st-judge").addEventListener("change", () => markDirty(true));
   $("#st-judge-selection").addEventListener("change", () => markDirty(true));

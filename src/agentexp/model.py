@@ -487,7 +487,8 @@ class Relation(_Record):
 
 
 class Cost(_Record):
-    """What one operation spent: model calls and tokens, embeddings, agent runs, and time.
+    """What one operation spent: model calls and tokens, embeddings, agent runs, web searches,
+    and time.
 
     Tokens are summed only over calls whose provider reported them; ``unmetered_calls``
     counts the rest, so a total is never presented as complete when it is not."""
@@ -502,6 +503,8 @@ class Cost(_Record):
     embed_seconds: float = 0.0
     agent_runs: int = 0
     agent_seconds: float = 0.0
+    search_calls: int = 0
+    search_seconds: float = 0.0
     seconds: float = 0.0
     """Wall time of the whole operation, including the parts counted above."""
 

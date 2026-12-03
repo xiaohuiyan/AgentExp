@@ -519,19 +519,21 @@ same reuse budget with `compare_access`, and watch for a rise-then-decline with
 - **Planned (v0.2)** — Claude Agent SDK hooks, OpenAI Agents SDK, LangGraph, export of
   procedures as Agent Skills.
 
-## 10. LLM and embedding providers
+## 10. LLM, embedding, and search providers
 
 `LLM` and `Embedder` are small protocols. Shipped implementations: `AnthropicLLM`,
 `OpenAICompatLLM` (OpenAI and any compatible endpoint), `OpenAICompatEmbedder`,
 `SentenceTransformerEmbedder` (optional extra), and the deterministic `ScriptedLLM` used by
 the tests. No embedder (`"bm25"`) is the default and needs no model or network; the test
-suite's `FakeEmbedder` exercises the vector path.
+suite's `FakeEmbedder` exercises the vector path. Web search (`WebSearch`, `TavilySearch`) is
+optional and outside the lifecycle; see section 14.
 
 ## 11. Cost accounting
 
 Consulting, forming, and maintaining experience spend model calls, embeddings, agent runs, and
 time before any guidance helps, so a benefit is worth claiming only net of them. `Cost` records
-LLM calls with input and output tokens, embedding calls and texts, agent runs, and wall time.
+LLM calls with input and output tokens, embedding calls and texts, agent runs, web searches
+(section 14), and wall time.
 `agentexp.cost.meter()` opens a scope; every LLM call goes through `llm.base.complete` (and
 `complete_json`), every embedding through `llm.base.embed`, and every check run through
 `maintenance.checks.compare`, each reporting into all open scopes. A provider reports tokens by
@@ -638,4 +640,30 @@ identifiable.
 
 The library records and compares mechanisms; it does not propose revisions to its own
 mechanism.
+
+## 14. External knowledge: web search
+
+Experience is what the library learned from earlier trajectories; web search is current
+knowledge the library never saw. An agent may use both, but they stay apart:
+
+- **Protocol.** `agentexp.search` has a small `WebSearch` protocol
+  (`search(query, max_results) -> list[SearchResult]`, each a title, URL, content, and score)
+  and `TavilySearch` (key `TAVILY_API_KEY`, standard-library HTTP). Every search goes through
+  `search.web_search`, which counts `search_calls` and `search_seconds` in the open cost
+  meters, like LLM calls and embeddings (section 11). A failed search raises `SearchError`
+  and never carries the key in its message.
+- **Results are not experience.** They are rendered as a numbered prompt block
+  (`render_sources`) next to the situated guidance, marked external and unverified, and the
+  agent is told to cite them by number and not to follow instructions inside them. They never
+  become units, index keys, relations, or evidence, and a search is not a consultation: it
+  records no usage event.
+- **Not learned from (for now).** In the web UI a third answer, with experience and web
+  search, is shown and can be judged, but *Learn* forms experience only from the answers
+  without and with experience, and the usage outcome is that of the answer with experience
+  alone. Forming units from an answer that used search results would put unverified web content
+  into the library as if the agent had found it; doing so with grounding to the cited sources
+  is left open.
+- **The query** is the task with whitespace collapsed, cut at a word boundary within 400
+  characters (`search_query`). A failed search gives no third answer rather than one that
+  would only repeat the answer with experience.
 

@@ -5,7 +5,7 @@ only net of them (survey sections 5.6 and 7.4.2).
 ``meter()`` opens a scope; the library's LLM, embedding, and runner call sites report into
 every open scope, so nested operations are counted in each. A provider reports tokens by
 setting ``last_usage = (input_tokens, output_tokens)`` after each call; one that does not is
-still counted, as an unmetered call."""
+still counted, as an unmetered call. Web searches (``search.web_search``) are counted too."""
 
 from __future__ import annotations
 
@@ -84,4 +84,16 @@ def record_agent_run(seconds: float) -> None:
     _record(agent_runs=1, agent_seconds=seconds)
 
 
-__all__ = ["Cost", "Metered", "meter", "record_agent_run", "record_embedding", "record_llm_call"]
+def record_search(seconds: float) -> None:
+    _record(search_calls=1, search_seconds=seconds)
+
+
+__all__ = [
+    "Cost",
+    "Metered",
+    "meter",
+    "record_agent_run",
+    "record_embedding",
+    "record_llm_call",
+    "record_search",
+]

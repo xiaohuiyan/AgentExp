@@ -512,6 +512,7 @@ def ui(
         from agentexp.web.settings import (
             SettingsError,
             UISettings,
+            build_search,
             default_factory,
             load_settings,
             save_settings,
@@ -526,6 +527,8 @@ def ui(
         embedder or base.embedder_spec,
         judge_support=base.judge_support,
         judge_selection=base.judge_selection if judge is None else judge,
+        search_provider=base.search_provider,
+        search_max_results=base.search_max_results,
         recent=base.recent,
     ).opened()
     if host not in ("127.0.0.1", "localhost", "::1"):
@@ -538,6 +541,11 @@ def ui(
         lib, model = default_factory(settings)
     except SettingsError as exc:
         raise typer.BadParameter(str(exc)) from exc
+    try:
+        searcher = build_search(settings)
+    except SettingsError as exc:  # the UI still serves two answers; the page can fix the key
+        typer.echo(f"warning: web search is off: {exc}", err=True)
+        searcher = None
     try:
         save_settings(settings, config)  # the next plain `agentexp ui` reopens the same setup
     except OSError as exc:
@@ -552,6 +560,7 @@ def ui(
         settings=settings,
         factory=default_factory,
         config_file=config,
+        search=searcher,
     )
     uvicorn.run(app_, host=host, port=port)
 

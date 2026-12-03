@@ -1,5 +1,5 @@
 """Settings of the web UI: which model answers, judges, and forms experience, which embedder
-indexes it, and which library file is open.
+indexes it, which web search (if any) adds a third answer, and which library file is open.
 
 They live in ``settings.yaml`` in the working directory (or the file named by ``--config`` or
 ``AGENTEXP_SETTINGS``). The web UI reads that file at start-up, and saving on the Settings page
@@ -24,6 +24,7 @@ from agentexp.library import ExperienceLibrary
 from agentexp.llm.base import LEXICAL, LLM, embedder_name
 from agentexp.llm.deepseek import DEEPSEEK_BASE_URL, DEFAULT_DEEPSEEK_MODEL
 from agentexp.llm.glm import DEFAULT_GLM_MODEL, GLM_CODING_BASE_URL
+from agentexp.search import SearchError, WebSearch, search_from_spec
 from agentexp.web.agent import AnswerAgent
 
 CONFIG_ENV = "AGENTEXP_SETTINGS"
@@ -50,6 +51,11 @@ EMBEDDER_KEYS: dict[str, str | None] = {
     "openai": "OPENAI_API_KEY",
     "st": None,
 }
+SEARCH_KEYS: dict[str, str | None] = {
+    "": None,  # no web search: two answers, without and with experience
+    "tavily": "TAVILY_API_KEY",
+}
+MAX_SEARCH_RESULTS = 10
 # Provider -> the model and base URL the Settings page fills in for it. Left empty, a field
 # still means the provider's own default.
 LLM_DEFAULTS: dict[str, dict[str, str]] = {
@@ -86,8 +92,17 @@ class UISettings(BaseModel):
     """Admission asks the model whether the cited segments support each candidate."""
     judge_selection: bool = False
     """The model decides which retrieved experience fits a request, and restates it."""
+    search_provider: str = ""
+    """Empty: no web search. ``tavily``: each comparison adds an answer with experience and
+    web search results."""
+    search_max_results: int = Field(default=5, ge=1, le=MAX_SEARCH_RESULTS)
     recent: list[str] = Field(default_factory=list)
     """Library files opened before, most recent first."""
+
+    @field_validator("search_provider", mode="before")
+    @classmethod
+    def _no_search(cls, value: str | None) -> str:
+        return "" if not value or str(value).strip().lower() == "none" else str(value).strip()
 
     @field_validator("embedder_provider", mode="before")
     @classmethod
@@ -188,6 +203,10 @@ def to_document(settings: UISettings) -> dict[str, Any]:
         },
         "judge_support": settings.judge_support,
         "judge_selection": settings.judge_selection,
+        "search": {
+            "provider": settings.search_provider,
+            "max_results": settings.search_max_results,
+        },
         "recent": list(settings.recent),
     }
 
@@ -199,8 +218,9 @@ def from_document(doc: Any) -> UISettings:
         raise ValueError("settings.yaml must hold a mapping of settings")
     llm = doc.get("llm") or {}
     embedder = doc.get("embedder") or {}
-    if not isinstance(llm, dict) or not isinstance(embedder, dict):
-        raise ValueError("llm and embedder must be mappings")
+    search = doc.get("search") or {}
+    if not all(isinstance(part, dict) for part in (llm, embedder, search)):
+        raise ValueError("llm, embedder, and search must be mappings")
     pairs = {
         "db": doc.get("db"),
         "llm_provider": llm.get("provider"),
@@ -211,6 +231,8 @@ def from_document(doc: Any) -> UISettings:
         "embedder_base_url": embedder.get("base_url"),
         "judge_support": doc.get("judge_support"),
         "judge_selection": doc.get("judge_selection"),
+        "search_provider": search.get("provider"),
+        "search_max_results": search.get("max_results"),
         "recent": doc.get("recent"),
     }
     return UISettings.model_validate({k: v for k, v in pairs.items() if v is not None})
@@ -252,7 +274,7 @@ def save_settings(settings: UISettings, path: str | Path | None = None) -> Path:
 
 def key_status() -> dict[str, bool]:
     """Which API key variables are set in this process; never their values."""
-    names = {k for k in (*LLM_KEYS.values(), *EMBEDDER_KEYS.values()) if k}
+    names = {k for k in (*LLM_KEYS.values(), *EMBEDDER_KEYS.values(), *SEARCH_KEYS.values()) if k}
     return {
         name: any(os.environ.get(n) for n in (name, *_ALTERNATIVE_KEYS.get(name, ())))
         for name in sorted(names)
@@ -323,6 +345,21 @@ def build_llm(settings: UISettings) -> LLM:
     return llm
 
 
+def build_search(settings: UISettings) -> WebSearch | None:
+    """The web search the settings name, or None when it is off."""
+    if not settings.search_provider:
+        return None
+    if settings.search_provider not in SEARCH_KEYS:
+        raise SettingsError(f"search: unknown provider {settings.search_provider}", "search")
+    missing = missing_key(SEARCH_KEYS, settings.search_provider)
+    if missing:
+        raise SettingsError(f"search: {missing} is not set; enter the API key", "search_key")
+    try:
+        return search_from_spec(settings.search_provider)
+    except SearchError as exc:
+        raise SettingsError(f"search: {exc}", "search") from exc
+
+
 def default_factory(settings: UISettings, reindex: bool = False) -> tuple[ExperienceLibrary, LLM]:
     from agentexp.llm.specs import embedder_from_spec
     from agentexp.maintenance import MaintenancePolicy
@@ -372,11 +409,17 @@ class Runtime:
     """What the app is currently serving. Replaced as a whole when settings change."""
 
     def __init__(
-        self, library: ExperienceLibrary, llm: LLM, provider: str | None, settings: UISettings
+        self,
+        library: ExperienceLibrary,
+        llm: LLM,
+        provider: str | None,
+        settings: UISettings,
+        search: WebSearch | None = None,
     ) -> None:
         self.library = library
         self.llm = llm
         self.provider = provider
         self.settings = settings
+        self.search = search
         self.agent = AnswerAgent(llm)
         self.tools = ExperienceTools(library, auto_maintain=False)
