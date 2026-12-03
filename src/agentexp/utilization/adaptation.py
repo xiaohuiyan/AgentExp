@@ -34,6 +34,8 @@ class GuidanceItem(BaseModel):
     version: int = 1
     code: str | None = None
     reminder: str | None = None
+    repeated: bool = False
+    """An earlier consultation of the same episode already supplied this version."""
     adapted: bool = False
     judged: bool = False
     """A judge already checked the conditions against this request."""
@@ -99,7 +101,7 @@ class Adapter(Protocol):
 
 def _item(selected: Selected) -> GuidanceItem:
     unit: ExperienceUnit = selected.unit
-    text = selected.text or unit.guidance_text()
+    text = selected.text or unit.guidance_text(details=True)
     return GuidanceItem(
         unit_id=unit.id,
         form=unit.form,
@@ -185,6 +187,7 @@ class _LLMAdapter:
             f"\n\nCurrent task: {query.task}\n"
             f"Subgoal: {query.subgoal or '-'}\n"
             f"Observed symptoms: {'; '.join(query.symptoms) or '-'}\n"
+            f"Latest observation: {'; '.join(query.observations) or '-'}\n"
             f"Available tools: {tools}\n"
             f"Permissions: {permissions}\n"
             f"{extra}\nSelected guidance:\n\n{listing}"
@@ -227,12 +230,15 @@ class GuidanceSpecialization(_LLMAdapter):
 
 
 class ProceduralReconfiguration(_LLMAdapter):
-    """Insert, remove, or reorder procedure steps to fit current tools and state."""
+    """Remove or reorder procedure steps to fit current tools and state. Inserting steps is
+    not done: nothing in the library would support them."""
 
     name = "procedural_reconfiguration"
     instruction = (
-        "For procedures, insert, remove, or reorder steps so they fit the current tools, "
-        "permissions, and state. Leave items that are not procedures unchanged."
+        "For procedures, remove or reorder steps so they fit the current tools, permissions, "
+        "and state, keeping every step's preconditions established before it runs. A step "
+        "the stored guidance does not contain is not yours to add. Leave items that are not "
+        "procedures unchanged."
     )
 
 

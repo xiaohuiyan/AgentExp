@@ -125,7 +125,6 @@ class ProcedureFormer:
                 if zh
                 else "Steps that completed this task, in order.",
                 steps=steps,
-                termination=trajectory.output,
             ),
             conditions=Conditions(
                 when=f"类似的任务：{trajectory.task}" if zh else f"Tasks like: {trajectory.task}",

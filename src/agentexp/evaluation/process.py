@@ -211,7 +211,7 @@ def replay(
             checks=[],
             open_checks=[],
             utility=0.5,
-            text=u.guidance_text(reasoning=reasoning),
+            text=u.guidance_text(reasoning=reasoning, details=True),
         )
         return library.adapter.adapt(Selection(decision="use", items=[item]), query, context)
 

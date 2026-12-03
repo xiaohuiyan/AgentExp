@@ -49,6 +49,7 @@ embedder:
   model: ''
   base_url: ''
 judge_support: false
+judge_selection: false   # the model decides which retrieved experience fits (`ui --judge`)
 search:
   provider: ''          # '' (off) or tavily
   max_results: 5

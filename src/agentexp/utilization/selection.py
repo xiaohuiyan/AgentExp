@@ -5,6 +5,7 @@ permissions."""
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import Sequence
 from typing import TYPE_CHECKING, Literal
 
@@ -55,10 +56,15 @@ class ApplicabilityChecker:
         return ConditionCheck(condition=condition, status=status)
 
 
-def gain_weight(store: GraphStore, unit_id: str) -> float:
-    """0.5 plus half the observed gain, clamped to [0, 1]; neutral without enough data."""
+def gain_weight(store: GraphStore, unit_id: str, executor: str | None = None) -> float:
+    """0.5 plus half the observed gain, clamped to [0, 1]; neutral without enough data. The
+    gain observed with ``executor`` counts when it rests on enough episodes of its own,
+    otherwise the gain over all executors."""
     raw = store.get_meta(f"gain:{unit_id}")
     record = json.loads(raw) if raw else None
+    own = ((record or {}).get("executors") or {}).get(executor) if executor else None
+    if own and own.get("sufficient"):
+        record = own
     if not record or not record.get("sufficient") or record.get("gain") is None:
         return 0.5
     return 0.5 + 0.5 * max(-1.0, min(1.0, float(record["gain"])))
@@ -89,6 +95,8 @@ class Selected(BaseModel):
     """The guidance as it is delivered (see ``Selector.deliver_reasoning``); empty means the
     unit's full guidance text."""
     reminder: str | None = None
+    requires: list[str] = []
+    """The units it depends on; they are supplied with it or it is not supplied."""
 
 
 class Selection(BaseModel):
@@ -100,12 +108,16 @@ class Selection(BaseModel):
     reason: str = ""
     explored: bool = False
     """Ranked without observed gain (an exploration turn)."""
+    searches: int = 1
+    """Retrieval passes behind the selection: 2 when every candidate of the first pool was
+    excluded and the library searched past it once."""
 
 
 class Selector:
     """Filters by applicability, ranks by relevance, reliability, and observed gain, then
-    builds the set: drops near-duplicates, flags conflicts, adds required units, and
-    stops at the delivery budget.
+    builds the set: drops near-duplicates and alternatives, flags conflicts, adds required
+    units, and stops at the delivery budget. A unit enters together with everything it
+    requires or not at all.
 
     With a ``judge``, that set is a candidate pool (size it with ``max_units``): one model
     call keeps the candidates whose conditions hold for the request and restates them, and a
@@ -132,8 +144,15 @@ class Selector:
         explore_every: int = 10,
         deliver_reasoning: bool = True,
         scope_weights: tuple[float, float, float] = SCOPE_WEIGHTS,
+        min_relevance: float = 0.0,
     ) -> None:
-        """``deliver_reasoning=False`` leaves a unit's decision reasoning ("How to decide") out
+        """``min_relevance`` is a floor on ``Candidate.relevance`` for units found by
+        matching (units reached through a relation are exempt). Ranking only compares the
+        candidates with each other, so without a floor or a judge the best of a poor pool is
+        still supplied. Off by default: the right value depends on the embedder and on how
+        long requests are.
+
+        ``deliver_reasoning=False`` leaves a unit's decision reasoning ("How to decide") out
         of what the agent reads; it stays stored, for maintenance and review. On by default:
         a threshold or branch stated only there is lost without it, and leaving it out saves
         no delivery budget, which fills up with further, usually less relevant units (see
@@ -147,6 +166,7 @@ class Selector:
         self.judge = judge
         self.explore_every = explore_every
         self.deliver_reasoning = deliver_reasoning
+        self.min_relevance = min_relevance
         self.scope_weights = scope_weights
         """Scales a unit's score by its project relative to ``context.project`` (see
         ``scope_weight``): scope ranks, it never excludes."""
@@ -165,6 +185,11 @@ class Selector:
         w_rel, w_reliability, w_utility = self.weights
         explored = self._explore_turn()
         for c in candidates:
+            if c.source == "match" and c.relevance < self.min_relevance:
+                excluded.append(
+                    (c.unit.id, f"relevance {c.relevance:.2f} below {self.min_relevance:.2f}")
+                )
+                continue
             item = self._assess(
                 c, context, top, w_rel, w_reliability, 0.0 if explored else w_utility
             )
@@ -178,29 +203,34 @@ class Selector:
         conflicts: list[tuple[str, str]] = []
         chars = 0
         by_id = {s.unit.id: s for s in viable}
-        queue = list(viable)
-        while queue and len(chosen) < self.max_units:
-            item = queue.pop(0)
-            if any(s.unit.id == item.unit.id for s in chosen):
-                continue
+        for item in viable:
+            if len(chosen) >= self.max_units:
+                break
             chosen_ids = {s.unit.id for s in chosen}
-            near = self._related(item.unit.id, chosen_ids, ("similar_to", "merged_into"))
-            if near:
-                excluded.append((item.unit.id, f"near-duplicate of {near}"))
+            if item.unit.id in chosen_ids:
                 continue
-            clash = self._related(item.unit.id, chosen_ids, ("conflicts_with",))
+            repeat = self._repeats(item, chosen)
+            if repeat:
+                excluded.append((item.unit.id, repeat))
+                continue
+            group, missing = self._with_required(item, by_id, chosen, context, excluded)
+            if missing:
+                excluded.append((item.unit.id, missing))
+                continue
+            clash = self._clash(group, chosen_ids)
             if clash:
                 conflicts.append((item.unit.id, clash))
                 excluded.append((item.unit.id, f"conflicts with {clash}"))
                 continue
-            size = len(item.text or item.unit.guidance_text())
-            if chosen and chars + size > self.max_chars:
-                excluded.append((item.unit.id, "over the delivery budget"))
+            size = sum(len(s.text or s.unit.guidance_text()) for s in group)
+            if len(chosen) + len(group) > self.max_units or (
+                chosen and chars + size > self.max_chars
+            ):
+                needs = " with what it requires" if len(group) > 1 else ""
+                excluded.append((item.unit.id, f"over the delivery budget{needs}"))
                 continue
-            chosen.append(item)
+            chosen.extend(group)
             chars += size
-            if self.add_required:
-                queue[:0] = self._required(item, by_id, context, excluded)
 
         if not chosen:
             return Selection(
@@ -236,19 +266,26 @@ class Selector:
                     "reason": str(exc),
                 }
             )
-        # A kept unit brings the units it requires, as stored.
-        kept_ids = {s.unit.id for s in kept}
+        # A kept unit brings the units it requires, directly or through them: the judge's own
+        # version where it kept one too, otherwise as selected.
+        offered = {s.unit.id: s for s in selection.items}
+        chosen = {s.unit.id: s for s in kept}
         items: list[Selected] = []
-        for item in kept:
+        placed: set[str] = set()
+        queue = list(kept)
+        while queue:
+            item = queue.pop(0)
+            if item.unit.id in placed:
+                continue
             items.append(item)
-            for dep in selection.items:
-                if dep.source == f"required by {item.unit.id}" and dep.unit.id not in kept_ids:
-                    items.append(dep)
-                    kept_ids.add(dep.unit.id)
+            placed.add(item.unit.id)
+            queue[:0] = [
+                chosen.get(dep) or offered[dep] for dep in item.requires if dep in offered
+            ]
         dropped = [
             (s.unit.id, "not chosen by the judge")
             for s in selection.items
-            if s.unit.id not in kept_ids
+            if s.unit.id not in placed
         ]
         return selection.model_copy(
             update={
@@ -274,7 +311,7 @@ class Selector:
                 return f"contradicted: {check.condition.describe()}"
         open_checks = [ch.condition.describe() for ch in checks if ch.status == "unresolved"]
         unmet = [ch.condition.describe() for ch in checks if ch.status == "contradicted"]
-        u = gain_weight(self.store, c.unit.id)
+        u = gain_weight(self.store, c.unit.id, context.executor)
         score = w_rel * (c.score / top) + w_reliability * c.unit.reliability.mean + w_utility * u
         score *= scope_weight(c.unit, context.project, self.scope_weights)
         return Selected(
@@ -286,7 +323,7 @@ class Selector:
             unmet=unmet,
             utility=u,
             scope=scope_of(c.unit, context.project),
-            text=c.unit.guidance_text(reasoning=self.deliver_reasoning),
+            text=c.unit.guidance_text(reasoning=self.deliver_reasoning, details=True),
         )
 
     def _explore_turn(self) -> bool:
@@ -303,26 +340,81 @@ class Selector:
                 return other
         return None
 
-    def _required(
+    def _repeats(self, item: Selected, chosen: Sequence[Selected]) -> str | None:
+        """Why the item adds nothing to the chosen set, if it does not."""
+        chosen_ids = {s.unit.id for s in chosen}
+        near = self._related(item.unit.id, chosen_ids, ("similar_to", "merged_into"))
+        if near is None:
+            # Similarity links need an embedder; identical wording needs none.
+            same = _advice(item.unit)
+            near = next((s.unit.id for s in chosen if _advice(s.unit) == same), None)
+        if near:
+            return f"near-duplicate of {near}"
+        other = self._related(item.unit.id, chosen_ids, ("alternative_to",))
+        return f"alternative to {other}" if other else None
+
+    def _clash(self, group: Sequence[Selected], chosen_ids: set[str]) -> str | None:
+        seen = set(chosen_ids)
+        for member in group:
+            clash = self._related(member.unit.id, seen, ("conflicts_with",))
+            if clash:
+                return clash
+            seen.add(member.unit.id)
+        return None
+
+    def _with_required(
         self,
         item: Selected,
         by_id: dict[str, Selected],
+        chosen: Sequence[Selected],
         context: Context,
         excluded: list[tuple[str, str]],
-    ) -> list[Selected]:
-        required = []
-        for rel in self.store.relations(item.unit.id, types=["requires"]):
-            dep = by_id.get(rel.dst)
-            if dep is None:
-                unit = self.store.get_unit(rel.dst)
-                if unit is None or unit.status != "admitted":
+    ) -> tuple[list[Selected], str | None]:
+        """The item followed by everything it requires that is not chosen yet, or why one of
+        those cannot be supplied."""
+        if not self.add_required:
+            return [item], None
+        group = [item]
+        seen = {s.unit.id for s in chosen} | {item.unit.id}
+        index = 0
+        while index < len(group):
+            current = group[index]
+            needed: list[str] = []
+            for rel in self.store.relations(current.unit.id, types=["requires"]):
+                needed.append(rel.dst)
+                if rel.dst in seen:
                     continue
-                assessed = self._assess(
-                    Candidate(unit=unit, score=item.score), context, 1.0, *self.weights
-                )
-                if isinstance(assessed, str):
-                    excluded.append((unit.id, assessed))
-                    continue
-                dep = assessed
-            required.append(dep.model_copy(update={"source": f"required by {item.unit.id}"}))
-        return required
+                dep = by_id.get(rel.dst)
+                if dep is None:
+                    unit = self.store.get_unit(rel.dst)
+                    if unit is None or unit.status != "admitted":
+                        return [], f"requires {rel.dst}, which is not available"
+                    assessed = self._assess(
+                        Candidate(unit=unit, score=item.score), context, 1.0, *self.weights
+                    )
+                    if isinstance(assessed, str):
+                        if (unit.id, assessed) not in excluded:
+                            excluded.append((unit.id, assessed))
+                        return [], f"requires {unit.id}, which is excluded ({assessed})"
+                    dep = assessed
+                if self._related(dep.unit.id, seen, ("similar_to", "merged_into")):
+                    continue  # a near-duplicate already in the set covers it
+                seen.add(dep.unit.id)
+                group.append(dep.model_copy(update={"source": f"required by {current.unit.id}"}))
+            group[index] = current.model_copy(update={"requires": needed})
+            index += 1
+        return group, None
+
+
+def _advice(unit: ExperienceUnit) -> tuple:
+    """What makes two units say the same thing: the guidance's words in order (ignoring case
+    and punctuation), under the same conditions and in the same project. Anything looser would
+    treat "A before B" and "B before A", or a negation, as the same advice."""
+    text = unit.guidance_text(reasoning=False, details=True)
+    conditions = sorted(c.describe() for c in unit.conditions.items)
+    return (
+        tuple(re.findall(r"\w+", text.lower())),
+        unit.conditions.when.strip().lower(),
+        tuple(conditions),
+        unit.project,
+    )

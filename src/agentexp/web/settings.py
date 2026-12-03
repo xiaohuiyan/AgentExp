@@ -90,6 +90,8 @@ class UISettings(BaseModel):
     embedder_base_url: str = ""
     judge_support: bool = False
     """Admission asks the model whether the cited segments support each candidate."""
+    judge_selection: bool = False
+    """The model decides which retrieved experience fits a request, and restates it."""
     search_provider: str = ""
     """Empty: no web search. ``tavily``: each comparison adds an answer with experience and
     web search results."""
@@ -150,6 +152,7 @@ class UISettings(BaseModel):
             llm_model=model if isinstance(model, str) else "",
             embedder_provider=embedder_name(library.embedder).split(":", 1)[0],
             judge_support=bool(getattr(policy, "judge_support", False)),
+            judge_selection=library.selector_options.get("judge") is not None,
         )
 
     def opened(self) -> UISettings:
@@ -199,6 +202,7 @@ def to_document(settings: UISettings) -> dict[str, Any]:
             "base_url": settings.embedder_base_url,
         },
         "judge_support": settings.judge_support,
+        "judge_selection": settings.judge_selection,
         "search": {
             "provider": settings.search_provider,
             "max_results": settings.search_max_results,
@@ -226,6 +230,7 @@ def from_document(doc: Any) -> UISettings:
         "embedder_model": embedder.get("model"),
         "embedder_base_url": embedder.get("base_url"),
         "judge_support": doc.get("judge_support"),
+        "judge_selection": doc.get("judge_selection"),
         "search_provider": search.get("provider"),
         "search_max_results": search.get("max_results"),
         "recent": doc.get("recent"),
@@ -359,6 +364,7 @@ def default_factory(settings: UISettings, reindex: bool = False) -> tuple[Experi
     from agentexp.llm.specs import embedder_from_spec
     from agentexp.maintenance import MaintenancePolicy
     from agentexp.store.sqlite import SQLiteGraphStore
+    from agentexp.utilization import Judge
 
     db = settings.db.strip()
     if not db:
@@ -385,6 +391,9 @@ def default_factory(settings: UISettings, reindex: bool = False) -> tuple[Experi
             llm=llm,
             embedder=embedder,
             policy=MaintenancePolicy(judge_support=settings.judge_support),
+            selector_options=(
+                {"judge": Judge(llm, limit=3), "max_units": 8} if settings.judge_selection else {}
+            ),
             reindex=reindex,
         )
     except Exception as exc:  # sqlite errors: not a database, permission denied

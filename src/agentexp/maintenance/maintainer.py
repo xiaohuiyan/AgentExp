@@ -48,6 +48,7 @@ from agentexp.model import (
     default_title,
 )
 from agentexp.organization import index_unit, link_provenance, link_similar
+from agentexp.organization.linker import link_judged
 from agentexp.store.base import GraphStore
 from agentexp.utilization.adaptation import Adapter, DirectUse, SituatedGuidance
 from agentexp.utilization.context import Query
@@ -169,6 +170,13 @@ class Maintainer:
                     self.store.put_usage(event.model_copy(update={"reviewed": True}))
             for unit_id, gain in plan.gains.items():
                 self.store.set_meta(f"gain:{unit_id}", json.dumps(gain))
+        if self.policy.judge_relations and self.llm is not None:
+            for decision in plan.decisions:  # outside the transaction: these are model calls
+                if decision.operation != "admit":
+                    continue
+                unit = self.store.get_unit(decision.unit_id)
+                if unit is not None and unit.status == "admitted":
+                    link_judged(self.store, self.llm, unit)
         return plan.model_copy(update={"applied": True})
 
     # --- archive tiers --------------------------------------------------------------------
@@ -730,6 +738,16 @@ class Maintainer:
                 continue
             gain = utility_gain(self.store, unit.id, events=events)
             plan.gains[unit.id] = self._gain_record(gain)
+            executors = sorted(
+                {e.executor for e in events if e.executor and unit.id in (e.applied or [])}
+            )
+            if executors:
+                plan.gains[unit.id]["executors"] = {
+                    name: self._gain_record(
+                        utility_gain(self.store, unit.id, executor=name, events=events)
+                    )
+                    for name in executors
+                }
             if self._no_gain(gain):
                 hold = self._coverage_hold(unit, symptoms) if p.protect_coverage else None
                 if hold is not None:
