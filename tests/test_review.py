@@ -168,3 +168,11 @@ def test_inline_reviews_of_a_version_2_library_move_to_records(tmp_path):
     raw = sqlite3.connect(path).execute("SELECT data FROM units").fetchone()[0]
     assert "review" not in json.loads(raw)
     store.close()
+
+
+def test_reviews_are_asked_for_in_the_library_language():
+    for language, asked in [("zh", "in Simplified Chinese"), ("en", "in English")]:
+        llm = ScriptedLLM(["{}", "{}"])
+        unit = ExperienceUnit(guidance=Lesson(text="Check first."), conditions=Conditions(when="x"))
+        Reviewer(llm, language=language).review(unit, lambda _: None)
+        assert asked in llm.calls[0].prompt

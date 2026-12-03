@@ -305,7 +305,9 @@ class ExperienceLibrary:
             report = partial(progress, "review") if progress else None
             if report is not None:
                 report(0, len(result.units))
-            run = review_units(self.store, self.llm, result.units, progress=report)
+            run = review_units(
+                    self.store, self.llm, result.units, progress=report, language=self.language
+                )
             result.errors += run.errors
             self._spend("evaluation", run.cost)
         return result
@@ -379,6 +381,7 @@ class ExperienceLibrary:
             max_groups=max_groups,
             before_coherence=before_coherence,
             progress=progress,
+            language=self.language,
         )
         self._spend("evaluation", report.cost)
         return report

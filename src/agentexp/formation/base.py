@@ -65,6 +65,11 @@ wording stays English. ``""`` asks the model for no particular language."""
 _LANGUAGE_NAMES = {"zh": "Simplified Chinese (简体中文)", "en": "English"}
 
 
+def language_name(language: str) -> str:
+    """``language`` as a prompt names it."""
+    return _LANGUAGE_NAMES.get(language, language)
+
+
 def language_help(language: str) -> str:
     """The instruction that fixes the language of what a model writes into experience."""
     if not language:
@@ -72,7 +77,8 @@ def language_help(language: str) -> str:
     return (
         f"Language: write all the experience you produce (titles, guidance text, analysis, "
         f'reasoning, "when", condition statements, procedure names, descriptions, and steps) '
-        f"in {_LANGUAGE_NAMES.get(language, language)}, whatever language the source is in. "
+        f"in {language_name(language)}, whatever language the source is in, including set "
+        "phrases these instructions give as examples (such as 'presumably because'). "
         "Keep as they are: code, commands, file paths, identifiers, error messages, JSON field "
         "names and fixed values, condition keys, quotes copied from the source, and any "
         "existing condition statement you are told to preserve."

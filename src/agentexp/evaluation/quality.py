@@ -30,6 +30,7 @@ from agentexp.evaluation.review import (
     review_units,
     summarize,
 )
+from agentexp.formation.base import DEFAULT_LANGUAGE
 from agentexp.llm.base import LLM, Embedder
 from agentexp.model import Cost, ExperienceUnit, Review, Status
 from agentexp.store.base import GraphStore
@@ -75,6 +76,7 @@ def assess(
     max_groups: int | None = None,
     before_coherence: CoherenceResult | None = None,
     progress: Progress | None = None,
+    language: str = DEFAULT_LANGUAGE,
 ) -> QualityReport:
     """Assess ``units`` (by default every unit in ``status``, itself defaulting to candidate,
     deferred, and admitted).
@@ -109,6 +111,7 @@ def assess(
                 llm,
                 pool,
                 redo=review == "all",
+                language=language,
                 progress=(lambda d, t: progress("review", d, t)) if progress else None,
             )
         report.reviews = current_reviews(store, pool)

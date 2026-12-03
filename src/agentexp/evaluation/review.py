@@ -29,7 +29,7 @@ from typing import Any
 from pydantic import BaseModel, Field
 
 from agentexp.cost import meter
-from agentexp.formation.base import clip
+from agentexp.formation.base import DEFAULT_LANGUAGE, clip, language_name
 from agentexp.io.documents import document_info
 from agentexp.llm.base import LLM, complete_json
 from agentexp.model import (
@@ -129,8 +129,10 @@ class Reviewer:
 
     name = "review"
 
-    def __init__(self, llm: LLM) -> None:
+    def __init__(self, llm: LLM, *, language: str = DEFAULT_LANGUAGE) -> None:
         self.llm = llm
+        self.language = language
+        """What comments and feedback are written in (see ``DEFAULT_LANGUAGE``)."""
 
     def review(self, unit: ExperienceUnit, trajectories: TrajectoryLookup) -> Review | None:
         """The review, or ``None`` if the model gave none in valid form (a missing criterion,
@@ -148,6 +150,12 @@ class Reviewer:
             or "(none)",
             criteria="\n".join(f"- {name}: {text}" for name, text in CRITERIA.items()),
         )
+        if self.language:
+            prompt += (
+                f"\n\nWrite every comment and the feedback in {language_name(self.language)}. "
+                "Keep criterion names exactly as listed, and code, commands, identifiers, and "
+                "quotes as they are."
+            )
         out = complete_json(self.llm, prompt, _ReviewOut)
         if out is None:
             return None
@@ -189,6 +197,7 @@ def review_units(
     *,
     redo: bool = False,
     progress: Callable[[int, int], None] | None = None,
+    language: str = DEFAULT_LANGUAGE,
 ) -> ReviewRun:
     """Review ``units`` and store each review as soon as it is given, so an interrupted run
     keeps what it did. Units with a current review are skipped unless ``redo``. A unit whose
@@ -196,7 +205,7 @@ def review_units(
     current = current_reviews(store, units)
     todo = [u for u in units if redo or u.id not in current]
     run = ReviewRun(skipped=len(units) - len(todo))
-    reviewer = Reviewer(llm)
+    reviewer = Reviewer(llm, language=language)
     cache: dict[str, Trajectory | None] = {}
 
     def lookup(trajectory_id: str) -> Trajectory | None:

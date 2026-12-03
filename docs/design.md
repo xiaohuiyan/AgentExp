@@ -259,7 +259,8 @@ call that writes guidance (LLM formers, document reading, refinement, region con
 asks for that language, leaving code, commands, error messages, condition keys, quotes, and
 preserved condition statements as they are, and the rule formers' fixed wording follows it
 (`"zh"` or `"en"`; another name reaches only the model). The language is part of the mechanism.
-Units already stored are not translated. Lexical retrieval matches words, so requests in
+Review comments and feedback are
+asked for in the same language. Units already stored are not translated. Lexical retrieval matches words, so requests in
 another language than the library's need an embedder.
 
 A directive alone ("run X before Y") helps only a task that looks like the one it came from.

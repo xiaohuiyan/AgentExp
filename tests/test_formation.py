@@ -343,3 +343,9 @@ def test_experience_is_formed_in_chinese_unless_set_otherwise(repair_trajectory)
         assert asked in llm.calls[0].prompt
         [unit] = PrecedentFormer(language).form(repair_trajectory, FormationContext()).units
         assert wording in unit.guidance.summary
+
+
+def test_corrective_lessons_keep_the_title_the_model_gives(repair_trajectory):
+    llm = ScriptedLLM(['{"title": "补装缺失依赖", "text": "安装声明的依赖。", "when": "导入失败"}'])
+    units = CorrectiveFormer(llm).form(repair_trajectory, FormationContext()).units
+    assert "补装缺失依赖" in [u.title for u in units]

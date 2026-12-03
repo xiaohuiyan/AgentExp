@@ -25,7 +25,7 @@ Lessons carried over from running an experience graph inside a multi-agent resea
 - `ExperienceUnit.title`: a short label of what each unit is about, written by LLM formers (or
   passed to `exp_propose`) and otherwise derived from the guidance; shown by the CLI listings
   and the web UI, never supplied to agents.
-- Experience is formed in Chinese by default; `ExperienceLibrary(language="en")` restores
+- Experience is formed, and reviewed, in Chinese by default; `ExperienceLibrary(language="en")` restores
   English.
 - `Judge`: optional judged selection. One model call keeps the pooled units whose conditions
   hold for the request (possibly none), keeps the set free of contradictions, and restates

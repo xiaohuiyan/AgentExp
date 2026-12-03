@@ -143,6 +143,7 @@ class CorrectiveFormer:
         )
         derived = False
         analysis = ""
+        title = ""
         confirm = steps[repair.confirm_step].action
         if self.llm is not None:
             prompt = (
@@ -159,11 +160,12 @@ class CorrectiveFormer:
             )
             out = complete_json(self.llm, prompt, _CorrectionOut)
             if out is not None:
-                text, when = out.text, out.when
+                title, text, when = out.title, out.text, out.when
                 analysis = out.analysis  # one run: decision reasoning is not asked for
                 conditions = [c.to_condition() for c in out.conditions]
                 derived = True
         fix = ExperienceUnit(
+            title=title,
             guidance=Lesson(text=text, analysis=analysis),
             conditions=Conditions(when=when, items=conditions),
             evidence=[
