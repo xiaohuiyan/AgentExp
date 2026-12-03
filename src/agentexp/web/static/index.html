@@ -388,6 +388,25 @@
           </div>
         </div>
 
+        <div class="card setting-group">
+          <div class="group-head"><h3 data-i18n="settings.search"></h3><p data-i18n="settings.searchHint"></p></div>
+          <div class="setting-row">
+            <div class="setting-label"><span data-i18n="settings.provider"></span></div>
+            <div class="setting-control"><select id="st-search-provider"></select></div>
+          </div>
+          <div class="setting-row" id="st-search-count-row">
+            <div class="setting-label"><span data-i18n="settings.searchResults"></span><small data-i18n="settings.searchResultsHint"></small></div>
+            <div class="setting-control"><input id="st-search-results" type="number" min="1" max="10" step="1"></div>
+          </div>
+          <div class="setting-row" id="st-search-key-row">
+            <div class="setting-label"><span data-i18n="settings.apiKey"></span><small id="st-search-keyname" class="mono"></small></div>
+            <div class="setting-control">
+              <input id="st-search-key" type="password" autocomplete="off" data-i18n-placeholder="settings.keyPlaceholder">
+              <div class="setting-note" id="st-search-keystate"></div>
+            </div>
+          </div>
+        </div>
+
         <div class="warn hidden" id="st-reindex">
           <span data-i18n="settings.reindexAsk"></span>
           <button class="small" id="st-reindex-btn" data-i18n="settings.reindex"></button>
@@ -455,6 +474,12 @@
           <section class="answer with" data-side="right">
             <header><span class="answer-label"><i class="dot"></i><span data-i18n="compare.with"></span></span><span class="header-right"><span class="meta" data-meta></span><button class="icon-btn copy-btn" type="button" data-copy data-i18n-title="common.copy"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg></button></span></header>
             <div class="output" data-output></div>
+            <footer class="judge" data-judge></footer>
+          </section>
+          <section class="answer with web hidden" data-side="web">
+            <header><span class="answer-label"><i class="dot"></i><span data-i18n="compare.withWeb"></span></span><span class="header-right"><span class="meta" data-meta></span><button class="icon-btn copy-btn" type="button" data-copy data-i18n-title="common.copy"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg></button></span></header>
+            <div class="output" data-output></div>
+            <details class="sources" data-sources></details>
             <footer class="judge" data-judge></footer>
           </section>
         </div>

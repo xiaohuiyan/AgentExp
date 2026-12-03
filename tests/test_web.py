@@ -23,6 +23,7 @@ TASK = (
 )
 GOOD = "Read pyproject.toml, then run pip install -e . to install the declared dependencies."
 BAD = "Wrap the yaml import in try/except so the tests can import the module."
+WEB = GOOD + " PyYAML is the distribution that provides yaml [1]."
 
 
 _local = threading.local()
@@ -32,6 +33,8 @@ def model(prompt: str) -> str:
     if prompt.startswith("Decide whether an answer"):
         ok = "pip install" in prompt.split("Answer:", 1)[1]
         return json.dumps({"success": ok, "reason": "installs deps" if ok else "edits code"})
+    if "Web search results" in (getattr(_local, "system", None) or ""):
+        return WEB
     return GOOD if "Experience from earlier tasks" in (getattr(_local, "system", None) or "") else BAD
 
 
@@ -563,6 +566,116 @@ def test_a_missing_key_is_named_before_any_client_is_built(tmp_path, monkeypatch
         default_factory(
             UISettings(db=str(tmp_path / "x.db"), llm_provider="deepseek", embedder_provider="aliyun")
         )
+
+
+# --- web search ------------------------------------------------------------------------------
+
+
+class FakeSearch:
+    name = "fake"
+
+    def __init__(self, error=None):
+        self.queries = []
+        self.error = error
+
+    def search(self, query, max_results=5):
+        from agentexp.search import SearchError, SearchResult
+
+        self.queries.append((query, max_results))
+        if self.error:
+            raise SearchError(self.error)
+        return [
+            SearchResult(title="PyYAML", url="https://pypi.org/project/PyYAML/",
+                         content="YAML parser and emitter for Python; import yaml."),
+        ]
+
+
+@pytest.fixture
+def searching(lib):
+    search = FakeSearch()
+    c = TestClient(create_app(lib, Model(model), provider="scripted", search=search))
+    assert c.post("/api/seed").json()["formed"] > 0
+    return c, search
+
+
+def test_without_web_search_there_is_no_third_answer(seeded):
+    data = seeded.post("/api/compare", json={"task": TASK}).json()
+    assert data["web"] is None
+    assert seeded.get("/api/status").json()["search"] is None
+    cid = data["id"]
+    res = seeded.post("/api/judge", json={"compare_id": cid, "side": "web", "success": True})
+    assert res.status_code == 422
+
+
+def test_web_search_adds_an_answer_with_experience_and_sources(searching, lib):
+    c, search = searching
+    before = len(lib.store.list_usage())
+    data = c.post("/api/compare", json={"task": TASK}).json()
+    assert data["left"]["output"] == BAD and data["right"]["output"] == GOOD
+    web = data["web"]
+    assert web["output"] == WEB and web["supplied"] == len(data["right"]["guidance"]["items"])
+    assert web["search"]["provider"] == "fake" and web["search"]["error"] is None
+    assert web["search"]["results"][0]["url"] == "https://pypi.org/project/PyYAML/"
+    assert web["search"]["cost"]["search_calls"] == 1
+    assert search.queries == [(TASK, 5)]
+    # The search is not a consultation of the library and changes no unit.
+    assert len(lib.store.list_usage()) == before + 1
+    assert c.get("/api/status").json()["search"] == "fake"
+    assert c.get("/api/settings").json()["settings"]["search_provider"] == "fake"
+    # The turn keeps the third answer when the session is reopened.
+    turn = c.get(f"/api/sessions/{data['session_id']}").json()["turns"][0]
+    assert turn["data"]["web"]["output"] == WEB
+
+
+def test_the_web_answer_is_judged_but_never_learned_from(searching, lib):
+    c, _ = searching
+    cid = c.post("/api/compare", json={"task": TASK}).json()["id"]
+    usage = lib.store.list_usage()[-1]
+    judged = c.post("/api/judge", json={"compare_id": cid, "side": "web", "auto": True}).json()
+    assert judged["success"] is True and judged["source"] == "model"
+    # The usage event's outcome belongs to the answer with experience alone.
+    assert lib.store.get_usage(usage.id).outcome is None
+    res = c.post("/api/learn", json={"compare_id": cid})
+    assert res.status_code == 422
+    c.post("/api/judge", json={"compare_id": cid, "side": "right", "success": True})
+    known = {t.id for t in lib.store.list_trajectories()}
+    learned = c.post("/api/learn", json={"compare_id": cid}).json()
+    assert learned["formed"]
+    stored = [t for t in lib.store.list_trajectories() if t.id not in known]
+    assert stored and all("web:web" not in t.tags for t in stored)
+    assert all("pypi.org" not in u.guidance_text() for u in lib.units())
+
+
+def test_a_failed_search_gives_no_third_answer_but_the_others_stand(lib):
+    c = TestClient(create_app(lib, Model(model), provider="scripted",
+                              search=FakeSearch(error="tavily: HTTP 401")))
+    c.post("/api/seed")
+    data = c.post("/api/compare", json={"task": TASK}).json()
+    assert data["right"]["output"] == GOOD
+    assert data["web"]["output"] == "" and "HTTP 401" in data["web"]["error"]
+    assert data["web"]["search"]["error"] == "tavily: HTTP 401"
+    assert data["web"]["cost"]["llm_calls"] == 0
+
+
+def test_web_search_is_turned_on_from_the_settings_page(tmp_path, monkeypatch):
+    c, _, _ = _settings_app(tmp_path, monkeypatch)
+    data = c.get("/api/settings").json()
+    assert data["search_providers"] == {"": None, "tavily": "TAVILY_API_KEY"}
+    assert data["keys"]["TAVILY_API_KEY"] is False
+    body = data["settings"] | {"search_provider": "tavily", "search_max_results": 3}
+    res = c.post("/api/settings", json={"settings": body})
+    assert res.status_code == 422 and res.json()["detail"]["code"] == "search_key"
+    res = c.post("/api/settings", json={"settings": body,
+                                        "api_keys": {"TAVILY_API_KEY": "tvly-new"}})
+    assert res.status_code == 200, res.text
+    assert "tvly-new" not in res.text
+    assert c.get("/api/status").json()["search"] == "tavily"
+    saved = yaml.safe_load((tmp_path / "settings.yaml").read_text(encoding="utf-8"))
+    assert saved["search"] == {"provider": "tavily", "max_results": 3}
+    assert "tvly-new" not in (tmp_path / "settings.yaml").read_text(encoding="utf-8")
+    off = body | {"search_provider": ""}
+    assert c.post("/api/settings", json={"settings": off}).status_code == 200
+    assert c.get("/api/status").json()["search"] is None
 
 
 # --- projects and sessions ---------------------------------------------------------------------

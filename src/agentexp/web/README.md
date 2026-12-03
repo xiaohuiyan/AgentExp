@@ -2,8 +2,10 @@
 
 A local web interface for watching the experience lifecycle work: formation, storage, indexing,
 retrieval, and utilization. Its main page puts one task side by side, answered by a real model
-**without** experience (left) and **with** situated guidance from the library (right). You can
-then judge both answers and let the library learn from the run.
+**without** experience (left) and **with** situated guidance from the library (right). With web
+search turned on, a third answer uses the guidance **and** web search results (Tavily), so you
+can see what each source adds. You can then judge the answers and let the library learn from
+the run.
 
 The backend is FastAPI. The frontend is a static single page shipped inside the package (no Node
 build, no CDN), so it works offline apart from the model calls. The interface is available in
@@ -47,6 +49,9 @@ embedder:
   model: ''
   base_url: ''
 judge_support: false
+search:
+  provider: ''          # '' (off) or tavily
+  max_results: 5
 recent: []
 ```
 
@@ -63,6 +68,7 @@ API keys are read from the environment on the server and never reach the browser
 | `deepseek` | `DEEPSEEK_API_KEY` |
 | `anthropic` | `ANTHROPIC_API_KEY` |
 | `openai:<model>@<base_url>` | `OPENAI_API_KEY` (any OpenAI-compatible endpoint) |
+| web search `tavily` | `TAVILY_API_KEY` |
 
 The default `bm25` needs no model or network: matching is by keyword (BM25), with Chinese text
 segmented into words. Choose an embedding model if you want paraphrases to match.
@@ -113,6 +119,10 @@ stored in the library, so they survive a reload and can be judged and learned fr
      the exact text placed in the prompt, and why each other candidate was excluded.
    - The two answers sit side by side, without and with experience, with time and tokens.
      Mark each 👍/👎 with feedback, or **auto-judge** with the model.
+   - With web search on (Settings), a third answer, *Experience + web search*, is given the
+     same guidance plus the search results; under it, the query and the numbered pages it can
+     cite as [n]. If the search fails, that column shows the error and no answer. It can be
+     judged like the others but is not learned from (see below).
    - **Learn** stores both runs as trajectories, forms candidates, and runs
      admission on them. The task family is suggested from the supplied units, and admission
      can be skipped so the new units wait as candidates.
@@ -210,6 +220,9 @@ stored in the library, so they survive a reload and can be judged and learned fr
      short call and shows the reply or the provider's error.
    - **Embedder**: provider, model name, base URL, and API key. A library indexed with another
      embedder is not opened silently: the page offers to rebuild the index with the new one.
+   - **Web search**: off, or Tavily, with the number of results (1-10) and its API key
+     (`TAVILY_API_KEY`). `agentexp ui` starts with search off, with a warning, if the key is
+     missing.
    - *Save and apply* opens the library and model and switches the whole app to them. If
      anything fails, the app keeps serving what it had. Comparisons of the previous setup are
      cleared; a running batch evaluation finishes on its own copy.
@@ -237,13 +250,17 @@ The UI follows the library's invariants (see [`docs/design.md`](../../../docs/de
 - **Learning happens only when you ask.** This means *Learn* on a comparison, *Read and learn*, *Form experience*,
   or *Load examples*. New units enter as candidates and only maintenance
   admits them.
-  - A run can be learned once, and only after it has been judged.
+  - A run can be learned once, and only after the answer without or with experience has been
+    judged. The answer with web search is never learned from, and its verdict does not count
+    as the outcome of the consultation: search results are unverified and do not enter the
+    library.
   - The two sides share an attempt group, so a success/failure pair can form contrastive
     lessons.
 - **Batch evaluation and the quality audit run on `ExperienceLibrary.fork()`.** The library
   you are viewing is unchanged afterwards. Reviewing stores each review as its own record and
   changes no unit.
-- **All model calls are metered**, so their cost shows up in `agentexp stats` and in the
+- **Web search records nothing in the library.** Its results are kept with the session turn.
+- **All model calls and searches are metered**, so their cost shows up in `agentexp stats` and in the
   library's cost report.
 
 ## Security
@@ -255,7 +272,9 @@ can open any SQLite file the server can reach and sets API key variables (only t
 above) in the server process, so the same caution applies. *Learn from
 reading* fetches the URLs you enter from the server (http and https only, up to 20 MB, 50 MB for
 skill archives), so on a shared host it can reach whatever the server can. *Distill from skills*
-also reads Markdown files from whatever server path you enter.
+also reads Markdown files from whatever server path you enter. With web search on, each task is
+sent to the search provider (Tavily) as the query, and the pages it returns are inserted as
+text, with only http and https links.
 
 ## HTTP API
 
@@ -263,10 +282,10 @@ The page uses only these JSON endpoints. Interactive docs are at `/api/docs`.
 
 | Method | Path | Purpose |
 |---|---|---|
-| GET | `/api/status` | provider, model, embedder, mechanism id, counts, cost |
+| GET | `/api/status` | provider, model, embedder, web search, mechanism id, counts, cost |
 | POST | `/api/seed` | load the example trajectories and admit what forms |
-| POST | `/api/compare` | answer a task without and with experience, as a turn of a session (`session_id`, or a new one in `project`) |
-| POST | `/api/judge` | record a manual or model verdict for each side |
+| POST | `/api/compare` | answer a task without and with experience (and with experience and web search, as `web`, when search is on), as a turn of a session (`session_id`, or a new one in `project`) |
+| POST | `/api/judge` | record a manual or model verdict for each side (`left`, `right`, `web`) |
 | POST | `/api/learn` | form (and optionally admit) candidates from a judged comparison |
 | GET / POST | `/api/projects` | list projects (with session and unit counts) / create one |
 | PATCH / DELETE | `/api/projects/{id}` | edit a project / delete it (its units become general) |
@@ -315,7 +334,7 @@ Embedded this way the settings page is read-only. Pass `settings=` and `factory=
 ```
 web/
   app.py      FastAPI app and endpoints (one lock serializes library access)
-  agent.py    single-turn answer agent, LLM judge, run → Trajectory
+  agent.py    single-turn answer agent (optionally with web search), LLM judge, run → Trajectory
   seed.py     example trajectories for an empty library
   settings.py settings model, saving without keys, key handling, factory that opens a setup
   static/     index.html, app.js, i18n.js (zh/en strings), style.css

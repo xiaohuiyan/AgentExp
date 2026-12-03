@@ -53,6 +53,9 @@ lifecycle packages, mapping the survey's closed loop:
   and usage. Any edit under formation/maintenance/organization/utilization changes the id.
 - `cost.py` — `meter()` scopes; all LLM calls must go through `llm.base.complete` /
   `complete_json` and embeddings through `llm.base.embed`, or they escape cost accounting.
+- `search/` — optional web search (`WebSearch` protocol, `TavilySearch`), outside the
+  lifecycle: results go into the prompt next to guidance, never into units or usage; every
+  search goes through `search.web_search` (metered). design.md §14.
 - `io/` — Agent Skills (`SKILL.md`) import, JSONL packs, OpenAI/Anthropic transcript →
   `Trajectory`. Imports bypass formation but still enter as candidates.
 - `integrations/mcp_server.py` — `agentexp mcp` serving `exp_consult`, `exp_feedback`,

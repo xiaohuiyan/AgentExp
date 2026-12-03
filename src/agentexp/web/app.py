@@ -2,7 +2,8 @@
 
 One library and one model per process, for a single local user: library operations run
 under one lock (the SQLite store holds a single connection). Comparisons only consult the
-library; experience is formed or changed only when the user asks to learn or maintain, and
+library (and, when web search is on, the web); experience is formed or changed only when the
+user asks to learn or maintain, and never from web search results, and
 batch evaluation and the quality audit run on a fork. Reviews are stored as their own records
 and change no unit."""
 
@@ -68,19 +69,22 @@ from agentexp.model import (
     new_id,
     utcnow,
 )
+from agentexp.search import WebSearch
 from agentexp.utilization import Context, SituatedGuidance, utility_gain
 from agentexp.web import seed
-from agentexp.web.agent import Answer
+from agentexp.web.agent import Answer, Lookup
 from agentexp.web.settings import (
     EMBEDDER_KEYS,
     LLM_DEFAULTS,
     LLM_KEYS,
+    SEARCH_KEYS,
     Factory,
     Runtime,
     SettingsError,
     UISettings,
     apply_keys,
     build_llm,
+    build_search,
     config_path,
     key_status,
     save_settings,
@@ -146,7 +150,8 @@ class UnitProjectIn(BaseModel):
 class JudgeIn(BaseModel):
     compare_id: str
     session_id: str | None = None
-    side: Literal["left", "right"]
+    side: Literal["left", "right", "web"]
+    """``web``: the answer with experience and web search results."""
     success: bool | None = None
     feedback: str = ""
     auto: bool = False
@@ -318,9 +323,11 @@ def create_app(
     settings: UISettings | None = None,
     factory: Factory | None = None,
     config_file: Path | None = None,
+    search: WebSearch | None = None,
 ):
     """``settings`` describe how ``library`` and ``llm`` were made, and ``factory`` builds new
-    ones from edited settings; without a factory the settings page is read-only."""
+    ones from edited settings; without a factory the settings page is read-only. ``search``,
+    when given, adds a third answer to each comparison: with experience and web search."""
     try:
         from fastapi import FastAPI, HTTPException
         from fastapi.responses import FileResponse, JSONResponse
@@ -330,7 +337,16 @@ def create_app(
 
     app = FastAPI(title="AgentExp", docs_url="/api/docs", openapi_url="/api/openapi.json")
     lock = threading.RLock()
-    rt = Runtime(library, llm, provider, settings or UISettings.describe(library, llm, provider))
+    rt = Runtime(
+        library,
+        llm,
+        provider,
+        settings
+        or UISettings.describe(library, llm, provider).model_copy(
+            update={"search_provider": search.name if search else ""}
+        ),
+        search,
+    )
     jobs: OrderedDict[str, dict[str, Any]] = OrderedDict()
     running: dict[str, dict[str, Any]] = {}  # progress of requests still being served
     running_lock = threading.Lock()  # not ``lock``, which those requests hold while working
@@ -398,6 +414,7 @@ def create_app(
             "llm_providers": dict(LLM_KEYS),
             "llm_defaults": LLM_DEFAULTS,
             "embedder_providers": dict(EMBEDDER_KEYS),
+            "search_providers": dict(SEARCH_KEYS),
         }
 
     @app.get("/api/settings")
@@ -413,6 +430,7 @@ def create_app(
             raise HTTPException(403, "settings are read-only when the app is embedded")
         try:
             apply_keys(body.api_keys)
+            searcher = build_search(body.settings)  # before the library: a bad key opens nothing
             library, llm = factory(body.settings, body.reindex)
         except SettingsError as exc:
             message = _scrub(str(exc), body.api_keys)
@@ -420,7 +438,7 @@ def create_app(
         settings = body.settings.opened()
         with lock:
             old = rt.library
-            rt.__init__(library, llm, settings.llm_provider, settings)
+            rt.__init__(library, llm, settings.llm_provider, settings, searcher)
             if old is not library:
                 old.close()
         saved, note = None, None
@@ -460,6 +478,7 @@ def create_app(
                         "model": rt.agent.model,
                     },
                     "embedder": embedder_name(rt.library.embedder),
+                    "search": rt.search.name if rt.search else None,
                     "mechanism": rt.library.mechanism.id,
                     "stats": rt.library.stats(),
                     "costs": {k: v.model_dump() for k, v in rt.library.costs().items()},
@@ -506,12 +525,21 @@ def create_app(
                 for uid, reason in inspection.selection.excluded
             ]
             agent = rt.agent
+            searcher, max_results = rt.search, rt.settings.search_max_results
         rendered_guidance = guidance.render() or None
-        with ThreadPoolExecutor(max_workers=2) as pool:
+        with ThreadPoolExecutor(max_workers=3) as pool:
             left_fut = pool.submit(agent.answer, body.task)
             right_fut = pool.submit(agent.answer, body.task, rendered_guidance)
+            web_fut = (
+                pool.submit(
+                    agent.answer_with_search, searcher, body.task, rendered_guidance, max_results
+                )
+                if searcher is not None
+                else None
+            )
             left = left_fut.result()
             right = right_fut.result()
+            lookup, web = web_fut.result() if web_fut is not None else (None, None)
         compare_id = new_id("cmp")
         data = {
             "id": compare_id,
@@ -529,7 +557,19 @@ def create_app(
                         "excluded": excluded,
                     },
                 },
+                "web": (
+                    {
+                        **_answer(web),
+                        "search": _lookup(lookup, getattr(searcher, "name", None)),
+                        "supplied": len(guidance.items),
+                    }
+                    if web is not None and lookup is not None
+                    else None
+                ),
             }
+        answers = {"left": _answer(left), "right": _answer(right)}
+        if web is not None:
+            answers["web"] = _answer(web)
         with lock:
             sess = rt.library.store.get_session(body.session_id) if body.session_id else None
             if sess is None:  # a new session, or one deleted while the models answered
@@ -543,11 +583,11 @@ def create_app(
                     "id": compare_id,
                     "task": body.task,
                     "data": _finite(data),
-                    "answers": {"left": _answer(left), "right": _answer(right)},
+                    "answers": answers,
                     "usage_id": guidance.usage_id,
                     "supplied": guidance.unit_ids(),
                     "judgements": {},
-                    "verdicts": {"left": {}, "right": {}},
+                    "verdicts": {side: {} for side in answers},
                     "learned": None,
                     "created_at": utcnow().isoformat(),
                 }
@@ -559,6 +599,8 @@ def create_app(
     def judge(body: JudgeIn) -> JSONResponse:
         with lock:
             _, s = turn_of(body.compare_id, body.session_id)
+            if body.side not in s["answers"]:
+                raise HTTPException(422, f"this comparison has no {body.side} answer")
             answer = _answer_of(s["answers"][body.side])
             task = s["task"]
             agent = rt.agent
@@ -575,7 +617,7 @@ def create_app(
             s["judgements"][body.side] = {"success": success, "feedback": reason, "source": source}
             # A person and the model may disagree on the same answer; learning then proceeds on
             # the latest verdict, but the page flags it so the units can wait for review.
-            verdicts = s["verdicts"][body.side]
+            verdicts = s["verdicts"].setdefault(body.side, {})
             verdicts[source] = success
             s["judgements"][body.side]["conflict"] = len(set(verdicts.values())) > 1
             if body.side == "right" and s["usage_id"]:
@@ -596,9 +638,12 @@ def create_app(
             sess, s = turn_of(body.compare_id, body.session_id)
             if s["learned"]:
                 raise HTTPException(409, "already learned from this comparison")
-            if not s["judgements"]:
-                raise HTTPException(422, "judge at least one side first")
+            # Only the answers without and with experience are learned from: experience formed
+            # from the answer with web search would carry unverified web content into the
+            # library as if the agent had found it (design.md section 14).
             sides = [side for side in ("left", "right") if side in s["judgements"]]
+            if not sides:
+                raise HTTPException(422, "judge the answer without or with experience first")
             for n, side in enumerate(sides):  # the right attempt is formed with the left in view
                 judged = s["judgements"][side]
                 trajectory = rt.agent.trajectory(
@@ -1455,6 +1500,17 @@ def _answer(answer: Answer) -> dict[str, Any]:
         "error": answer.error,
         "seconds": answer.seconds,
         "cost": answer.cost.model_dump(),
+    }
+
+
+def _lookup(lookup: Lookup, provider: str | None) -> dict[str, Any]:
+    return {
+        "provider": provider,
+        "query": lookup.query,
+        "results": [r.model_dump() for r in lookup.results],
+        "seconds": lookup.seconds,
+        "cost": lookup.cost.model_dump(),
+        "error": lookup.error,
     }
 
 
