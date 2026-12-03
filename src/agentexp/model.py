@@ -6,6 +6,8 @@ a precedent is trajectory-level, a lesson semantic-level, and a procedure proced
 
 from __future__ import annotations
 
+import hashlib
+import json
 import uuid
 from datetime import UTC, datetime
 from typing import Annotated, Any, Literal
@@ -295,7 +297,7 @@ class Reliability(_Record):
 
 
 class CriterionScore(_Record):
-    """One criterion of a candidate review, scored 1 (poor) to 5 (excellent)."""
+    """One criterion of a review, scored 1 (poor) to 5 (excellent)."""
 
     criterion: str
     score: int = Field(ge=1, le=5)
@@ -303,17 +305,29 @@ class CriterionScore(_Record):
 
 
 class Review(_Record):
-    """A model's assessment of a candidate as written: how well it is grounded, actionable,
-    scoped, and explained. Advisory: it is a reading of the text, not evidence that the unit
-    works, so it never changes status or reliability. It describes the version it was given;
-    a unit whose guidance or conditions are later rewritten drops it."""
+    """A model's reading of a unit as written, scored per criterion against the evidence it
+    cites (see ``agentexp.evaluation.review``). An evaluation record, kept apart from the unit:
+    it is not evidence that the unit works, so it never changes the unit, its status, or its
+    reliability. It describes the guidance and conditions it was given (``content_hash``), and
+    stops applying once they are rewritten."""
 
+    id: str = Field(default_factory=lambda: new_id("rev"))
+    unit_id: str
+    unit_version: int
+    """The unit's version when reviewed, for the record; applicability follows the content."""
+    content_hash: str
+    """``ExperienceUnit.content_hash()`` of what was reviewed."""
+    rubric: int = 2
+    """Rubric version. 1 is the rubric before it was aligned with the survey's §7.2 questions;
+    its ``faithfulness`` scores are kept under ``evidential_support``."""
     score: float = Field(ge=1.0, le=5.0)
     """The mean of the criterion scores."""
     criteria: list[CriterionScore] = Field(default_factory=list)
     feedback: str = ""
-    """What is good about the candidate and what to change, concretely."""
+    """What is good about the unit and what to change, concretely."""
     reviewer: str | None = None
+    mechanism_id: str | None = None
+    """The learning mechanism active in the library when the review was stored."""
     reviewed_at: datetime = Field(default_factory=utcnow)
 
 
@@ -352,14 +366,34 @@ class ExperienceUnit(_Record):
     """Where the unit entered this library when it was not formed from an episode here:
     ``skills:<dir>``, ``pack:<file>``, or ``doc:<title>`` for experience learned by reading a
     document. A pack's claims about authorship and evidence come from elsewhere."""
-    review: Review | None = None
-    """The candidate review it received when formed, if any (see ``Review``)."""
     created_at: datetime = Field(default_factory=utcnow)
     updated_at: datetime = Field(default_factory=utcnow)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _drop_legacy_review(cls, data: Any) -> Any:
+        """Units stored before reviews became separate records carried one inline; the store
+        moves it to its own record (schema 3), and old history snapshots still hold it."""
+        if isinstance(data, dict) and "review" in data:
+            data = {k: v for k, v in data.items() if k != "review"}
+        return data
 
     @property
     def form(self) -> Form:
         return _FORM_OF_KIND[self.guidance.kind]
+
+    def content_hash(self) -> str:
+        """A digest of the guidance and conditions: what a review reads, and what a rewrite
+        changes. Status, reliability, evidence, and version do not enter it."""
+        payload = json.dumps(
+            {
+                "guidance": self.guidance.model_dump(mode="json"),
+                "conditions": self.conditions.model_dump(mode="json"),
+            },
+            sort_keys=True,
+            ensure_ascii=False,
+        )
+        return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
 
     def guidance_text(self) -> str:
         g = self.guidance

@@ -9,15 +9,17 @@ lib.record_outcome(g.usage_id, outcome="success", applied=[...])
 
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
-from dataclasses import dataclass, field
+from collections.abc import Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
 from agentexp import mechanism
 from agentexp.cost import meter
+from agentexp.evaluation import quality
+from agentexp.evaluation.models import CoherenceResult, QualityReference
+from agentexp.evaluation.review import current_reviews, review_units
 from agentexp.formation import (
-    CandidateReviewer,
     DocumentFormer,
     FormationContext,
     FormationResult,
@@ -30,7 +32,6 @@ from agentexp.io.packs import export_pack, import_pack
 from agentexp.io.skills import import_skills
 from agentexp.llm.base import LLM, Embedder, LLMError, embedder_name
 from agentexp.maintenance import Maintainer, MaintenancePlan, MaintenancePolicy, Runner
-from agentexp.maintenance.audit import Finding, audit
 from agentexp.mechanism import Provenance
 from agentexp.model import (
     Cost,
@@ -44,6 +45,7 @@ from agentexp.model import (
     Relation,
     RelationCheck,
     RelationType,
+    Review,
     Status,
     Step,
     Trajectory,
@@ -72,9 +74,6 @@ from agentexp.utilization import (
     utility,
     utility_gain,
 )
-
-REVIEWABLE: list[Status] = ["candidate", "deferred", "admitted"]
-"""The statuses ``ExperienceLibrary.review()`` covers by default."""
 
 
 class ExperienceLibrary:
@@ -252,9 +251,9 @@ class ExperienceLibrary:
         kept as a reading trajectory (one step per passage) that the candidates cite. Nothing
         is admitted here; what is learned has not been observed in execution.
 
-        With ``review``, each candidate that passed the formation checks is then reviewed
-        against the passages it cites (one model call each): ``unit.review`` carries a 1-5
-        score per criterion, their mean, and feedback. The review is advisory."""
+        With ``review``, each stored candidate is then reviewed against the passages it cites
+        (one model call each; see ``assess``). Reviews are kept apart from the units and
+        their cost counts as evaluation, not formation."""
         if self.llm is None:
             raise ValueError("learning from a document needs an LLM")
         trajectory = to_trajectory(document, task_family=task_family)
@@ -267,13 +266,12 @@ class ExperienceLibrary:
             )
         with meter() as metered:
             result = form(trajectory, [former], FormationContext())
-            if review and result.units:
-                known = {trajectory.id: trajectory}
-                result.units, errors = CandidateReviewer(self.llm).review_all(
-                    result.units, lambda i: known.get(i) or self.store.get_trajectory(i)
-                )
-                result.errors += errors
-        return self._store_formation(trajectory, result, metered.cost)
+        result = self._store_formation(trajectory, result, metered.cost)
+        if review and result.units:
+            run = review_units(self.store, self.llm, result.units)
+            result.errors += run.errors
+            self._spend("evaluation", run.cost)
+        return result
 
     def _store_formation(
         self, trajectory: Trajectory, result: FormationResult, cost: Cost
@@ -294,63 +292,59 @@ class ExperienceLibrary:
                 self.store.add_relation(relation)
         return result
 
-    def review(
+    def assess(
         self,
         units: Sequence[ExperienceUnit | str] | None = None,
         *,
-        status: Status | list[Status] | None = REVIEWABLE,
-        redo: bool = False,
-        limit: int | None = None,
-        progress: Callable[[int, int], None] | None = None,
-    ) -> ReviewRun:
-        """Review units already in the library: score each 1-5 per criterion against the
-        evidence it cites and give feedback (see ``agentexp.formation.review``), one model call
-        per unit. By default every candidate, deferred, and admitted unit that has no review
-        yet; ``redo`` reviews again units that have one. Each review is stored as soon as it is
-        given, as a new version with a ``review`` history record, so an interrupted run keeps
-        what it did. A unit that changed while it was being reviewed is left as it is. The
-        review is advisory: status and reliability are untouched."""
-        if self.llm is None:
-            raise ValueError("reviewing needs an LLM")
-        if units is None:
-            pool = self.store.list_units(status=status)
-            pool.sort(key=lambda u: u.created_at)
-        else:
-            pool = [u for u in (self._unit(x) for x in units) if u is not None]
-        todo = [u for u in pool if redo or u.review is None]
-        if limit is not None:
-            todo = todo[: max(0, limit)]
-        run = ReviewRun(skipped=len(pool) - len(todo))
-        reviewer = CandidateReviewer(self.llm)
-        cache: dict[str, Trajectory | None] = {}
+        status: Status | list[Status] | None = None,
+        review: quality.ReviewMode = "none",
+        diagnostics: bool = True,
+        queries: Sequence[str] = (),
+        reference: QualityReference | dict[str, Any] | None = None,
+        coherence: bool = False,
+        judge: bool = False,
+        aces: bool = False,
+        max_groups: int | None = None,
+        before_coherence: CoherenceResult | None = None,
+        progress: quality.Progress | None = None,
+    ) -> quality.QualityReport:
+        """Read experience quality three ways, reported side by side and never combined (see
+        ``agentexp.evaluation.quality``): the model's review of each unit, the structural
+        diagnostics, and the audit against ``reference``, declared beforehand.
 
-        def lookup(trajectory_id: str) -> Trajectory | None:
-            if trajectory_id not in cache:
-                cache[trajectory_id] = self.store.get_trajectory(trajectory_id)
-            return cache[trajectory_id]
+        ``review="missing"`` reviews the units without a current review and ``"all"`` every
+        one of them (one model call each); each review is stored as its own record. Nothing
+        else is written: no unit, status, or reliability changes. ``queries``, a
+        representative set of requests, enables the unreachable check; ``coherence`` checks
+        candidate pairs when the reference declares no groups; ``judge`` lets the model
+        settle open audit items and ``aces`` adds the ACES rubric to actionability."""
+        if isinstance(reference, dict):
+            reference = QualityReference.model_validate(reference)
+        report = quality.assess(
+            self.store,
+            llm=self.llm,
+            embedder=self.embedder,
+            retriever_options=self.retriever_options,
+            units=units,
+            status=status,
+            review=review,
+            diagnostics=diagnostics,
+            queries=queries,
+            reference=reference,
+            coherence=coherence,
+            judge=judge,
+            aces=aces,
+            max_groups=max_groups,
+            before_coherence=before_coherence,
+            progress=progress,
+        )
+        self._spend("evaluation", report.cost)
+        return report
 
-        with meter() as metered:
-            for done, unit in enumerate(todo):
-                review = reviewer.review(unit, lookup)
-                if review is None:
-                    run.errors.append(f"{reviewer.name}: no valid review for {unit.id}")
-                else:
-                    current = self.store.get_unit(unit.id)
-                    if current is None or current.version != unit.version:
-                        run.errors.append(f"{reviewer.name}: {unit.id} changed; not stored")
-                    else:
-                        run.reviewed.append(
-                            self.store.update_unit(
-                                current.model_copy(update={"review": review}),
-                                operation="review",
-                                reason=f"reviewed: {review.score:.1f}/5",
-                            )
-                        )
-                if progress is not None:
-                    progress(done + 1, len(todo))
-        run.cost = metered.cost
-        self._spend("maintenance", run.cost)
-        return run
+    def review_of(self, unit_id: str) -> Review | None:
+        """The unit's latest review that still applies to its guidance and conditions."""
+        unit = self.get(unit_id)
+        return current_reviews(self.store, [unit]).get(unit_id) if unit else None
 
     def _unit(self, unit: ExperienceUnit | str) -> ExperienceUnit | None:
         return self.store.get_unit(unit if isinstance(unit, str) else unit.id)
@@ -402,8 +396,9 @@ class ExperienceLibrary:
 
     def costs(self) -> dict[str, Cost]:
         """What the library has spent so far: on consultations (from their usage events), on
-        formation, and on maintenance (recorded by this facade's ``form`` and ``maintain``).
-        Set them against the task benefit to judge whether experience pays off."""
+        formation, on maintenance (recorded by this facade's ``form`` and ``maintain``), and on
+        evaluation (``assess`` and the reviews of ``learn_from_document``). Set the first three
+        against the task benefit to judge whether experience pays off."""
         consultation = sum(
             (e.cost for e in self.store.list_usage() if e.cost is not None), Cost()
         )
@@ -411,6 +406,7 @@ class ExperienceLibrary:
             "consultation": consultation,
             "formation": self._spent("formation"),
             "maintenance": self._spent("maintenance"),
+            "evaluation": self._spent("evaluation"),
         }
 
     def _spent(self, kind: str) -> Cost:
@@ -427,16 +423,6 @@ class ExperienceLibrary:
         due = count >= self.sweep_every
         self.store.set_meta("episodes_since_sweep", "0" if due else str(count))
         return due
-
-    def audit(self, queries: Sequence[str] = (), **options: Any) -> list[Finding]:
-        """Advisory offline checks: over-long, case-bound, and unreachable units."""
-        return audit(
-            self.store,
-            self.embedder,
-            queries=queries,
-            retriever_options=self.retriever_options,
-            **options,
-        )
 
     def retire(self, unit_id: str, reason: str) -> ExperienceUnit:
         return self.maintainer.retire(unit_id, reason)
@@ -650,17 +636,6 @@ class ExperienceLibrary:
             "consultations": len(self.store.list_usage()),
             "mechanism": self.mechanism.id,
         }
-
-
-@dataclass
-class ReviewRun:
-    """What ``ExperienceLibrary.review()`` did: the units it reviewed (as stored), how many it
-    skipped as already reviewed, the units left unreviewed, and what it spent."""
-
-    reviewed: list[ExperienceUnit] = field(default_factory=list)
-    skipped: int = 0
-    errors: list[str] = field(default_factory=list)
-    cost: Cost | None = None
 
 
 @dataclass

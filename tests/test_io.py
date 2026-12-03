@@ -1,8 +1,17 @@
 from pathlib import Path
 
+from agentexp.evaluation import current_reviews
 from agentexp.io.packs import export_pack, import_pack
 from agentexp.io.skills import import_skills, load_skill
-from agentexp.model import Conditions, EvidenceRef, ExperienceUnit, Lesson, Procedure, Relation
+from agentexp.model import (
+    Conditions,
+    EvidenceRef,
+    ExperienceUnit,
+    Lesson,
+    Procedure,
+    Relation,
+    Review,
+)
 from agentexp.store import SQLiteGraphStore
 
 SKILL_MD = """---
@@ -76,20 +85,32 @@ def test_pack_round_trip_imports_units_as_candidates(tmp_path, repair_trajectory
     src.put_unit(lesson)
     src.put_unit(proc)
     src.add_relation(Relation(type="implemented_by", src=lesson.id, dst=proc.id))
+    review = Review(
+        unit_id=lesson.id,
+        unit_version=1,
+        content_hash=lesson.content_hash(),
+        score=4.0,
+        feedback="Say when not to.",
+        mechanism_id="mech_exporter",
+    )
+    src.put_review(review)
     path = tmp_path / "pack.jsonl"
     counts = export_pack(src, path)
-    assert counts == {"unit": 2, "trajectory": 1, "relation": 1}
+    assert counts == {"unit": 2, "trajectory": 1, "relation": 1, "review": 1}
 
     dst = SQLiteGraphStore(":memory:")
     imported = import_pack(dst, path)
-    assert imported == {"unit": 2, "trajectory": 1, "relation": 1}
+    assert imported == {"unit": 2, "trajectory": 1, "relation": 1, "review": 1}
+    # The review travels with its unit and still applies; the mechanism was the exporter's.
+    arrived = current_reviews(dst, [dst.get_unit(lesson.id)])[lesson.id]
+    assert arrived.feedback == "Say when not to." and arrived.mechanism_id is None
     restored = dst.get_unit(lesson.id)
     assert restored.status == "candidate" and restored.origin == "imported"
     assert restored.guidance == lesson.guidance
     assert dst.get_trajectory(repair_trajectory.id) == repair_trajectory
     assert dst.relations(lesson.id)[0].type == "implemented_by"
     # importing again skips what is already there
-    assert import_pack(dst, path) == {"unit": 0, "trajectory": 0, "relation": 0}
+    assert import_pack(dst, path) == {"unit": 0, "trajectory": 0, "relation": 0, "review": 0}
 
 
 def test_export_pack_can_filter_by_status(tmp_path):

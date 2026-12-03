@@ -38,8 +38,7 @@ lifecycle packages, mapping the survey's closed loop:
 - `utilization/` — triggers → retrieval (hybrid lexical+vector, relation expansion) → selection
   (condition filtering against `Context`, ranking, budgets; optional LLM `Judge`) → adaptation →
   `SituatedGuidance`. `Episode` (in library.py) wraps an agent loop, `frozen` or `closed_loop`.
-- `maintenance/` — admission, consolidation, refinement, retirement, all versioned; `audit.py`
-  reports long / case-bound / unreachable units (advisory only).
+- `maintenance/` — admission, consolidation, refinement, retirement, all versioned.
 - `store/` — `GraphStore` protocol; `SQLiteGraphStore` is the default (JSON payloads, FTS5,
   numpy cosine search, nested transactions via savepoints). `":memory:"` in tests.
 - `model.py` — all pydantic v2 records: `Trajectory`, `ExperienceUnit` (`E = <guidance,
@@ -58,6 +57,10 @@ lifecycle packages, mapping the survey's closed loop:
   `exp_record_trajectory`, `exp_propose`, `exp_show`.
 - `evaluation/` — survey §7: intrinsic quality (§7.2, `IntrinsicQualityEvaluator`), process
   (§7.3, `process.py`), and downstream protocols (§7.4–7.5, `downstream.py`), design.md §12.
+  `quality.assess` (`ExperienceLibrary.assess`) is the one quality entry: the model's review
+  (`review.py`, `Review` records keyed by a content hash, never written onto units), structural
+  diagnostics (`diagnostics.py`: long / case-bound / unreachable), and the §7.2 audit against a
+  `QualityReference`, side by side with no composite score. Assessing changes no unit.
   Protocols run each condition on `ExperienceLibrary.fork()` and only learn after scoring; an
   evaluated agent must not change the library.
 

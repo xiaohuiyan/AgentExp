@@ -132,9 +132,12 @@ of an episode shares, counts at half weight. A unit's optional `reminder` is for
 agent must keep applying turn after turn, which guidance placed ahead of the work does not
 hold. Usage events record each supplied unit's version and the adapted text the agent read.
 
-`lib.audit(queries)` (or `agentexp audit --queries held_out.jsonl`) reports over-long units,
-units bound to their source case or to a held-out query, and units no query brings into the
-candidate pool. Disuse is a reason to check a unit's index keys, not to retire it.
+`lib.assess(queries=held_out)` (or `agentexp assess --queries held_out.jsonl`) reads
+experience quality three ways, side by side: structural diagnostics (over-long units, units
+bound to their source case or to a held-out query, units no query brings into the candidate
+pool), the model's review (`review="missing"`: 1-5 scores and feedback per unit, stored apart
+from the units), and the survey §7.2 audit against a reference you declare (`reference=`).
+It changes no unit. Disuse is a reason to check a unit's index keys, not to retire it.
 
 ## Graph storage
 
@@ -218,7 +221,8 @@ agentexp read paper.pdf --llm deepseek --focus "a coding agent"  # learn from a 
 agentexp maintain --dry-run                                   # see what maintenance would do
 agentexp maintain
 agentexp search "ModuleNotFoundError: No module named 'yaml'"
-agentexp audit --queries held_out.jsonl                      # long, case-bound, unreachable units
+agentexp assess --queries held_out.jsonl                     # long, case-bound, unreachable units
+agentexp assess --review missing --llm deepseek              # the model's review of each unit
 agentexp show exp_1234abcd
 agentexp import-skills ./skills
 agentexp stats

@@ -1,0 +1,324 @@
+"""Review: a model reads each unit next to the evidence it cites and scores it as written.
+
+A unit that passed the formation checks is grounded in form (its spans exist, a document unit's
+quote is in them) but not necessarily in substance: it may overreach what its evidence shows, be
+too vague to act on, be scoped wider than its source supports, or restate a finding instead of
+guiding a decision. The reviewer scores it 1-5 per criterion, with a comment each and feedback
+a person (or a later refinement) can act on.
+
+The criteria are named after the survey's §7.2 questions they read without a reference:
+evidential support (e), actionability (g), and applicability (c). The audit in
+``agentexp.evaluation.intrinsic`` answers the same questions against references declared
+beforehand; the review is the reference-free reading of them. Two criteria lie outside §7.2:
+reasoning (whether the unit explains its problem and decision) and generality (whether it
+transfers beyond its source case). Correctness and the repository-level questions cannot be
+read from one unit's text and are not scored.
+
+A review is an evaluation record (``agentexp.model.Review``) stored apart from the unit, so
+reviewing never changes a unit, its status, or its reliability. It applies while the unit's
+guidance and conditions are as reviewed. A review the model does not give in valid form is left
+out rather than guessed.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Iterable, Sequence
+from dataclasses import dataclass, field
+from typing import Any
+
+from pydantic import BaseModel, Field
+
+from agentexp.cost import meter
+from agentexp.formation.base import clip
+from agentexp.io.documents import document_info
+from agentexp.llm.base import LLM, complete_json
+from agentexp.model import (
+    Cost,
+    CriterionScore,
+    ExperienceUnit,
+    Precedent,
+    Review,
+    Status,
+    Trajectory,
+)
+from agentexp.store.base import GraphStore
+
+RUBRIC = 2
+"""Version of the criteria below; reviews keep the version they were scored with."""
+
+CRITERIA: dict[str, str] = {
+    "evidential_support": "every claim is backed by the cited evidence: outcomes it reports "
+    "were observed there, and explanations or advice it infers follow from what was observed; "
+    "nothing in the evidence contradicts it, it invents no facts, numbers, or causes, and it "
+    "states no inference as an observation or more strongly than the evidence shows",
+    "actionability": "it answers the decisions a task it applies to requires (what to do or "
+    "check, in what order, with which inputs, and how to tell it worked) in terms an agent can "
+    "act on, not as a summary of findings or a description of the source",
+    "applicability": "'when' and the conditions admit the tasks it should apply to and exclude "
+    "the rest: no wider than the setting its evidence covers, no narrower than it needs to be, "
+    "and checkable by an agent before acting",
+    "reasoning": "the analysis explains the problem and its cause; where the evidence compares "
+    "alternatives (several runs, or a document that argues the choice), the decision reasoning "
+    "gives the signals, the trade-off, and when not to follow it. Evidence from one run cannot "
+    "show the alternatives, so no decision reasoning is no fault there; reasoning it cannot "
+    "support is",
+    "generality": "stated so it transfers to differently worded tasks, without the source's "
+    "specific values, names, or examples where they are incidental",
+}
+
+COMPONENTS: dict[str, str] = {
+    "evidential_support": "e",
+    "actionability": "g",
+    "applicability": "c",
+    "reasoning": "g",
+    "generality": "g, c",
+}
+"""Which part of E = <g, c, e, r> each criterion reads."""
+
+SURVEY_QUESTIONS = ("evidential_support", "actionability", "applicability")
+"""The criteria that read a §7.2 question; the others lie outside it."""
+
+REVIEWABLE: list[Status] = ["candidate", "deferred", "admitted"]
+"""The statuses reviewed by default: the units that are, or may become, in use."""
+
+MAX_FEEDBACK = 1200
+STEP_CHARS = 1500
+EVIDENCE_CHARS = 12_000
+
+_PROMPT = """You review an experience unit: guidance an LLM agent will receive in a later task.
+Judge it as guidance, not as a summary.
+
+Evidence it cites:
+{evidence}
+
+Unit ({form}, {origin}):
+{guidance}
+When it applies: {when}
+Conditions:
+{conditions}
+
+Score the unit from 1 (poor) to 5 (excellent) on each criterion, with a one-sentence comment
+that names the specific problem or strength:
+{criteria}
+
+Then give "feedback": two to four sentences a maintainer can act on. Say what is good, what is
+wrong or missing, and how to fix it (for example: narrow the condition to X, drop the claim
+about Y that the evidence does not show, add when not to follow it). Do not rewrite the unit.
+Judge only against the evidence above; do not reward claims it does not support. If no evidence
+is cited, score evidential_support by whether the unit makes specific claims it could not back,
+and say in the comment that it cites none."""
+
+
+class _ScoreOut(BaseModel):
+    criterion: str
+    score: int = Field(ge=1, le=5)
+    comment: str = ""
+
+
+class _ReviewOut(BaseModel):
+    scores: list[_ScoreOut]
+    feedback: str
+
+
+TrajectoryLookup = Callable[[str], Trajectory | None]
+
+
+class Reviewer:
+    """Reviews units against the trajectory steps they cite. Needs an LLM; one call per unit."""
+
+    name = "review"
+
+    def __init__(self, llm: LLM) -> None:
+        self.llm = llm
+
+    def review(self, unit: ExperienceUnit, trajectories: TrajectoryLookup) -> Review | None:
+        """The review, or ``None`` if the model gave none in valid form (a missing criterion,
+        an unknown one, a score outside 1-5, or an empty or over-long feedback)."""
+        prompt = _PROMPT.format(
+            evidence=_evidence(unit, trajectories) or "(none cited)",
+            form=unit.form,
+            origin=unit.origin.replace("_", " "),
+            guidance=unit.guidance_text(),
+            when=unit.conditions.when or "(not stated)",
+            conditions="\n".join(
+                f"- [{c.kind}{', essential' if c.essential else ''}] {c.statement}"
+                for c in unit.conditions.items
+            )
+            or "(none)",
+            criteria="\n".join(f"- {name}: {text}" for name, text in CRITERIA.items()),
+        )
+        out = complete_json(self.llm, prompt, _ReviewOut)
+        if out is None:
+            return None
+        scores = {s.criterion.strip().casefold(): s for s in out.scores}
+        feedback = out.feedback.strip()
+        if set(scores) != set(CRITERIA) or not feedback or len(feedback) > MAX_FEEDBACK:
+            return None
+        criteria = [
+            CriterionScore(criterion=name, score=scores[name].score, comment=scores[name].comment)
+            for name in CRITERIA
+        ]
+        return Review(
+            unit_id=unit.id,
+            unit_version=unit.version,
+            content_hash=unit.content_hash(),
+            rubric=RUBRIC,
+            score=round(sum(c.score for c in criteria) / len(criteria), 2),
+            criteria=criteria,
+            feedback=feedback,
+            reviewer=self.llm.name,
+        )
+
+
+@dataclass
+class ReviewRun:
+    """What ``review_units`` did: the reviews it stored, how many units it skipped as already
+    reviewed, why any unit was left unreviewed, and what it spent."""
+
+    reviewed: list[Review] = field(default_factory=list)
+    skipped: int = 0
+    errors: list[str] = field(default_factory=list)
+    cost: Cost = field(default_factory=Cost)
+
+
+def review_units(
+    store: GraphStore,
+    llm: LLM,
+    units: Sequence[ExperienceUnit],
+    *,
+    redo: bool = False,
+    progress: Callable[[int, int], None] | None = None,
+) -> ReviewRun:
+    """Review ``units`` and store each review as soon as it is given, so an interrupted run
+    keeps what it did. Units with a current review are skipped unless ``redo``. A unit whose
+    guidance or conditions changed while it was being reviewed gets no review."""
+    current = current_reviews(store, units)
+    todo = [u for u in units if redo or u.id not in current]
+    run = ReviewRun(skipped=len(units) - len(todo))
+    reviewer = Reviewer(llm)
+    cache: dict[str, Trajectory | None] = {}
+
+    def lookup(trajectory_id: str) -> Trajectory | None:
+        if trajectory_id not in cache:
+            cache[trajectory_id] = store.get_trajectory(trajectory_id)
+        return cache[trajectory_id]
+
+    with meter() as metered:
+        for done, unit in enumerate(todo):
+            review = reviewer.review(unit, lookup)
+            stored = store.get_unit(unit.id)
+            if review is None:
+                run.errors.append(f"{reviewer.name}: no valid review for {unit.id}")
+            elif stored is None or stored.content_hash() != review.content_hash:
+                run.errors.append(f"{reviewer.name}: {unit.id} changed; not stored")
+            else:
+                review = review.model_copy(
+                    update={"mechanism_id": getattr(store, "mechanism_id", None)}
+                )
+                store.put_review(review)
+                run.reviewed.append(review)
+            if progress is not None:
+                progress(done + 1, len(todo))
+    run.cost = metered.cost
+    return run
+
+
+def current_reviews(store: GraphStore, units: Iterable[ExperienceUnit]) -> dict[str, Review]:
+    """The latest review of each unit that still applies to its guidance and conditions."""
+    wanted = {u.id: u.content_hash() for u in units}
+    if not wanted:
+        return {}
+    found: dict[str, Review] = {}
+    for review in store.reviews() if len(wanted) != 1 else store.reviews(next(iter(wanted))):
+        if wanted.get(review.unit_id) == review.content_hash:
+            found[review.unit_id] = review
+    return found
+
+
+def summarize(
+    units: Sequence[ExperienceUnit], reviews: dict[str, Review], *, lowest: int = 3
+) -> dict[str, Any]:
+    """Review scores over ``units``: how many have a current review, the mean, how the scores
+    spread (>= 4, 3-4, below 3), the mean of each criterion, the mean per status, and the
+    lowest-scored units, which are the first ones worth rewriting."""
+    reviewed = [(u, reviews[u.id]) for u in units if u.id in reviews]
+
+    def mean(values: list[float]) -> float | None:
+        return sum(values) / len(values) if values else None
+
+    bands = {"good": 0, "warn": 0, "bad": 0}
+    criteria: dict[str, list[float]] = {}
+    by_status: dict[str, list[float]] = {}
+    for u, review in reviewed:
+        bands["good" if review.score >= 4 else "warn" if review.score >= 3 else "bad"] += 1
+        by_status.setdefault(u.status, []).append(review.score)
+        for c in review.criteria:
+            criteria.setdefault(c.criterion, []).append(c.score)
+    worst = sorted(reviewed, key=lambda pair: (pair[1].score, pair[0].id))[:lowest]
+    return {
+        "units": len(units),
+        "reviewed": len(reviewed),
+        "score": mean([review.score for _, review in reviewed]),
+        "bands": bands,
+        "criteria": {name: mean(criteria[name]) for name in CRITERIA if name in criteria},
+        "by_status": {
+            status: {"reviewed": len(values), "score": mean(values)}
+            for status, values in by_status.items()
+        },
+        "lowest": [
+            {
+                "id": u.id,
+                "status": u.status,
+                "text": u.guidance_text(),
+                "score": review.score,
+                "feedback": review.feedback,
+            }
+            for u, review in worst
+        ],
+    }
+
+
+def _evidence(unit: ExperienceUnit, trajectories: TrajectoryLookup) -> str:
+    """The cited steps, grouped by trajectory: passages of a document by their text, steps of
+    an execution by action, observation, and error, under the task and its outcome."""
+    refs = [(e.trajectory_id, e.step_span, e.role) for e in unit.evidence]
+    if isinstance(unit.guidance, Precedent):
+        refs.insert(0, (unit.guidance.trajectory_id, unit.guidance.step_span, "supports"))
+    blocks: list[str] = []
+    seen: set[tuple[str, int]] = set()
+    total = 0
+    for trajectory_id, span, role in refs:
+        trajectory = trajectories(trajectory_id)
+        if trajectory is None or not trajectory.steps:
+            continue
+        start, end = span if span is not None else (0, len(trajectory.steps) - 1)
+        if not trajectory.span_exists((start, end)):
+            continue
+        info = document_info(trajectory)
+        if info is not None:
+            header = f"Document: {info.get('title') or trajectory.task} ({role})"
+        else:
+            header = f"Task: {trajectory.task} (outcome {trajectory.outcome}; {role})"
+        lines = [header]
+        for i in range(start, end + 1):
+            if (trajectory_id, i) in seen:
+                continue
+            seen.add((trajectory_id, i))
+            step = trajectory.steps[i]
+            if info is not None:
+                text = f"[{i}] {clip(step.observation, STEP_CHARS)}"
+            else:
+                text = f"[{i}] action: {clip(step.action, STEP_CHARS)}"
+                if step.observation:
+                    text += f"\n    observation: {clip(step.observation, STEP_CHARS)}"
+                if step.error:
+                    text += f"\n    error: {clip(step.error, STEP_CHARS)}"
+            if total + len(text) > EVIDENCE_CHARS:
+                lines.append("(further steps omitted)")
+                blocks.append("\n".join(lines))
+                return "\n\n".join(blocks)
+            total += len(text)
+            lines.append(text)
+        if len(lines) > 1:
+            blocks.append("\n".join(lines))
+    return "\n\n".join(blocks)

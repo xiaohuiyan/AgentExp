@@ -1042,7 +1042,6 @@ def _refined(unit: ExperienceUnit, patch: dict[str, Any]) -> ExperienceUnit:
             "conditions": Conditions(when=patch.get("when") or unit.conditions.when, items=items),
             "evidence": [*unit.evidence, EvidenceRef(**patch["evidence"])],
             "reliability": unit.reliability.observe(supports=False),
-            "review": None,  # it reviewed the text before this revision
         }
     )
 

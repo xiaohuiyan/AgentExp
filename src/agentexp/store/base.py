@@ -17,6 +17,7 @@ from agentexp.model import (
     Origin,
     Relation,
     RelationType,
+    Review,
     Status,
     Trajectory,
     UsageEvent,
@@ -112,6 +113,13 @@ class GraphStore(Protocol):
     def usage_for(self, unit_id: str) -> list[UsageEvent]: ...
 
     def list_usage(self) -> list[UsageEvent]: ...
+
+    # reviews (evaluation records, kept apart from the units they read)
+    def put_review(self, review: Review) -> None: ...
+
+    def reviews(self, unit_id: str | None = None) -> list[Review]:
+        """Oldest first; all of them without ``unit_id``."""
+        ...
 
     def get_meta(self, key: str) -> str | None: ...
 

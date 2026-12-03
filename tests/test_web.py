@@ -194,7 +194,7 @@ def _finish(client, path, job):
     return job
 
 
-def test_quality_audit_reports_each_declared_question_on_a_copy(seeded, lib):
+def test_assessment_audits_each_declared_question_on_a_copy(seeded, lib):
     before = sorted((u.id, u.version, u.status) for u in lib.units())
     usage = len(lib.store.list_usage())
     unit = next(u for u in lib.units(status="admitted") if u.form == "semantic")
@@ -216,9 +216,13 @@ def test_quality_audit_reports_each_declared_question_on_a_copy(seeded, lib):
         ],
         "validity": {"known_invalid": ["exp_gone"], "required_valid": [unit.id]},
     }
-    job = seeded.post("/api/audit", json={"reference": reference}).json()
+    body = {"reference": reference, "coherence": True, "queries": ["Rotate TLS certificates"]}
+    job = seeded.post("/api/assess", json=body).json()
     assert job["status"] == "running"
-    data = _finish(seeded, "/api/audit", job)["result"]
+    result = _finish(seeded, "/api/assess", job)["result"]
+    assert result["review"]["reviewed"] == 0 and result["queries"] == 1
+    assert {f["kind"] for f in result["findings"]} >= {"unreachable"}
+    data = result["audit"]
     report = data["report"]
     # Declared questions are audited, the others are not, and nothing is collapsed.
     assert report["correctness"] == {} and report["applicability"] == {}
@@ -230,18 +234,19 @@ def test_quality_audit_reports_each_declared_question_on_a_copy(seeded, lib):
     # Coherence runs without a reference, over discovered pairs, by relations alone.
     assert report["coherence"]["scorer"] == "relations" and report["coherence"]["denominator"] > 0
     assert data["units"][unit.id]["status"] == "admitted"
-    assert data["cost"]["llm_calls"] == 0
+    assert result["cost"]["llm_calls"] == 0
     # A second audit compares coherence with the first.
-    again = _finish(seeded, "/api/audit", seeded.post("/api/audit", json={}).json())["result"]
-    assert again["report"]["coherence_revision"]["before_conflicts"] == 0
+    job = seeded.post("/api/assess", json={"coherence": True}).json()
+    again = _finish(seeded, "/api/assess", job)["result"]
+    assert again["audit"]["report"]["coherence_revision"]["before_conflicts"] == 0
     assert sorted((u.id, u.version, u.status) for u in lib.units()) == before
     assert len(lib.store.list_usage()) == usage
 
 
-def test_quality_audit_refuses_a_malformed_reference(seeded):
-    res = seeded.post("/api/audit", json={"reference": {"corectness": {}}})
+def test_assessment_refuses_a_malformed_reference(seeded):
+    res = seeded.post("/api/assess", json={"reference": {"corectness": {}}})
     assert res.status_code == 422 and "corectness" in res.json()["detail"]
-    res = seeded.post("/api/audit", json={"reference": {"correctness": {"exp_nope": []}}})
+    res = seeded.post("/api/assess", json={"reference": {"correctness": {"exp_nope": []}}})
     assert res.status_code == 422 and "exp_nope" in res.json()["detail"]
 
 
@@ -285,7 +290,13 @@ READ = {
 REVIEW = {
     "scores": [
         {"criterion": c, "score": 4, "comment": "ok"}
-        for c in ["faithfulness", "actionability", "applicability", "reasoning", "generality"]
+        for c in [
+            "evidential_support",
+            "actionability",
+            "applicability",
+            "reasoning",
+            "generality",
+        ]
     ],
     "feedback": "Clear and grounded; state when not to follow it.",
 }
@@ -341,33 +352,26 @@ def test_documents_are_read_from_uploaded_files_and_urls(reading_client, monkeyp
 def test_existing_experience_is_reviewed_from_the_page(reading_client):
     lib, client = reading_client
     client.post("/api/documents", json={"text": ARTICLE, "review": False})
-    data = client.post("/api/review", json={}).json()
-    assert len(data["reviewed"]) == 1 and data["skipped"] == 0 and not data["errors"]
-    assert data["reviewed"][0]["review"]["score"] == 4.0
-    again = client.post("/api/review", json={}).json()
-    assert not again["reviewed"] and again["skipped"] == 1
+    [unit] = lib.units()
+    job = client.post("/api/assess", json={"review": "missing"}).json()
+    assert job["stage"] == "review" and job["total"] == 1
+    result = _finish(client, "/api/assess", job)["result"]
+    assert result["review"] == {"reviewed": 1, "skipped": 0, "errors": []}
+    assert result["audit"] is None and result["cost"]["llm_calls"] == 1
+    assert lib.get(unit.id) == unit  # the review is a record; the unit is untouched
+    job = client.post("/api/assess", json={"review": "missing"}).json()
+    again = _finish(client, "/api/assess", job)
+    assert again["result"]["review"]["reviewed"] == 0 and again["result"]["review"]["skipped"] == 1
     xp = client.get("/api/experience?candidates=true&sort=review").json()
     assert xp["overview"]["reviewed"] == 1 and xp["overview"]["review"] == 4.0
-    reviews = client.get("/api/quality").json()["reviews"]
+    assert xp["groups"][0]["units"][0]["review"]["feedback"]
+    quality = client.get("/api/quality").json()
+    reviews = quality["reviews"]
     assert reviews["units"] == 1 and reviews["reviewed"] == 1 and reviews["score"] == 4.0
     assert reviews["bands"] == {"good": 1, "warn": 0, "bad": 0}
     assert len(reviews["criteria"]) == 5 and reviews["lowest"][0]["feedback"]
-    assert xp["groups"][0]["units"][0]["review"]["feedback"]
-
-
-def test_review_job_runs_in_background_and_reports_progress(reading_client):
-    _, client = reading_client
-    client.post("/api/documents", json={"text": ARTICLE, "review": False})
-    job = client.post("/api/review/jobs", json={}).json()
-    assert job["total"] == 1
-    for _ in range(100):
-        job = client.get(f"/api/review/jobs/{job['id']}").json()
-        if job["status"] != "running":
-            break
-        time.sleep(0.02)
-    assert job["status"] == "finished" and job["done"] == 1 and job["reviewed"] == 1
-    again = client.post("/api/review/jobs", json={}).json()
-    assert again["status"] == "finished" and again["total"] == 0 and again["skipped"] == 1
+    assert [c["survey"] for c in quality["criteria"]] == [True, True, True, False, False]
+    assert client.get(f"/api/units/{unit.id}").json()["summary"]["review"]["score"] == 4.0
 
 
 def test_unreadable_documents_are_refused(reading_client):

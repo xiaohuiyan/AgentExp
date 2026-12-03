@@ -154,6 +154,7 @@ class ExperienceTools:
         unit = self.library.get(unit_id)
         if unit is None:
             return {"error": f"no unit {unit_id}"}
+        review = self.library.review_of(unit_id)
         return {
             "unit": unit.model_dump(mode="json"),
             "history": [
@@ -171,6 +172,7 @@ class ExperienceTools:
                 for r in self.library.store.relations(unit_id, direction="both")
             ],
             "usage": usage_counts(self.library.store, unit_id),
+            "review": review.model_dump(mode="json") if review else None,
         }
 
 

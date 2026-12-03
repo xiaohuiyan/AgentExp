@@ -553,6 +553,39 @@ class CoherenceResult(_EvalModel):
 
 
 # ---------------------------------------------------------------------------
+# The declared reference, one entry per audited question
+# ---------------------------------------------------------------------------
+
+
+class QualityReference(BaseModel):
+    """The references the audit compares experience against, declared beforehand and
+    independently of the units: unit-level ones keyed by unit id. A question without a
+    reference is not audited, and the report says so. Readable from JSON (a test's
+    ``verifier`` can only be given in Python)."""
+
+    model_config = ConfigDict(extra="forbid", arbitrary_types_allowed=True)
+
+    correctness: dict[str, list[CorrectnessClaimSpec]] = Field(default_factory=dict)
+    evidential_support: dict[str, list[AuditedClaim]] = Field(default_factory=dict)
+    actionability: dict[str, ActionabilitySpec] = Field(default_factory=dict)
+    applicability: dict[str, list[LabeledContext]] = Field(default_factory=dict)
+    coverage: list[RequirementSpec] | None = None
+    validity: ValidityReference | None = None
+    coherence: list[UnitGroup] | None = None
+    """Groups to check for conflicts; omitted, candidate pairs are found in the library when
+    coherence is asked for."""
+
+    def unit_ids(self) -> set[str]:
+        """The units the unit-level references name."""
+        return {
+            *self.correctness,
+            *self.evidential_support,
+            *self.actionability,
+            *self.applicability,
+        }
+
+
+# ---------------------------------------------------------------------------
 # Combined Report (strictly separate per question, no single aggregate score)
 # ---------------------------------------------------------------------------
 
@@ -572,6 +605,9 @@ class IntrinsicQualityReport(_EvalModel):
     validity: ValidityResult | None = None
     coherence: CoherenceResult | None = None
     coherence_revision: CoherenceRevisionAudit | None = None
+    coherence_candidates: int | None = None
+    """How many candidate groups were found when none were declared; more than were judged
+    when the judging was capped."""
 
     def to_markdown(self) -> str:
         """Render a human-readable summary keeping all 7 audit questions separate."""

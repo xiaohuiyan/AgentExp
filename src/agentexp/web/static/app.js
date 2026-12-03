@@ -547,14 +547,87 @@ function renderExperience() {
     h("div", { class: "xp-grid" }, g.units.map(experienceCard)))));
 }
 
-// --- quality: the model's review of each unit, and the audit against declared references ------
+// --- quality: three readings side by side, never combined: the model's review of each unit,
+// the structural diagnostics, and the audit against declared references (survey §7.2) ---------
 
 async function loadQuality() {
   try {
     state.quality = await api("/api/quality");
+    renderQualityMatrix();
     renderLibraryReviews();
+    renderDiagnostics();
   } catch (err) {
     toast(err.message, true);
+  }
+}
+
+// Which question each reading answers. The review reads three §7.2 questions without a reference
+// (plus reasoning and generality, outside §7.2); the audit answers all seven against a reference;
+// the diagnostics flag structural signs. The rows use the same names in all three places.
+const QUALITY_MATRIX = [
+  ["correctness", "g", true, false, []],
+  ["evidential_support", "e", true, true, []],
+  ["actionability", "g", true, true, ["long"]],
+  ["applicability", "c", true, true, ["unreachable"]],
+  ["coverage", "g, c", true, false, []],
+  ["validity", "e, r", true, false, []],
+  ["coherence", "g, c", true, false, []],
+  ["reasoning", "g", false, true, []],
+  ["generality", "g, c", false, true, ["bound"]],
+];
+
+function renderQualityMatrix() {
+  const yes = (on) => (on ? h("span", { class: "good" }, "✓") : h("span", { class: "muted" }, "—"));
+  const rows = QUALITY_MATRIX.map(([key, comp, audit, review, diag]) => h("tr", {},
+    h("td", {}, key in AUDIT_LABELS ? label("aq", key) : label("review", key),
+      audit ? "" : " ", audit ? "" : badge(t("matrix.outside"))),
+    h("td", { class: "mono" }, comp),
+    h("td", {}, yes(audit)), h("td", {}, yes(review)),
+    h("td", {}, diag.length ? diag.map((k) => badge(label("diag", k), "warn")) : yes(false))));
+  $("#q-matrix").replaceChildren(
+    h("h3", {}, t("matrix.title")),
+    h("p", { class: "muted" }, t("matrix.hint")),
+    table([t("matrix.col.question"), t("matrix.col.component"), t("matrix.col.audit"), t("matrix.col.review"),
+      t("matrix.col.diag")], rows));
+}
+
+// Structural findings: long and case-bound units from the library itself, unreachable ones only
+// after an assessment with representative requests.
+function renderDiagnostics() {
+  const box = $("#q-diag");
+  const latest = state.diagnostics;
+  const findings = latest ? latest.findings : (state.quality ? state.quality.findings : []);
+  const head = h("div", { class: "xp-reviews-head" }, h("h3", {}, t("diag.title")),
+    h("span", { class: "muted" }, latest ? t("diag.withQueries", { n: latest.queries }) : t("diag.noQueries")));
+  if (!findings.length) return box.replaceChildren(head, h("div", { class: "muted" }, t("diag.none")));
+  box.replaceChildren(head, table([t("diag.col.kind"), t("diag.col.unit"), t("diag.col.detail")],
+    findings.map((f) => h("tr", {}, h("td", {}, badge(label("diag", f.kind), "warn")),
+      h("td", {}, unitLink(f.unit_id), h("div", { class: "muted" }, short(f.text, 90))),
+      h("td", { class: "muted" }, f.detail)))));
+}
+
+// Start an assessment and poll it to the end, showing its progress; returns its result.
+async function runAssessment(body, button, progress = null, note = undefined) {
+  const job = await busy(button, () => api("/api/assess", body), note);
+  if (!job) return null;
+  button.disabled = true;
+  if (progress) progress.classList.remove("hidden");
+  try {
+    let current = job;
+    while (current.status === "running") {
+      if (progress) {
+        $(".bar span", progress).style.width = `${current.total ? Math.round((current.done / current.total) * 100) : 0}%`;
+        $(":scope > .muted", progress).textContent =
+          t(current.stage === "review" ? "xp.reviewProgress" : "audit.progress", current);
+      }
+      await new Promise((resolve) => setTimeout(resolve, 600));
+      current = await api(`/api/assess/${encodeURIComponent(current.id)}`);
+    }
+    if (current.status === "failed") throw new Error(current.error);
+    return current.result;
+  } finally {
+    button.disabled = false;
+    if (progress) progress.classList.add("hidden");
   }
 }
 
@@ -584,7 +657,8 @@ function renderLibraryReviews() {
   const criteria = h("div", { class: "xp-reviews-col" },
     h("div", { class: "label" }, t("reading.criteria")),
     Object.entries(r.criteria).map(([name, score]) => h("div", { class: "crit-row" },
-      h("span", { class: "crit" }, label("review", name)),
+      h("span", { class: "crit" }, label("review", name), " ",
+        h("span", { class: "muted mono" }, (state.quality.criteria.find((c) => c.name === name) || {}).component || "")),
       h("div", { class: `bar ${lv(score)}` }, h("span", { style: `width:${(score / 5) * 100}%` })),
       h("span", { class: `num ${lv(score)}` }, fmt(score, 1)))));
   const lowest = h("div", { class: "xp-reviews-col" },
@@ -661,42 +735,23 @@ function experienceCard(u) {
   );
 }
 
-// Review every unit shown on this page's statuses that has no review yet (or all, with redo).
+// Review every candidate, deferred, and admitted unit without a current review (or all, with redo).
 async function reviewExperience() {
   const redo = $("#q-redo").checked;
-  const button = $("#q-review");
-  const note = $("#q-review-note");
-  const progress = $("#q-review-progress");
-  const job = await busy(button, () => api("/api/review/jobs", { redo }), note);
-  if (!job) return;
-  if (job.status === "finished") {
-    toast(t("xp.reviewDone", { n: job.reviewed, skipped: job.skipped }));
-    return;
-  }
-  button.disabled = true;
-  progress.classList.remove("hidden");
   try {
-    let current = job;
-    while (current.status === "running") {
-      const pctDone = current.total ? Math.round((current.done / current.total) * 100) : 100;
-      $(".bar span", progress).style.width = `${pctDone}%`;
-      $(":scope > .muted", progress).textContent = t("xp.reviewProgress", current);
-      await new Promise((resolve) => setTimeout(resolve, 600));
-      current = await api(`/api/review/jobs/${encodeURIComponent(current.id)}`);
-    }
-    if (current.status === "failed") throw new Error(current.error);
-    const errCount = (current.errors || []).length;
-    toast(t("xp.reviewDone", { n: current.reviewed, skipped: current.skipped }) +
+    const r = await runAssessment({ review: redo ? "all" : "missing" }, $("#q-review"),
+      $("#q-review-progress"), $("#q-review-note"));
+    if (!r) return;
+    const errCount = r.review.errors.length;
+    toast(t("xp.reviewDone", { n: r.review.reviewed, skipped: r.review.skipped }) +
       (errCount ? ` · ${t("xp.reviewFailed", { n: errCount })}` : ""), errCount > 0);
     loadQuality();
     state.experience = null;  // its cards show each unit's review; reloaded when next opened
   } catch (err) {
     toast(`${t("error.generic")}: ${err.message}`, true);
-  } finally {
-    button.disabled = false;
-    progress.classList.add("hidden");
   }
 }
+
 
 // --- library -----------------------------------------------------------------------------
 
@@ -763,14 +818,17 @@ function closeDrawer() {
 }
 
 async function reviewSingleUnit(id, button) {
-  const data = await busy(button, () => api("/api/review", { unit_ids: [id], redo: true }));
-  if (!data) return;
-  if (data.reviewed && data.reviewed.length && data.reviewed[0].review) {
-    toast(t("xp.reviewOneDone", { score: fmt(data.reviewed[0].review.score, 1) }));
-  } else if (data.errors && data.errors.length) {
-    toast(`${t("error.generic")}: ${data.errors[0]}`, true);
+  let r;
+  try {
+    r = await runAssessment({ review: "all", unit_ids: [id] }, button);
+  } catch (err) {
+    return toast(`${t("error.generic")}: ${err.message}`, true);
   }
+  if (!r) return;
+  if (r.review.errors.length) toast(`${t("error.generic")}: ${r.review.errors[0]}`, true);
   await openUnit(id);
+  const review = state.drawer && state.drawer.summary ? state.drawer.summary.review : null;
+  if (r.review.reviewed && review) toast(t("xp.reviewOneDone", { score: fmt(review.score, 1) }));
   if (state.tab === "experience") loadExperience();
   if (state.tab === "library") loadLibrary();
 }
@@ -1162,6 +1220,7 @@ const AUDIT_QUESTIONS = [
   ["correctness", "g"], ["evidential_support", "e"], ["actionability", "g"], ["applicability", "c"],
   ["coverage", "g, c"], ["validity", "e, r"], ["coherence", "g, c"],
 ];
+const AUDIT_LABELS = Object.fromEntries(AUDIT_QUESTIONS);
 const VERDICT_LEVEL = {
   passed: "good", supported: "good", answered: "good", covered: "good", compatible: "good",
   invalid_removed: "good", valid_preserved: "good", admitted: "good", excluded: "good",
@@ -1205,34 +1264,24 @@ async function runAudit() {
   let reference;
   try { reference = auditReference(); } catch (err) { return toast(`${t("audit.badJson")}: ${err.message}`, true); }
   localStorage.setItem(AUDIT_KEY, $("#au-ref").value);
+  const queries = $("#au-queries").value.split("\n").map((q) => q.trim()).filter(Boolean);
   const body = {
     reference,
     coherence: $("#au-coherence").checked,
-    use_llm: $("#au-llm").checked,
+    judge: $("#au-llm").checked,
     aces: $("#au-aces").checked,
+    queries,
   };
-  const button = $("#au-run");
-  const job = await busy(button, () => api("/api/audit", body));
-  if (!job) return;
-  button.disabled = true;
-  const progress = $("#au-progress");
-  progress.classList.remove("hidden");
+  if (!Object.keys(reference).length && !body.coherence && !queries.length) return toast(t("audit.nothingAsked"), true);
   try {
-    let current = job;
-    while (current.status === "running") {
-      $(".bar span", progress).style.width = `${current.total ? Math.round((current.done / current.total) * 100) : 0}%`;
-      $(":scope > .muted", progress).textContent = t("audit.progress", current);
-      await new Promise((resolve) => setTimeout(resolve, 600));
-      current = await api(`/api/audit/${encodeURIComponent(current.id)}`);
-    }
-    if (current.status === "failed") throw new Error(current.error);
-    state.audit = { ...current.result, reference };
+    const r = await runAssessment(body, $("#au-run"), $("#au-progress"));
+    if (!r) return;
+    state.audit = r.audit ? { ...r.audit, reference, cost: r.cost } : null;
+    if (queries.length) state.diagnostics = { findings: r.findings || [], queries: r.queries };
     renderAudit();
+    renderDiagnostics();
   } catch (err) {
     toast(`${t("audit.failed")}: ${err.message}`, true);
-  } finally {
-    button.disabled = false;
-    progress.classList.add("hidden");
   }
 }
 
@@ -1398,9 +1447,9 @@ function renderAudit() {
         badge(`${t("audit.conflictRate")} ${pct(r.conflict_rate)}`, r.conflicting ? "bad" : "good"),
         ["conflict", "compatible", "unresolved"].map((k) => badge(`${label("verdict", k)} ${k === "conflict" ? r.conflicting : r[k]}`, VERDICT_LEVEL[k] || "warn")),
         m ? badge(`P ${pct(m.precision)} · R ${pct(m.recall)} · F1 ${pct(m.f1)}`, "accent") : ""),
-      !o.declared_groups && o.discovered_groups > r.denominator
-        ? h("div", { class: "warn" }, t("audit.groupsCapped", { n: r.denominator, total: o.discovered_groups })) : "",
-      !o.declared_groups && !o.use_llm ? h("div", { class: "sub muted" }, t("audit.relationsOnly")) : "",
+      !o.declared_groups && rep.coherence_candidates > r.denominator
+        ? h("div", { class: "warn" }, t("audit.groupsCapped", { n: r.denominator, total: rep.coherence_candidates })) : "",
+      !o.declared_groups && !o.judge ? h("div", { class: "sub muted" }, t("audit.relationsOnly")) : "",
       rev ? h("div", { class: "sub" }, t("audit.revision", { before: rev.before_conflicts, after: rev.after_conflicts,
         traced: rev.resolved_traced.length, untraced: rev.dropped_untraced.length, fresh: rev.new_conflict_group_ids.length })) : "",
       flagged.length ? table(headers, flagged.map(row)) : h("div", { class: "muted", style: "margin:8px 0" }, t("audit.noConflict")),

@@ -248,22 +248,8 @@ in one window may yield all of `max_units`) and proposes lessons and procedures 
 summaries of findings; a reported result becomes a conditional recommendation scoped to the
 document's setting. Each item cites passage spans and quotes one of them verbatim; an item whose
 quote is not in the passages it cites is dropped. Each candidate that passes the formation
-checks is then reviewed (`formation/review.py`, `CandidateReviewer`; on by default, `review=False`
-turns it off): one model call reads the candidate next to the passages it cites and scores it
-1-5 on faithfulness, actionability, applicability, reasoning, and generality, with a comment
-each, and gives feedback saying what to fix. `unit.review` stores the scores, their mean, and the
-feedback. The review is advisory: it reads text, not outcomes, so it changes neither status nor
-reliability, and admission does not consult it. A review the model does not give in valid form
-(a criterion missing or unknown, a score outside 1-5, empty feedback) is left out and noted in
-`errors`. Refinement that rewrites a unit's guidance or conditions drops its review, since the
-review described the earlier text. `ExperienceLibrary.review()` (CLI `agentexp review`, web
-`POST /api/review`) reviews units already in the library the same way, against the evidence they
-cite: passages of a document, or the action, observation, and error of execution steps under the
-task and its outcome; a unit citing none is reviewed as such. By default it covers candidate,
-deferred, and admitted units without a review (`redo` reviews again). Each review is stored as a
-new version with a `review` history record, so it can be rolled back, and a unit that changed
-during its review is left as it is. It changes no status or reliability, and its model calls
-count as maintenance cost. A document that would take more than
+checks is then reviewed after it is stored (on by default, `review=False` turns it off): the
+model's review of section 12, whose calls count as evaluation cost, not formation. A document that would take more than
 `max_windows` model calls is refused rather than truncated. Reading trajectories are excluded
 from the history that trajectory formers compare against. Admission passes them on the support
 check (with `judge_support`, the judge reads the cited passages) and records that they are not
@@ -381,11 +367,9 @@ runner, a paired check confirms it first, and a check that finds a gain keeps th
 success rate when applied only flags the unit for review. With `block_per_recipient` (the
 default), a unit whose gain is confidently none for one role or executor alone, under the same
 thresholds, is flagged `blocked_for:<role|executor>:<name>` and no longer supplied there, while
-other recipients keep receiving it; a rollback lifts the block. `audit(queries)`
-reports such units as `unreachable` over a representative query set, together with `long`
-guidance and `bound` units, whose guidance or conditions copy a long run from their source
-task (not abstracted from it) or from a held-out query (leaked into the library). Findings
-are advisory and change nothing; the first remedy for an unreachable unit is its index keys.
+other recipients keep receiving it; a rollback lifts the block. The structural diagnostics of
+section 12 report such units as `unreachable` over a representative query set; the first remedy
+for one is its index keys.
 
 Retirement has three tiers (survey section 6.4), which save different costs and keep different
 routes back:
@@ -476,6 +460,40 @@ two kept in store metadata by the facade), and `agentexp stats` prints it.
 the repository against declared references (`IntrinsicQualityEvaluator`). The other protocols
 map comparisons to the three improvement claims, and each reports what a claim needs rather than
 one score.
+
+**Quality assessment.** `ExperienceLibrary.assess()` (CLI `agentexp assess`, web
+`POST /api/assess`; `evaluation/quality.py`) is the one entry for reading experience quality.
+It reports three readings side by side and never combines them, since a strength on one could
+hide a defect on another and a 1-5 reading is not a rate over a reference:
+
+- the **audit** (`intrinsic.py`): the seven §7.2 questions, each only against a
+  `QualityReference` declared beforehand and independently of the units (claims and tests,
+  required decisions, labeled contexts, requirements, validity lists; coherence may find its own
+  candidate groups). A question without a reference is not audited, and the report says so.
+- the **review** (`review.py`): the model reads each unit next to the evidence it cites
+  (passages of a document, or the action, observation, and error of execution steps under the
+  task and its outcome; a unit citing none is reviewed as such) and scores it 1-5, with a
+  comment each, on the three §7.2 questions it can read without a reference, under the same
+  names (`evidential_support` — e, `actionability` — g, `applicability` — c), plus
+  `reasoning` and `generality`, which lie outside §7.2, and gives feedback saying what to fix.
+  A review not given in valid form (a criterion missing or unknown, a score outside 1-5, empty
+  feedback) is left out and noted in `errors`.
+- the **diagnostics** (`diagnostics.py`): deterministic structural checks over admitted units:
+  `long` guidance, `bound` units whose guidance or conditions copy a long run from their source
+  task (not abstracted from it) or from a held-out query (leaked into the library), and, given a
+  representative query set, `unreachable` units no query brings into the candidate pool.
+
+Assessing changes no unit: no status, reliability, version, or history. The only records it
+writes are reviews, kept apart from the units (`Review`, store table `reviews`) and keyed by a
+hash of the unit's guidance and conditions: a review keeps applying through admission and other
+status changes and stops applying once a rewrite changes what it read (`current_reviews`).
+Reviews accumulate rather than overwrite; `review="missing"` reviews units without a current
+review, `"all"` reviews again. Admission, retrieval, and maintenance never consult them. They
+travel in JSONL packs with their units (without the exporter's mechanism id) and are removed by
+`purge`. Model calls count as evaluation cost (`costs()["evaluation"]`). Since this all lies
+outside the lifecycle packages, it is no part of the learning mechanism's id. Rubric 1 (inline
+`unit.review`, schema 2) is migrated into records with `faithfulness` renamed
+`evidential_support`.
 
 An evaluated agent is an `EvalAgent(task, library | None) -> Trajectory`: it may consult the
 library but not change it (a run that changes unit contents is refused). Every condition runs

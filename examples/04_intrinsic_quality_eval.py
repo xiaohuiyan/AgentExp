@@ -13,6 +13,7 @@ from agentexp.evaluation import (
     CorrectnessClaimSpec,
     IntrinsicQualityEvaluator,
     LabeledContext,
+    QualityReference,
     RequiredDecision,
     RequirementSpec,
     UnitGroup,
@@ -126,8 +127,8 @@ def main() -> None:
     ]
 
     # Run all 7 Table 17 intrinsic quality audits
-    report = evaluator.evaluate_all(
-        correctness_specs={
+    reference = QualityReference(
+        correctness={
             retry_unit.id: [
                 CorrectnessClaimSpec(
                     claim_id="c_retry_get",
@@ -151,7 +152,7 @@ def main() -> None:
                 ),
             ]
         },
-        support_specs={
+        evidential_support={
             retry_unit.id: [
                 AuditedClaim(
                     claim_id="obs_504",
@@ -166,7 +167,7 @@ def main() -> None:
                 ),
             ]
         },
-        actionability_specs={
+        actionability={
             retry_unit.id: ActionabilitySpec(
                 executor="agent-v1",
                 tools=["http_client"],
@@ -190,7 +191,7 @@ def main() -> None:
                 ],
             )
         },
-        applicability_specs={
+        applicability={
             retry_unit.id: [
                 LabeledContext(
                     context_id="search_timeout",
@@ -210,7 +211,7 @@ def main() -> None:
                 ),
             ]
         },
-        coverage_requirements=[
+        coverage=[
             RequirementSpec(
                 requirement_id="req_timeout",
                 description="Recover from transient search API timeouts",
@@ -225,13 +226,13 @@ def main() -> None:
                 keywords=["OAuth", "token"],
             ),
         ],
-        validity_reference=ValidityReference(
+        validity=ValidityReference(
             known_invalid=[stale_unit.id],
             required_valid=[retry_unit.id],
         ),
-        coherence_groups=after_groups,
-        before_coherence=before_coherence,
+        coherence=after_groups,
     )
+    report = evaluator.evaluate(reference, before_coherence=before_coherence)
 
     print(report.to_markdown())
     store.close()

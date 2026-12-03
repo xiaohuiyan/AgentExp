@@ -9,10 +9,10 @@ from typing import Annotated, Literal
 import typer
 
 from agentexp.io.trajectories import from_anthropic_messages, from_openai_messages
-from agentexp.library import REVIEWABLE, ExperienceLibrary
+from agentexp.library import ExperienceLibrary
 from agentexp.llm.base import LEXICAL, LLM, Embedder, embedder_name
 from agentexp.llm.specs import embedder_from_spec, llm_from_spec
-from agentexp.model import ExperienceUnit, Outcome, Status, Trajectory
+from agentexp.model import Outcome, Review, Status, Trajectory
 
 app = typer.Typer(
     help="AgentExp: form, organize, utilize, and maintain experience for LLM agents.",
@@ -129,7 +129,8 @@ def read(
     family: Annotated[str | None, typer.Option(help="Task family of the units.")] = None,
     max_units: Annotated[int, typer.Option(help="At most this many units.")] = 12,
     review: Annotated[
-        bool, typer.Option(help="Score each candidate and give feedback (one call each).")
+        bool,
+        typer.Option(help="Review each candidate with the model (one call each; see assess)."),
     ] = True,
     llm: LlmSpec = None,
     embedder: EmbedderSpec = LEXICAL,
@@ -149,6 +150,7 @@ def read(
             result = lib.learn_from_document(
                 doc, focus=focus, task_family=family, max_units=max_units, review=review
             )
+            reviews = {u.id: lib.review_of(u.id) for u in result.units}
     except (DocumentError, OSError) as exc:
         raise typer.BadParameter(str(exc), param_hint="DOCUMENT") from exc
     passages = len(result.source.steps) if result.source else 0
@@ -158,7 +160,7 @@ def read(
     )
     for unit in result.units:
         typer.echo(f"  {unit.id}  {unit.form:<10}  {_first_line(unit.guidance_text())}")
-        _echo_review(unit)
+        _echo_review(reviews.get(unit.id))
     for unit, reason in result.rejected:
         typer.echo(f"  rejected {unit.form}: {reason}")
     for error in result.errors:
@@ -167,41 +169,108 @@ def read(
 
 
 @app.command()
-def review(
+def assess(
     db: Db = "agentexp.db",
     unit: Annotated[
-        list[str] | None, typer.Option("--unit", help="Review only this unit (repeatable).")
+        list[str] | None, typer.Option("--unit", help="Assess only this unit (repeatable).")
     ] = None,
     status: Annotated[
         list[str] | None,
-        typer.Option(help="Statuses to review (repeatable); default candidate/deferred/admitted."),
+        typer.Option(help="Statuses to assess (repeatable); default candidate/deferred/admitted."),
     ] = None,
-    redo: Annotated[bool, typer.Option("--redo", help="Review units already reviewed.")] = False,
-    limit: Annotated[int | None, typer.Option(help="At most this many units.")] = None,
+    review: Annotated[
+        Literal["none", "missing", "all"],
+        typer.Option(help="Review with the model: none, units without a current review, or all."),
+    ] = "none",
+    queries: Annotated[
+        Path | None,
+        typer.Option(
+            "--queries",
+            help="Task requests for the unreachable check, one per line or JSONL with a "
+            "task/prompt/query field. Use requests held out from formation.",
+        ),
+    ] = None,
+    reference: Annotated[
+        Path | None,
+        typer.Option(help="JSON reference for the §7.2 audit (QualityReference)."),
+    ] = None,
+    coherence: Annotated[
+        bool, typer.Option("--coherence", help="Check candidate pairs for conflicts.")
+    ] = False,
+    judge: Annotated[
+        bool, typer.Option("--judge", help="Let the model settle open audit items.")
+    ] = False,
+    aces: Annotated[
+        bool, typer.Option("--aces", help="Add the ACES rubric to actionability (with --judge).")
+    ] = False,
     llm: LlmSpec = None,
     embedder: EmbedderSpec = LEXICAL,
 ) -> None:
-    """Score units already in the library and give feedback (one model call each; advisory)."""
-    if not llm:
-        raise typer.BadParameter("reviewing needs a model; pass --llm", param_hint="--llm")
-    statuses = [_status(s) for s in status] if status else REVIEWABLE
-    with _open(db, llm, embedder) as lib:
-        run = lib.review(
-            unit or None,
-            status=statuses,
-            redo=redo,
-            limit=limit,
-            progress=lambda done, total: typer.echo(f"[{done}/{total}]", err=True),
+    """Assess experience quality: the model's review, structural diagnostics, and the §7.2
+    audit against a declared reference, side by side. Changes no unit."""
+    from pydantic import ValidationError
+
+    from agentexp.evaluation import COMPONENTS, QualityReference
+
+    if (review != "none" or judge) and not llm:
+        raise typer.BadParameter(
+            "reviewing and judging need a model; pass --llm", param_hint="--llm"
         )
-    for u in run.reviewed:
-        typer.echo(f"{u.id}  {u.status:<9}  {u.form:<10}  {_first_line(u.guidance_text())}")
-        _echo_review(u, indent="    ")
-    for error in run.errors:
-        typer.echo(f"note: {error}")
-    typer.echo(
-        f"reviewed {len(run.reviewed)}, skipped {run.skipped} already reviewed"
-        + (" (pass --redo to review them again)" if run.skipped and not redo else "")
-    )
+    declared = None
+    if reference is not None:
+        try:
+            declared = QualityReference.model_validate_json(reference.read_text(encoding="utf-8"))
+        except (OSError, ValidationError) as exc:
+            raise typer.BadParameter(str(exc), param_hint="--reference") from exc
+    try:
+        with _open(db, llm, embedder) as lib:
+            report = lib.assess(
+                unit or None,
+                status=[_status(s) for s in status] if status else None,
+                review=review,
+                queries=_read_queries(queries) if queries else (),
+                reference=declared,
+                coherence=coherence,
+                judge=judge,
+                aces=aces,
+                progress=lambda stage, done, total: typer.echo(
+                    f"[{stage} {done}/{total}]", err=True
+                ),
+            )
+    except ValueError as exc:
+        raise typer.BadParameter(str(exc)) from exc
+
+    typer.echo("== review (the model's reading; advisory)")
+    run = report.review_run
+    if run is not None:
+        for r in run.reviewed:
+            u = next(x for x in report.units if x.id == r.unit_id)
+            typer.echo(f"{u.id}  {u.status:<9}  {u.form:<10}  {_first_line(u.guidance_text())}")
+            _echo_review(r, indent="    ")
+        for error in run.errors:
+            typer.echo(f"note: {error}")
+        typer.echo(
+            f"reviewed {len(run.reviewed)}, skipped {run.skipped} with a current review"
+            + (" (pass --review all to review them again)" if run.skipped else "")
+        )
+    summary = report.review_summary()
+    typer.echo(f"{summary['reviewed']} of {summary['units']} units have a current review")
+    if summary["score"] is not None:
+        typer.echo(f"mean {summary['score']:.2f}/5")
+        for name, score in summary["criteria"].items():
+            typer.echo(f"  {name:<19} ({COMPONENTS.get(name, '?')})  {score:.2f}")
+
+    typer.echo("== diagnostics (structural; advisory)")
+    for f in report.findings:
+        typer.echo(f"{f.kind:<11} {f.unit_id}  {f.detail}")
+    if not report.findings:
+        typer.echo("no findings" + ("" if queries else " (pass --queries for unreachable units)"))
+
+    if report.audit is not None:
+        typer.echo("== audit against the declared reference (§7.2)")
+        typer.echo(report.audit.to_markdown().rstrip())
+    if report.cost.llm_calls:
+        typer.echo(f"model calls: {report.cost.llm_calls}, tokens: {report.cost.tokens}")
 
 
 @app.command()
@@ -220,28 +289,6 @@ def maintain(
     typer.echo(json.dumps(plan.summary()) if plan.decisions else "nothing to do")
     if dry_run:
         typer.echo("dry run: nothing changed")
-
-
-@app.command()
-def audit(
-    db: Db = "agentexp.db",
-    queries: Annotated[
-        Path | None,
-        typer.Option(
-            "--queries",
-            help="Task requests, one per line or JSONL with a task/prompt/query field. "
-            "Use requests held out from formation.",
-        ),
-    ] = None,
-    embedder: EmbedderSpec = LEXICAL,
-) -> None:
-    """List over-long, case-bound, and unreachable units (advisory; changes nothing)."""
-    with _open(db, embedder=embedder) as lib:
-        findings = lib.audit(_read_queries(queries) if queries else ())
-    for f in findings:
-        typer.echo(f"{f.kind:<11} {f.unit_id}  {f.detail}")
-    if not findings:
-        typer.echo("no findings")
 
 
 @app.command()
@@ -278,10 +325,13 @@ def list_units(
     status: Annotated[str | None, typer.Option(help="candidate, admitted, retired, ...")] = None,
 ) -> None:
     """List units."""
+    from agentexp.evaluation import current_reviews
+
     with ExperienceLibrary.open(db, embedder=_stored_embedder(db)) as lib:
         units = lib.units(status=_status(status) if status else None)
+        reviews = current_reviews(lib.store, units)
     for u in units:
-        score = f"{u.review.score:.1f}" if u.review else "  - "
+        score = f"{reviews[u.id].score:.1f}" if u.id in reviews else "  - "
         typer.echo(
             f"{u.id}  {u.status:<9}  {u.form:<10}  {score}  {_first_line(u.guidance_text())}"
         )
@@ -297,7 +347,7 @@ def import_skills_command(path: Path, db: Db = "agentexp.db") -> None:
 
 @app.command()
 def export(path: Path, db: Db = "agentexp.db", status: str = "admitted") -> None:
-    """Export units, cited trajectories, and relations as a JSONL pack."""
+    """Export units, cited trajectories, relations, and reviews as a JSONL pack."""
     with ExperienceLibrary.open(db, embedder=_stored_embedder(db)) as lib:
         _echo_json(lib.export_pack(path, status=_status(status)))
 
@@ -455,12 +505,12 @@ def _first_line(text: str, n: int = 90) -> str:
     return line if len(line) <= n else line[: n - 3] + "..."
 
 
-def _echo_review(unit: ExperienceUnit, indent: str = "      ") -> None:
-    if unit.review is None:
+def _echo_review(review: Review | None, indent: str = "      ") -> None:
+    if review is None:
         return
-    scores = "  ".join(f"{c.criterion} {c.score}" for c in unit.review.criteria)
-    typer.echo(f"{indent}review {unit.review.score:.1f}/5  ({scores})")
-    typer.echo(f"{indent}feedback: {unit.review.feedback}")
+    scores = "  ".join(f"{c.criterion} {c.score}" for c in review.criteria)
+    typer.echo(f"{indent}review {review.score:.1f}/5  ({scores})")
+    typer.echo(f"{indent}feedback: {review.feedback}")
 
 
 def _outcome(value: str) -> Outcome:

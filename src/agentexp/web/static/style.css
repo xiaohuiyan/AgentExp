@@ -643,3 +643,8 @@ button[aria-busy=true] { cursor: progress; }
 }
 #tab-settings { padding-bottom: 0; }
 #st-recent-chips > .muted { font-size: 12.5px; }
+
+/* quality: which reading answers which question, and the structural findings */
+.q-matrix, #q-diag { margin-bottom: 16px; }
+.q-matrix h3, #q-diag h3 { margin: 0 0 4px; }
+.q-matrix td .good { color: var(--good); font-weight: 650; }

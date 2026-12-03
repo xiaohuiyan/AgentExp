@@ -51,7 +51,7 @@ PROCEDURE = {
 }
 
 
-CRITERIA = ["faithfulness", "actionability", "applicability", "reasoning", "generality"]
+CRITERIA = ["evidential_support", "actionability", "applicability", "reasoning", "generality"]
 
 
 def review_of(scores=(5, 4, 4, 2, 3), feedback="Grounded and actionable; add when not to do it."):
@@ -283,7 +283,9 @@ def test_library_learns_from_a_document_and_admits_it_as_unobserved():
     result = lib.learn_from_document(read_text(ARTICLE), task_family="python-test-repair")
     assert result.source is not None and lib.store.get_trajectory(result.source.id)
     assert all(u.mechanism_id == lib.mechanism.id for u in result.units)
-    assert lib.costs()["formation"].llm_calls == 3  # one reading window, two reviews
+    costs = lib.costs()
+    assert costs["formation"].llm_calls == 1  # one reading window
+    assert costs["evaluation"].llm_calls == 2  # two reviews, counted as evaluation
     plan = lib.maintain(result.units, sweep=False)
     admitted = [d for d in plan.decisions if d.operation == "admit"]
     assert len(admitted) == 2
@@ -345,17 +347,17 @@ def test_each_candidate_is_reviewed_with_scores_and_feedback():
     result = lib.learn_from_document(read_text(ARTICLE))
     assert len(result.units) == 2 and not result.errors
     for unit in result.units:
-        review = unit.review
+        review = lib.review_of(unit.id)
         assert review is not None and review.reviewer == "scripted"
-        assert [c.criterion for c in review.criteria] == CRITERIA
+        assert [c.criterion for c in review.criteria] == list(CRITERIA)
         assert review.score == 3.6
         assert "add when not to do it" in review.feedback
-        assert unit.status == "candidate"  # advisory: status and reliability untouched
-        assert lib.get(unit.id).review == review  # stored with the unit
+        stored = lib.get(unit.id)  # advisory: the unit is as formed
+        assert stored.status == "candidate" and stored.version == unit.version
     prompts = [c.prompt for c in llm.calls if c.prompt.startswith("You review")]
     assert len(prompts) == 2
     assert "Read the project's dependency list" in prompts[0]  # the cited passage
-    assert "faithfulness" in prompts[0] and "feedback" in prompts[0]
+    assert "evidential_support" in prompts[0] and "feedback" in prompts[0]
 
 
 def test_rejected_candidates_are_not_reviewed():
@@ -380,7 +382,7 @@ def test_an_invalid_review_leaves_the_unit_unreviewed(bad):
     lib = ExperienceLibrary.open(":memory:", llm=reader(review=bad))
     result = lib.learn_from_document(read_text(ARTICLE))
     assert len(result.units) == 2
-    assert all(u.review is None for u in result.units)
+    assert all(lib.review_of(u.id) is None for u in result.units)
     assert len([e for e in result.errors if e.startswith("review:")]) == 2
 
 
@@ -388,4 +390,4 @@ def test_review_can_be_turned_off():
     llm = reader()
     lib = ExperienceLibrary.open(":memory:", llm=llm)
     result = lib.learn_from_document(read_text(ARTICLE), review=False)
-    assert all(u.review is None for u in result.units) and len(llm.calls) == 1
+    assert all(lib.review_of(u.id) is None for u in result.units) and len(llm.calls) == 1

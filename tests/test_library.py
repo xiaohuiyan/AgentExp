@@ -101,12 +101,14 @@ def test_judged_consultation_records_what_the_agent_read(repair_trajectory):
     assert len(event.retrieved) > 1  # the rest stays visible as a selection loss
 
 
-def test_audit_reports_without_changing_the_library(repair_trajectory):
+def test_assess_diagnoses_without_changing_the_library(repair_trajectory):
     lib = make_library()
     lib.form(repair_trajectory)
     lib.maintain()
     before = [u.model_dump() for u in lib.units()]
-    findings = lib.audit(["Deploy the flask app to staging"])
+    report = lib.assess(queries=["Deploy the flask app to staging"])
+    assert report.review_run is None and report.audit is None
+    findings = report.findings
     unreachable = {f.unit_id for f in findings if f.kind == "unreachable"}
     assert unreachable == {u.id for u in lib.units(status="admitted")}
     # Without an LLM, the procedure former files a step list under its source task.

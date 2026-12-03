@@ -60,7 +60,7 @@ def test_a_version_1_library_is_reindexed_for_word_segmented_fts(tmp_path):
     conn.close()
 
     store = SQLiteGraphStore(path)
-    assert store.get_meta("schema_version") == "2"
+    assert store.get_meta("schema_version") == "3"
     # Unsegmented raw text would not contain the bigram/word "依赖" as a separate token.
     assert unit.id in [unit_id for unit_id, _ in store.search_lexical("依赖")]
     store.close()

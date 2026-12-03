@@ -32,19 +32,19 @@ def test_ingest_maintain_search_show(tmp_path, repair_trajectory):
     assert stats["costs"]["formation"]["seconds"] > 0
 
 
-def test_audit_reads_queries_as_lines_or_jsonl(tmp_path, repair_trajectory):
+def test_assess_reads_queries_as_lines_or_jsonl(tmp_path, repair_trajectory):
     db = str(tmp_path / "exp.db")
     path = tmp_path / "traj.json"
     path.write_text(repair_trajectory.model_dump_json(), encoding="utf-8")
     invoke("ingest", str(path), "--db", db)
     invoke("maintain", "--db", db)
-    assert "unreachable" not in invoke("audit", "--db", db)
+    assert "unreachable" not in invoke("assess", "--db", db)
     queries = tmp_path / "queries.jsonl"
     queries.write_text(
         'Deploy the flask app to staging\n{"prompt": "Rotate the TLS certificates"}\n',
         encoding="utf-8",
     )
-    out = invoke("audit", "--db", db, "--queries", str(queries))
+    out = invoke("assess", "--db", db, "--queries", str(queries))
     assert "unreachable" in out and "over 2 queries" in out
 
 
@@ -140,7 +140,13 @@ def test_read_learns_from_a_document(tmp_path, monkeypatch):
     review = {
         "scores": [
             {"criterion": c, "score": 3}
-            for c in ["faithfulness", "actionability", "applicability", "reasoning", "generality"]
+            for c in [
+                "evidential_support",
+                "actionability",
+                "applicability",
+                "reasoning",
+                "generality",
+            ]
         ],
         "feedback": "Say when not to follow it.",
     }
@@ -154,10 +160,12 @@ def test_read_learns_from_a_document(tmp_path, monkeypatch):
     out = invoke("read", str(doc), "--db", str(tmp_path / "x.db"), "--llm", "scripted")
     assert "'Notes' (1 passages): 1 candidates" in out
     assert "review 3.0/5" in out and "feedback: Say when not to follow it." in out
-    out = invoke("review", "--db", str(tmp_path / "x.db"), "--llm", "scripted")
-    assert "reviewed 0, skipped 1 already reviewed" in out
-    out = invoke("review", "--db", str(tmp_path / "x.db"), "--llm", "scripted", "--redo")
+    db = str(tmp_path / "x.db")
+    out = invoke("assess", "--db", db, "--llm", "scripted", "--review", "missing")
+    assert "reviewed 0, skipped 1 with a current review" in out
+    out = invoke("assess", "--db", db, "--llm", "scripted", "--review", "all")
     assert "reviewed 1" in out and "review 3.0/5" in out
+    assert "evidential_support  (e)  3.00" in out
     assert " 3.0  " in invoke("list", "--db", str(tmp_path / "x.db"))
     missing = runner.invoke(
         app, ["read", str(tmp_path / "none.md"), "--db", str(tmp_path / "x.db"), "--llm", "s"]

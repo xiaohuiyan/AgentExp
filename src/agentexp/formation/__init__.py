@@ -15,7 +15,6 @@ from agentexp.formation.lesson import (
 )
 from agentexp.formation.precedent import PrecedentFormer
 from agentexp.formation.procedure import ProcedureFormer, Verifier
-from agentexp.formation.review import CandidateReviewer
 from agentexp.llm.base import LLM, LLMError
 from agentexp.model import ExperienceUnit, Precedent, Trajectory
 
@@ -81,7 +80,6 @@ def _with_producers(
 
 
 __all__ = [
-    "CandidateReviewer",
     "ContrastiveLessonFormer",
     "CorrectiveFormer",
     "DocumentFormer",

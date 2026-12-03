@@ -3,7 +3,8 @@
 One library and one model per process, for a single local user: library operations run
 under one lock (the SQLite store holds a single connection). Comparisons only consult the
 library; experience is formed or changed only when the user asks to learn or maintain, and
-batch evaluation runs on a fork."""
+batch evaluation and the quality audit run on a fork. Reviews are stored as their own records
+and change no unit."""
 
 from __future__ import annotations
 
@@ -18,23 +19,20 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, Field, ValidationError
 
-from agentexp.cost import meter
+from agentexp.evaluation.diagnostics import Finding, diagnose
 from agentexp.evaluation.downstream import EvalTask, compare_access
-from agentexp.evaluation.intrinsic import IntrinsicQualityEvaluator
-from agentexp.evaluation.models import (
-    ActionabilitySpec,
-    AuditedClaim,
-    CoherenceResult,
-    CorrectnessClaimSpec,
-    IntrinsicQualityReport,
-    LabeledContext,
-    RequirementSpec,
-    UnitGroup,
-    ValidityReference,
+from agentexp.evaluation.models import CoherenceResult, IntrinsicQualityReport, QualityReference
+from agentexp.evaluation.quality import ReviewMode
+from agentexp.evaluation.review import (
+    COMPONENTS,
+    CRITERIA,
+    REVIEWABLE,
+    SURVEY_QUESTIONS,
+    current_reviews,
+    summarize,
 )
-from agentexp.evaluation.repo_quality import candidate_groups
 from agentexp.io.documents import (
     Document,
     DocumentError,
@@ -44,10 +42,10 @@ from agentexp.io.documents import (
     read_text,
 )
 from agentexp.io.trajectories import from_anthropic_messages, from_openai_messages
-from agentexp.library import REVIEWABLE, ExperienceLibrary
+from agentexp.library import ExperienceLibrary
 from agentexp.llm.base import LLM, complete, embedder_name
 from agentexp.maintenance.policy import MaintenancePlan
-from agentexp.model import Cost, ExperienceUnit, Status, Trajectory, new_id
+from agentexp.model import Cost, ExperienceUnit, Review, Status, Trajectory, new_id
 from agentexp.utilization import Context, SituatedGuidance, utility_gain
 from agentexp.web import seed
 from agentexp.web.agent import Answer
@@ -169,13 +167,6 @@ class MaintainIn(BaseModel):
     sweep: bool = True
 
 
-class ReviewIn(BaseModel):
-    unit_ids: list[str] = Field(default_factory=list)
-    """Units to review; empty for every candidate, deferred, and admitted unit."""
-    redo: bool = False
-    limit: int | None = Field(default=None, ge=1, le=500)
-
-
 class SearchIn(ContextIn):
     query: str = Field(min_length=1)
 
@@ -191,34 +182,23 @@ class EvalIn(BaseModel):
     repeats: int = Field(default=1, ge=1, le=5)
 
 
-class AuditReference(BaseModel):
-    """The references the intrinsic quality audit (survey §7.2) compares experience against,
-    declared beforehand and independently of the units: unit-level ones keyed by unit id. A
-    question without a reference is not audited and the report says so."""
-
-    model_config = ConfigDict(extra="forbid")
-
-    correctness: dict[str, list[CorrectnessClaimSpec]] = Field(default_factory=dict)
-    evidential_support: dict[str, list[AuditedClaim]] = Field(default_factory=dict)
-    actionability: dict[str, ActionabilitySpec] = Field(default_factory=dict)
-    applicability: dict[str, list[LabeledContext]] = Field(default_factory=dict)
-    coverage: list[RequirementSpec] | None = None
-    validity: ValidityReference | None = None
-    coherence: list[UnitGroup] | None = None
-    """Groups to check for conflicts; omitted, candidate pairs are found in the library."""
-
-
-class AuditIn(BaseModel):
+class AssessIn(BaseModel):
+    review: ReviewMode = "none"
+    """Review with the model: none, units without a current review, or all (one call each)."""
+    unit_ids: list[str] = Field(default_factory=list)
+    """Units to review; empty for every candidate, deferred, and admitted unit."""
     reference: dict[str, Any] = Field(default_factory=dict)
-    """An ``AuditReference`` as JSON. Validated in the endpoint: its models allow Python
-    callables (test verifiers), which have no JSON schema."""
-    coherence: bool = True
-    use_llm: bool = False
-    """Let the model judge what the deterministic checks leave open (one call per item)."""
+    """A ``QualityReference`` as JSON, for the audit. Validated in the endpoint: its models
+    allow Python callables (test verifiers), which have no JSON schema."""
+    coherence: bool = False
+    judge: bool = False
+    """Let the model settle open audit items (one call per item)."""
     aces: bool = False
-    """Add the ACES rubric to each actionability audit (one model call per unit)."""
+    """Add the ACES rubric to each actionability audit (with ``judge``)."""
     max_groups: int = Field(default=50, ge=1, le=1000)
-    """With the model on, at most this many discovered coherence groups are judged."""
+    """With ``judge``, at most this many discovered coherence groups are judged."""
+    queries: list[str] = Field(default_factory=list, max_length=500)
+    """Representative requests for the unreachable diagnostic."""
 
 
 # --- the app --------------------------------------------------------------------------------
@@ -247,7 +227,6 @@ def create_app(
     rt = Runtime(library, llm, provider, settings or UISettings.describe(library, llm, provider))
     sessions: OrderedDict[str, dict[str, Any]] = OrderedDict()
     jobs: OrderedDict[str, dict[str, Any]] = OrderedDict()
-    review_jobs: OrderedDict[str, dict[str, Any]] = OrderedDict()
 
     def respond(data: Any) -> JSONResponse:
         return JSONResponse(_finite(data))
@@ -524,6 +503,8 @@ def create_app(
             formed = result.units
             plan = rt.library.maintain(formed, sweep=False) if body.maintain and formed else None
             reading = result.source
+            stored = [rt.library.get(u.id) or u for u in formed]
+            reviews = reviews_of(stored)
             return respond(
                 {
                     "trajectory_id": reading.id if reading else None,
@@ -535,9 +516,9 @@ def create_app(
                         "passages": len(reading.steps) if reading else 0,
                     },
                     "formed": [
-                        _summary(rt.library.get(u.id) or u)
+                        _summary(u, reviews.get(u.id))
                         | {"evidence": [_evidence(rt.library, e) for e in u.evidence]}
-                        for u in formed
+                        for u in stored
                     ],
                     "rejected": [
                         {"text": u.guidance_text(), "reason": r} for u, r in result.rejected
@@ -562,107 +543,6 @@ def create_app(
             plan = rt.library.maintain(dry_run=body.dry_run, sweep=body.sweep)
             return respond(_plan(plan))
 
-    @app.post("/api/review")
-    def review(body: ReviewIn) -> JSONResponse:
-        """Score units already in the library and give feedback, one model call each. The lock
-        is held per unit, so the page stays usable while a long run goes on."""
-        with lock:
-            if rt.library.llm is None:
-                raise HTTPException(422, "reviewing needs a model; configure one in Settings")
-            pool = (
-                [u for u in (rt.library.get(i) for i in body.unit_ids) if u is not None]
-                if body.unit_ids
-                else rt.library.units(status=REVIEWABLE)
-            )
-        pool.sort(key=lambda u: u.created_at)
-        todo = [u.id for u in pool if body.redo or u.review is None][: body.limit]
-        reviewed: list[ExperienceUnit] = []
-        errors: list[str] = []
-        cost = Cost()
-        for unit_id in todo:
-            with lock:
-                run = rt.library.review([unit_id], redo=True)
-            reviewed += run.reviewed
-            errors += run.errors
-            cost = cost + (run.cost or Cost())
-        return respond(
-            {
-                "reviewed": [_summary(u) for u in reviewed],
-                "skipped": len(pool) - len(todo),
-                "errors": errors,
-                "cost": cost.model_dump(),
-            }
-        )
-
-    @app.post("/api/review/jobs")
-    def start_review_job(body: ReviewIn) -> JSONResponse:
-        """Start reviewing units in the background; poll ``/api/review/jobs/{job_id}`` for
-        progress."""
-        with lock:
-            if rt.library.llm is None:
-                raise HTTPException(422, "reviewing needs a model; configure one in Settings")
-            pool = (
-                [u for u in (rt.library.get(i) for i in body.unit_ids) if u is not None]
-                if body.unit_ids
-                else rt.library.units(status=REVIEWABLE)
-            )
-            pool.sort(key=lambda u: u.created_at)
-            todo = [u.id for u in pool if body.redo or u.review is None][: body.limit]
-            skipped = len(pool) - len(todo)
-            job_id = new_id("rev")
-            job: dict[str, Any] = {
-                "id": job_id,
-                "status": "finished" if not todo else "running",
-                "done": 0,
-                "total": len(todo),
-                "skipped": skipped,
-                "reviewed": 0,
-                "errors": [],
-                "cost": Cost().model_dump(),
-                "error": None,
-            }
-            review_jobs[job_id] = job
-            while len(review_jobs) > MAX_JOBS:
-                review_jobs.popitem(last=False)
-            snapshot = dict(job)
-
-        if not todo:
-            return respond(snapshot)
-
-        def work() -> None:
-            reviewed_count = 0
-            errors: list[str] = []
-            cost = Cost()
-            try:
-                for unit_id in todo:
-                    with lock:
-                        run = rt.library.review([unit_id], redo=True)
-                    reviewed_count += len(run.reviewed)
-                    errors += run.errors
-                    cost = cost + (run.cost or Cost())
-                    with lock:
-                        job["done"] += 1
-                        job["reviewed"] = reviewed_count
-                        job["errors"] = list(errors)
-                        job["cost"] = cost.model_dump()
-                with lock:
-                    job["status"] = "finished"
-            except Exception as exc:
-                with lock:
-                    job["status"] = "failed"
-                    job["error"] = f"{type(exc).__name__}: {exc}"
-
-        threading.Thread(target=work, name=job_id, daemon=True).start()
-        return respond(snapshot)
-
-    @app.get("/api/review/jobs/{job_id}")
-    def get_review_job(job_id: str) -> JSONResponse:
-        with lock:
-            job = review_jobs.get(job_id)
-            if job is None:
-                raise HTTPException(404, f"no review job {job_id}")
-            return respond(dict(job))
-
     @app.get("/api/units")
     def units(
         status: str | None = None,
@@ -678,7 +558,9 @@ def create_app(
             needle = q.lower()
             found = [u for u in found if needle in u.guidance_text().lower()]
         found.sort(key=lambda u: u.updated_at, reverse=True)
-        return respond([_summary(u) for u in found])
+        with lock:
+            reviews = reviews_of(found)
+        return respond([_summary(u, reviews.get(u.id)) for u in found])
 
     @app.get("/api/units/{unit_id}")
     def unit(unit_id: str) -> JSONResponse:
@@ -705,7 +587,7 @@ def create_app(
             shown["utility"] = {"mean": utility.mean, "observations": utility.observations}
             shown["evidence"] = [_evidence(rt.library, e) for e in u.evidence]
             shown["text"] = u.guidance_text()
-            shown["summary"] = _summary(u)
+            shown["summary"] = _summary(u, rt.library.review_of(unit_id))
             return respond(shown)
 
     @app.get("/api/experience")
@@ -729,7 +611,10 @@ def create_app(
                 found = [u for u in found if needle in u.guidance_text().lower()]
             events = rt.library.store.list_usage()
             trajectories: dict[str, Trajectory | None] = {}
-            cards = [_card(rt.library, u, events, trajectories) for u in found]
+            reviews = reviews_of(found)
+            cards = [
+                _card(rt.library, u, events, trajectories, reviews.get(u.id)) for u in found
+            ]
         key = {
             "reliability": lambda c: -c["reliability"],
             "review": lambda c: -(c["review"]["score"] if c["review"] else 0.0),
@@ -756,6 +641,7 @@ def create_app(
     def search(body: SearchIn) -> JSONResponse:
         with lock:
             inspection = rt.library.inspect(body.query, context=body.context())
+            reviews = reviews_of([c.unit for c in inspection.candidates])
         selection = inspection.selection
         selected = {s.unit.id: s for s in selection.items}
         excluded = dict(selection.excluded)
@@ -767,7 +653,7 @@ def create_app(
                 "explored": selection.explored,
                 "candidates": [
                     {
-                        **_summary(c.unit),
+                        **_summary(c.unit, reviews.get(c.unit.id)),
                         "score": c.score,
                         "source": c.source,
                         "outcome": "selected" if c.unit.id in selected else "excluded"
@@ -847,124 +733,141 @@ def create_app(
                 raise HTTPException(404, f"no evaluation {job_id}")
             return respond(dict(job))
 
+    def reviews_of(units: list[ExperienceUnit]) -> dict[str, Review]:
+        return current_reviews(rt.library.store, units)
+
     @app.get("/api/quality")
     def quality() -> JSONResponse:
-        """The quality view's first part: the model's review scores over every candidate,
-        deferred, and admitted unit. The second part, the audit against declared references,
-        is ``/api/audit``."""
+        """What is known about experience quality without running anything: the stored
+        reviews over every candidate, deferred, and admitted unit, and the structural
+        diagnostics of the admitted ones (without queries, so no unreachable check)."""
         with lock:
-            return respond({"reviews": _review_summary(rt.library.units(status=REVIEWABLE))})
+            units = rt.library.units(status=REVIEWABLE)
+            reviews = reviews_of(units)
+            findings = diagnose(
+                rt.library.store,
+                rt.library.embedder,
+                retriever_options=rt.library.retriever_options,
+            )
+            return respond(
+                {
+                    "reviews": summarize(units, reviews),
+                    "criteria": [
+                        {"name": n, "component": COMPONENTS[n], "survey": n in SURVEY_QUESTIONS}
+                        for n in CRITERIA
+                    ],
+                    "findings": _findings(rt.library, findings),
+                }
+            )
 
     last_coherence: dict[str, CoherenceResult] = {}
 
-    @app.post("/api/audit")
-    def audit(body: AuditIn) -> JSONResponse:
-        """Start the intrinsic quality audit (survey §7.2) in the background; poll
-        ``/api/audit/{job}``. Each question is audited only against the reference declared for
-        it, and reported on its own. It runs on a copy, so the library is never changed."""
+    @app.post("/api/assess")
+    def assess(body: AssessIn) -> JSONResponse:
+        """Start an assessment in the background; poll ``/api/assess/{job}``. Reviews are
+        given on the library, one unit at a time under the lock, and stored as records. The
+        audit against the reference and the diagnostics run on a copy. No unit changes."""
         try:
-            reference = AuditReference.model_validate(body.reference)
+            reference = QualityReference.model_validate(body.reference)
         except ValidationError as exc:
             raise HTTPException(422, f"invalid reference: {_validation_message(exc)}") from exc
-        unit_specs = {
-            "correctness": reference.correctness,
-            "evidential_support": reference.evidential_support,
-            "actionability": reference.actionability,
-            "applicability": reference.applicability,
-        }
+        audit = bool(body.reference) or body.coherence or bool(body.queries)
         with lock:
-            if body.use_llm and rt.library.llm is None:
-                raise HTTPException(422, "judging needs a model; configure one in Settings")
-            unknown = sorted(
-                {uid for specs in unit_specs.values() for uid in specs}
-                - {u.id for u in rt.library.units()}
-            )
+            if (body.review != "none" or body.judge) and rt.library.llm is None:
+                raise HTTPException(422, "this needs a model; configure one in Settings")
+            unknown = sorted(i for i in reference.unit_ids() if rt.library.get(i) is None)
             if unknown:
                 raise HTTPException(422, f"invalid reference: no unit {', '.join(unknown)}")
-            copy = rt.library.fork()
+            pool = (
+                [u for u in (rt.library.get(i) for i in body.unit_ids) if u is not None]
+                if body.unit_ids
+                else rt.library.units(status=REVIEWABLE)
+            )
+            pool.sort(key=lambda u: u.created_at)
+            reviewed_now = reviews_of(pool)
             db = rt.settings.db or ""
-        groups = None
-        discovered = 0
-        if body.coherence:
-            groups = reference.coherence
-            if groups is None:
-                groups = candidate_groups(copy.store)
-                discovered = len(groups)
-                if body.use_llm:
-                    groups = groups[: body.max_groups]
-        steps = sum(len(specs) for specs in unit_specs.values())
-        steps += (reference.coverage is not None) + (reference.validity is not None)
-        job_id = new_id("audit")
+        todo = (
+            []
+            if body.review == "none"
+            else [u.id for u in pool if body.review == "all" or u.id not in reviewed_now]
+        )
+        job_id = new_id("assess")
         job: dict[str, Any] = {
             "id": job_id,
             "status": "running",
+            "stage": "review" if todo else "audit",
             "done": 0,
-            "total": steps + len(groups or []),
+            "total": len(todo),
             "result": None,
             "error": None,
         }
 
-        def step() -> None:
+        def progress(stage: str, done: int, total: int) -> None:
             with lock:
-                job["done"] += 1
+                job.update(stage=stage, done=done, total=total)
 
         def work() -> None:
-            llm = copy.llm if body.use_llm else None
-            evaluator = IntrinsicQualityEvaluator(copy.store, llm=llm)
-            report = IntrinsicQualityReport()
+            cost = Cost()
+            review = {"reviewed": 0, "skipped": len(pool) - len(todo), "errors": []}
+            audited: dict[str, Any] | None = None
+            findings: list[dict[str, Any]] | None = None
             try:
-                with meter() as metered:
-                    for uid, claims in reference.correctness.items():
-                        report.correctness[uid] = evaluator.correctness(uid, claims)
-                        step()
-                    for uid, claims in reference.evidential_support.items():
-                        report.evidential_support[uid] = evaluator.evidential_support(uid, claims)
-                        step()
-                    for uid, spec in reference.actionability.items():
-                        report.actionability[uid] = evaluator.actionability(
-                            uid, spec, include_aces_rubric=body.aces and body.use_llm
+                for n, unit_id in enumerate(todo, 1):
+                    with lock:
+                        report = rt.library.assess([unit_id], review="all", diagnostics=False)
+                    run = report.review_run
+                    if run is not None:
+                        review["reviewed"] += len(run.reviewed)
+                        review["errors"] += run.errors
+                    cost = cost + report.cost
+                    progress("review", n, len(todo))
+                if audit:
+                    with lock:
+                        copy = rt.library.fork()
+                        before = last_coherence.get(db)
+                    try:
+                        report = copy.assess(
+                            [],
+                            reference=reference if body.reference else None,
+                            coherence=body.coherence,
+                            judge=body.judge,
+                            aces=body.aces,
+                            max_groups=body.max_groups if body.judge else None,
+                            before_coherence=before,
+                            queries=body.queries,
+                            progress=progress,
                         )
-                        step()
-                    for uid, contexts in reference.applicability.items():
-                        report.applicability[uid] = evaluator.applicability(uid, contexts)
-                        step()
-                    if reference.coverage is not None:
-                        report.coverage = evaluator.coverage(reference.coverage)
-                        step()
-                    if reference.validity is not None:
-                        report.validity = evaluator.validity(reference.validity)
-                        step()
-                    if groups is not None:
-                        report.coherence = evaluator.coherence(groups, progress=step)
-                        with lock:
-                            before = last_coherence.get(db)
-                            last_coherence[db] = report.coherence
-                        # A revision audit compares like with like: the same scorer, and
-                        # groups found the same way.
-                        if before is not None and before.scorer == report.coherence.scorer:
-                            report.coherence_revision = evaluator.coherence_revision(
-                                before, report.coherence
-                            )
-                result = {
-                    **_audit_view(report, copy),
-                    "options": {
-                        "use_llm": body.use_llm,
-                        "aces": body.aces and body.use_llm,
-                        "coherence": body.coherence,
-                        "declared_groups": reference.coherence is not None,
-                        "discovered_groups": discovered,
-                    },
-                    "cost": metered.cost.model_dump(),
-                }
+                        cost = cost + report.cost
+                        result = report.audit
+                        if result is not None and result.coherence is not None:
+                            with lock:
+                                last_coherence[db] = result.coherence
+                        if result is not None:
+                            audited = {
+                                **_audit_view(result, copy),
+                                "options": {
+                                    "judge": body.judge,
+                                    "aces": body.aces and body.judge,
+                                    "coherence": body.coherence,
+                                    "declared_groups": reference.coherence is not None,
+                                },
+                            }
+                        findings = _findings(copy, report.findings)
+                    finally:
+                        copy.close()
                 with lock:
-                    job["result"] = result
+                    job["result"] = {
+                        "review": review,
+                        "audit": audited,
+                        "findings": findings,
+                        "queries": len(body.queries),
+                        "cost": cost.model_dump(),
+                    }
                     job["status"] = "finished"
-            except Exception as exc:  # reported to the page; the library is untouched
+            except Exception as exc:  # reported to the page; no unit is changed
                 with lock:
                     job["status"] = "failed"
                     job["error"] = f"{type(exc).__name__}: {exc}"
-            finally:
-                copy.close()
 
         with lock:
             jobs[job_id] = job
@@ -974,12 +877,12 @@ def create_app(
         threading.Thread(target=work, name=job_id, daemon=True).start()
         return respond(snapshot)
 
-    @app.get("/api/audit/{job_id}")
-    def audit_job(job_id: str) -> JSONResponse:
+    @app.get("/api/assess/{job_id}")
+    def assess_job(job_id: str) -> JSONResponse:
         with lock:
             job = jobs.get(job_id)
-            if job is None or not job_id.startswith("audit"):
-                raise HTTPException(404, f"no audit {job_id}")
+            if job is None or not job_id.startswith("assess"):
+                raise HTTPException(404, f"no assessment {job_id}")
             return respond(dict(job))
 
     app.mount("/static", StaticFiles(directory=STATIC), name="static")
@@ -1036,6 +939,19 @@ def _audit_view(report: IntrinsicQualityReport, library: ExperienceLibrary) -> d
     return {"report": data, "units": units}
 
 
+def _findings(library: ExperienceLibrary, findings: list[Finding]) -> list[dict[str, Any]]:
+    """Diagnostic findings with the text of the unit each one is about."""
+    texts = {}
+    for f in findings:
+        if f.unit_id not in texts:
+            u = library.get(f.unit_id)
+            texts[f.unit_id] = u.guidance_text() if u else ""
+    return [
+        {"unit_id": f.unit_id, "kind": f.kind, "detail": f.detail, "text": texts[f.unit_id]}
+        for f in findings
+    ]
+
+
 def _with_properties(value: Any) -> Any:
     """A model as JSON with its computed properties (rates, P/R/F1) alongside its fields."""
     if isinstance(value, BaseModel):
@@ -1086,7 +1002,8 @@ def _answer(answer: Answer) -> dict[str, Any]:
     }
 
 
-def _summary(u: ExperienceUnit) -> dict[str, Any]:
+def _summary(u: ExperienceUnit, review: Review | None = None) -> dict[str, Any]:
+    """A unit for lists, with its current review if the caller looked it up."""
     return {
         "id": u.id,
         "form": u.form,
@@ -1102,7 +1019,7 @@ def _summary(u: ExperienceUnit) -> dict[str, Any]:
         "version": u.version,
         "formed_by": u.formed_by,
         "source": u.source,
-        "review": u.review.model_dump(mode="json") if u.review else None,
+        "review": review.model_dump(mode="json") if review else None,
         "updated_at": u.updated_at.isoformat(),
     }
 
@@ -1112,6 +1029,7 @@ def _card(
     u: ExperienceUnit,
     events: list,
     trajectories: dict[str, Trajectory | None],
+    review: Review | None = None,
 ) -> dict[str, Any]:
     """A unit as the experience page shows it: structured guidance, conditions, reliability,
     use, and the trajectory steps it was distilled from."""
@@ -1152,7 +1070,7 @@ def _card(
             if entry not in source["steps"]:
                 source["steps"].append(entry)
     return {
-        **_summary(u),
+        **_summary(u, review),
         "guidance": u.guidance.model_dump(mode="json"),
         "types": list(u.types),
         "granularity": u.granularity,
@@ -1188,47 +1106,6 @@ def _overview(
         "reviewed": len(reviewed),
         "review": sum(c["review"]["score"] for c in reviewed) / len(reviewed) if reviewed else None,
         "applied": sum(c["usage"]["applied"] for c in cards),
-    }
-
-
-def _review_summary(units: list[ExperienceUnit], lowest: int = 3) -> dict[str, Any]:
-    """Review scores over the whole library (every live unit, whatever the page's filters):
-    coverage, the mean, how the scores spread, the mean of each criterion, the mean per
-    status, and the lowest-scored units, which are the first ones worth rewriting."""
-    reviewed = [(u, u.review) for u in units if u.review is not None]
-
-    def mean(values: list[float]) -> float | None:
-        return sum(values) / len(values) if values else None
-
-    bands = {"good": 0, "warn": 0, "bad": 0}  # >= 4, >= 3, below 3: as the page colours them
-    criteria: dict[str, list[float]] = {}
-    by_status: dict[str, list[float]] = {}
-    for u, review in reviewed:
-        bands["good" if review.score >= 4 else "warn" if review.score >= 3 else "bad"] += 1
-        by_status.setdefault(u.status, []).append(review.score)
-        for c in review.criteria:
-            criteria.setdefault(c.criterion, []).append(c.score)
-    worst = sorted(reviewed, key=lambda pair: (pair[1].score, pair[0].id))[:lowest]
-    return {
-        "units": len(units),
-        "reviewed": len(reviewed),
-        "score": mean([review.score for _, review in reviewed]),
-        "bands": bands,
-        "criteria": {name: mean(values) for name, values in criteria.items()},
-        "by_status": {
-            status: {"reviewed": len(values), "score": mean(values)}
-            for status, values in by_status.items()
-        },
-        "lowest": [
-            {
-                "id": u.id,
-                "status": u.status,
-                "text": u.guidance_text(),
-                "score": review.score,
-                "feedback": review.feedback,
-            }
-            for u, review in worst
-        ],
     }
 
 

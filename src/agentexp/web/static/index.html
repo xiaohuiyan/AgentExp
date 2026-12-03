@@ -246,6 +246,7 @@
     <div id="ev-result"></div>
   </section>
     <section id="tab-quality" class="view page hidden">
+    <div class="card q-matrix" id="q-matrix"></div>
     <div class="q-part">
       <h2 data-i18n="quality.reviewTitle"></h2>
       <p class="muted" data-i18n="quality.reviewHint"></p>
@@ -258,12 +259,19 @@
       <div class="progress hidden" id="q-review-progress"><div class="bar"><span></span></div><span class="muted"></span></div>
     </div>
     <div class="q-part">
+      <h2 data-i18n="diag.sectionTitle"></h2>
+      <p class="muted" data-i18n="diag.hint"></p>
+    </div>
+    <div class="card" id="q-diag"></div>
+    <div class="q-part">
       <h2 data-i18n="quality.auditTitle"></h2>
       <p class="muted" data-i18n="audit.refHint"></p>
     </div>
     <div class="card">
       <label class="field"><span data-i18n="audit.ref"></span>
         <textarea id="au-ref" rows="12" class="mono" spellcheck="false" data-i18n-placeholder="audit.refPlaceholder"></textarea></label>
+      <label class="field"><span data-i18n="audit.queries"></span>
+        <textarea id="au-queries" rows="3" spellcheck="false" data-i18n-placeholder="audit.queriesPlaceholder"></textarea></label>
       <div class="actions">
         <button id="au-template" class="ghost" data-i18n="audit.template"></button>
         <button id="au-load" class="ghost" data-i18n="audit.load"></button>
