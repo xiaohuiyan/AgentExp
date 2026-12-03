@@ -295,9 +295,19 @@ class SQLiteGraphStore:
         )
         with self.transaction():
             for event in self.usage_for(unit_id):
-                if unit_id in event.supplied_text:
-                    text = {k: v for k, v in event.supplied_text.items() if k != unit_id}
-                    self.put_usage(event.model_copy(update={"supplied_text": text}))
+
+                def without(texts: dict[str, str]) -> dict[str, str]:
+                    return {k: v for k, v in texts.items() if k != unit_id}
+
+                revisions = [
+                    r.model_copy(update={"supplied_text": without(r.supplied_text)})
+                    for r in event.revisions
+                ]
+                erased = event.model_copy(
+                    update={"supplied_text": without(event.supplied_text), "revisions": revisions}
+                )
+                if erased != event:
+                    self.put_usage(erased)
             self._conn.execute("DELETE FROM units WHERE id = ?", (unit_id,))
             self._conn.execute("DELETE FROM history WHERE unit_id = ?", (unit_id,))
             self._conn.execute("DELETE FROM keys WHERE unit_id = ?", (unit_id,))
@@ -499,6 +509,13 @@ class SQLiteGraphStore:
             """SELECT u.data FROM usage u JOIN usage_units uu ON uu.usage_id = u.id
                WHERE uu.unit_id = ? ORDER BY u.rowid""",
             (unit_id,),
+        )
+        return [UsageEvent.model_validate_json(r[0]) for r in rows]
+
+    def usage_for_episode(self, episode_id: str) -> list[UsageEvent]:
+        rows = self._conn.execute(
+            "SELECT data FROM usage WHERE json_extract(data, '$.episode_id') = ? ORDER BY rowid",
+            (episode_id,),
         )
         return [UsageEvent.model_validate_json(r[0]) for r in rows]
 

@@ -2,6 +2,7 @@ import asyncio
 
 from agentexp import ExperienceLibrary
 from agentexp.integrations.mcp_server import ExperienceTools, create_server
+from agentexp.llm import ScriptedLLM
 
 FAILURE = {
     "action": "run: pytest",
@@ -123,3 +124,52 @@ def test_consult_and_record_in_a_project(repair_trajectory):
     out = tools.consult(task="Fix the failing tests", recent_steps=[FAILURE],
                         permissions=["read_env"], project=project.id)
     assert lib.store.get_usage(out["usage_id"]).project == project.id
+
+
+def test_consultations_of_an_episode_are_one_episode_and_take_its_outcome(repair_trajectory):
+    lib = ExperienceLibrary.open(":memory:")
+    tools = ExperienceTools(lib)
+    record_repair(tools, repair_trajectory)
+    first = tools.consult(
+        task="Fix the failing tests",
+        recent_steps=[FAILURE],
+        permissions=["read_env"],
+        executor="m",
+        task_family="python-test-repair",
+    )
+    second = tools.consult(
+        task="Fix the failing tests",
+        recent_steps=[FAILURE],
+        permissions=["read_env"],
+        episode_id=first["episode_id"],
+    )
+    assert second["repeated_unit_ids"] == second["unit_ids"]
+    tools.feedback(first["usage_id"], outcome="failure", applied=first["unit_ids"][:1])
+    recorded = tools.record_trajectory(
+        task="Fix the failing tests",
+        steps=[FAILURE],
+        outcome="unknown",
+        episode_id=first["episode_id"],
+    )
+    assert recorded["linked_consultations"] == [first["usage_id"], second["usage_id"]]
+    events = [lib.store.get_usage(i) for i in recorded["linked_consultations"]]
+    assert [e.trajectory_id for e in events] == [recorded["trajectory_id"]] * 2
+    assert events[0].outcome == "failure"  # an unknown record does not erase a reported one
+    trajectory = lib.store.get_trajectory(recorded["trajectory_id"])
+    assert (trajectory.task_family, trajectory.executor.model) == ("python-test-repair", "m")
+
+
+def test_consult_checks_facts():
+    lib = ExperienceLibrary.open(":memory:")
+    seen = []
+    original = lib.utilize
+    lib.utilize = lambda *a, **k: seen.append(a[2]) or original(*a, **k)
+    ExperienceTools(lib).consult(task="t", facts={"ci": True})
+    assert seen[0].facts == {"ci": True}
+
+
+def test_revise_is_offered_only_with_a_model():
+    lib = ExperienceLibrary.open(":memory:", llm=ScriptedLLM(lambda _: "{}"))
+    names = {t.name for t in asyncio.run(create_server(lib).list_tools())}
+    assert "exp_revise" in names
+    assert "error" in ExperienceTools(lib).revise("use_missing", "wrong")

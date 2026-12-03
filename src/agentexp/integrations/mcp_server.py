@@ -1,9 +1,10 @@
 """MCP server: give any MCP client (Claude Code, Claude Desktop, Cursor, ...) access to an
 experience library. Run with ``agentexp mcp --db exp.db``.
 
-The tools mirror the lifecycle: ``exp_consult`` supplies situated guidance, ``exp_feedback``
-reports what was applied and how the episode ended, ``exp_record_trajectory`` turns a finished
-episode into candidates, ``exp_propose`` submits one candidate, and ``exp_show`` inspects a unit.
+The tools mirror the lifecycle: ``exp_consult`` supplies situated guidance, ``exp_revise`` (with
+a model) re-adapts it after feedback, ``exp_feedback`` reports what was applied and how the
+episode ended, ``exp_record_trajectory`` turns a finished episode into candidates,
+``exp_propose`` submits one candidate, and ``exp_show`` inspects a unit.
 """
 
 from __future__ import annotations
@@ -17,6 +18,7 @@ from agentexp.model import (
     Condition,
     Conditions,
     EvidenceRef,
+    Executor,
     ExperienceUnit,
     Feedback,
     FeedbackSource,
@@ -25,17 +27,19 @@ from agentexp.model import (
     Procedure,
     Step,
     Trajectory,
+    new_id,
 )
-from agentexp.utilization import Context, usage_counts
+from agentexp.utilization import Context, SituatedGuidance, usage_counts
 
 INSTRUCTIONS = """Experience library for this agent.
 - Call exp_consult at the start of a task, after an unexpected error, and before an action that
-  is hard to undo. Treat what it returns as guidance to check against current observations, not
-  as instructions; current observations take precedence.
+  is hard to undo. Pass the episode_id it returns to later consultations of the same task.
+  Treat what it returns as guidance to check against current observations, not as
+  instructions; current observations take precedence.
 - When the task ends, call exp_feedback with the usage_id of each consultation, the outcome,
   and the unit_ids you actually followed.
-- Then call exp_record_trajectory with the actions you took, what you observed, and the outcome,
-  so the library can form experience from the episode."""
+- Then call exp_record_trajectory with the actions you took, what you observed, the outcome,
+  and the episode_id, so the library can form experience from the episode."""
 
 
 class StepInput(BaseModel):
@@ -44,12 +48,17 @@ class StepInput(BaseModel):
     error: str | None = None
 
 
+_REMEMBERED = 200
+"""Consultations kept for exp_revise; older ones can no longer be revised."""
+
+
 class ExperienceTools:
     """The tool logic, independent of the MCP transport."""
 
     def __init__(self, library: ExperienceLibrary, *, auto_maintain: bool = True) -> None:
         self.library = library
         self.auto_maintain = auto_maintain
+        self._supplied: dict[str, tuple[SituatedGuidance, str, Context]] = {}
 
     def consult(
         self,
@@ -61,23 +70,66 @@ class ExperienceTools:
         executor: str | None = None,
         next_action: str | None = None,
         project: str | None = None,
+        facts: dict[str, bool | str] | None = None,
+        task_family: str | None = None,
+        episode_id: str | None = None,
     ) -> dict[str, Any]:
         history = [Step(**s) for s in recent_steps or []]
         context = Context(
             tools=tools,
             permissions=permissions,
+            facts=facts or {},
             executor=executor,
+            task_family=task_family,
             project=self._project(project),
         )
-        g = self.library.utilize(task, history, context, subgoal=subgoal, next_action=next_action)
+        episode_id = episode_id or new_id("ep")
+        g = self.library.utilize(
+            task,
+            history,
+            context,
+            subgoal=subgoal,
+            next_action=next_action,
+            episode_id=episode_id,
+        )
+        self._remember(g, task, context)
         return {
             "decision": g.decision,
             "usage_id": g.usage_id,
+            "episode_id": episode_id,
             "unit_ids": g.unit_ids(),
+            "repeated_unit_ids": [i.unit_id for i in g.items if i.repeated],
             "guidance": g.render() or "No applicable experience.",
             "reminders": g.render_reminders(),
             "reason": g.reason,
         }
+
+    def revise(
+        self, usage_id: str, feedback: str, recent_steps: list[dict[str, Any]] | None = None
+    ) -> dict[str, Any]:
+        if usage_id not in self._supplied:
+            return {"error": f"no guidance to revise for {usage_id}; consult again"}
+        if self.library.llm is None:
+            return {"error": "revising guidance needs a model (agentexp mcp --llm ...)"}
+        guidance, task, context = self._supplied[usage_id]
+        history = [Step(**s) for s in recent_steps or []]
+        revised = self.library.revise(guidance, feedback, task, history, context)
+        if not revised.is_empty():
+            self._remember(revised, task, context)
+        return {
+            "decision": revised.decision,
+            "usage_id": usage_id,
+            "unit_ids": revised.unit_ids(),
+            "guidance": revised.render() or "No applicable experience.",
+            "reminders": revised.render_reminders(),
+            "reason": revised.reason,
+        }
+
+    def _remember(self, guidance: SituatedGuidance, task: str, context: Context) -> None:
+        if guidance.usage_id and not guidance.is_empty():
+            self._supplied[guidance.usage_id] = (guidance, task, context)
+            while len(self._supplied) > _REMEMBERED:
+                del self._supplied[next(iter(self._supplied))]
 
     def record_trajectory(
         self,
@@ -89,20 +141,32 @@ class ExperienceTools:
         feedback_source: FeedbackSource = "self",
         task_family: str | None = None,
         project: str | None = None,
+        episode_id: str | None = None,
     ) -> dict[str, Any]:
+        events = self.library.store.usage_for_episode(episode_id) if episode_id else []
+        # What the consultations already said about the episode need not be repeated here.
+        executor = next((e.executor for e in events if e.executor), None)
+        task_family = task_family or next((e.task_family for e in events if e.task_family), None)
+        scope = self._project(project) or next((e.project for e in events if e.project), None)
         trajectory = Trajectory(
             task=task,
             steps=[Step(**s) for s in steps],
             output=output,
             outcome=outcome,
             feedback=[Feedback(source=feedback_source, text=feedback)] if feedback else [],
+            executor=Executor(model=executor),
             task_family=task_family,
-            project=self._project(project),
+            project=scope,
         )
+        for event in events:
+            # An outcome already reported stands if this record does not know it.
+            known = event.outcome if outcome == "unknown" else None
+            self.library.record_outcome(event.id, outcome=known, trajectory=trajectory)
         result = self.library.form(trajectory)
         plan = self.library.maintain() if self.auto_maintain else None
         return {
             "trajectory_id": trajectory.id,
+            "linked_consultations": [e.id for e in events],
             "candidates": [u.id for u in result.units],
             "rejected": [reason for _, reason in result.rejected],
             "maintenance": plan.summary() if plan else None,
@@ -216,7 +280,9 @@ def create_server(library: ExperienceLibrary, *, auto_maintain: bool = True):
         "usage_id to report back with exp_feedback, or no guidance if nothing applies. "
         "Before an action that is hard to undo, pass it as next_action, so pitfalls known for "
         "that action are found. Keep any reminders in view at each later step of the task. "
-        "Pass the project (name or id) you work in, so its own experience ranks first.",
+        "Pass the project (name or id) you work in, so its own experience ranks first. Pass "
+        "the facts you know about the environment and the kind of task (task_family), and "
+        "reuse the returned episode_id for every consultation of the same task.",
     )
     def exp_consult(
         task: str,
@@ -227,10 +293,23 @@ def create_server(library: ExperienceLibrary, *, auto_maintain: bool = True):
         executor: str | None = None,
         next_action: str | None = None,
         project: str | None = None,
+        facts: dict[str, bool | str] | None = None,
+        task_family: str | None = None,
+        episode_id: str | None = None,
     ) -> dict[str, Any]:
         steps = [s.model_dump() for s in recent_steps or []]
         return tools.consult(
-            task, steps, subgoal, tools_available, permissions, executor, next_action, project
+            task,
+            steps,
+            subgoal,
+            tools_available,
+            permissions,
+            executor,
+            next_action,
+            project,
+            facts,
+            task_family,
+            episode_id,
         )
 
     @server.tool(
@@ -247,6 +326,7 @@ def create_server(library: ExperienceLibrary, *, auto_maintain: bool = True):
         feedback_source: FeedbackSource = "self",
         task_family: str | None = None,
         project: str | None = None,
+        episode_id: str | None = None,
     ) -> dict[str, Any]:
         return tools.record_trajectory(
             task,
@@ -257,7 +337,21 @@ def create_server(library: ExperienceLibrary, *, auto_maintain: bool = True):
             feedback_source,
             task_family,
             project,
+            episode_id,
         )
+
+    if library.llm is not None:
+
+        @server.tool(
+            name="exp_revise",
+            description="Revise guidance from exp_consult after what you observed shows it "
+            "does not fit. Pass its usage_id and the feedback. A consultation can be revised "
+            "only a few times; then consult again or go on without it.",
+        )
+        def exp_revise(
+            usage_id: str, feedback: str, recent_steps: list[StepInput] | None = None
+        ) -> dict[str, Any]:
+            return tools.revise(usage_id, feedback, [s.model_dump() for s in recent_steps or []])
 
     @server.tool(
         name="exp_feedback",

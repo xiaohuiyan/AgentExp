@@ -443,10 +443,12 @@ class ExperienceUnit(_Record):
         )
         return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
 
-    def guidance_text(self, *, reasoning: bool = True) -> str:
-        """The guidance as the agent reads it. ``reasoning=False`` leaves out the decision
-        reasoning, as the index keys do: its general words (alternatives, trade-off) would
-        match unrelated requests."""
+    def guidance_text(self, *, reasoning: bool = True, details: bool = False) -> str:
+        """The guidance as text. ``reasoning=False`` leaves out the decision reasoning, as the
+        index keys do: its general words (alternatives, trade-off) would match unrelated
+        requests. ``details=True`` is what the agent reads: it adds what a procedure needs in
+        order to be followed (preconditions, parameters, when it is done), which would only
+        dilute the keys."""
         g = self.guidance
         if isinstance(g, Lesson):
             return "\n".join([g.text, *g._reasoned_lines(reasoning)])
@@ -459,6 +461,14 @@ class ExperienceUnit(_Record):
         parts.extend(f"{i + 1}. {s}" for i, s in enumerate(g.steps))
         if not g.steps and g.body:
             parts.append(g.body)
+        if details:
+            if g.preconditions:
+                parts.append(f"Preconditions: {'; '.join(g.preconditions)}")
+            if g.params:
+                listed = "; ".join(f"{{{name}}}: {text}" for name, text in g.params.items())
+                parts.append(f"Parameters: {listed}")
+            if g.termination:
+                parts.append(f"Done when: {g.termination}")
         return "\n".join(parts)
 
 
@@ -504,6 +514,15 @@ class Cost(_Record):
         return self.input_tokens + self.output_tokens
 
 
+class Revision(_Record):
+    """Guidance re-adapted within an episode after feedback."""
+
+    feedback: str
+    supplied_text: dict[str, str] = Field(default_factory=dict)
+    """What the agent read for each unit from this revision on."""
+    created_at: datetime = Field(default_factory=utcnow)
+
+
 class UsageEvent(_Record):
     """One consultation. Retrieved, selected, supplied, and applied are counted separately:
     retrieval alone never shows use or benefit."""
@@ -523,6 +542,8 @@ class UsageEvent(_Record):
     """Version of each supplied unit: a revised unit keeps its id."""
     supplied_text: dict[str, str] = Field(default_factory=dict)
     """What the agent actually read for each adapted unit; it differs from task to task."""
+    revisions: list[Revision] = Field(default_factory=list)
+    """Revisions after the first supply, in order; their cost is added to ``cost``."""
     applied: list[str] | None = None
     outcome: Outcome | None = None
     trajectory_id: str | None = None

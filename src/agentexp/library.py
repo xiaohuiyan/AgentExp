@@ -49,6 +49,7 @@ from agentexp.model import (
     RelationCheck,
     RelationType,
     Review,
+    Revision,
     Status,
     Step,
     Trajectory,
@@ -596,17 +597,37 @@ class ExperienceLibrary:
                 )
             trigger_label = f"{trigger.name}: {decision.reason}"
         query = Query.from_history(task, history, subgoal=subgoal, next_action=next_action)
+        return self._consult(
+            query, context, trigger_label, len(history), episode_id, task_family
+        ).guidance
+
+    def consult_inspected(self, task: str, context: Context | None = None) -> Inspection:
+        """``utilize`` at the start of a task, returning also what was retrieved and excluded.
+        Unlike ``inspect`` followed by ``utilize``, it selects once, so what it reports is
+        what was supplied, and a judge is asked once."""
+        context = context or Context()
+        return self._consult(Query(task=task), context, "manual", 0, None, None)
+
+    def _consult(
+        self,
+        query: Query,
+        context: Context,
+        trigger_label: str,
+        step: int,
+        episode_id: str | None,
+        task_family: str | None,
+    ) -> Inspection:
         with meter() as metered:
-            selection = Selector(self.store, **self.selector_options).select(
-                self._retriever(context.project).retrieve(query), context, query
-            )
+            candidates, selection = self._select(query, context, self.selector_options)
             guidance = self.adapter.adapt(selection, query, context)
+        if episode_id is not None:
+            guidance = self._mark_repeated(guidance, episode_id)
         # A revised unit keeps its id and an adapted one reads differently in every task, so
         # the id alone does not say what the agent was given.
         event = UsageEvent(
-            task=task,
+            task=query.task,
             episode_id=episode_id,
-            step=len(history),
+            step=step,
             executor=context.executor,
             task_family=task_family or context.task_family,
             project=context.project,
@@ -621,7 +642,10 @@ class ExperienceLibrary:
             explored=selection.explored,
         )
         self.store.put_usage(event)
-        return guidance.model_copy(update={"usage_id": event.id})
+        guidance = guidance.model_copy(update={"usage_id": event.id})
+        return Inspection(
+            query=query, candidates=candidates, selection=selection, guidance=guidance
+        )
 
     def inspect(
         self,
@@ -637,13 +661,52 @@ class ExperienceLibrary:
         schedule, so it ranks with observed gain as a regular turn would."""
         context = context or Context()
         query = Query.from_history(task, history, subgoal=subgoal, next_action=next_action)
-        candidates = self._retriever(context.project).retrieve(query)
         options = {**self.selector_options, "explore_every": 0}
-        selection = Selector(self.store, **options).select(candidates, context, query)
+        candidates, selection = self._select(query, context, options)
         guidance = self.adapter.adapt(selection, query, context)
         return Inspection(
             query=query, candidates=candidates, selection=selection, guidance=guidance
         )
+
+    def _select(
+        self, query: Query, context: Context, options: dict[str, Any]
+    ) -> tuple[list[Candidate], Selection]:
+        """Retrieve and select. When every candidate of the pool is excluded, search once
+        more past it, so that something applicable ranked below can still be found."""
+        retriever = self._retriever(context.project)
+        candidates = retriever.retrieve(query)
+        selection = Selector(self.store, **options).select(candidates, context, query)
+        if selection.decision != "renew_search":
+            return candidates, selection
+        retriever = self._retriever(context.project)
+        retriever.exclude |= set(selection.retrieved)
+        retriever.search_budget *= 2  # the units already seen count against it
+        more = retriever.retrieve(query)
+        if not more:
+            return candidates, selection.model_copy(update={"searches": 2})
+        # The retry is the same selection turn: it does not advance exploration.
+        again = Selector(self.store, **{**options, "explore_every": 0}).select(more, context, query)
+        return candidates + more, again.model_copy(
+            update={
+                "retrieved": selection.retrieved + again.retrieved,
+                "excluded": selection.excluded + again.excluded,
+                "conflicts": selection.conflicts + again.conflicts,
+                "explored": selection.explored,
+                "searches": 2,
+            }
+        )
+
+    def _mark_repeated(self, guidance: SituatedGuidance, episode_id: str) -> SituatedGuidance:
+        """Mark what the episode has been given before. It is still supplied: the agent may no
+        longer have it in view, and a pitfall matters again before the action it concerns."""
+        seen = {
+            pair for e in self.store.usage_for_episode(episode_id) for pair in e.versions.items()
+        }
+        items = [
+            i.model_copy(update={"repeated": (i.unit_id, i.version) in seen})
+            for i in guidance.items
+        ]
+        return guidance.model_copy(update={"items": items})
 
     def revise(
         self,
@@ -652,12 +715,43 @@ class ExperienceLibrary:
         task: str,
         history: Sequence[Step] = (),
         context: Context | None = None,
+        *,
+        max_revisions: int = 2,
     ) -> SituatedGuidance:
-        """Re-adapt guidance within the episode after feedback. Needs an LLM; writes nothing."""
+        """Re-adapt guidance within the episode after feedback. Needs an LLM; writes no unit.
+        What the agent now reads and what it cost are added to the consultation's usage event.
+        After ``max_revisions`` of one consultation nothing is supplied: a mismatch that
+        rewriting has not resolved calls for consulting again or going on without."""
         if self.llm is None:
             raise LLMError("revise() needs an LLM")
+        if guidance.is_empty():
+            return guidance
+        event = self.store.get_usage(guidance.usage_id) if guidance.usage_id else None
+        if event is not None and len(event.revisions) >= max_revisions:
+            return SituatedGuidance(
+                decision="none",
+                reason=f"revision budget of {max_revisions} exhausted; consult again or "
+                "continue without this guidance",
+                usage_id=guidance.usage_id,
+            )
         query = Query.from_history(task, history)
-        return FeedbackRevision(self.llm).revise(guidance, feedback, query, context or Context())
+        with meter() as metered:
+            revised = FeedbackRevision(self.llm).revise(
+                guidance, feedback, query, context or Context()
+            )
+        if event is not None:
+            record = Revision(
+                feedback=feedback, supplied_text={i.unit_id: i.text for i in revised.items}
+            )
+            self.store.put_usage(
+                event.model_copy(
+                    update={
+                        "revisions": [*event.revisions, record],
+                        "cost": (event.cost or Cost()) + metered.cost,
+                    }
+                )
+            )
+        return revised
 
     def record_outcome(
         self,
@@ -825,7 +919,8 @@ class Episode:
     def maybe_consult(
         self, *, next_action: str | None = None, subgoal: str | None = None
     ) -> SituatedGuidance:
-        """Consult if the episode's trigger fires (task start, error, irreversible action)."""
+        """Consult if the episode's trigger fires (task start, error, a loop, irreversible
+        action)."""
         return self._utilize(subgoal=subgoal, trigger=self.trigger, next_action=next_action)
 
     def _utilize(self, **kwargs: Any) -> SituatedGuidance:
@@ -840,6 +935,10 @@ class Episode:
         if guidance.usage_id:
             self.usage_ids.append(guidance.usage_id)
         return guidance
+
+    def revise(self, guidance: SituatedGuidance, feedback: str) -> SituatedGuidance:
+        """Re-adapt guidance of this episode after feedback (see ``ExperienceLibrary.revise``)."""
+        return self.library.revise(guidance, feedback, self.task, self.steps, self.context)
 
     def mark_applied(self, unit_ids: Sequence[str]) -> None:
         """Report which supplied units the agent actually followed."""

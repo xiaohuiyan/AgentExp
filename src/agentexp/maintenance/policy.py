@@ -69,6 +69,10 @@ class MaintenancePolicy:
     """Never rewrite a human-authored unit; flag it for its authors instead."""
     # consolidation
     consolidate: bool = True
+    # organization
+    judge_relations: bool = False
+    """With an LLM, ask how each newly admitted unit relates to its nearest admitted units
+    (``requires``, ``conflicts_with``, ``alternative_to``); one call per unit."""
     # retirement
     retire_below: float = 0.3
     min_observations: float = 5

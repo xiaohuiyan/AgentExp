@@ -57,6 +57,28 @@ class ErrorTrigger:
         return TriggerDecision(consult=bool(error), reason=f"error: {error}" if error else "")
 
 
+class LoopTrigger:
+    """Signal: consult when the last ``repeats`` steps are identical, so the agent is not
+    getting anywhere although nothing may report an error. It fires once per run of repeats;
+    other silent failures need a check of the effect, which it does not do."""
+
+    name = "loop"
+
+    def __init__(self, repeats: int = 3) -> None:
+        self.repeats = max(2, repeats)
+
+    def decide(self, state: TriggerState) -> TriggerDecision:
+        seen = [(s.action, s.observation, s.error) for s in state.history]
+        tail = seen[-self.repeats :]
+        stuck = len(tail) == self.repeats and len(set(tail)) == 1
+        # Fire when the run reaches ``repeats``, not again while it goes on.
+        longer = len(seen) > self.repeats and seen[-self.repeats - 1] == seen[-1]
+        hit = stuck and not longer
+        return TriggerDecision(
+            consult=hit, reason=f"repeated {self.repeats} times: {tail[0][0]}" if hit else ""
+        )
+
+
 class EveryStepTrigger:
     name = "every_step"
 
@@ -115,5 +137,9 @@ class AnyTrigger:
 
 def default_trigger() -> Trigger:
     return AnyTrigger(
-        TaskStartTrigger(), ErrorTrigger(), BeforeIrreversibleTrigger(), ManualTrigger()
+        TaskStartTrigger(),
+        ErrorTrigger(),
+        LoopTrigger(),
+        BeforeIrreversibleTrigger(),
+        ManualTrigger(),
     )

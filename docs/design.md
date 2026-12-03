@@ -315,27 +315,35 @@ yet observed in execution; maintenance treats a unit left without passages, afte
 The four runtime questions of the survey are four steps:
 
 1. **Triggering** — `Trigger.decide(state) -> TriggerDecision(consult, gate, reason)`.
-   Built-ins: `TaskStartTrigger`, `ErrorTrigger`, `EveryStepTrigger`,
-   `BeforeIrreversibleTrigger`, `ManualTrigger`, combinable with `AnyTrigger`.
+   Built-ins: `TaskStartTrigger`, `ErrorTrigger`, `LoopTrigger` (identical steps repeated:
+   the one silent failure that shows in the history), `EveryStepTrigger`,
+   `BeforeIrreversibleTrigger`, `ManualTrigger`, combinable with `AnyTrigger`. Other silent
+   failures, internal-state signals, and learned triggers are not built in.
 2. **Selection** — retrieval builds a candidate pool from a `Query` (task, subgoal, observed
    symptoms, available tools and permissions, executor) by hybrid lexical and vector search
    over index keys, then expands along typed relations under a *search* budget. The task is
    shared by every consultation of an episode, so when the query has a focus (subgoal,
-   symptoms, or the action the agent is about to take, `next_action`, so a pitfall is found
-   by what the agent is about to do) the focus decides and the task counts at
-   `context_weight` (0.5); otherwise every step would receive the same units. Filtering checks each condition against the `Context`
-   as supported, contradicted, or unresolved; a contradicted essential condition excludes the
-   unit, and unresolved conditions travel on as open checks. An exclusion condition
-   (`excludes=True`) names a situation in which the unit should not be followed: its key names
-   the situation, so the check is inverted (the situation holding contradicts it), and it is
-   rendered as "not when ...". The decision reasoning is delivered with the rest of the
-   guidance; `deliver_reasoning=False` leaves it out (it stays stored). A comparison on a
-   fictional on-call handbook (`experiments/reasoning`) found it redundant where the directive
-   states the thresholds and branches, needed where only the reasoning does, and found that
-   leaving it out saves no budget: the freed room fills with further, less relevant units. Ranking combines relevance,
-   reliability, and per-executor utility; the set step removes near-duplicates, flags
-   conflicts, and adds `requires` dependencies under a *delivery* budget. Selection may return
-   nothing.
+   symptoms, or the action the agent is about to take, `next_action`, so a pitfall is found by
+   what the agent is about to do) the focus decides and the task counts at `context_weight`
+   (0.5); otherwise every step would receive the same units. Filtering checks each condition
+   against the `Context` as supported, contradicted, or unresolved; a contradicted essential
+   condition excludes the unit, and unresolved conditions travel on as open checks. An
+   exclusion condition (`excludes=True`) names a situation in which the unit should not be
+   followed: its key names the situation, so the check is inverted (the situation holding
+   contradicts it), and it is rendered as "not when ...". A procedure is delivered with its
+   preconditions, parameters, and completion criterion, which are not index keys. The decision
+   reasoning is delivered with the rest of the guidance; `deliver_reasoning=False` leaves it
+   out (it stays stored). A comparison on a fictional on-call handbook
+   (`experiments/reasoning`) found it redundant where the directive states the thresholds and
+   branches, needed where only the reasoning does, and found that leaving it out saves no
+   budget: the freed room fills with further, less relevant units. Ranking combines relevance,
+   reliability, and observed gain (the executor's own where it rests on enough episodes,
+   otherwise over all executors); the set step removes near-duplicates (linked, or identically
+   worded under the same conditions) and keeps one of two `alternative_to` units, flags
+   conflicts, and adds `requires` dependencies under a *delivery* budget. A unit enters with
+   everything it requires or not at all. Selection may return nothing; when every candidate of
+   the pool is excluded, the library searches once more past it. Ranking is relative to the
+   pool, so `min_relevance` (off by default) is the floor for matches without a judge.
 
    `Context.executor` names the model receiving the guidance: a condition keyed
    `executor:<substring>` is checked against it, and per-executor utility feeds the ranking.
@@ -365,21 +373,30 @@ The four runtime questions of the survey are four steps:
    `FeedbackRevision` for in-episode re-adaptation. Every rewrite, by the judge or an adapter,
    is held to three operations: remove what does not bear on the request, bind abstract
    references to entities the request already names, and reorder. It may not add sources,
-   tools, commands, steps, parameters, entities, numbers, or conclusions, must keep the
-   unit's checks and limits, and does not copy conditions into the text; unconstrained
-   rewrites were observed to add sources and steps of their own. A rewrite over its length
-   limit is discarded, not cut, because a cut can lose a check.
+   tools, commands, steps, parameters, entities, numbers, or conclusions, must keep the unit's
+   checks and limits, and does not copy conditions into the text; unconstrained rewrites were
+   observed to add sources and steps of their own. A rewrite over its length limit is
+   discarded, not cut, because a cut can lose a check. This leaves out the survey's step
+   insertion, assembly of a procedure from several, and merging of several experiences into
+   one. Only a rewrite's length is checked mechanically. `revise()` re-adapts after feedback,
+   records what the agent then read and what it cost on the usage event, and after
+   `max_revisions` supplies nothing.
 4. **Application** — `SituatedGuidance` records the intended application function
    (interpretation, generation, decision, procedure reuse, evaluation), renders a prompt block
    (without unit ids, which would leak into the agent's output), lists open checks, and
-   exposes procedures with code as callables. Guidance placed ahead of the work steers
-   one-off choices but does not hold a habit the agent must repeat every turn, so a unit may
-   carry a one-line `reminder`; `render_reminders()` returns the supplied units' reminders for
-   the end of each request, the last thing read before deciding, which also leaves a cached
-   prompt prefix intact. The agent applies the guidance; `record_outcome()` reports what was
-   applied and how the episode ended.
+   carries a procedure's code as text; running it is the agent's side. Guidance placed ahead
+   of the work steers one-off choices but does not hold a habit the agent must repeat every
+   turn, so a unit may carry a one-line `reminder`; `render_reminders()` returns the supplied
+   units' reminders for the end of each request, the last thing read before deciding, which
+   also leaves a cached prompt prefix intact. The agent applies the guidance;
+   `record_outcome()` reports what was applied and how the episode ended.
 
 ## 8. Maintenance
+
+With `judge_relations` (off by default; `agentexp maintain --relate`), a model is asked how
+each newly admitted unit relates to its nearest admitted units, and `requires`,
+`conflicts_with`, and `alternative_to` links are added as `llm_judged`. A malformed answer
+links nothing.
 
 | Operation | Trigger | Effect |
 |---|---|---|
@@ -493,7 +510,11 @@ same reuse budget with `compare_access`, and watch for a rise-then-decline with
 
 - **Python facade** — `ExperienceLibrary` (see README).
 - **MCP server** — `agentexp mcp --db exp.db` exposes `exp_consult`, `exp_record_trajectory`,
-  `exp_feedback`, `exp_propose`, and `exp_show` to any MCP client.
+  `exp_feedback`, `exp_propose`, and `exp_show` to any MCP client, and `exp_revise` when a
+  model is configured. Consultations share an `episode_id`, which `exp_record_trajectory`
+  takes to give them the episode's outcome and trajectory; `--judge` and `--min-relevance`
+  tighten selection.
+- **Out of scope** — experience internalization into model parameters (survey section 5.5).
 - **Evaluation** — `agentexp.evaluation` (section 12).
 - **Planned (v0.2)** — Claude Agent SDK hooks, OpenAI Agents SDK, LangGraph, export of
   procedures as Agent Skills.

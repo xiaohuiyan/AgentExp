@@ -2,6 +2,23 @@
 
 ## Unreleased (0.1.0)
 
+### Experience utilization
+
+- A unit whose requirement is excluded or does not fit the budget is no longer supplied.
+- Procedures are delivered with preconditions, parameters, and completion criterion; the
+  heuristic former no longer records the source task's output as a completion criterion.
+- Observed gain ranks per executor when there is enough data.
+- New: `LoopTrigger` (in the default trigger), `min_relevance`, one further search when
+  every candidate is excluded, `alternative_to` expansion, delivery-time removal of
+  identically worded units, repeat marks within an episode, `Episode.revise` with a budget
+  and usage records, and model-judged relations (`agentexp maintain --relate`).
+- MCP: `exp_consult` takes `facts`, `task_family`, and `episode_id`; `exp_record_trajectory`
+  links an episode's consultations; `exp_revise`; `agentexp mcp --judge --min-relevance`.
+- Web UI and `agentexp ui --judge`: optional model-judged selection.
+- `ProceduralReconfiguration` no longer asks for inserted steps, which its rules forbid.
+- Lifecycle code changed, so libraries register a new mechanism id.
+
+
 - Projects: `Project` records (`create_project`, `projects`, `delete_project`), trajectories
   and units scoped to a project, and `Context.project`, which ranks the project's units first,
   then general units, then other projects' (`scope_weights`); scope never excludes.

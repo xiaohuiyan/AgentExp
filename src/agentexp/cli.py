@@ -12,7 +12,9 @@ from agentexp.io.trajectories import from_anthropic_messages, from_openai_messag
 from agentexp.library import ExperienceLibrary
 from agentexp.llm.base import LEXICAL, LLM, Embedder, embedder_name
 from agentexp.llm.specs import embedder_from_spec, llm_from_spec
+from agentexp.maintenance import MaintenancePolicy
 from agentexp.model import Outcome, Review, Status, Trajectory
+from agentexp.utilization import Judge
 
 app = typer.Typer(
     help="AgentExp: form, organize, utilize, and maintain experience for LLM agents.",
@@ -303,9 +305,20 @@ def maintain(
     dry_run: Annotated[bool, typer.Option("--dry-run", help="Show the plan only.")] = False,
     llm: LlmSpec = None,
     embedder: EmbedderSpec = LEXICAL,
+    relate: Annotated[
+        bool,
+        typer.Option(
+            "--relate",
+            help="Ask the --llm model how newly admitted units relate to existing ones "
+            "(requires, conflicts_with, alternative_to).",
+        ),
+    ] = False,
 ) -> None:
     """Admit, consolidate, refine, and retire experience."""
-    with _open(db, llm, embedder) as lib:
+    if relate and not llm:
+        raise typer.BadParameter("--relate needs --llm", param_hint="--relate")
+    policy = MaintenancePolicy(judge_relations=True) if relate else None
+    with _open(db, llm, embedder, policy=policy) as lib:
         plan = lib.maintain(dry_run=dry_run)
     for d in plan.decisions:
         target = f" -> {d.target_id}" if d.target_id else ""
@@ -431,11 +444,34 @@ def mcp(
     no_auto_maintain: Annotated[
         bool, typer.Option("--no-auto-maintain", help="Leave candidates for `agentexp maintain`.")
     ] = False,
+    judge: Annotated[
+        bool,
+        typer.Option(
+            "--judge",
+            help="Let the --llm model decide which retrieved experience fits (one call each).",
+        ),
+    ] = False,
+    min_relevance: Annotated[
+        float,
+        typer.Option(
+            min=0.0, max=1.0, help="Do not supply matches less relevant than this (0 to 1)."
+        ),
+    ] = 0.0,
 ) -> None:
     """Serve the library to MCP clients over stdio."""
     from agentexp.integrations.mcp_server import create_server
 
-    lib = _open(db, llm, embedder)
+    model = _llm(llm)
+    selection: dict[str, object] = {}
+    if judge:
+        if model is None:
+            raise typer.BadParameter("--judge needs --llm", param_hint="--judge")
+        selection.update(judge=Judge(model, limit=3), max_units=8)
+    if min_relevance:
+        selection["min_relevance"] = min_relevance
+    lib = ExperienceLibrary.open(
+        db, llm=model, embedder=_embedder(embedder), selector_options=selection
+    )
     create_server(lib, auto_maintain=not no_auto_maintain).run("stdio")
 
 
@@ -454,6 +490,13 @@ def ui(
         Path | None,
         typer.Option(
             help="Settings file (default: settings.yaml here, or AGENTEXP_SETTINGS)."
+        ),
+    ] = None,
+    judge: Annotated[
+        bool | None,
+        typer.Option(
+            "--judge/--no-judge",
+            help="Let the model decide which retrieved experience fits (default: as saved).",
         ),
     ] = None,
     host: Annotated[str, typer.Option(help="Interface to bind; keep it local.")] = "127.0.0.1",
@@ -482,6 +525,7 @@ def ui(
         llm or base.llm_spec,
         embedder or base.embedder_spec,
         judge_support=base.judge_support,
+        judge_selection=base.judge_selection if judge is None else judge,
         recent=base.recent,
     ).opened()
     if host not in ("127.0.0.1", "localhost", "::1"):

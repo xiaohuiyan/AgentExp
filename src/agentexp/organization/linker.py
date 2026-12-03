@@ -3,8 +3,12 @@ a source link is observed, an embedding neighbor is only similar."""
 
 from __future__ import annotations
 
-import numpy as np
+from typing import Literal
 
+import numpy as np
+from pydantic import BaseModel
+
+from agentexp.llm.base import LLM, complete_json
 from agentexp.model import ExperienceUnit, Relation
 from agentexp.store.base import GraphStore
 
@@ -62,6 +66,81 @@ def link_similar(
             added.append(rel)
             if len(added) >= limit:
                 break
+    return added
+
+
+class _Judged(BaseModel):
+    ref: str
+    type: Literal["requires", "conflicts_with", "alternative_to"]
+    why: str = ""
+
+
+class _JudgedRelations(BaseModel):
+    relations: list[_Judged]
+
+
+_RELATE_PROMPT = """Decide how a new piece of stored experience relates to others in the same \
+library. Report only relations that follow from the text; most pairs have none.
+
+- requires: the new item cannot be followed correctly unless the other is followed too.
+- conflicts_with: following both in the same situation is contradictory.
+- alternative_to: either one handles the same situation, so one of them is enough.
+
+## New item
+{new}
+
+## Others
+{others}
+
+Return {{"relations": [{{"ref": "N1", "type": "requires", "why": "..."}}]}}."""
+
+
+def _described(unit: ExperienceUnit) -> str:
+    text = unit.guidance_text(reasoning=False, details=True)
+    return f"Applies when: {unit.conditions.when}\n{text}"
+
+
+def link_judged(
+    store: GraphStore, llm: LLM, unit: ExperienceUnit, limit: int = 5
+) -> list[Relation]:
+    """``requires``, ``conflicts_with``, and ``alternative_to`` links between an admitted unit
+    and the admitted units nearest to it by wording, as a model judges them in one call.
+    Selection acts on these relations, and nothing else proposes them. A failed or
+    malformed answer links nothing."""
+    related = {
+        r.dst if r.src == unit.id else r.src
+        for r in store.relations(unit.id, direction="both")
+    }
+    query = f"{unit.conditions.when}\n{unit.guidance_text(reasoning=False)}"
+    others: dict[str, ExperienceUnit] = {}
+    for other_id, _ in store.search_lexical(query, limit=limit * 4):
+        other = store.get_unit(other_id)
+        if other is None or other.id == unit.id or other.id in related:
+            continue
+        if other.status == "admitted":
+            others[f"N{len(others) + 1}"] = other
+        if len(others) >= limit:
+            break
+    if not others:
+        return []
+    prompt = _RELATE_PROMPT.format(
+        new=_described(unit),
+        others="\n\n".join(f"[{ref}] {_described(o)}" for ref, o in others.items()),
+    )
+    try:
+        out = complete_json(llm, prompt, _JudgedRelations)
+    except Exception:  # a provider error must not undo the maintenance already applied
+        return []
+    added = []
+    for judged in out.relations if out else []:
+        other = others.pop(judged.ref.strip().upper(), None)
+        if other is None:
+            continue
+        rel = Relation(
+            type=judged.type, src=unit.id, dst=other.id, check="llm_judged", note=judged.why
+        )
+        store.add_relation(rel)
+        added.append(rel)
     return added
 
 
