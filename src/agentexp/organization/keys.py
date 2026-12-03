@@ -19,8 +19,13 @@ def index_keys(
 ) -> list[IndexKey]:
     """Keys for ``unit``. Without an embedder the keys carry no vectors and are matched by BM25
     only."""
-    texts: list[tuple[KeyKind, str]] = [("guidance", unit.guidance_text())]
-    condition = "; ".join([unit.conditions.when] + [c.statement for c in unit.conditions.items])
+    # Decision reasoning and excluded situations are delivered but not keyed: the first is
+    # written in general words that match unrelated requests, the second names exactly the
+    # requests the unit should not reach.
+    texts: list[tuple[KeyKind, str]] = [("guidance", unit.guidance_text(reasoning=False))]
+    condition = "; ".join(
+        [unit.conditions.when] + [c.statement for c in unit.conditions.items if not c.excludes]
+    )
     texts.append(("condition", condition))
 
     cited: list[tuple[str, StepSpan | None]] = [

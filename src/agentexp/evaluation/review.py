@@ -29,7 +29,7 @@ from typing import Any
 from pydantic import BaseModel, Field
 
 from agentexp.cost import meter
-from agentexp.formation.base import clip
+from agentexp.formation.base import DEFAULT_LANGUAGE, clip, language_name
 from agentexp.io.documents import document_info
 from agentexp.llm.base import LLM, complete_json
 from agentexp.model import (
@@ -43,7 +43,7 @@ from agentexp.model import (
 )
 from agentexp.store.base import GraphStore
 
-RUBRIC = 2
+RUBRIC = 3
 """Version of the criteria below; reviews keep the version they were scored with."""
 
 CRITERIA: dict[str, str] = {
@@ -56,12 +56,13 @@ CRITERIA: dict[str, str] = {
     "act on, not as a summary of findings or a description of the source",
     "applicability": "'when' and the conditions admit the tasks it should apply to and exclude "
     "the rest: no wider than the setting its evidence covers, no narrower than it needs to be, "
-    "and checkable by an agent before acting",
+    "checkable by an agent before acting, and, where the evidence shows situations in which it "
+    "should not be followed, stating them as exclusion ('not when') conditions",
     "reasoning": "the analysis explains the problem and its cause; where the evidence compares "
     "alternatives (several runs, or a document that argues the choice), the decision reasoning "
-    "gives the signals, the trade-off, and when not to follow it. Evidence from one run cannot "
-    "show the alternatives, so no decision reasoning is no fault there; reasoning it cannot "
-    "support is",
+    "gives the signals to check, why the other alternatives lose, and the trade-off. Evidence "
+    "from one run cannot show the alternatives, so no decision reasoning is no fault there; "
+    "reasoning it cannot support is",
     "generality": "stated so it transfers to differently worded tasks, without the source's "
     "specific values, names, or examples where they are incidental",
 }
@@ -103,7 +104,7 @@ that names the specific problem or strength:
 
 Then give "feedback": two to four sentences a maintainer can act on. Say what is good, what is
 wrong or missing, and how to fix it (for example: narrow the condition to X, drop the claim
-about Y that the evidence does not show, add when not to follow it). Do not rewrite the unit.
+about Y that the evidence does not show, add a 'not when' condition). Do not rewrite the unit.
 Judge only against the evidence above; do not reward claims it does not support. If no evidence
 is cited, score evidential_support by whether the unit makes specific claims it could not back,
 and say in the comment that it cites none."""
@@ -128,8 +129,10 @@ class Reviewer:
 
     name = "review"
 
-    def __init__(self, llm: LLM) -> None:
+    def __init__(self, llm: LLM, *, language: str = DEFAULT_LANGUAGE) -> None:
         self.llm = llm
+        self.language = language
+        """What comments and feedback are written in (see ``DEFAULT_LANGUAGE``)."""
 
     def review(self, unit: ExperienceUnit, trajectories: TrajectoryLookup) -> Review | None:
         """The review, or ``None`` if the model gave none in valid form (a missing criterion,
@@ -141,12 +144,18 @@ class Reviewer:
             guidance=unit.guidance_text(),
             when=unit.conditions.when or "(not stated)",
             conditions="\n".join(
-                f"- [{c.kind}{', essential' if c.essential else ''}] {c.statement}"
+                f"- [{c.kind}{', essential' if c.essential else ''}] {c.describe()}"
                 for c in unit.conditions.items
             )
             or "(none)",
             criteria="\n".join(f"- {name}: {text}" for name, text in CRITERIA.items()),
         )
+        if self.language:
+            prompt += (
+                f"\n\nWrite every comment and the feedback in {language_name(self.language)}. "
+                "Keep criterion names exactly as listed, and code, commands, identifiers, and "
+                "quotes as they are."
+            )
         out = complete_json(self.llm, prompt, _ReviewOut)
         if out is None:
             return None
@@ -188,6 +197,7 @@ def review_units(
     *,
     redo: bool = False,
     progress: Callable[[int, int], None] | None = None,
+    language: str = DEFAULT_LANGUAGE,
 ) -> ReviewRun:
     """Review ``units`` and store each review as soon as it is given, so an interrupted run
     keeps what it did. Units with a current review are skipped unless ``redo``. A unit whose
@@ -195,7 +205,7 @@ def review_units(
     current = current_reviews(store, units)
     todo = [u for u in units if redo or u.id not in current]
     run = ReviewRun(skipped=len(units) - len(todo))
-    reviewer = Reviewer(llm)
+    reviewer = Reviewer(llm, language=language)
     cache: dict[str, Trajectory | None] = {}
 
     def lookup(trajectory_id: str) -> Trajectory | None:
@@ -268,6 +278,7 @@ def summarize(
         "lowest": [
             {
                 "id": u.id,
+                "title": u.title,
                 "status": u.status,
                 "text": u.guidance_text(),
                 "score": review.score,

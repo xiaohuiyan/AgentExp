@@ -13,17 +13,21 @@ from agentexp.utilization.adaptation import (
 )
 from agentexp.utilization.context import Context, Query
 from agentexp.utilization.judge import Judge
-from agentexp.utilization.retrieval import Candidate, Retriever
+from agentexp.utilization.retrieval import (
+    SCOPE_WEIGHTS,
+    Candidate,
+    Retriever,
+    Scope,
+    scope_of,
+    scope_weight,
+)
 from agentexp.utilization.selection import (
-    AllocationPolicy,
     ApplicabilityChecker,
     ConditionCheck,
     JudgeError,
     Selected,
     Selection,
     Selector,
-    blocked_flag,
-    model_family,
 )
 from agentexp.utilization.triggers import (
     AnyTrigger,
@@ -47,9 +51,10 @@ from agentexp.utilization.usage import (
 )
 
 __all__ = [
-    "AllocationPolicy",
-    "blocked_flag",
-    "model_family",
+    "SCOPE_WEIGHTS",
+    "Scope",
+    "scope_of",
+    "scope_weight",
     "Adapter",
     "AnyTrigger",
     "ApplicabilityChecker",

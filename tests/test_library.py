@@ -211,5 +211,5 @@ def test_offline_read_only_agent_is_not_given_the_installation_procedure(repair_
     assert g.decision == "use"
     assert "procedural" not in {item.form for item in g.items}
     fix = next(i for i in g.items if "pip install" in i.text and i.form == "semantic")
-    assert fix.unmet == ["may modify the environment"]
-    assert "Not met here: may modify the environment" in g.render()
+    assert fix.unmet == ["允许修改环境"]
+    assert "Not met here: 允许修改环境" in g.render()

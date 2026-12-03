@@ -150,6 +150,7 @@ def test_failure_after_use_is_flagged_without_an_llm(store, repair_trajectory):
     plan = Maintainer(store, EMBEDDER).maintain()
     assert ops(plan) == [("flag", unit.id)]
     assert "review:failed_after_use" in store.get_unit(unit.id).flags
+    assert plan.decisions[0].stage == "refinement"
     assert store.get_usage(event.id).reviewed
 
 

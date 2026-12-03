@@ -57,24 +57,77 @@ class Former(Protocol):
 
 # --- shared pieces ----------------------------------------------------------------------------
 
+DEFAULT_LANGUAGE = "zh"
+"""The language formed experience is written in. ``"zh"`` (Chinese) and ``"en"`` also cover the
+fixed wording of the rule-based formers; any other name is passed to the model, and their
+wording stays English. ``""`` asks the model for no particular language."""
+
+_LANGUAGE_NAMES = {"zh": "Simplified Chinese (简体中文)", "en": "English"}
+
+
+def language_name(language: str) -> str:
+    """``language`` as a prompt names it."""
+    return _LANGUAGE_NAMES.get(language, language)
+
+
+def language_help(language: str) -> str:
+    """The instruction that fixes the language of what a model writes into experience."""
+    if not language:
+        return ""
+    return (
+        f"Language: write all the experience you produce (titles, guidance text, analysis, "
+        f'reasoning, "when", condition statements, procedure names, descriptions, and steps) '
+        f"in {language_name(language)}, whatever language the source is in, including set "
+        "phrases these instructions give as examples (such as 'presumably because'). "
+        "Keep as they are: code, commands, file paths, identifiers, error messages, JSON field "
+        "names and fixed values, condition keys, quotes copied from the source, and any "
+        "existing condition statement you are told to preserve."
+    )
+
 CONDITION_KEY_HELP = (
     "Give a checkable condition a key: tool:<name>, permission:<name> "
     "(for example permission:write_env or permission:network), fact:<name>, or "
-    "executor:<model>, or role:<name> when only an agent in that role should receive it "
-    "(for example role:orchestrator). Mark a condition essential only if the guidance is "
-    "wrong or unsafe without it."
+    "or executor:<model>. Mark a condition essential only if the guidance is "
+    "wrong or unsafe without it. Where the evidence shows a situation in which the guidance "
+    "should not be followed, state it as a condition with \"excludes\": true, naming the "
+    "situation itself (for example {\"kind\": \"environment\", \"statement\": \"the package "
+    "is vendored in the repository\", \"key\": \"fact:vendored\", \"excludes\": true}); its key "
+    "names the situation, so it holding excludes the guidance. An exclusion is only for a "
+    "situation in which the guidance as a whole should not be followed; where the guidance "
+    "itself says what to do instead (\"if X, do Y\"), that branch belongs in the guidance "
+    "and is not an exclusion, since excluding the unit would also withhold Y."
 )
 
 
-REASONING_HELP = """Besides the directive itself, give each item:
+TITLE_HELP = """Give each item a "title": what it is about, like a web page's title, in at
+most twelve words (or about thirty Chinese characters), naming the problem or decision rather
+than repeating the whole directive. Write it in the language of the item."""
+
+
+ANALYSIS_HELP = f"""{TITLE_HELP}
+Besides the directive itself, give each item an "analysis": the problem
+behind it, in two to four sentences: what goes wrong or what is at stake, why (the cause or
+mechanism), and how it shows up, so an agent can recognize the same problem in a task described
+differently. State it in general terms, not this case's values. It must rest on the evidence
+given here; where the evidence implies a cause without stating it, say so ("presumably
+because ..."). Leave it empty only if the evidence says nothing to it. Give no "reasoning": one
+run shows the path it took, not the alternatives to it, so how to decide between them is left
+to sources that compare runs."""
+"""For formers that read a single trajectory: the analysis only."""
+
+REASONING_HELP = f"""{TITLE_HELP}
+Besides the directive itself, give each item:
 - "analysis": the problem behind it, in two to four sentences: what goes wrong or what is at
   stake, why (the cause or mechanism), and how it shows up, so an agent can recognize the same
   problem in a task described differently. State it in general terms, not this case's values.
-- "reasoning": the decision process, in two to four sentences: the signals to check, the
-  alternatives and why they lose, the trade-off, and when the directive should not be followed.
+- "reasoning": how to decide at the points where the choice matters, in two to four sentences:
+  the signals to check, the alternatives the evidence shows and why they lose, and the
+  trade-off. When the directive should not be followed at all is not reasoning: give it as a
+  condition with "excludes": true.
 Both must rest on the evidence given here. Where it implies a cause without stating it, say so
 ("presumably because ..."); do not invent facts, alternatives, or numbers it does not support.
 Leave a field empty only if the evidence says nothing to it."""
+"""For formers that compare runs or read a document: analysis and decision reasoning."""
 
 
 def _one_span_as_list(value: Any) -> Any:
@@ -90,8 +143,9 @@ Spans = Annotated[list[StepSpan], BeforeValidator(_one_span_as_list)]
 
 
 class ReasonedOut(BaseModel):
-    """The analysis and reasoning fields of an LLM former's output item."""
+    """The title, analysis, and reasoning fields of an LLM former's output item."""
 
+    title: str = ""
     analysis: str = ""
     reasoning: str = ""
 
@@ -101,6 +155,7 @@ class ConditionOut(BaseModel):
     statement: str
     essential: bool = True
     key: str | None = None
+    excludes: bool = False
 
     def to_condition(self) -> Condition:
         return Condition(**self.model_dump())
@@ -122,10 +177,10 @@ def modifies_environment(action: str) -> bool:
     return bool(_MODIFYING.search(action))
 
 
-def write_permission(essential: bool) -> Condition:
+def write_permission(essential: bool, language: str = DEFAULT_LANGUAGE) -> Condition:
     return Condition(
         kind="permission",
-        statement="may modify the environment",
+        statement="允许修改环境" if language == "zh" else "may modify the environment",
         key="permission:write_env",
         essential=essential,
     )

@@ -7,8 +7,8 @@ llm:
   model: GLM-5.4
   base_url: https://open.bigmodel.cn/api/coding/paas/v4
 embedder:
-  provider: bm25
-  model: ''
+  provider: aliyun
+  model: qwen3.7-text-embedding
   base_url: ''
 judge_support: false
 recent:

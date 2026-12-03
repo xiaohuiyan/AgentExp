@@ -84,6 +84,7 @@ def mechanism_spec(library: ExperienceLibrary) -> dict[str, Any]:
         "llm": _handle(library.llm),
         "runner": library.runner is not None,
         "sweep_every": library.sweep_every,
+        "language": library.language,
         "code": code_version(),
     }
 

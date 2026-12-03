@@ -9,8 +9,9 @@ lib.record_outcome(g.usage_id, outcome="success", applied=[...])
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 from typing import Any, Literal
 
@@ -20,6 +21,7 @@ from agentexp.evaluation import quality
 from agentexp.evaluation.models import CoherenceResult, QualityReference
 from agentexp.evaluation.review import current_reviews, review_units
 from agentexp.formation import (
+    DEFAULT_LANGUAGE,
     DocumentFormer,
     FormationContext,
     FormationResult,
@@ -42,6 +44,7 @@ from agentexp.model import (
     Form,
     HistoryRecord,
     Outcome,
+    Project,
     Relation,
     RelationCheck,
     RelationType,
@@ -92,8 +95,12 @@ class ExperienceLibrary:
         reindex: bool = False,
         sweep_every: int = 10,
         provenance: Provenance | None = None,
+        language: str = DEFAULT_LANGUAGE,
     ) -> None:
-        """``reindex=True`` re-embeds the index keys when the library was indexed with a
+        """``language`` is what experience is written in (see ``DEFAULT_LANGUAGE``); formers
+        passed in ``formers`` keep their own.
+
+        ``reindex=True`` re-embeds the index keys when the library was indexed with a
         different embedder; vectors from two embedders cannot be compared.
 
         A closed-loop episode admits what it formed and reviews new failures; every
@@ -109,7 +116,10 @@ class ExperienceLibrary:
         self.runner = runner
         self.policy = policy
         self.embedder = embedder
-        self.formers = list(formers) if formers is not None else default_formers(llm)
+        self.language = language
+        self.formers = (
+            list(formers) if formers is not None else default_formers(llm, language=language)
+        )
         self.adapter = adapter or DirectUse()
         self.retriever_options = retriever_options or {}
         self.selector_options = selector_options or {}
@@ -123,6 +133,7 @@ class ExperienceLibrary:
             adapter=self.adapter,
             retriever_options=self.retriever_options,
             selector_options=self.selector_options,
+            language=language,
         )
         indexed_with = store.get_meta("embedder")
         if indexed_with is None:
@@ -196,6 +207,7 @@ class ExperienceLibrary:
             "retriever_options": self.retriever_options,
             "selector_options": self.selector_options,
             "sweep_every": self.sweep_every,
+            "language": self.language,
         }
 
     def close(self) -> None:
@@ -214,15 +226,24 @@ class ExperienceLibrary:
         return trajectory
 
     def form(
-        self, trajectory: Trajectory, *, history: Sequence[Trajectory] | None = None
+        self,
+        trajectory: Trajectory,
+        *,
+        history: Sequence[Trajectory] | None = None,
+        progress: Callable[[int, int], None] | None = None,
     ) -> FormationResult:
-        """Store the trajectory and the candidates formed from it. Nothing is admitted here."""
+        """Store the trajectory and the candidates formed from it. Nothing is admitted here.
+
+        Without ``history``, the formers compare against earlier related episodes; for a
+        trajectory already stored, only those stored before it. ``progress(done, total)``
+        counts the formers run."""
         if history is None:
+            stored = self.store.list_trajectories()
+            position = next((i for i, t in enumerate(stored) if t.id == trajectory.id), None)
             history = [
                 t
-                for t in self.store.list_trajectories()
-                if t.id != trajectory.id
-                and "invalidated" not in t.tags
+                for t in stored[:position]
+                if "invalidated" not in t.tags
                 and not is_reading(t)
                 and (
                     trajectory.task_family is None
@@ -234,7 +255,9 @@ class ExperienceLibrary:
                 )
             ][-20:]
         with meter() as metered:
-            result = form(trajectory, self.formers, FormationContext(history=history))
+            result = form(
+                trajectory, self.formers, FormationContext(history=history), progress=progress
+            )
         return self._store_formation(trajectory, result, metered.cost)
 
     def learn_from_document(
@@ -246,6 +269,8 @@ class ExperienceLibrary:
         max_units: int = 12,
         max_windows: int = 20,
         review: bool = True,
+        project: str | None = None,
+        progress: quality.Progress | None = None,
     ) -> FormationResult:
         """Read an article or paper and store the candidates learned from it. The document is
         kept as a reading trajectory (one step per passage) that the candidates cite. Nothing
@@ -253,11 +278,20 @@ class ExperienceLibrary:
 
         With ``review``, each stored candidate is then reviewed against the passages it cites
         (one model call each; see ``assess``). Reviews are kept apart from the units and
-        their cost counts as evaluation, not formation."""
+        their cost counts as evaluation, not formation.
+
+        ``progress(stage, done, total)`` reports the windows read (``"read"``), then the
+        candidates reviewed (``"review"``)."""
         if self.llm is None:
             raise ValueError("learning from a document needs an LLM")
-        trajectory = to_trajectory(document, task_family=task_family)
-        former = DocumentFormer(self.llm, focus=focus, max_units=max_units)
+        trajectory = to_trajectory(document, task_family=task_family, project=project)
+        former = DocumentFormer(
+            self.llm,
+            focus=focus,
+            language=self.language,
+            max_units=max_units,
+            progress=partial(progress, "read") if progress else None,
+        )
         windows = len(former.windows(trajectory))
         if windows > max_windows:
             raise DocumentError(
@@ -268,7 +302,12 @@ class ExperienceLibrary:
             result = form(trajectory, [former], FormationContext())
         result = self._store_formation(trajectory, result, metered.cost)
         if review and result.units:
-            run = review_units(self.store, self.llm, result.units)
+            report = partial(progress, "review") if progress else None
+            if report is not None:
+                report(0, len(result.units))
+            run = review_units(
+                    self.store, self.llm, result.units, progress=report, language=self.language
+                )
             result.errors += run.errors
             self._spend("evaluation", run.cost)
         return result
@@ -284,8 +323,13 @@ class ExperienceLibrary:
             for replay in result.trajectories:
                 self.store.put_trajectory(replay)
             for i, unit in enumerate(result.units):
+                stamp: dict[str, Any] = {}
                 if unit.mechanism_id is None:
-                    unit = unit.model_copy(update={"mechanism_id": self.mechanism.id})
+                    stamp["mechanism_id"] = self.mechanism.id
+                if unit.project is None and trajectory.project is not None:
+                    stamp["project"] = trajectory.project  # scoped like the episode
+                if stamp:
+                    unit = unit.model_copy(update=stamp)
                     result.units[i] = unit
                 self.store.put_unit(unit, operation="propose", reason=f"formed by {unit.formed_by}")
             for relation in result.relations:
@@ -337,6 +381,7 @@ class ExperienceLibrary:
             max_groups=max_groups,
             before_coherence=before_coherence,
             progress=progress,
+            language=self.language,
         )
         self._spend("evaluation", report.cost)
         return report
@@ -349,16 +394,75 @@ class ExperienceLibrary:
     def _unit(self, unit: ExperienceUnit | str) -> ExperienceUnit | None:
         return self.store.get_unit(unit if isinstance(unit, str) else unit.id)
 
-    def import_skills(self, path: str | Path) -> list[ExperienceUnit]:
+    def import_skills(
+        self, path: str | Path, *, project: str | None = None
+    ) -> list[ExperienceUnit]:
         """Authored skills enter as candidates; ``maintain()`` decides on admission."""
-        units = import_skills(path)
+        return self.add_skills(import_skills(path), project=project)
+
+    def add_skills(
+        self, units: Sequence[ExperienceUnit], *, project: str | None = None
+    ) -> list[ExperienceUnit]:
+        """Store skills loaded as authored units (see ``agentexp.io.skills``) as candidates."""
+        units = [u.model_copy(update={"project": project}) for u in units]
         with self.store.transaction():
             for unit in units:
                 self.store.put_unit(unit, operation="import", reason="authored skill")
         return units
 
-    def import_pack(self, path: str | Path) -> dict[str, int]:
-        return import_pack(self.store, path)
+    def import_pack(self, path: str | Path, *, project: str | None = None) -> dict[str, int]:
+        return import_pack(self.store, path, project=project)
+
+    # --- projects -------------------------------------------------------------------------
+
+    def create_project(
+        self, name: str, *, description: str = "", path: str | None = None
+    ) -> Project:
+        project = Project(name=name.strip(), description=description, path=path or None)
+        if not project.name:
+            raise ValueError("a project needs a name")
+        self.store.put_project(project)
+        return project
+
+    def projects(self) -> list[Project]:
+        return self.store.list_projects()
+
+    def project(self, ref: str) -> Project | None:
+        """A project by id, or else by name."""
+        found = self.store.get_project(ref)
+        if found is not None:
+            return found
+        return next((p for p in self.store.list_projects() if p.name == ref), None)
+
+    def set_project(
+        self, unit_id: str, project: str | None, reason: str = ""
+    ) -> ExperienceUnit:
+        """Scope a unit to a project, or make it general (``None``). A versioned update with
+        history, so it can be rolled back; the guidance is not touched, so authored units may
+        be rescoped too."""
+        unit = self.store.get_unit(unit_id)
+        if unit is None:
+            raise KeyError(unit_id)
+        if project is not None and self.store.get_project(project) is None:
+            raise KeyError(project)
+        if unit.project == project:
+            return unit
+        return self.store.update_unit(
+            unit.model_copy(update={"project": project}),
+            operation="rescope",
+            reason=reason or f"scoped to {project or 'general'}",
+        )
+
+    def delete_project(self, project_id: str) -> None:
+        """Remove a project: its units become general (each a rescope with history) and its
+        sessions move outside any project."""
+        with self.store.transaction():
+            for unit in self.store.list_units():
+                if unit.project == project_id:
+                    self.set_project(unit.id, None, "project deleted")
+            for session in self.store.list_sessions(project=project_id):
+                self.store.put_session(session.model_copy(update={"project": None}))
+            self.store.delete_project(project_id)
 
     def export_pack(self, path: str | Path, *, status: Status | list[Status] | None = "admitted"):
         return export_pack(self.store, path, status=status)
@@ -491,10 +595,10 @@ class ExperienceLibrary:
                     decision="not_triggered", reason=f"{trigger.name} did not fire"
                 )
             trigger_label = f"{trigger.name}: {decision.reason}"
-        query = Query.from_history(task, history, subgoal=subgoal)
+        query = Query.from_history(task, history, subgoal=subgoal, next_action=next_action)
         with meter() as metered:
             selection = Selector(self.store, **self.selector_options).select(
-                self._retriever().retrieve(query), context, query
+                self._retriever(context.project).retrieve(query), context, query
             )
             guidance = self.adapter.adapt(selection, query, context)
         # A revised unit keeps its id and an adapted one reads differently in every task, so
@@ -504,8 +608,8 @@ class ExperienceLibrary:
             episode_id=episode_id,
             step=len(history),
             executor=context.executor,
-            role=context.role,
             task_family=task_family or context.task_family,
+            project=context.project,
             trigger=trigger_label,
             retrieved=selection.retrieved,
             selected=[s.unit.id for s in selection.items],
@@ -526,13 +630,14 @@ class ExperienceLibrary:
         context: Context | None = None,
         *,
         subgoal: str | None = None,
+        next_action: str | None = None,
     ) -> Inspection:
         """What a consultation would retrieve, select, exclude (and why), and supply, for
         inspection and debugging. Records no usage and does not advance the exploration
         schedule, so it ranks with observed gain as a regular turn would."""
         context = context or Context()
-        query = Query.from_history(task, history, subgoal=subgoal)
-        candidates = self._retriever().retrieve(query)
+        query = Query.from_history(task, history, subgoal=subgoal, next_action=next_action)
+        candidates = self._retriever(context.project).retrieve(query)
         options = {**self.selector_options, "explore_every": 0}
         selection = Selector(self.store, **options).select(candidates, context, query)
         guidance = self.adapter.adapt(selection, query, context)
@@ -608,8 +713,8 @@ class ExperienceLibrary:
             self, task, context or Context(), mode, trigger, task_family, attempt_group
         )
 
-    def _retriever(self) -> Retriever:
-        return Retriever(self.store, self.embedder, **self.retriever_options)
+    def _retriever(self, project: str | None = None) -> Retriever:
+        return Retriever(self.store, self.embedder, project=project, **self.retriever_options)
 
     # --- inspection -----------------------------------------------------------------------
 
@@ -654,7 +759,12 @@ class _Configured:
 
     def __init__(self, settings: dict[str, Any]) -> None:
         formers = settings["formers"]
-        self.formers = list(formers) if formers is not None else default_formers(settings["llm"])
+        self.language = settings["language"]
+        self.formers = (
+            list(formers)
+            if formers is not None
+            else default_formers(settings["llm"], language=self.language)
+        )
         self.adapter = settings["adapter"] or DirectUse()
         self.policy = settings["policy"]
         self.retriever_options = settings["retriever_options"] or {}
@@ -705,9 +815,12 @@ class Episode:
     def record(self, step: Step) -> None:
         self.steps.append(step)
 
-    def consult(self, *, subgoal: str | None = None) -> SituatedGuidance:
-        """Consult explicitly, regardless of the trigger."""
-        return self._utilize(subgoal=subgoal, trigger=None, next_action=None)
+    def consult(
+        self, *, subgoal: str | None = None, next_action: str | None = None
+    ) -> SituatedGuidance:
+        """Consult explicitly, regardless of the trigger; with ``next_action``, about the
+        action the agent is about to take."""
+        return self._utilize(subgoal=subgoal, trigger=None, next_action=next_action)
 
     def maybe_consult(
         self, *, next_action: str | None = None, subgoal: str | None = None
@@ -749,6 +862,7 @@ class Episode:
             end=end,
             executor=Executor(model=self.context.executor, tools=self.context.tools or []),
             task_family=self.task_family or self.context.task_family,
+            project=self.context.project,
             attempt_group=self.attempt_group,
         )
         self.library.add_trajectory(self.trajectory)

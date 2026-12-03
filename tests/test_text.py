@@ -6,6 +6,7 @@ from helpers import admit
 
 from agentexp.model import Condition, Conditions, ExperienceUnit, Lesson
 from agentexp.store import SQLiteGraphStore
+from agentexp.store.sqlite import SCHEMA_VERSION
 from agentexp.text import content_words
 from agentexp.utilization.context import Query
 from agentexp.utilization.retrieval import Retriever
@@ -60,7 +61,7 @@ def test_a_version_1_library_is_reindexed_for_word_segmented_fts(tmp_path):
     conn.close()
 
     store = SQLiteGraphStore(path)
-    assert store.get_meta("schema_version") == "3"
+    assert store.get_meta("schema_version") == SCHEMA_VERSION
     # Unsegmented raw text would not contain the bigram/word "依赖" as a separate token.
     assert unit.id in [unit_id for unit_id, _ in store.search_lexical("依赖")]
     store.close()

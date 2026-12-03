@@ -15,7 +15,9 @@ import math
 import threading
 import time
 from collections import OrderedDict
+from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Literal
 
@@ -38,14 +40,34 @@ from agentexp.io.documents import (
     DocumentError,
     document_info,
     fetch_url,
+    is_reading,
     read_bytes,
     read_text,
+)
+from agentexp.io.skills import (
+    SKILL_FILE,
+    SkillBundle,
+    fetch_skills,
+    skill_document,
+    skill_unit,
+    skills_from_bytes,
+    skills_from_path,
 )
 from agentexp.io.trajectories import from_anthropic_messages, from_openai_messages
 from agentexp.library import ExperienceLibrary
 from agentexp.llm.base import LLM, complete, embedder_name
 from agentexp.maintenance.policy import MaintenancePlan
-from agentexp.model import Cost, ExperienceUnit, Review, Status, Trajectory, new_id
+from agentexp.model import (
+    Cost,
+    ExperienceUnit,
+    Project,
+    Review,
+    Session,
+    Status,
+    Trajectory,
+    new_id,
+    utcnow,
+)
 from agentexp.utilization import Context, SituatedGuidance, utility_gain
 from agentexp.web import seed
 from agentexp.web.agent import Answer
@@ -66,47 +88,80 @@ from agentexp.web.settings import (
 )
 
 STATIC = Path(__file__).parent / "static"
-MAX_SESSIONS = 200
+SESSION_TITLE_CHARS = 60
 MAX_JOBS = 20
 MAX_TEXT_CHARS = 2_000_000
 MAX_FILE_BYTES = 20 * 1024 * 1024
+MAX_ARCHIVE_BYTES = 20 * 1024 * 1024  # uploaded skill archives
+
+
+def _unbase64(data: str) -> bytes:
+    try:
+        return base64.b64decode(data, validate=True)
+    except (binascii.Error, ValueError) as exc:
+        raise DocumentError("the file was not sent as base64") from exc
 
 
 # --- requests ---------------------------------------------------------------------------------
 
 
-class ContextIn(BaseModel):
-    executor: str | None = None
-    role: str | None = None
-    task_family: str | None = None
-    permissions: list[str] | None = None
-    tools: list[str] | None = None
-
-    def context(self) -> Context:
-        return Context(
-            executor=self.executor or None,
-            role=self.role or None,
-            task_family=self.task_family or None,
-            permissions=self.permissions,
-            tools=self.tools,
-        )
-
-
-class CompareIn(ContextIn):
+class CompareIn(BaseModel):
     task: str = Field(min_length=1)
+    session_id: str | None = None
+    """The session the turn joins; without one a new session is started (in ``project``).
+    A session's own project overrides ``project``."""
+    project: str | None = None
+    """The project the request is made in; its experience ranks first."""
+
+
+class ProjectIn(BaseModel):
+    name: str = Field(min_length=1, max_length=200)
+    description: str = Field(default="", max_length=4000)
+    path: str | None = Field(default=None, max_length=1000)
+
+
+class ProjectPatch(BaseModel):
+    name: str | None = Field(default=None, min_length=1, max_length=200)
+    description: str | None = Field(default=None, max_length=4000)
+    path: str | None = Field(default=None, max_length=1000)
+
+
+class SessionIn(BaseModel):
+    project: str | None = None
+    title: str = Field(default="", max_length=200)
+
+
+class SessionPatch(BaseModel):
+    title: str | None = Field(default=None, max_length=200)
+    project: str | None = None
+    move: bool = False
+    """Set ``project`` (``None`` moves the session outside any project)."""
+
+
+class UnitProjectIn(BaseModel):
+    project: str | None = None
+    reason: str = ""
 
 
 class JudgeIn(BaseModel):
     compare_id: str
+    session_id: str | None = None
     side: Literal["left", "right"]
     success: bool | None = None
     feedback: str = ""
     auto: bool = False
-    reference: str = ""
 
 
-class LearnIn(BaseModel):
+class Tracked(BaseModel):
+    """A request whose progress the page can poll while it runs."""
+
+    progress_id: str | None = Field(default=None, max_length=64)
+    """Chosen by the page; read at ``/api/progress/{progress_id}``."""
+
+
+class LearnIn(Tracked):
     compare_id: str
+    session_id: str | None = None
     maintain: bool = True
     task_family: str | None = None
     """Overrides the family given with the task; the page suggests one from the supplied
@@ -120,10 +175,17 @@ class TrajectoryIn(BaseModel):
     outcome: Literal["success", "failure", "partial", "unknown"] = "unknown"
     feedback: str = ""
     task_family: str | None = None
+    project: str | None = None
     maintain: bool = True
 
 
-class DocumentIn(BaseModel):
+class FormStoredIn(Tracked):
+    ids: list[str] = Field(min_length=1, max_length=50)
+    """Stored trajectories to form experience from."""
+    maintain: bool = True
+
+
+class DocumentIn(Tracked):
     kind: Literal["text", "file", "url"] = "text"
     text: str = Field(default="", max_length=MAX_TEXT_CHARS)
     filename: str = ""
@@ -133,6 +195,7 @@ class DocumentIn(BaseModel):
     source: str = ""
     focus: str = ""
     task_family: str | None = None
+    project: str | None = None
     max_units: int = Field(default=12, ge=1, le=30)
     review: bool = True
     maintain: bool = True
@@ -147,12 +210,53 @@ class DocumentIn(BaseModel):
         if self.kind == "file":
             if not self.data_base64:
                 raise DocumentError("choose a file")
-            try:
-                data = base64.b64decode(self.data_base64, validate=True)
-            except (binascii.Error, ValueError) as exc:
-                raise DocumentError("the file was not sent as base64") from exc
+            data = _unbase64(self.data_base64)
             return read_bytes(data, self.filename or "document.txt", title=title, source=source)
         return read_text(self.text, title=title, source=source)
+
+
+class SkillLoadIn(BaseModel):
+    kind: Literal["path", "file", "url"] = "path"
+    path: str = ""
+    filename: str = ""
+    data_base64: str = Field(default="", max_length=MAX_ARCHIVE_BYTES * 4 // 3 + 8)
+    url: str = ""
+
+    def read(self) -> list[SkillBundle]:
+        if self.kind == "url":
+            if not self.url.strip():
+                raise DocumentError("enter a URL")
+            return fetch_skills(self.url)
+        if self.kind == "file":
+            if not self.data_base64:
+                raise DocumentError("choose a file")
+            return skills_from_bytes(_unbase64(self.data_base64), self.filename or SKILL_FILE)
+        if not self.path.strip():
+            raise DocumentError("enter a path")
+        return skills_from_path(self.path.strip())
+
+
+class SkillLearnIn(Tracked):
+    files: dict[str, str]
+    """A loaded skill, as ``/api/skills/load`` returned it."""
+    location: str
+    folder: str = "skill"
+    references: bool = True
+    whole: bool = False
+    """Also store the whole skill as one authored procedure."""
+    focus: str = ""
+    task_family: str | None = None
+    project: str | None = None
+    max_units: int = Field(default=12, ge=1, le=30)
+    review: bool = True
+    maintain: bool = True
+
+    def bundle(self) -> SkillBundle:
+        if SKILL_FILE not in self.files:
+            raise DocumentError(f"the skill has no {SKILL_FILE}")
+        if sum(map(len, self.files.values())) > MAX_TEXT_CHARS:
+            raise DocumentError("the skill is too large")
+        return SkillBundle(self.files, self.location, self.folder)
 
 
 class SettingsIn(BaseModel):
@@ -167,8 +271,10 @@ class MaintainIn(BaseModel):
     sweep: bool = True
 
 
-class SearchIn(ContextIn):
+class SearchIn(BaseModel):
     query: str = Field(min_length=1)
+    project: str | None = None
+    """The project the query is made in; its experience ranks first."""
 
 
 class EvalTaskIn(BaseModel):
@@ -225,18 +331,55 @@ def create_app(
     app = FastAPI(title="AgentExp", docs_url="/api/docs", openapi_url="/api/openapi.json")
     lock = threading.RLock()
     rt = Runtime(library, llm, provider, settings or UISettings.describe(library, llm, provider))
-    sessions: OrderedDict[str, dict[str, Any]] = OrderedDict()
     jobs: OrderedDict[str, dict[str, Any]] = OrderedDict()
+    running: dict[str, dict[str, Any]] = {}  # progress of requests still being served
+    running_lock = threading.Lock()  # not ``lock``, which those requests hold while working
+
+    @contextmanager
+    def tracked(progress_id: str | None) -> Iterator[Callable[..., None]]:
+        """A ``report(stage, done, total)`` for one request; a total of 0 means the stage
+        cannot be counted. Forgotten when the request ends."""
+
+        def report(stage: str, done: int = 0, total: int = 0) -> None:
+            if progress_id:
+                with running_lock:
+                    running[progress_id] = {"stage": stage, "done": done, "total": total}
+
+        report("wait")
+        try:
+            yield report
+        finally:
+            if progress_id:
+                with running_lock:
+                    running.pop(progress_id, None)
 
     def respond(data: Any) -> JSONResponse:
         return JSONResponse(_finite(data))
 
-    def session(compare_id: str) -> dict[str, Any]:
-        with lock:
-            found = sessions.get(compare_id)
-        if found is None:
-            raise HTTPException(404, f"no comparison {compare_id}")
-        return found
+    def turn_of(compare_id: str, session_id: str | None) -> tuple[Session, dict[str, Any]]:
+        """The stored session and the turn of a comparison; call under the lock."""
+        if session_id:
+            found = rt.library.store.get_session(session_id)
+            candidates = [found] if found else []
+        else:
+            candidates = rt.library.store.list_sessions()
+        for sess in candidates:
+            for turn in sess.turns:
+                if turn["id"] == compare_id:
+                    return sess, turn
+        raise HTTPException(404, f"no comparison {compare_id}")
+
+    def save_session(sess: Session) -> None:
+        sess.updated_at = utcnow()
+        rt.library.store.put_session(sess)
+
+    def project_ref(project: str | None) -> str | None:
+        """A project id from the page: empty means none; an unknown id is refused."""
+        if not project:
+            return None
+        if rt.library.store.get_project(project) is None:
+            raise HTTPException(404, f"no project {project}")
+        return project
 
     @app.get("/")
     def index() -> FileResponse:
@@ -278,7 +421,6 @@ def create_app(
         with lock:
             old = rt.library
             rt.__init__(library, llm, settings.llm_provider, settings)
-            sessions.clear()
             if old is not library:
                 old.close()
         saved, note = None, None
@@ -324,6 +466,12 @@ def create_app(
                 }
             )
 
+    @app.get("/api/progress/{progress_id}")
+    async def request_progress(progress_id: str) -> JSONResponse:
+        """Where a running request is; ``stage`` is null before it starts and after it ends."""
+        with running_lock:
+            return respond(running.get(progress_id) or {"stage": None, "done": 0, "total": 0})
+
     @app.post("/api/seed")
     def load_examples() -> JSONResponse:
         with lock:
@@ -338,15 +486,21 @@ def create_app(
 
     @app.post("/api/compare")
     def compare(body: CompareIn) -> JSONResponse:
-        context = body.context()
+        with lock:
+            if body.session_id:
+                sess = rt.library.store.get_session(body.session_id)
+                if sess is None:
+                    raise HTTPException(404, f"no session {body.session_id}")
+                project = sess.project
+            else:
+                project = project_ref(body.project)
+        context = Context(project=project)
         with lock:
             inspection = rt.library.inspect(body.task, context=context)
-            guidance = rt.library.utilize(
-                body.task, context=context, task_family=body.task_family or None
-            )
+            guidance = rt.library.utilize(body.task, context=context)
             event = rt.library.store.get_usage(guidance.usage_id)
             supplied_units = [rt.library.get(i.unit_id) for i in guidance.items]
-            suggested = body.task_family or _common_family([u for u in supplied_units if u])
+            suggested = _common_family([u for u in supplied_units if u])
             excluded = [
                 {"unit_id": uid, "reason": reason, "text": _text_of(rt.library, uid)}
                 for uid, reason in inspection.selection.excluded
@@ -359,22 +513,8 @@ def create_app(
             left = left_fut.result()
             right = right_fut.result()
         compare_id = new_id("cmp")
-        with lock:
-            sessions[compare_id] = {
-                "task": body.task,
-                "family": body.task_family or None,
-                "answers": {"left": left, "right": right},
-                "usage_id": guidance.usage_id,
-                "supplied": guidance.unit_ids(),
-                "judgements": {},
-                "verdicts": {"left": {}, "right": {}},
-                "learned": False,
-            }
-            while len(sessions) > MAX_SESSIONS:
-                sessions.popitem(last=False)
-        return respond(
-            {
-                "id": compare_id,
+        data = {
+            "id": compare_id,
                 "task": body.task,
                 "suggested_family": suggested,
                 "left": _answer(left),
@@ -390,24 +530,48 @@ def create_app(
                     },
                 },
             }
-        )
+        with lock:
+            sess = rt.library.store.get_session(body.session_id) if body.session_id else None
+            if sess is None:  # a new session, or one deleted while the models answered
+                sess = Session(
+                    id=body.session_id or new_id("sess"),
+                    project=project,
+                    title=body.task.strip().splitlines()[0][:SESSION_TITLE_CHARS],
+                )
+            sess.turns.append(
+                {
+                    "id": compare_id,
+                    "task": body.task,
+                    "data": _finite(data),
+                    "answers": {"left": _answer(left), "right": _answer(right)},
+                    "usage_id": guidance.usage_id,
+                    "supplied": guidance.unit_ids(),
+                    "judgements": {},
+                    "verdicts": {"left": {}, "right": {}},
+                    "learned": None,
+                    "created_at": utcnow().isoformat(),
+                }
+            )
+            save_session(sess)
+        return respond({**data, "session_id": sess.id, "project": sess.project})
 
     @app.post("/api/judge")
     def judge(body: JudgeIn) -> JSONResponse:
         with lock:
-            s = session(body.compare_id)
-            answer: Answer = s["answers"][body.side]
+            _, s = turn_of(body.compare_id, body.session_id)
+            answer = _answer_of(s["answers"][body.side])
             task = s["task"]
             agent = rt.agent
         success, reason, source, cost = body.success, body.feedback, "human", Cost()
         if body.auto:
-            verdict, cost = agent.judge(task, answer.output, body.reference)
+            verdict, cost = agent.judge(task, answer.output)
             if verdict is None:
                 raise HTTPException(502, "the model gave no usable verdict")
             success, reason, source = verdict.success, verdict.reason, "model"
         if success is None:
             raise HTTPException(422, "give success or ask for an automatic verdict")
         with lock:
+            sess, s = turn_of(body.compare_id, body.session_id)  # read again: it may have moved
             s["judgements"][body.side] = {"success": success, "feedback": reason, "source": source}
             # A person and the model may disagree on the same answer; learning then proceeds on
             # the latest verdict, but the page flags it so the units can wait for review.
@@ -421,46 +585,51 @@ def create_app(
                     applied=s["supplied"],
                 )
             payload = {"side": body.side, **s["judgements"][body.side], "cost": cost.model_dump()}
+            save_session(sess)
         return respond(payload)
 
     @app.post("/api/learn")
     def learn(body: LearnIn) -> JSONResponse:
         formed: list[ExperienceUnit] = []
         rejected: list[dict[str, str]] = []
-        with lock:
-            s = session(body.compare_id)
+        with tracked(body.progress_id) as report, lock:
+            sess, s = turn_of(body.compare_id, body.session_id)
             if s["learned"]:
                 raise HTTPException(409, "already learned from this comparison")
             if not s["judgements"]:
                 raise HTTPException(422, "judge at least one side first")
-            for side in ("left", "right"):  # the right attempt is formed with the left in view
-                judged = s["judgements"].get(side)
-                if judged is None:
-                    continue
+            sides = [side for side in ("left", "right") if side in s["judgements"]]
+            for n, side in enumerate(sides):  # the right attempt is formed with the left in view
+                judged = s["judgements"][side]
                 trajectory = rt.agent.trajectory(
                     s["task"],
-                    s["answers"][side],
+                    _answer_of(s["answers"][side]),
                     "success" if judged["success"] else "failure",
                     feedback=judged["feedback"],
                     feedback_source=judged["source"],
-                    task_family=body.task_family or s["family"],
+                    task_family=body.task_family or s.get("family"),
                     attempt_group=body.compare_id,
                     tags=[f"web:{side}"],
+                    project=sess.project,
                 )
                 if side == "right" and s["usage_id"]:
                     rt.library.record_outcome(s["usage_id"], trajectory=trajectory)
-                result = rt.library.form(trajectory)
+                result = rt.library.form(trajectory, progress=_part(report, n, len(sides)))
                 formed += result.units
                 rejected += [{"text": u.guidance_text(), "reason": r} for u, r in result.rejected]
+            if body.maintain and formed:
+                report("admit")
             plan = rt.library.maintain(formed, sweep=False) if body.maintain and formed else None
-            s["learned"] = True
-            return respond(
+            result = _finite(
                 {
                     "formed": [_summary(rt.library.get(u.id) or u) for u in formed],
                     "rejected": rejected,
                     **(_plan(plan) if plan else {"decisions": [], "notes": []}),
                 }
             )
+            s["learned"] = result
+            save_session(sess)
+            return respond(result)
 
     @app.post("/api/trajectories")
     def add_trajectory(body: TrajectoryIn) -> JSONResponse:
@@ -469,6 +638,9 @@ def create_app(
         except (ValueError, TypeError) as exc:
             raise HTTPException(422, f"could not read the trajectory: {exc}") from exc
         with lock:
+            project = project_ref(body.project)
+            if project:
+                trajectory = trajectory.model_copy(update={"project": project})
             result = rt.library.form(trajectory)
             plan = rt.library.maintain(result.units, sweep=False) if body.maintain else None
             return respond(
@@ -482,25 +654,35 @@ def create_app(
                 }
             )
 
-    @app.post("/api/documents")
-    def learn_from_document(body: DocumentIn) -> JSONResponse:
-        """Theory learning: read an article or paper and form candidates from it."""
-        try:
-            document = body.read()  # fetching happens outside the library lock
-        except DocumentError as exc:
-            raise HTTPException(422, f"could not read the document: {exc}") from exc
+    def learn_reading(
+        document: Document,
+        body: DocumentIn | SkillLearnIn,
+        report: Callable[..., None],
+        whole: ExperienceUnit | None = None,
+    ) -> JSONResponse:
+        """Form candidates from a document (and store ``whole``, a skill kept as it is)."""
         with lock:
+            project = project_ref(body.project)
             try:
                 result = rt.library.learn_from_document(
                     document,
+                    project=project,
                     focus=body.focus,
                     task_family=body.task_family or None,
                     max_units=body.max_units,
                     review=body.review,
+                    progress=report,
                 )
             except DocumentError as exc:
                 raise HTTPException(422, str(exc)) from exc
-            formed = result.units
+            imported: list[ExperienceUnit] = []
+            if whole is not None:
+                if body.task_family:
+                    whole = whole.model_copy(update={"task_family": body.task_family})
+                imported = rt.library.add_skills([whole], project=project)
+            formed = result.units + imported
+            if body.maintain and formed:
+                report("admit")
             plan = rt.library.maintain(formed, sweep=False) if body.maintain and formed else None
             reading = result.source
             stored = [rt.library.get(u.id) or u for u in formed]
@@ -529,6 +711,119 @@ def create_app(
                 }
             )
 
+    @app.post("/api/documents")
+    def learn_from_document(body: DocumentIn) -> JSONResponse:
+        """Theory learning: read an article or paper and form candidates from it."""
+        with tracked(body.progress_id) as report:
+            report("fetch")
+            try:
+                document = body.read()  # fetching happens outside the library lock
+            except DocumentError as exc:
+                raise HTTPException(422, f"could not read the document: {exc}") from exc
+            report("wait")
+            return learn_reading(document, body, report)
+
+    @app.post("/api/skills/load")
+    def load_skills(body: SkillLoadIn) -> JSONResponse:
+        """List the skills at a local path, in an uploaded file, or behind a URL. Reading
+        them changes nothing."""
+        try:
+            bundles = body.read()
+        except DocumentError as exc:
+            raise HTTPException(422, f"could not load skills: {exc}") from exc
+        return respond(
+            {
+                "skills": [
+                    {
+                        "name": b.name,
+                        "description": b.description,
+                        "location": b.location,
+                        "folder": b.folder,
+                        "references": b.references,
+                        "chars": sum(map(len, b.files.values())),
+                        "files": b.files,
+                    }
+                    for b in bundles
+                ]
+            }
+        )
+
+    @app.post("/api/skills/learn")
+    def learn_from_skill(body: SkillLearnIn) -> JSONResponse:
+        """Distill experience from one loaded skill, read as a document."""
+        try:
+            bundle = body.bundle()
+            document = skill_document(bundle, references=body.references)
+        except DocumentError as exc:
+            raise HTTPException(422, f"could not read the skill: {exc}") from exc
+        with tracked(body.progress_id) as report:
+            whole = skill_unit(bundle) if body.whole else None
+            return learn_reading(document, body, report, whole)
+
+    @app.get("/api/trajectories")
+    def list_trajectories(
+        project: str | None = None, outcome: str | None = None, q: str = ""
+    ) -> JSONResponse:
+        """The episodes stored in the library, newest first, with how many units cite each.
+        Readings (documents, skills) and invalidated trajectories are not episodes to form."""
+        with lock:
+            cited: dict[str, int] = {}
+            for u in rt.library.units():
+                for trajectory_id in {e.trajectory_id for e in u.evidence}:
+                    cited[trajectory_id] = cited.get(trajectory_id, 0) + 1
+            wanted = None if project in (None, "general") else project
+            needle = q.strip().casefold()
+            found = [
+                {
+                    "id": t.id,
+                    "task": t.task,
+                    "outcome": t.outcome,
+                    "steps": len(t.steps),
+                    "task_family": t.task_family,
+                    "project": t.project,
+                    "created_at": t.created_at.isoformat(),
+                    "units": cited.get(t.id, 0),
+                }
+                for t in reversed(rt.library.store.list_trajectories())
+                if _formable(t)
+                and (not project or t.project == wanted)
+                and (not outcome or t.outcome == outcome)
+                and needle in f"{t.task} {t.task_family or ''}".casefold()
+            ]
+        return respond({"trajectories": found})
+
+    @app.post("/api/trajectories/form")
+    def form_stored(body: FormStoredIn) -> JSONResponse:
+        """Form candidates from trajectories already in the library."""
+        with tracked(body.progress_id) as report, lock:
+            picked: list[Trajectory] = []
+            for trajectory_id in dict.fromkeys(body.ids):
+                trajectory = rt.library.store.get_trajectory(trajectory_id)
+                if trajectory is None:
+                    raise HTTPException(404, f"no trajectory {trajectory_id}")
+                if not _formable(trajectory):
+                    raise HTTPException(422, f"{trajectory_id} is a reading or was invalidated")
+                picked.append(trajectory)
+            formed: list[ExperienceUnit] = []
+            rejected: list[dict[str, str]] = []
+            errors: list[str] = []
+            for n, trajectory in enumerate(picked):
+                result = rt.library.form(trajectory, progress=_part(report, n, len(picked)))
+                formed += result.units
+                rejected += [{"text": u.guidance_text(), "reason": r} for u, r in result.rejected]
+                errors += result.errors
+            if body.maintain and formed:
+                report("admit")
+            plan = rt.library.maintain(formed, sweep=False) if body.maintain and formed else None
+            return respond(
+                {
+                    "formed": [_summary(rt.library.get(u.id) or u) for u in formed],
+                    "rejected": rejected,
+                    "errors": errors,
+                    **(_plan(plan) if plan else {"decisions": [], "notes": []}),
+                }
+            )
+
     @app.get("/api/trajectories/{trajectory_id}")
     def get_trajectory(trajectory_id: str) -> JSONResponse:
         with lock:
@@ -549,14 +844,16 @@ def create_app(
         form: str | None = None,
         family: str | None = None,
         q: str | None = None,
+        project: str | None = None,
     ) -> JSONResponse:
         with lock:
             found = rt.library.units(status=status or None, form=form or None)
+        found = _in_project(found, project)
         if family:
             found = [u for u in found if u.task_family == family]
         if q:
             needle = q.lower()
-            found = [u for u in found if needle in u.guidance_text().lower()]
+            found = [u for u in found if needle in f"{u.title}\n{u.guidance_text()}".lower()]
         found.sort(key=lambda u: u.updated_at, reverse=True)
         with lock:
             reviews = reviews_of(found)
@@ -597,18 +894,19 @@ def create_app(
         family: str | None = None,
         q: str | None = None,
         sort: Literal["reliability", "review", "applied", "recent"] = "reliability",
+        project: str | None = None,
     ) -> JSONResponse:
         """The experience overview: admitted units (and candidates, if asked) as cards,
         grouped by task family, with where each was distilled from and how it has been used.
         Units in any other status are listed by /api/units."""
         statuses: list[Status] = ["admitted", "candidate"] if candidates else ["admitted"]
         with lock:
-            found = rt.library.units(status=statuses, form=form or None)
+            found = _in_project(rt.library.units(status=statuses, form=form or None), project)
             if family:
                 found = [u for u in found if (u.task_family or "") == family]
             if q:
                 needle = q.lower()
-                found = [u for u in found if needle in u.guidance_text().lower()]
+                found = [u for u in found if needle in f"{u.title}\n{u.guidance_text()}".lower()]
             events = rt.library.store.list_usage()
             trajectories: dict[str, Trajectory | None] = {}
             reviews = reviews_of(found)
@@ -637,10 +935,127 @@ def create_app(
             }
         )
 
+    @app.patch("/api/units/{unit_id}/project")
+    def unit_project(unit_id: str, body: UnitProjectIn) -> JSONResponse:
+        """Scope a unit to a project or make it general: a versioned update with history."""
+        with lock:
+            project = project_ref(body.project)
+            try:
+                unit = rt.library.set_project(unit_id, project, body.reason.strip())
+            except KeyError as exc:
+                raise HTTPException(404, f"no unit {unit_id}") from exc
+            return respond(_summary(unit, rt.library.review_of(unit_id)))
+
+    # --- projects and sessions ------------------------------------------------------------
+
+    def project_view(project: Project) -> dict[str, Any]:
+        units = [u for u in rt.library.units() if u.project == project.id]
+        return {
+            **project.model_dump(mode="json"),
+            "sessions": len(rt.library.store.list_sessions(project=project.id)),
+            "units": sum(u.status == "admitted" for u in units),
+            "candidates": sum(u.status == "candidate" for u in units),
+        }
+
+    @app.get("/api/projects")
+    def projects() -> JSONResponse:
+        with lock:
+            return respond([project_view(p) for p in rt.library.projects()])
+
+    @app.post("/api/projects")
+    def create_project(body: ProjectIn) -> JSONResponse:
+        with lock:
+            try:
+                project = rt.library.create_project(
+                    body.name, description=body.description.strip(), path=(body.path or "").strip()
+                )
+            except ValueError as exc:
+                raise HTTPException(422, str(exc)) from exc
+            return respond(project_view(project))
+
+    @app.patch("/api/projects/{project_id}")
+    def update_project(project_id: str, body: ProjectPatch) -> JSONResponse:
+        with lock:
+            project = rt.library.store.get_project(project_id)
+            if project is None:
+                raise HTTPException(404, f"no project {project_id}")
+            updates: dict[str, Any] = {"updated_at": utcnow()}
+            if body.name is not None:
+                if not body.name.strip():
+                    raise HTTPException(422, "a project needs a name")
+                updates["name"] = body.name.strip()
+            if body.description is not None:
+                updates["description"] = body.description.strip()
+            if body.path is not None:
+                updates["path"] = body.path.strip() or None
+            project = project.model_copy(update=updates)
+            rt.library.store.put_project(project)
+            return respond(project_view(project))
+
+    @app.delete("/api/projects/{project_id}")
+    def delete_project(project_id: str) -> JSONResponse:
+        """Its experience becomes general and its sessions move outside any project."""
+        with lock:
+            if rt.library.store.get_project(project_id) is None:
+                raise HTTPException(404, f"no project {project_id}")
+            rt.library.delete_project(project_id)
+            return respond({"deleted": project_id})
+
+    @app.get("/api/sessions")
+    def list_sessions(project: str | None = None) -> JSONResponse:
+        """Session headers, most recent first: all, one project's, or (``none``) those
+        outside any project."""
+        with lock:
+            if project == "none":
+                found = rt.library.store.list_sessions(unscoped=True)
+            else:
+                found = rt.library.store.list_sessions(project=project or None)
+        return respond([_session_header(x) for x in found])
+
+    @app.post("/api/sessions")
+    def create_session(body: SessionIn) -> JSONResponse:
+        with lock:
+            sess = Session(project=project_ref(body.project), title=body.title.strip())
+            save_session(sess)
+            return respond(_session_header(sess))
+
+    @app.get("/api/sessions/{session_id}")
+    def get_session(session_id: str) -> JSONResponse:
+        with lock:
+            sess = rt.library.store.get_session(session_id)
+        if sess is None:
+            raise HTTPException(404, f"no session {session_id}")
+        return respond({**_session_header(sess), "turns": [_turn_view(t) for t in sess.turns]})
+
+    @app.patch("/api/sessions/{session_id}")
+    def update_session(session_id: str, body: SessionPatch) -> JSONResponse:
+        """Rename, or move to another project; later turns consult that project's
+        experience, and what is learned from them is scoped to it."""
+        with lock:
+            sess = rt.library.store.get_session(session_id)
+            if sess is None:
+                raise HTTPException(404, f"no session {session_id}")
+            if body.title is not None:
+                sess.title = body.title.strip()
+            if body.move:
+                sess.project = project_ref(body.project)
+            save_session(sess)
+            return respond(_session_header(sess))
+
+    @app.delete("/api/sessions/{session_id}")
+    def delete_session(session_id: str) -> JSONResponse:
+        """The session only; what was learned from it stays in the library."""
+        with lock:
+            if rt.library.store.get_session(session_id) is None:
+                raise HTTPException(404, f"no session {session_id}")
+            rt.library.store.delete_session(session_id)
+        return respond({"deleted": session_id})
+
     @app.post("/api/search")
     def search(body: SearchIn) -> JSONResponse:
         with lock:
-            inspection = rt.library.inspect(body.query, context=body.context())
+            context = Context(project=project_ref(body.project))
+            inspection = rt.library.inspect(body.query, context=context)
             reviews = reviews_of([c.unit for c in inspection.candidates])
         selection = inspection.selection
         selected = {s.unit.id: s for s in selection.items}
@@ -889,6 +1304,11 @@ def create_app(
     return app
 
 
+def _part(report: Callable[..., None], index: int, count: int) -> Callable[[int, int], None]:
+    """Formation progress of item ``index`` of ``count``, as steps over all of them."""
+    return lambda done, total: report("form", index * total + done, count * total)
+
+
 def _scrub(message: str, keys: dict[str, str]) -> str:
     """Provider errors may quote the key they were given; keys never go back to the page."""
     for value in keys.values():
@@ -993,6 +1413,42 @@ def _finite(value: Any) -> Any:
     return value
 
 
+def _answer_of(data: dict[str, Any]) -> Answer:
+    return Answer(
+        output=data.get("output") or "",
+        seconds=data.get("seconds") or 0.0,
+        cost=Cost.model_validate(data.get("cost") or {}),
+        error=data.get("error"),
+    )
+
+
+def _in_project(units: list[ExperienceUnit], project: str | None) -> list[ExperienceUnit]:
+    """All units without ``project``; ``general`` for those of no project; else one's."""
+    if not project:
+        return units
+    wanted = None if project == "general" else project
+    return [u for u in units if u.project == wanted]
+
+
+def _session_header(sess: Session) -> dict[str, Any]:
+    return {
+        "id": sess.id,
+        "project": sess.project,
+        "title": sess.title,
+        "turns": len(sess.turns),
+        "created_at": sess.created_at.isoformat(),
+        "updated_at": sess.updated_at.isoformat(),
+    }
+
+
+def _turn_view(turn: dict[str, Any]) -> dict[str, Any]:
+    """A stored turn as the page shows it again: what the user saw, not the bookkeeping."""
+    return {
+        k: turn.get(k)
+        for k in ("id", "task", "data", "judgements", "learned")
+    }
+
+
 def _answer(answer: Answer) -> dict[str, Any]:
     return {
         "output": answer.output,
@@ -1006,6 +1462,7 @@ def _summary(u: ExperienceUnit, review: Review | None = None) -> dict[str, Any]:
     """A unit for lists, with its current review if the caller looked it up."""
     return {
         "id": u.id,
+        "title": u.title,
         "form": u.form,
         "status": u.status,
         "origin": u.origin,
@@ -1013,6 +1470,7 @@ def _summary(u: ExperienceUnit, review: Review | None = None) -> dict[str, Any]:
         "when": u.conditions.when,
         "conditions": [c.model_dump() for c in u.conditions.items],
         "task_family": u.task_family,
+        "project": u.project,
         "reliability": u.reliability.mean,
         "check_level": u.reliability.check_level,
         "flags": u.flags,
@@ -1153,6 +1611,10 @@ def _evidence(library: ExperienceLibrary, ref) -> dict[str, Any]:
     }
 
 
+def _formable(trajectory: Trajectory) -> bool:
+    return not is_reading(trajectory) and "invalidated" not in trajectory.tags
+
+
 def _parse_trajectory(body: TrajectoryIn) -> Trajectory:
     data = json.loads(body.content)
     if body.format == "trajectory":
@@ -1168,6 +1630,8 @@ def _parse_trajectory(body: TrajectoryIn) -> Trajectory:
         updates["outcome"] = body.outcome
     if body.task_family:
         updates["task_family"] = body.task_family
+    if body.project:
+        updates["project"] = body.project
     if body.feedback.strip():
         from agentexp.model import Feedback
 

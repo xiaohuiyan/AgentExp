@@ -119,8 +119,8 @@ Trajectory
   feedback: [Feedback(source = env | verifier | self | model | human, value, text, step_span?)]
   outcome = success | failure | partial | unknown
   end = completed | terminated | budget_exhausted
-  executor: {model, agent, tools}, environment: {...}, tags, task_family, attempt_group,
-  created_at
+  executor: {model, agent, tools}, environment: {...}, tags, task_family, project?,
+  attempt_group, created_at
 ```
 
 A self-assessed outcome label (`source="self"`) is kept apart from an independent one; formers
@@ -135,13 +135,15 @@ can be compared with the attempt it followed. A label found wrong later is corre
 ```
 ExperienceUnit
   id, form = trajectory | semantic | procedural
+  title            what the unit is about, as a web page's title
   types ⊆ {success, failure, comparative, corrective}
   granularity = task | subtask | step
   guidance  (g): Precedent(trajectory_id, step_span, summary)
                | Lesson(text, analysis, reasoning)
                | Procedure(name, steps, params, preconditions, termination, code?,
                            analysis, reasoning)
-  conditions (c): Conditions(when, items: [Condition(kind, statement, essential)])
+  conditions (c): Conditions(when, items: [Condition(kind, statement, essential, key?,
+                                                     excludes)])
                   kind = task | environment | tool | permission | executor
   evidence  (e): [EvidenceRef(trajectory_id, step_span, role = supports | contradicts, derived)]
   reliability (r): Reliability(alpha, beta, check_level, label_source, notes)
@@ -150,10 +152,11 @@ ExperienceUnit
   status = candidate | deferred | admitted | rejected | retired
   origin = agent_formed | human_authored | imported
   source?          where it entered when not formed from an episode here:
-                   skills:<dir> | pack:<file> | doc:<title>
+                   skills:<dir> | pack:<file> | doc:<title> | skill:<name>
   lineage          ids of the units it absorbed or was merged from
   producers        executor models whose trajectories it was formed from
   mechanism_id?    the learning mechanism it was formed under (section 13); none if imported
+  project?         the project it is scoped to; none for general experience
   version, tags, flags, task_family, created_at, updated_at
 ```
 
@@ -170,6 +173,21 @@ Relation(id, type, src, dst, weight, evidence: [EvidenceRef],
 A relation's label must be read together with how it was checked: an observed correction, an
 embedding neighbor, and an LLM-proposed dependency have different evidential support.
 
+### Project and Session
+
+```
+Project(id, name, description, path?, created_at, updated_at)
+Session(id, project?, title, turns: [...], created_at, updated_at)
+```
+
+A project groups the work done in one place (a repository, a service) and the experience
+learned there. `path` is a note of where the work lives; nothing reads it. A trajectory made in
+a project carries its id, and the units formed from it are scoped to that project; a unit
+without a project is *general*. Scope is not content: it does not enter `content_hash`, so a
+rescoped unit keeps its reviews. A `Session` is a conversation of the web UI, inside a project
+or outside any; each turn keeps what the page shows (the two answers, the guidance supplied,
+verdicts, what was learned) so it can be judged and learned from after a reload.
+
 ## 4. Organization: one typed property graph
 
 Node kinds: `experience` and `trajectory`. Access points — task descriptions, condition
@@ -178,6 +196,9 @@ attached to a unit; they play the role of the survey's access-point layer withou
 separate nodes. A unit learned from a document is keyed by the sections of the passages it
 cites, not by the reading trajectory's task (`Read: <title>`): that task is shared by
 everything learned from the document and would file every unit under any mention of its title.
+Two parts of a unit are delivered but not keyed: its decision reasoning, whose general words
+(alternatives, trade-off) would match unrelated requests, and its exclusion conditions, which
+name exactly the requests the unit should not reach.
 
 | Group | Relation types | Use |
 |---|---|---|
@@ -203,6 +224,8 @@ Retrieval is BM25 over index keys by default: a library has no embedder unless o
 and then keys carry no vectors. Key text is tokenized by `agentexp.text.content_words` before
 it reaches FTS5 (function words dropped; CJK runs segmented into words by `jieba` when it is
 installed, otherwise into character bigrams). A version-1 library is re-tokenized on open.
+Schema 4 adds `projects` and `sessions` tables; units and trajectories stored before it have
+no project, so they are general.
 
 Other backends (Neo4j, Kuzu, a vector database for large libraries) implement the same
 protocol.
@@ -223,13 +246,38 @@ protocol.
 LLM-backed formers ask for structured output and validate it; malformed output yields no
 candidates rather than a guess. `agentexp.formation.checks` enforces invariants 4 and 5.
 
+Every unit has a `title`: a few words naming its problem or decision, for people scanning a
+library. LLM-backed formers ask for one, `exp_propose` accepts one, and a unit given none (rule
+formers, imports, units stored before titles) takes `default_title`: a procedure's name, or the
+first sentence of a lesson or precedent summary, clipped. It labels the unit and is no part of
+the guidance: it is not supplied to agents, indexed, or hashed into `content_hash()`, so adding
+or changing one leaves reviews current. Refinement that rewrites a lesson takes the model's new
+title, re-derives a derived one, and otherwise keeps it.
+
+Experience is written in Chinese by default (`ExperienceLibrary(language="zh")`): every model
+call that writes guidance (LLM formers, document reading, refinement, region consolidation)
+asks for that language, leaving code, commands, error messages, condition keys, quotes, and
+preserved condition statements as they are, and the rule formers' fixed wording follows it
+(`"zh"` or `"en"`; another name reaches only the model). The language is part of the mechanism.
+Review comments and feedback are
+asked for in the same language. Units already stored are not translated. Lexical retrieval matches words, so requests in
+another language than the library's need an embedder.
+
 A directive alone ("run X before Y") helps only a task that looks like the one it came from.
 What transfers is the understanding behind it, so lessons and procedures carry two optional
 fields beside the directive: `analysis`, the problem behind it (what goes wrong, why, and how
 it shows up, in general terms), and `reasoning`, the decision process (the signals to check,
-the alternatives and why they lose, the trade-off, and when not to follow it). LLM-backed
-formers ask for both, grounded in the same evidence as the directive, and ask for one complete
-unit per problem rather than one per observation. `guidance_text()` renders them as `Why:` and
+the alternatives the evidence shows and why they lose, and the trade-off). When the guidance
+should not be followed at all is no part of the reasoning: it is an exclusion condition, which
+selection can check and the index leaves out. Both are
+grounded in the same evidence as the directive, and LLM-backed formers ask for one complete unit
+per problem rather than one per observation. Which of the two a former asks for depends on what
+its evidence can show. One run shows the path it took, not the alternatives to it, so formers
+that read a single trajectory (reflective, corrective, procedure) ask for the analysis only and
+drop any reasoning the model gives unasked. Formers that compare runs (contrastive,
+generalizing), read a document that argues its choices, or consolidate a region ask for both.
+The review's `reasoning` criterion follows the same line: no decision reasoning is no fault on
+single-run evidence, reasoning the evidence cannot support is. `guidance_text()` renders them as `Why:` and
 `How to decide:` lines after the directive, so retrieval, selection budgets, support checks, and
 adaptation see them like the rest of the guidance. Consolidation carries them into the merged
 unit; refinement that revises a directive keeps them unless it replaces them.
@@ -239,6 +287,12 @@ Import paths do not go through formation: `import_skills()` reads Agent Skills f
 `import_pack()` reads JSONL packs exported by another library. A pack's claims about authorship
 and evidence come from a library this one cannot check, so unless `trust_packs` is set its
 units are admitted only on a paired or collection check and otherwise stay deferred.
+
+A skill can also be distilled rather than imported whole: `skill_document()` turns its
+`SKILL.md` and the other Markdown files of its folder into a document, which is learned from as
+below; its units carry `source = skill:<name>`. Skills are loaded from a local path, an uploaded
+file, or a URL (`skills_from_path()`, `skills_from_bytes()`, `fetch_skills()`). Only Markdown is
+read, archives are never unpacked to disk, and nothing in a skill is executed.
 
 Learning from reading (`agentexp.io.documents`, `ExperienceLibrary.learn_from_document()`)
 does go through formation, with one former only. `DocumentFormer` reads the reading trajectory
@@ -267,25 +321,36 @@ The four runtime questions of the survey are four steps:
    symptoms, available tools and permissions, executor) by hybrid lexical and vector search
    over index keys, then expands along typed relations under a *search* budget. The task is
    shared by every consultation of an episode, so when the query has a focus (subgoal,
-   symptoms) the focus decides and the task counts at `context_weight` (0.5); otherwise every
-   step would receive the same units. Filtering checks each condition against the `Context`
+   symptoms, or the action the agent is about to take, `next_action`, so a pitfall is found
+   by what the agent is about to do) the focus decides and the task counts at
+   `context_weight` (0.5); otherwise every step would receive the same units. Filtering checks each condition against the `Context`
    as supported, contradicted, or unresolved; a contradicted essential condition excludes the
-   unit, and unresolved conditions travel on as open checks. Ranking combines relevance,
+   unit, and unresolved conditions travel on as open checks. An exclusion condition
+   (`excludes=True`) names a situation in which the unit should not be followed: its key names
+   the situation, so the check is inverted (the situation holding contradicts it), and it is
+   rendered as "not when ...". The decision reasoning is delivered with the rest of the
+   guidance; `deliver_reasoning=False` leaves it out (it stays stored). A comparison on a
+   fictional on-call handbook (`experiments/reasoning`) found it redundant where the directive
+   states the thresholds and branches, needed where only the reasoning does, and found that
+   leaving it out saves no budget: the freed room fills with further, less relevant units. Ranking combines relevance,
    reliability, and per-executor utility; the set step removes near-duplicates, flags
    conflicts, and adds `requires` dependencies under a *delivery* budget. Selection may return
    nothing.
 
-   When several agents share a repository, selection also decides which recipient receives
-   which unit. `Context.role` names the recipient's role and `Context.executor` its model; a
-   condition keyed `role:<name>` is checked like any other. An `AllocationPolicy` (selector
-   option `allocation`) limits experience to some roles (`roles`), gives each role its
-   granularities (`granularity`: task-level units to an orchestrator, subtask- and step-level
-   ones to a subtask agent), and can keep units formed from the recipient's own model or model
-   family (`producers`), since a constraint learned from one model's errors may not hold for
-   another. A unit with no recorded producer, or a request with no role or executor, is not
-   excluded on that ground. Units blocked for a recipient by maintenance are excluded for it.
-   Per-recipient utility (by executor and role) feeds the ranking, and usage events record the
-   role.
+   `Context.executor` names the model receiving the guidance: a condition keyed
+   `executor:<substring>` is checked against it, and per-executor utility feeds the ranking.
+   Allocating shared experience among several agents by role or by producer model (survey
+   section 5.2.3) is out of scope: every recipient may receive every unit. Units still record
+   their `producers` as provenance.
+
+   `Context.project` names the project the request is made in. Scope weighs the ranking
+   score (`scope_weights`, default 1.0 / 0.85 / 0.6): the project's own units first, then
+   general units, then other projects' units; outside any project, general units count as the
+   request's own. The retriever applies the same weights before it cuts the pool, and in a
+   project it reads matches past the pool for the project's own units, so they are not crowded
+   out by better-matching units of other projects. **Scope ranks; it never excludes**: a
+   highly relevant unit of another project can still be supplied, marked as such
+   (`GuidanceItem.scope`). Usage events record the project.
 
    Matching says what a request is about, not whether a unit holds for it, and most
    conditions are prose that `Context` cannot settle. An optional `Judge` therefore reads the
@@ -344,6 +409,13 @@ left unchanged. The counterexample is cited with a step span that exists. A revi
 rollback re-indexes the unit and redraws its `similar_to` edges, and consolidation re-measures
 guidance similarity before merging, since a merge keeps only the survivor's text.
 
+Consolidation is not bounded by project. Merging units of one project keeps the project; a
+merge or absorption across projects, or a region replaced jointly whose units come from several
+projects, yields general experience (the history notes "promoted to general"). `set_project`
+rescopes a unit by hand (operation `rescope`, versioned like any update); it changes no
+guidance, so `protect_authored` allows it. Deleting a project rescopes its units to general and
+moves its sessions outside any project.
+
 Safeguards: versioned history and `rollback(unit_id, version)`; `maintain(dry_run=True)` returns
 a `MaintenancePlan` without applying it; `protect_authored`; when a unit is revised or retired,
 units derived from it are flagged for review.
@@ -364,12 +436,9 @@ Retirement rests on reliability or on observed gain with enough observations on 
 never on disuse alone: a unit that is never supplied may simply be one that retrieval never
 offers. A unit retires on gain when its upper bound is at or below `max_retire_gain`; with a
 runner, a paired check confirms it first, and a check that finds a gain keeps the unit. A low
-success rate when applied only flags the unit for review. With `block_per_recipient` (the
-default), a unit whose gain is confidently none for one role or executor alone, under the same
-thresholds, is flagged `blocked_for:<role|executor>:<name>` and no longer supplied there, while
-other recipients keep receiving it; a rollback lifts the block. The structural diagnostics of
-section 12 report such units as `unreachable` over a representative query set; the first remedy
-for one is its index keys.
+success rate when applied only flags the unit for review. The structural diagnostics of
+section 12 report units that retrieval never offers as `unreachable` over a representative
+query set; the first remedy for one is its index keys.
 
 Retirement has three tiers (survey section 6.4), which save different costs and keep different
 routes back:
@@ -508,7 +577,6 @@ whether the learner sees that verdict.
 | `utilization_report` | 7.3.1 | (diagnostic) | consultations per gate, retrieved/selected/supplied/applied, proceeding without experience, cost; pool vs. delivery recall and missed consultations against annotations |
 | `replay` | 7.3.3 | (diagnostic) | one decision under the original unit, no unit, a checked replacement, and an irrelevant length-matched unit: net contribution, beyond presence, against replacement |
 | `compare_access` | 7.4.1-7.4.2 | fixed experience reuse | paired difference with standard error; tasks solved in both, only with, only without, neither; costs per condition, with a matched attempt budget for the control; preparation cost and its amortization over a stated number of uses |
-| `compare_placement` | 5.2.3 | (allocation) | when several agents share the library: each placement of experience on some roles against no experience and against every role |
 | `stream_comparison` | 7.5.2 | sustained improvement (compatible with, not proof of) | updating vs. frozen copy by window and within task families, regressions, update and run costs, repository state per window |
 | `checkpoint_audit` | 7.5.1 | sustained improvement | configurations from one start (no experience, fixed repository, repository updates, or mechanism variants) audited on shared tasks at common checkpoints with updates off: acquisition, retention, regressions, cost, repository state |
 | `mechanism_contrast` | 7.5.4 | improvement of the learning mechanism | from a shared-start audit of two different mechanisms: immediate difference before acquisition, each mechanism's gain, difference in differences, area under the checkpoint curve per unit of cost, which parts of the spec the revision changes, who produced it, and whether the units formed along the stream were formed under each configuration's own mechanism |

@@ -15,9 +15,11 @@ from agentexp.model import (
     Form,
     HistoryRecord,
     Origin,
+    Project,
     Relation,
     RelationType,
     Review,
+    Session,
     Status,
     Trajectory,
     UsageEvent,
@@ -120,6 +122,28 @@ class GraphStore(Protocol):
     def reviews(self, unit_id: str | None = None) -> list[Review]:
         """Oldest first; all of them without ``unit_id``."""
         ...
+
+    # projects and the web UI's sessions
+    def put_project(self, project: Project) -> None: ...
+
+    def get_project(self, project_id: str) -> Project | None: ...
+
+    def list_projects(self) -> list[Project]: ...
+
+    def delete_project(self, project_id: str) -> None: ...
+
+    def put_session(self, session: Session) -> None: ...
+
+    def get_session(self, session_id: str) -> Session | None: ...
+
+    def list_sessions(
+        self, *, project: str | None = None, unscoped: bool = False
+    ) -> list[Session]:
+        """Most recently updated first: a project's sessions, those outside any project
+        (``unscoped``), or all of them."""
+        ...
+
+    def delete_session(self, session_id: str) -> None: ...
 
     def get_meta(self, key: str) -> str | None: ...
 

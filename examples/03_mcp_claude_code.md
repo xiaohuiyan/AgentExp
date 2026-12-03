@@ -23,7 +23,9 @@ claude mcp add agentexp -- agentexp mcp --db ~/.agentexp/exp.db
 ```
 
 To form lessons with an LLM instead of the offline heuristics, add `--llm anthropic`
-(uses your Anthropic credentials) or `--llm openai:<model>@<base_url>`.
+(uses your Anthropic credentials), `--llm glm`, `--llm deepseek`, or
+`--llm openai:<model>@<base_url>`. By default maintenance admits what each recorded episode
+formed right away; `--no-auto-maintain` leaves the candidates for `agentexp maintain`.
 
 ## Register with Claude Desktop
 
@@ -50,6 +52,11 @@ The server sends these instructions to the client; you can repeat them in `CLAUD
 - When the task ends, call `exp_feedback` with each `usage_id`, the outcome, and the
   `unit_ids` you actually followed.
 - Then call `exp_record_trajectory` with your actions, observations, and the outcome.
+
+If one library serves several repositories, also tell the agent to pass the `project` (name or
+id) it works in to `exp_consult` and `exp_record_trajectory`: that project's experience ranks
+first, and what is learned is scoped to it. Create projects with
+`agentexp projects --add <name>`; an unknown project is ignored (general scope).
 
 Outcomes the agent reports about itself are recorded as self-assessed
 (`feedback_source="self"`). Pass `feedback_source="verifier"` when a test run or another

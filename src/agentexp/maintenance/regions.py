@@ -81,6 +81,7 @@ class ConditionFate(BaseModel):
 
 
 class _NewUnit(BaseModel):
+    title: str = ""
     text: str
     analysis: str = ""
     reasoning: str = ""
@@ -116,9 +117,11 @@ Units:
 
 {help}
 
+{title_help}
+
 Return JSON with:
-- "units": the new units, each {{"text", "analysis", "reasoning", "when", "conditions":
-  [{{"kind", "statement", "essential", "key"}}]}};
+- "units": the new units, each {{"title", "text", "analysis", "reasoning", "when", "conditions":
+  [{{"kind", "statement", "essential", "key", "excludes"}}]}};
 - "conditions": for EVERY condition of EVERY original unit, {{"source": unit id, "statement":
   the original statement, "fate": "preserved" | "changed" | "omitted", "into": index of the
   new unit or null, "note": why, required unless preserved}};
@@ -204,12 +207,15 @@ def propose(m: Maintainer, region: Region) -> tuple[RegionProposal | None, str]:
     originals = [m.store.get_unit(i) for i in region.unit_ids]
     if any(u is None or u.status != "admitted" for u in originals):
         return None, "region is no longer all admitted"
-    from agentexp.formation.base import CONDITION_KEY_HELP
+    from agentexp.formation.base import CONDITION_KEY_HELP, TITLE_HELP, language_help
 
+    prompt = _PROMPT.format(
+        units=_render(originals), help=CONDITION_KEY_HELP, title_help=TITLE_HELP
+    )
     try:
         out = complete_json(
             m.llm,
-            _PROMPT.format(units=_render(originals), help=CONDITION_KEY_HELP),
+            f"{prompt}\n\n{language_help(m.language)}",
             _RegionOut,
         )
     except LLMError:
@@ -277,7 +283,7 @@ def _render(units: list[ExperienceUnit]) -> str:
     lines = []
     for u in units:
         conditions = "; ".join(
-            f"{c.statement}{' (essential)' if c.essential else ''}" for c in u.conditions.items
+            f"{c.describe()}{' (essential)' if c.essential else ''}" for c in u.conditions.items
         )
         lines.append(
             f"- id {u.id}\n  guidance: {u.guidance_text()}\n  when: {u.conditions.when}\n"
@@ -321,6 +327,11 @@ def _check_mapping(originals: list[ExperienceUnit], out: _RegionOut) -> str | No
     return None
 
 
+def _common_project(units: list[ExperienceUnit]) -> str | None:
+    projects = {u.project for u in units}
+    return projects.pop() if len(projects) == 1 else None
+
+
 def _build(
     m: Maintainer, region: Region, originals: list[ExperienceUnit], out: _RegionOut
 ) -> list[ExperienceUnit]:
@@ -339,6 +350,7 @@ def _build(
         lineage = [i for u in sources for i in (u.id, *u.lineage)]
         units.append(
             ExperienceUnit(
+                title=new.title,
                 guidance=Lesson(text=new.text, analysis=new.analysis, reasoning=new.reasoning),
                 conditions=Conditions(
                     when=new.when, items=[c.to_condition() for c in new.conditions]
@@ -347,6 +359,8 @@ def _build(
                 reliability=Reliability(alpha=1.0 + len(trajectories)),
                 formed_by="region_consolidation",
                 task_family=region.task_family,
+                # One project's units stay in it; units of several projects yield general ones.
+                project=_common_project(sources or originals),
                 lineage=list(dict.fromkeys(lineage)),
                 producers=sorted({p for u in sources for p in u.producers}),
                 mechanism_id=m.store.mechanism_id,
@@ -356,7 +370,7 @@ def _build(
 
 
 def _key(t: CheckTask) -> tuple:
-    return (t.task, t.context.executor, t.context.role)
+    return (t.task, t.context.executor)
 
 
 def _uses(m: Maintainer, region: Region) -> list[CheckTask]:
@@ -365,7 +379,7 @@ def _uses(m: Maintainer, region: Region) -> list[CheckTask]:
     tasks: dict[tuple, CheckTask] = {}
     for event in reversed(m.store.list_usage()):
         if members & set(event.supplied):
-            t = CheckTask(event.task, Context(executor=event.executor, role=event.role))
+            t = CheckTask(event.task, Context(executor=event.executor))
             tasks.setdefault(_key(t), t)
         if len(tasks) >= m.policy.region_max_tasks:
             break

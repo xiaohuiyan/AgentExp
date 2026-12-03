@@ -5,12 +5,14 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from agentexp.formation.base import (
+    ANALYSIS_HELP,
     CONDITION_KEY_HELP,
-    REASONING_HELP,
+    DEFAULT_LANGUAGE,
     ConditionOut,
     FormationContext,
     FormationResult,
     ReasonedOut,
+    language_help,
     modifies_environment,
     normalize_error,
     write_permission,
@@ -52,8 +54,9 @@ class CorrectiveFormer:
 
     name = "corrective"
 
-    def __init__(self, llm: LLM | None = None) -> None:
+    def __init__(self, llm: LLM | None = None, *, language: str = DEFAULT_LANGUAGE) -> None:
         self.llm = llm
+        self.language = language
 
     def form(self, trajectory: Trajectory, context: FormationContext) -> FormationResult:
         result = FormationResult()
@@ -89,13 +92,22 @@ class CorrectiveFormer:
         fixing = steps[repair.fix_step].action
         diagnosis = [s.action for s in steps[repair.error_step + 1 : repair.fix_step]]
         reliability = Reliability(label_source=trajectory.label_source())
+        zh = self.language == "zh"
         failure = ExperienceUnit(
             guidance=Precedent(
                 trajectory_id=trajectory.id,
                 step_span=(repair.error_step, repair.error_step),
-                summary=f"Running `{failed}` failed with: {repair.error}",
+                summary=(
+                    f"运行 `{failed}` 失败：{repair.error}"
+                    if zh
+                    else f"Running `{failed}` failed with: {repair.error}"
+                ),
             ),
-            conditions=Conditions(when=f"after `{failed}` fails with an error like: {signature}"),
+            conditions=Conditions(
+                when=f"`{failed}` 以类似错误失败之后：{signature}"
+                if zh
+                else f"after `{failed}` fails with an error like: {signature}"
+            ),
             evidence=[
                 EvidenceRef(
                     trajectory_id=trajectory.id,
@@ -109,21 +121,29 @@ class CorrectiveFormer:
             formed_by=self.name,
             task_family=trajectory.task_family,
         )
-        text = (
-            f"When `{failed}` fails with an error like `{signature}`, "
-            f"the change that resolved it was `{fixing}`"
-        )
-        if diagnosis:
-            text += f", after diagnosing with: {'; '.join(diagnosis)}"
-        text += f". Confirm by rerunning `{failed}`."
-        when = f"an error like: {signature}"
+        if zh:
+            text = f"当 `{failed}` 以类似 `{signature}` 的错误失败时，解决它的改动是 `{fixing}`"
+            if diagnosis:
+                text += f"，此前的诊断步骤：{'; '.join(diagnosis)}"
+            text += f"。重新运行 `{failed}` 进行确认。"
+            when = f"出现类似错误：{signature}"
+        else:
+            text = (
+                f"When `{failed}` fails with an error like `{signature}`, "
+                f"the change that resolved it was `{fixing}`"
+            )
+            if diagnosis:
+                text += f", after diagnosing with: {'; '.join(diagnosis)}"
+            text += f". Confirm by rerunning `{failed}`."
+            when = f"an error like: {signature}"
         # The lesson still informs a diagnosis where the fix cannot be made, so the
         # permission it assumes is stated but not essential.
         conditions: list = (
-            [write_permission(essential=False)] if modifies_environment(fixing) else []
+            [write_permission(False, self.language)] if modifies_environment(fixing) else []
         )
         derived = False
-        analysis = reasoning = ""
+        analysis = ""
+        title = ""
         confirm = steps[repair.confirm_step].action
         if self.llm is not None:
             prompt = (
@@ -134,19 +154,19 @@ class CorrectiveFormer:
                 f"Error (step {repair.error_step}): {repair.error}\n"
                 f"Change that resolved it (step {repair.fix_step}): {fixing}\n"
                 f"Confirmation (step {repair.confirm_step}): {confirm}\n\n"
-                f"{REASONING_HELP} Here the analysis explains why the error occurred and why "
-                "the change resolved it; the reasoning, how to tell this cause from others that "
-                "produce the same error.\n\n"
-                f"{CONDITION_KEY_HELP}"
+                f"{ANALYSIS_HELP} Here the analysis explains why the error occurred and why "
+                "the change resolved it.\n\n"
+                f"{CONDITION_KEY_HELP}\n\n{language_help(self.language)}"
             )
             out = complete_json(self.llm, prompt, _CorrectionOut)
             if out is not None:
-                text, when = out.text, out.when
-                analysis, reasoning = out.analysis, out.reasoning
+                title, text, when = out.title, out.text, out.when
+                analysis = out.analysis  # one run: decision reasoning is not asked for
                 conditions = [c.to_condition() for c in out.conditions]
                 derived = True
         fix = ExperienceUnit(
-            guidance=Lesson(text=text, analysis=analysis, reasoning=reasoning),
+            title=title,
+            guidance=Lesson(text=text, analysis=analysis),
             conditions=Conditions(when=when, items=conditions),
             evidence=[
                 EvidenceRef(

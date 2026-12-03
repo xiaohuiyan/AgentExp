@@ -14,6 +14,7 @@ from fastapi.testclient import TestClient  # noqa: E402
 
 from agentexp import ExperienceLibrary  # noqa: E402
 from agentexp.llm.base import ScriptedLLM  # noqa: E402
+from agentexp.model import Trajectory  # noqa: E402
 from agentexp.web import create_app  # noqa: E402
 
 TASK = (
@@ -93,7 +94,7 @@ def test_disagreeing_verdicts_are_flagged_and_learning_can_skip_admission(seeded
 
 
 def test_judging_and_learning_close_the_loop(seeded, lib):
-    data = seeded.post("/api/compare", json={"task": TASK, "task_family": "python-test-repair"}).json()
+    data = seeded.post("/api/compare", json={"task": TASK}).json()
     cid = data["id"]
     assert seeded.post("/api/learn", json={"compare_id": cid}).status_code == 422
 
@@ -106,7 +107,8 @@ def test_judging_and_learning_close_the_loop(seeded, lib):
     left = seeded.post("/api/judge", json={"compare_id": cid, "side": "left", "auto": True}).json()
     assert left["success"] is False and left["source"] == "model"
 
-    learned = seeded.post("/api/learn", json={"compare_id": cid}).json()
+    learned = seeded.post("/api/learn", json={"compare_id": cid,
+                                              "task_family": data["suggested_family"]}).json()
     assert learned["formed"] and learned["decisions"]
     assert lib.store.list_usage()[-1].trajectory_id is not None
     assert seeded.post("/api/learn", json={"compare_id": cid}).status_code == 409
@@ -154,6 +156,23 @@ def test_trajectories_are_formed_from_pasted_json(client, lib):
     assert ok.status_code == 200
     bad = client.post("/api/trajectories", json={"content": "not json"})
     assert bad.status_code == 422
+
+
+def test_experience_is_formed_from_stored_trajectories(client, lib):
+    steps = [{"action": "run: pip install -e .", "observation": "installed"}]
+    first = lib.add_trajectory(Trajectory(task="Fix the tests", steps=steps, outcome="success"))
+    lib.add_trajectory(Trajectory(task="Read: notes", steps=steps, tags=["document"]))
+    lib.add_trajectory(Trajectory(task="Withdrawn", steps=steps, tags=["invalidated"]))
+    [listed] = client.get("/api/trajectories").json()["trajectories"]
+    assert listed["id"] == first.id and listed["units"] == 0
+    assert client.get("/api/trajectories?outcome=failure").json()["trajectories"] == []
+    assert client.get("/api/trajectories?q=nothing").json()["trajectories"] == []
+    data = client.post("/api/trajectories/form", json={"ids": [first.id]}).json()
+    assert data["formed"] and data["decisions"]
+    [listed] = client.get("/api/trajectories?project=general").json()["trajectories"]
+    assert listed["units"] > 0
+    assert client.post("/api/trajectories/form", json={"ids": ["traj_nope"]}).status_code == 404
+    assert client.post("/api/trajectories/form", json={"ids": []}).status_code == 422
 
 
 def test_maintenance_previews_before_applying(client, lib):
@@ -384,6 +403,37 @@ def test_unreadable_documents_are_refused(reading_client):
     assert url.status_code == 422 and "http" in url.json()["detail"]
 
 
+def test_skills_are_loaded_and_distilled(reading_client, tmp_path):
+    lib, client = reading_client
+    folder = tmp_path / "triage"
+    folder.mkdir()
+    (folder / "SKILL.md").write_text(
+        f"---\nname: triage\n---\n\n{ARTICLE}",
+        encoding="utf-8",
+    )
+    [skill] = client.post("/api/skills/load", json={"path": str(tmp_path)}).json()["skills"]
+    assert skill["name"] == "triage" and lib.units() == []  # loading changes nothing
+    request = {k: skill[k] for k in ("files", "location", "folder")}
+    data = client.post("/api/skills/learn", json=request).json()
+    assert data["document"]["kind"] == "skill"
+    [unit] = data["formed"]
+    assert unit["source"] == "skill:triage" and unit["status"] == "admitted"
+    assert "not yet observed" in data["decisions"][0]["reason"]
+    assert unit["evidence"][0]["document"]["source"] == skill["location"]
+    whole = client.post("/api/skills/learn", json={**request, "whole": True, "maintain": False})
+    assert [u["source"].split(":")[0] for u in whole.json()["formed"]] == ["skill", "skills"]
+
+
+def test_unloadable_skills_are_refused(reading_client, tmp_path):
+    _, client = reading_client
+    assert client.post("/api/skills/load", json={"path": str(tmp_path)}).status_code == 422
+    assert client.post("/api/skills/load", json={"kind": "file"}).status_code == 422
+    bad = {"kind": "url", "url": "ftp://example.org/SKILL.md"}
+    assert client.post("/api/skills/load", json=bad).status_code == 422
+    empty = {"files": {}, "location": "x"}
+    assert client.post("/api/skills/learn", json=empty).status_code == 422
+
+
 # --- settings ---------------------------------------------------------------------------------
 
 
@@ -513,3 +563,138 @@ def test_a_missing_key_is_named_before_any_client_is_built(tmp_path, monkeypatch
         default_factory(
             UISettings(db=str(tmp_path / "x.db"), llm_provider="deepseek", embedder_provider="aliyun")
         )
+
+
+# --- projects and sessions ---------------------------------------------------------------------
+
+
+def test_sessions_are_stored_by_project_and_resume_after_a_reload(seeded, lib):
+    project = seeded.post("/api/projects", json={"name": "inventory"}).json()
+    data = seeded.post("/api/compare", json={"task": TASK, "project": project["id"]}).json()
+    sid, cid = data["session_id"], data["id"]
+    assert data["project"] == project["id"]
+    assert lib.store.get_usage(lib.store.list_usage()[-1].id).project == project["id"]
+
+    # Another turn in the same session keeps its project, whatever the page sends.
+    again = seeded.post("/api/compare", json={"task": TASK, "session_id": sid}).json()
+    assert again["session_id"] == sid and again["project"] == project["id"]
+    loose = seeded.post("/api/compare", json={"task": TASK}).json()
+    assert loose["project"] is None and loose["session_id"] != sid
+
+    assert [s["id"] for s in seeded.get(f"/api/sessions?project={project['id']}").json()] == [sid]
+    assert [s["id"] for s in seeded.get("/api/sessions?project=none").json()] == [
+        loose["session_id"]
+    ]
+
+    # A fresh app over the same library: judging and learning work from the stored turn.
+    fresh = TestClient(create_app(lib, Model(model), provider="scripted"))
+    stored = fresh.get(f"/api/sessions/{sid}").json()
+    assert [t["id"] for t in stored["turns"]] == [cid, again["id"]]
+    assert stored["turns"][0]["data"]["right"]["guidance"]["items"]
+    assert "answers" not in stored["turns"][0]
+    judged = fresh.post("/api/judge", json={"compare_id": cid, "session_id": sid,
+                                            "side": "right", "success": True})
+    assert judged.status_code == 200
+    learned = fresh.post("/api/learn", json={"compare_id": cid, "session_id": sid}).json()
+    assert learned["formed"]
+    assert {lib.get(u["id"]).project for u in learned["formed"]} == {project["id"]}
+    turn = fresh.get(f"/api/sessions/{sid}").json()["turns"][0]
+    assert turn["judgements"]["right"]["success"] and turn["learned"]["formed"]
+    assert fresh.post("/api/learn", json={"compare_id": cid}).status_code == 409
+
+
+def test_supplied_guidance_says_whose_experience_it_is(seeded, lib):
+    project = seeded.post("/api/projects", json={"name": "inventory"}).json()
+    data = seeded.post("/api/compare", json={"task": TASK, "project": project["id"]}).json()
+    assert {i["scope"] for i in data["right"]["guidance"]["items"]} == {"general"}
+
+
+def test_units_are_filtered_and_rescoped_by_project(seeded, lib):
+    project = seeded.post("/api/projects", json={"name": "inventory"}).json()
+    unit_id = seeded.get("/api/units?status=admitted").json()[0]["id"]
+    summary = seeded.patch(f"/api/units/{unit_id}/project",
+                           json={"project": project["id"]}).json()
+    assert summary["project"] == project["id"]
+    assert [u["id"] for u in seeded.get(f"/api/units?project={project['id']}").json()] == [unit_id]
+    assert unit_id not in {u["id"] for u in seeded.get("/api/units?project=general").json()}
+    cards = seeded.get(f"/api/experience?project={project['id']}").json()["groups"]
+    assert [c["id"] for g in cards for c in g["units"]] == [unit_id]
+    assert seeded.get("/api/projects").json()[0]["units"] == 1
+    history = seeded.get(f"/api/units/{unit_id}").json()["history"]
+    assert history[-1]["operation"] == "rescope"
+    assert seeded.patch(f"/api/units/{unit_id}/project",
+                        json={"project": "proj_missing"}).status_code == 404
+
+
+def test_deleting_a_project_keeps_its_sessions_and_experience(seeded, lib):
+    project = seeded.post("/api/projects", json={"name": "inventory"}).json()
+    sid = seeded.post("/api/compare", json={"task": TASK, "project": project["id"]}).json()[
+        "session_id"
+    ]
+    unit_id = seeded.get("/api/units").json()[0]["id"]
+    seeded.patch(f"/api/units/{unit_id}/project", json={"project": project["id"]})
+    renamed = seeded.patch(f"/api/projects/{project['id']}", json={"name": "inv"}).json()
+    assert renamed["name"] == "inv" and renamed["sessions"] == 1
+    assert seeded.delete(f"/api/projects/{project['id']}").status_code == 200
+    assert seeded.get("/api/projects").json() == []
+    assert seeded.get(f"/api/sessions/{sid}").json()["project"] is None
+    assert lib.get(unit_id).project is None
+
+
+def test_sessions_are_created_renamed_moved_and_deleted(client):
+    project = client.post("/api/projects", json={"name": "inventory"}).json()
+    sess = client.post("/api/sessions", json={"project": project["id"], "title": "draft"}).json()
+    moved = client.patch(f"/api/sessions/{sess['id']}",
+                         json={"title": "renamed", "move": True, "project": None}).json()
+    assert moved["title"] == "renamed" and moved["project"] is None
+    assert client.post("/api/sessions", json={"project": "proj_missing"}).status_code == 404
+    assert client.delete(f"/api/sessions/{sess['id']}").status_code == 200
+    assert client.get(f"/api/sessions/{sess['id']}").status_code == 404
+
+
+def test_imports_can_be_scoped_to_a_project(client, lib, reading_client):
+    project = client.post("/api/projects", json={"name": "inventory"}).json()
+    trajectory = {
+        "task": "Make the failing tests pass",
+        "steps": [
+            {"action": "run: pytest", "observation": "ModuleNotFoundError: No module named 'yaml'",
+             "error": "ModuleNotFoundError: No module named 'yaml'"},
+            {"action": "run: pip install -e .", "observation": "installed"},
+            {"action": "run: pytest", "observation": "3 passed"},
+        ],
+        "outcome": "success",
+    }
+    data = client.post("/api/trajectories", json={"content": json.dumps(trajectory),
+                                                  "project": project["id"]}).json()
+    assert lib.store.get_trajectory(data["trajectory_id"]).project == project["id"]
+    assert {lib.get(u["id"]).project for u in data["formed"]} == {project["id"]}
+
+    reader, rclient = reading_client
+    other = rclient.post("/api/projects", json={"name": "docs"}).json()
+    read = rclient.post("/api/documents", json={"text": ARTICLE, "project": other["id"]}).json()
+    assert {reader.get(u["id"]).project for u in read["formed"]} == {other["id"]}
+    assert rclient.post("/api/documents", json={"text": ARTICLE,
+                                                "project": "proj_missing"}).status_code == 404
+
+
+def test_reading_reports_progress_while_it_runs(reading_client, monkeypatch):
+    _, client = reading_client
+    seen = []
+    original = ExperienceLibrary.learn_from_document
+
+    def spy(self, document, **kwargs):
+        report = kwargs["progress"]
+
+        def record(stage, done=0, total=0):
+            report(stage, done, total)
+            seen.append(client.get("/api/progress/p1").json())
+
+        return original(self, document, **{**kwargs, "progress": record})
+
+    monkeypatch.setattr(ExperienceLibrary, "learn_from_document", spy)
+    res = client.post("/api/documents", json={"text": ARTICLE, "progress_id": "p1"})
+    assert res.status_code == 200
+    assert seen[0] == {"stage": "read", "done": 0, "total": 1}
+    assert {"stage": "read", "done": 1, "total": 1} in seen
+    assert seen[-1]["stage"] == "review" and seen[-1]["done"] == seen[-1]["total"] > 0
+    assert client.get("/api/progress/p1").json()["stage"] is None

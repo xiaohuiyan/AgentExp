@@ -148,9 +148,9 @@ def _candidate(n: int, item: Selected) -> str:
         f"[E{n}] {_LABEL[unit.form]} (reliability {unit.reliability.mean:.2f})",
         f"Applies when: {unit.conditions.when}",
     ]
-    lines += [f"- {check.condition.statement} ({_STATUS[check.status]})" for check in item.checks]
+    lines += [f"- {check.condition.describe()} ({_STATUS[check.status]})" for check in item.checks]
     lines.append("Guidance:")
-    lines.extend(f"  {line}" for line in unit.guidance_text().splitlines())
+    lines.extend(f"  {line}" for line in (item.text or unit.guidance_text()).splitlines())
     if unit.reminder:
         lines.append(f"Reminder: {unit.reminder}")
     return "\n".join(lines)

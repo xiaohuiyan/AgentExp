@@ -197,20 +197,24 @@ const fmt = (n, d = 2) => (n === null || n === undefined ? "–" : Number(n).toF
 const pct = (n) => (n === null || n === undefined ? "–" : `${Math.round(n * 100)}%`);
 const tokens = (cost) => (cost ? (cost.input_tokens || 0) + (cost.output_tokens || 0) : 0);
 const short = (text, n = 160) => (text.length > n ? text.slice(0, n) + "…" : text);
-const list = (value) => (value || "").split(",").map((s) => s.trim()).filter(Boolean);
+function shortExpandable(text, n = 240) {
+  const s = String(text || "");
+  if (s.length <= n) return s;
+  let expanded = false;
+  const content = document.createTextNode(short(s, n));
+  const btn = h("button", {
+    class: "text-toggle", type: "button",
+    onclick: () => {
+      expanded = !expanded;
+      content.textContent = expanded ? s : short(s, n);
+      btn.textContent = t(expanded ? "common.collapse" : "common.expand");
+    },
+  }, t("common.expand"));
+  return h("span", {}, content, btn);
+}
 
 function unitLink(id) {
   return h("a", { class: "link mono", href: "#", onclick: (e) => { e.preventDefault(); openUnit(id); } }, id);
-}
-
-function contextFrom(prefix) {
-  const permissions = list($(`#${prefix}-permissions`).value);
-  return {
-    executor: $(`#${prefix}-executor`).value.trim() || null,
-    role: $(`#${prefix}-role`).value.trim() || null,
-    task_family: $(`#${prefix}-family`).value.trim() || null,
-    permissions: permissions.length ? permissions : null,
-  };
 }
 
 function table(headers, rows) {
@@ -246,18 +250,25 @@ async function refreshStatus() {
 // session; the library keeps what is learned from them.
 
 state.turns = [];
+state.session = { id: null, project: null };
+state.projects = [];
+state.sessions = [];
+const PROJECT_KEY = "agentexp.project";
+const OPEN_PROJECTS_KEY = "agentexp.openProjects";
+state.currentProject = localStorage.getItem(PROJECT_KEY) || null;
+state.openProjects = new Set(JSON.parse(localStorage.getItem(OPEN_PROJECTS_KEY) || "[]"));
 
 const SUGGESTIONS = [
-  { title: "compare.inventory", task: "Make the failing tests of the inventory service pass: pytest fails with ModuleNotFoundError: No module named 'yaml'", family: "python-test-repair" },
-  { title: "compare.release", task: "Publish version 2.0.0 of the docs-site package", family: "python-release" },
-  { title: "compare.billing", task: "The billing service tests fail with ModuleNotFoundError: No module named 'stripe'. Fix it.", family: "python-test-repair" },
+  { title: "compare.inventory", task: "Make the failing tests of the inventory service pass: pytest fails with ModuleNotFoundError: No module named 'yaml'" },
+  { title: "compare.release", task: "Publish version 2.0.0 of the docs-site package" },
+  { title: "compare.billing", task: "The billing service tests fail with ModuleNotFoundError: No module named 'stripe'. Fix it." },
 ];
 
 function renderSuggestions() {
   $("#cmp-suggestions").replaceChildren(...SUGGESTIONS.map((s) => h("button", {
     class: "suggestion", title: s.task,
-    onclick: () => { $("#cmp-task").value = s.task; $("#cmp-family").value = s.family; autosize(); updateOptionsCount(); $("#cmp-task").focus(); },
-  }, t(s.title), h("small", {}, s.family))));
+    onclick: () => { $("#cmp-task").value = s.task; autosize(); $("#cmp-task").focus(); },
+  }, t(s.title))));
 }
 
 function autosize() {
@@ -266,37 +277,28 @@ function autosize() {
   el.style.height = `${Math.min(el.scrollHeight, window.innerHeight * 0.22)}px`;
 }
 
-function updateOptionsCount() {
-  const n = ["executor", "role", "family", "permissions", "reference"]
-    .filter((k) => $(`#cmp-${k}`).value.trim()).length;
-  const count = $("#cmp-options-count");
-  count.textContent = n;
-  count.classList.toggle("hidden", !n);
-}
-
 async function runCompare() {
   const task = $("#cmp-task").value.trim();
   if (!task) return $("#cmp-task").focus();
-  const context = contextFrom("cmp");
-  const turn = { task, context, reference: $("#cmp-reference").value, data: null, judgements: {}, draftFeedback: {}, learned: null };
-  turn.el = $("#turn-template").content.firstElementChild.cloneNode(true);
-  applyI18n(turn.el);
-  state.turns.push(turn);
-  $("#cmp-empty").classList.add("hidden");
-  $("#thread").append(turn.el);
+  const turn = addTurn({ task, data: null, judgements: {}, learned: null });
   $("#cmp-task").value = "";
   autosize();
-  renderTurn(turn);
-  renderHistory();
   scrollToTurn(turn);
   const button = $("#cmp-run");
   const busyHint = $("#cmp-busy");
   button.disabled = true;
   busyHint.textContent = t("compare.running");
   try {
-    turn.data = await api("/api/compare", { task, ...context });
-    $("[data-learn-family]", turn.el).value = turn.data.suggested_family || context.task_family || "";
+    turn.data = await api("/api/compare", {
+      task, session_id: state.session.id, project: state.session.project,
+    });
+    $("[data-learn-family]", turn.el).value = turn.data.suggested_family || "";
+    if (!state.session.id) {
+      state.session.id = turn.data.session_id;
+      renderComposerProject();
+    }
     refreshStatus();
+    loadSessions();
   } catch (err) {
     turn.error = err.message;
   } finally {
@@ -310,22 +312,261 @@ function scrollToTurn(turn) {
   turn.el.scrollIntoView({ behavior: matchMedia("(prefers-reduced-motion: reduce)").matches ? "instant" : "smooth", block: "start" });
 }
 
+function addTurn(turn) {
+  turn.draftFeedback = turn.draftFeedback || {};
+  turn.el = $("#turn-template").content.firstElementChild.cloneNode(true);
+  applyI18n(turn.el);
+  state.turns.push(turn);
+  $("#cmp-empty").classList.add("hidden");
+  $("#thread").append(turn.el);
+  renderTurn(turn);
+  return turn;
+}
+
+// --- projects and sessions (sidebar) --------------------------------------------------------
+// Sessions are stored in the library, grouped by project; a session outside any project
+// consults general experience first.
+
+const ICON_FOLDER = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>';
+const ICON_CARET = '<svg class="caret" viewBox="0 0 24 24" aria-hidden="true"><path d="M9 6l6 6-6 6"/></svg>';
+const ICON_PLUS = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>';
+const ICON_DOTS = '<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="5" cy="12" r="1.5"/><circle cx="12" cy="12" r="1.5"/><circle cx="19" cy="12" r="1.5"/></svg>';
+const ICON_X = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6L6 18M6 6l12 12"/></svg>';
+
+function svgButton(svg, attrs, ...children) {
+  const button = h("button", { type: "button", ...attrs }, ...children);
+  button.insertAdjacentHTML("afterbegin", svg); // static markup defined above, never data
+  return button;
+}
+
+const projectName = (id) => {
+  const p = state.projects.find((x) => x.id === id);
+  return p ? p.name : id;
+};
+
+async function loadProjects() {
+  try {
+    state.projects = await api("/api/projects");
+  } catch (err) {
+    return toast(err.message, true);
+  }
+  if (state.currentProject && !state.projects.some((p) => p.id === state.currentProject)) setCurrentProject(null);
+  if (state.session.project && !state.projects.some((p) => p.id === state.session.project)) state.session.project = null;
+  fillProjectSelects();
+  renderHistory();
+}
+
+async function loadSessions() {
+  try {
+    state.sessions = await api("/api/sessions");
+  } catch (err) {
+    return toast(err.message, true);
+  }
+  renderHistory();
+}
+
+function setCurrentProject(id) {
+  state.currentProject = id || null;
+  if (id) localStorage.setItem(PROJECT_KEY, id);
+  else localStorage.removeItem(PROJECT_KEY);
+}
+
+function toggleProject(id, open) {
+  const isOpen = open === undefined ? !state.openProjects.has(id) : open;
+  if (isOpen) state.openProjects.add(id); else state.openProjects.delete(id);
+  localStorage.setItem(OPEN_PROJECTS_KEY, JSON.stringify([...state.openProjects]));
+  renderHistory();
+}
+
+function sessionRow(sess) {
+  const active = sess.id === state.session.id;
+  return h("div", { class: `session-row${active ? " active" : ""}` },
+    h("button", {
+      class: "history-item", title: sess.title || t("nav.untitled"),
+      "aria-current": active ? "true" : null,
+      onclick: () => openSession(sess.id),
+    }, sess.title || t("nav.untitled")),
+    svgButton(ICON_X, {
+      class: "icon-btn", title: t("nav.deleteSession"), "aria-label": t("nav.deleteSession"),
+      onclick: () => deleteSession(sess),
+    }));
+}
+
+function projectNode(p, sessions) {
+  const open = state.openProjects.has(p.id);
+  const current = state.currentProject === p.id;
+  const caret = svgButton(ICON_CARET, {
+    class: "project-toggle", "aria-expanded": String(open), "aria-label": p.name,
+    onclick: () => toggleProject(p.id),
+  });
+  const name = h("button", {
+    class: "project-name", type: "button", title: p.description || p.name,
+    onclick: () => {
+      setCurrentProject(p.id);
+      if (!state.session.id) state.session.project = p.id;
+      if (!open) toggleProject(p.id, true);
+      else renderHistory();
+      renderComposerProject();
+    },
+  }, h("span", {}, p.name));
+  name.insertAdjacentHTML("afterbegin", ICON_FOLDER); // static markup
+  return h("div", { class: `project${open ? " open" : ""}` },
+    h("div", { class: `project-head${current ? " current" : ""}` },
+      caret,
+      name,
+      svgButton(ICON_PLUS, { class: "icon-btn", title: t("nav.newInProject"), "aria-label": t("nav.newInProject"),
+        onclick: () => { toggleProject(p.id, true); newSession(p.id); } }),
+      svgButton(ICON_DOTS, { class: "icon-btn", title: t("project.edit"), "aria-label": t("project.edit"),
+        onclick: () => openProjectDialog(p) })),
+    h("div", { class: "project-sessions" },
+      sessions.length ? sessions.map(sessionRow) : h("div", { class: "history-empty" }, t("nav.historyEmpty"))));
+}
+
 function renderHistory() {
   const box = $("#history");
-  if (!state.turns.length) return box.replaceChildren(h("div", { class: "history-empty" }, t("nav.historyEmpty")));
-  box.replaceChildren(...state.turns.slice().reverse().map((turn) => h("button", {
-    class: "history-item", title: turn.task,
-    onclick: () => { showTab("compare"); scrollToTurn(turn); closeSidebar(); },
-  }, turn.task)));
+  if (!box) return;
+  const byProject = new Map();
+  for (const sess of state.sessions) {
+    const key = sess.project || "";
+    if (!byProject.has(key)) byProject.set(key, []);
+    byProject.get(key).push(sess);
+  }
+  const loose = byProject.get("") || [];
+  box.replaceChildren(
+    ...state.projects.map((p) => projectNode(p, byProject.get(p.id) || [])),
+    h("div", { class: "nav-label" }, t("nav.noProject")),
+    loose.length ? h("div", {}, loose.map(sessionRow)) : h("div", { class: "history-empty" }, t("nav.historyEmpty")),
+  );
+}
+
+async function openSession(id) {
+  let sess;
+  try {
+    sess = await api(`/api/sessions/${encodeURIComponent(id)}`);
+  } catch (err) {
+    toast(err.message, true);
+    return loadSessions();
+  }
+  clearThread();
+  state.session = { id: sess.id, project: sess.project };
+  setCurrentProject(sess.project);
+  for (const stored of sess.turns) {
+    const turn = addTurn({
+      task: stored.task,
+      data: stored.data, judgements: stored.judgements || {}, learned: stored.learned || null,
+    });
+    if (turn.data) $("[data-learn-family]", turn.el).value = turn.data.suggested_family || "";
+  }
+  if (!sess.turns.length) $("#cmp-empty").classList.remove("hidden");
+  renderComposerProject();
+  renderHistory();
+  showTab("compare");
+  const last = state.turns[state.turns.length - 1];
+  if (last) scrollToTurn(last);
+}
+
+async function deleteSession(sess) {
+  if (!confirm(t("nav.deleteSessionConfirm", { title: sess.title || t("nav.untitled") }))) return;
+  try {
+    await api(`/api/sessions/${encodeURIComponent(sess.id)}`, undefined, "DELETE");
+  } catch (err) {
+    return toast(err.message, true);
+  }
+  if (state.session.id === sess.id) newSession(sess.project);
+  loadSessions();
+}
+
+function clearThread() {
+  state.turns.forEach((turn) => turn.el.remove());
+  state.turns = [];
+  $("#cmp-empty").classList.remove("hidden");
+}
+
+// The composer's project: chosen for a new session; fixed once the session has a turn.
+function renderComposerProject() {
+  const select = $("#cmp-project");
+  if (!select) return;
+  select.value = state.session.project || "";
+  select.disabled = Boolean(state.session.id);
+  select.closest("label").title = state.session.id ? t("project.fixedHint") : t("project.pickHint");
+}
+
+function fillProjectSelects() {
+  document.querySelectorAll("select[data-project-select]").forEach((select) => {
+    const mode = select.dataset.projectSelect;
+    const before = select.value;
+    const options = [];
+    if (mode === "filter") options.push(h("option", { value: "" }, t("project.all")), h("option", { value: "general" }, t("project.general")));
+    else options.push(h("option", { value: "" }, mode === "none" ? t("project.none") : t("project.general")));
+    options.push(...state.projects.map((p) => h("option", { value: p.id }, p.name)));
+    select.replaceChildren(...options);
+    const wanted = select.id === "cmp-project" ? state.session.project || ""
+      : mode === "general" && !select.dataset.touched ? state.currentProject || ""
+      : before;
+    select.value = [...select.options].some((o) => o.value === wanted) ? wanted : "";
+  });
+  renderComposerProject();
+}
+
+function openProjectDialog(project) {
+  const dialog = $("#project-dialog");
+  state.editingProject = project || null;
+  $("#project-dialog-title").textContent = project ? t("project.edit") : t("nav.newProject");
+  $("#pj-name").value = project ? project.name : "";
+  $("#pj-description").value = project ? project.description : "";
+  $("#pj-path").value = project ? project.path || "" : "";
+  $("#pj-delete").classList.toggle("hidden", !project);
+  dialog.showModal();
+  $("#pj-name").focus();
+}
+
+async function saveProject(e) {
+  e.preventDefault();
+  const body = {
+    name: $("#pj-name").value.trim(),
+    description: $("#pj-description").value.trim(),
+    path: $("#pj-path").value.trim() || null,
+  };
+  if (!body.name) return $("#pj-name").focus();
+  const editing = state.editingProject;
+  const saved = await busy($("#pj-save"), () => editing
+    ? api(`/api/projects/${encodeURIComponent(editing.id)}`, { ...body, path: body.path || "" }, "PATCH")
+    : api("/api/projects", body));
+  if (!saved) return;
+  $("#project-dialog").close();
+  if (!editing) {
+    setCurrentProject(saved.id);
+    state.openProjects.add(saved.id);
+    localStorage.setItem(OPEN_PROJECTS_KEY, JSON.stringify([...state.openProjects]));
+    if (!state.session.id) state.session.project = saved.id;
+  }
+  await loadProjects();
+}
+
+async function deleteProject() {
+  const p = state.editingProject;
+  if (!p || !confirm(t("project.deleteConfirm", { name: p.name }))) return;
+  const done = await busy($("#pj-delete"), () => api(`/api/projects/${encodeURIComponent(p.id)}`, undefined, "DELETE"));
+  if (!done) return;
+  $("#project-dialog").close();
+  if (state.session.project === p.id) state.session.project = null;
+  if (state.currentProject === p.id) setCurrentProject(null);
+  toast(t("project.deleted", { name: p.name }));
+  await loadProjects();
+  loadSessions();
+  if (state.tab === "experience") loadExperience();
+  if (state.tab === "library") loadLibrary();
 }
 
 function renderTurn(turn) {
   const el = turn.el;
-  const c = turn.context;
   $("[data-task]", el).textContent = turn.task;
-  $("[data-context]", el).replaceChildren(
-    ...[c.task_family, c.executor, c.role && `role:${c.role}`, ...(c.permissions || []).map((p) => `permission:${p}`)]
-      .filter(Boolean).map((x) => badge(x)));
+  const refEl = $("[data-ref]", el);
+  if (refEl) {
+    const refText = (turn.reference || "").trim();
+    refEl.classList.toggle("hidden", !refText);
+    refEl.textContent = refText ? `${t("compare.reference")}: ${refText}` : "";
+  }
   const d = turn.data;
   $("[data-pending]", el).classList.toggle("hidden", Boolean(d || turn.error));
   if (turn.error) {
@@ -373,7 +614,9 @@ function renderGuidance(turn) {
     h("span", { class: "step" }, `${t("compare.selected")} ${f.selected}`), "→",
     h("span", { class: "step" }, `${t("compare.supplied")} ${f.supplied}`));
   $("[data-items]", box).replaceChildren(...g.items.map((item) => h("div", { class: "item" },
-    h("div", {}, badge(t(`form.${item.form}`), "accent"), unitLink(item.unit_id)),
+    h("div", {}, badge(t(`form.${item.form}`), "accent"),
+      state.projects.length && item.scope ? badge(t(`scope.${item.scope}`), `scope-${item.scope}`) : "",
+      unitLink(item.unit_id)),
     h("div", { class: "text" }, item.text),
     h("div", { class: "sub" }, `${t("col.when")}: ${item.when} · ${t("col.reliability")} ${fmt(item.reliability)}`),
     item.open_checks.length ? h("div", { class: "sub" }, `⚑ ${item.open_checks.join("; ")}`) : "")));
@@ -414,7 +657,7 @@ function renderJudge(turn, side, root) {
   const send = (button, body) => busy(button, async () => {
     allButtons.forEach((b) => { b.disabled = true; });
     try {
-      const res = await api("/api/judge", { compare_id: turn.data.id, side, ...body });
+      const res = await api("/api/judge", { compare_id: turn.data.id, session_id: state.session.id, side, ...body });
       turn.judgements[side] = res;
       if (!body.auto) turn.draftFeedback[side] = "";
       if (res.conflict) $("[data-learn-admit]", turn.el).checked = false;
@@ -426,7 +669,7 @@ function renderJudge(turn, side, root) {
   });
   up.addEventListener("click", () => send(up, { success: true, feedback: feedback.value }));
   down.addEventListener("click", () => send(down, { success: false, feedback: feedback.value }));
-  auto.addEventListener("click", () => send(auto, { auto: true, reference: turn.reference }));
+  auto.addEventListener("click", () => send(auto, { auto: true }));
   root.replaceChildren(up, down, feedback, auto,
     verdict ? h("div", { class: "verdict" },
       tag("outcome", verdict.success ? "success" : "failure"),
@@ -448,11 +691,17 @@ async function learn(turn) {
     note.textContent = t("compare.judgeFirst");
     return;
   }
-  const data = await busy(button, () => api("/api/learn", {
+  const body = {
     compare_id: turn.data.id,
+    session_id: state.session.id,
     task_family: $("[data-learn-family]", turn.el).value.trim() || null,
     maintain: $("[data-learn-admit]", turn.el).checked,
-  }));
+  };
+  const bar = progressBar();
+  $("[data-learned]", turn.el).before(bar);
+  const data = await withProgress(bar, (id) =>
+    busy(button, () => api("/api/learn", { ...body, progress_id: id })));
+  bar.remove();
   if (!data) return;
   turn.learned = data;
   renderLearned(turn);
@@ -469,15 +718,15 @@ function renderLearned(turn) {
   $("[data-learned]", turn.el).replaceChildren(turn.learned ? renderFormation(turn.learned) : "");
 }
 
-function newSession() {
+function newSession(project) {
   showTab("compare");
-  state.turns.forEach((turn) => turn.el.remove());
-  state.turns = [];
-  $("#cmp-empty").classList.remove("hidden");
+  clearThread();
+  const scope = project === undefined ? state.currentProject : project;
+  state.session = { id: null, project: scope || null };
+  setCurrentProject(scope);
+  renderComposerProject();
   renderHistory();
   $("#cmp-task").value = "";
-  for (const k of ["executor", "role", "family", "permissions", "reference"]) $(`#cmp-${k}`).value = "";
-  updateOptionsCount();
   autosize();
   $("#cmp-task").focus();
   $("#thread").scrollTo({ top: 0 });
@@ -489,12 +738,13 @@ function renderFormation(data) {
   parts.push(h("h4", {}, t("compare.formed")));
   parts.push(data.formed.length ? data.formed.map((u) => h("div", { class: "item" },
     h("div", {}, tag("state", u.status), tag("form", u.form, "accent"), unitLink(u.id)),
+    h("div", { class: "unit-title" }, u.title),
     h("div", { class: "text" }, u.text),
     h("div", { class: "sub" }, `${t("col.when")}: ${u.when}`))) : h("p", { class: "muted" }, t("compare.nothingFormed")));
   if (data.rejected && data.rejected.length) {
     parts.push(h("h4", {}, t("formation.rejected")));
     parts.push(data.rejected.map((r) => h("div", { class: "item" },
-      h("div", { class: "text" }, short(r.text, 200)), h("div", { class: "sub" }, r.reason))));
+      h("div", { class: "text" }, r.text), h("div", { class: "sub" }, r.reason))));
   }
   if (data.decisions && data.decisions.length) {
     parts.push(h("h4", {}, t("compare.decisions")));
@@ -517,6 +767,7 @@ async function loadExperience() {
   const params = new URLSearchParams({ sort: $("#xp-sort").value });
   if ($("#xp-candidates").checked) params.set("candidates", "true");
   if ($("#xp-form").value) params.set("form", $("#xp-form").value);
+  if ($("#xp-project").value) params.set("project", $("#xp-project").value);
   if ($("#xp-q").value.trim()) params.set("q", $("#xp-q").value.trim());
   try {
     state.experience = await api(`/api/experience?${params}`);
@@ -607,6 +858,46 @@ function renderDiagnostics() {
       h("td", { class: "muted" }, f.detail)))));
 }
 
+// Run a long request, showing the progress the server reports for it in the bar ``box``.
+// ``work`` is given the id to send as ``progress_id``; ``prefix`` leads the label, and
+// ``share`` maps a stage and its fraction onto the whole bar.
+async function withProgress(box, work, { prefix = "", share = (f) => f } = {}) {
+  const id = `p${Date.now().toString(36)}${Math.random().toString(36).slice(2, 10)}`;
+  let running = true;
+  const show = ({ stage, done, total }) => {
+    const counted = total > 1 || done > 0;  // a single unfinished step has no fraction
+    box.classList.toggle("indeterminate", !counted);
+    $(".bar span", box).style.width = counted ? `${Math.round(share(done / total, stage) * 100)}%` : "";
+    const text = t(`progress.${stage || "wait"}`, { done, total });
+    $(":scope > .muted", box).textContent = prefix ? `${prefix} · ${text}` : text;
+  };
+  show({ stage: null, done: 0, total: 0 });
+  box.classList.remove("hidden");
+  const poll = async () => {
+    while (running) {
+      await new Promise((resolve) => setTimeout(resolve, 600));
+      if (!running) break;
+      try {
+        const current = await api(`/api/progress/${id}`);
+        if (running && current.stage) show(current);
+      } catch { /* the request itself reports failures */ }
+    }
+  };
+  poll();
+  try {
+    return await work(id);
+  } finally {
+    running = false;
+    box.classList.add("hidden");
+    box.classList.remove("indeterminate");
+  }
+}
+
+function progressBar() {
+  return h("div", { class: "progress hidden", role: "status" },
+    h("div", { class: "bar" }, h("span")), h("span", { class: "muted" }));
+}
+
 // Start an assessment and poll it to the end, showing its progress; returns its result.
 async function runAssessment(body, button, progress = null, note = undefined) {
   const job = await busy(button, () => api("/api/assess", body), note);
@@ -665,7 +956,7 @@ function renderLibraryReviews() {
   const lowest = h("div", { class: "xp-reviews-col" },
     h("div", { class: "label" }, t("xp.lowest")),
     r.lowest.map((u) => h("button", { class: "low-item", type: "button", onclick: () => openUnit(u.id) },
-      h("div", {}, badge(`${fmt(u.score, 1)}/5`, reviewLevel(u.score)), tag("state", u.status), short(u.text, 90)),
+      h("div", {}, badge(`${fmt(u.score, 1)}/5`, reviewLevel(u.score)), tag("state", u.status), u.title),
       u.feedback ? h("div", { class: "sub muted" }, short(u.feedback, 140)) : "")));
   $("#q-reviews").replaceChildren(head, h("div", { class: "xp-reviews-body" }, summary, criteria, lowest));
 }
@@ -675,7 +966,7 @@ function experienceCard(u) {
   let body;
   if (g.kind === "procedure") {
     body = [
-      h("div", { class: "title" }, g.name),
+      g.name !== u.title ? h("div", { class: "sub muted mono" }, g.name) : "",
       g.description ? h("div", { class: "body muted" }, g.description) : "",
       g.preconditions.length ? h("div", {}, h("div", { class: "label" }, t("xp.preconditions")),
         h("div", { class: "chips" }, g.preconditions.map((p) => h("span", { class: "chip" }, p)))) : "",
@@ -706,12 +997,15 @@ function experienceCard(u) {
     h("div", { class: "head" },
       badge(t(`form.${u.form}`), "accent"),
       ...u.types.map((x) => badge(t(`type.${x}`), x === "failure" ? "bad" : x === "success" ? "good" : "")),
+      u.task_family ? badge(u.task_family, "plain") : "",
       u.granularity !== "task" ? badge(u.granularity) : "",
       u.status !== "admitted" ? tag("state", u.status) : "",
+      projectBadge(u),
       isDocumentUnit(u) ? badge(`📄 ${t("reading.notObserved")}`, "flag") : "",
       u.review ? badge(`${t("reading.reviewScore")} ${fmt(u.review.score, 1)}/5`, reviewLevel(u.review.score)) : "",
-      ...u.flags.filter((f) => f.startsWith("review:")).slice(0, 2).map((f) => badge(f.replace("review:", "⚑ ").split(":")[0], "flag")),
+      ...u.flags.slice(0, 3).map((f) => badge(f.startsWith("review:") ? f.replace("review:", "⚑ ").split(":")[0] : `⚑ ${f}`, "flag")),
       unitLink(u.id)),
+    h("div", { class: "title" }, u.title),
     h("div", {}, body),
     h("div", {}, h("div", { class: "label" }, t("xp.when")), h("div", {}, u.when),
       conditions.length ? h("div", { class: "chips" }, conditions) : ""),
@@ -757,9 +1051,14 @@ async function reviewExperience() {
 
 // --- library -----------------------------------------------------------------------------
 
+function projectBadge(u) {
+  if (u.project) return badge(`▣ ${projectName(u.project)}`, "scope-project");
+  return state.projects.length ? badge(t("project.general"), "scope-general") : "";
+}
+
 async function loadLibrary() {
   const params = new URLSearchParams();
-  for (const [key, id] of [["status", "lib-status"], ["form", "lib-form"], ["family", "lib-family"], ["q", "lib-q"]]) {
+  for (const [key, id] of [["status", "lib-status"], ["form", "lib-form"], ["project", "lib-project"], ["family", "lib-family"], ["q", "lib-q"]]) {
     const value = $(`#${id}`).value.trim();
     if (value) params.set(key, value);
   }
@@ -779,7 +1078,7 @@ function renderLibrary() {
   if (!rows.length) return el.replaceChildren(h("tr", {}, h("td", { class: "muted" }, t("library.empty"))));
   el.replaceChildren(
     h("thead", {}, h("tr", {}, [t("col.status"), t("col.form"), t("col.guidance"), t("col.when"),
-      t("col.reliability"), t("col.family")].map((x) => h("th", {}, x)))),
+      t("col.reliability"), t("col.family"), t("common.project")].map((x) => h("th", {}, x)))),
     h("tbody", {}, rows.map((u) => h("tr", {
       class: "clickable",
       tabindex: "0",
@@ -787,9 +1086,11 @@ function renderLibrary() {
       onkeydown: (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); openUnit(u.id); } },
     },
       h("td", {}, tag("state", u.status)), h("td", {}, label("form", u.form)),
-      h("td", { class: "text" }, short(u.text), u.flags.length ? h("div", { class: "sub muted" }, u.flags.join(" · ")) : ""),
-      h("td", { class: "muted" }, short(u.when, 90)),
-      h("td", { class: "num" }, fmt(u.reliability)), h("td", {}, u.task_family || "–")))),
+      h("td", { class: "text", title: u.text }, h("div", { class: "unit-title" }, u.title),
+        h("div", { class: "sub muted" }, short(u.text)), u.flags.length ? h("div", { class: "sub muted" }, u.flags.join(" · ")) : ""),
+      h("td", { class: "muted", title: u.when }, short(u.when, 90)),
+      h("td", { class: "num" }, fmt(u.reliability)), h("td", {}, u.task_family || "–"),
+      h("td", {}, u.project ? projectName(u.project) : h("span", { class: "muted" }, t("project.general")))))),
   );
 }
 
@@ -844,9 +1145,18 @@ function renderDrawer() {
     .map(([k, v]) => [h("dt", {}, k), h("dd", {}, v)]));
   const reviewBtn = h("button", { class: "small", type: "button", onclick: (e) => reviewSingleUnit(u.id, e.currentTarget) }, t("xp.reviewOne"));
   $("#drawer-body").replaceChildren(
+    h("h3", { class: "unit-title" }, s.title),
     h("div", { class: "drawer-badges" }, tag("state", s.status), tag("form", s.form, "accent"), tag("origin", u.origin, "plain"), badge(`${label("misc", "check")}: ${s.check_level}`, "plain"),
       ...s.flags.map((f) => badge(f, "flag"))),
     h("div", { class: "drawer-actions" }, reviewBtn),
+    h("label", { class: "drawer-project" }, t("project.scope"),
+      (() => {
+        const select = h("select", { onchange: (e) => rescopeUnit(u.id, e.currentTarget) },
+          h("option", { value: "" }, t("project.general")),
+          state.projects.map((p) => h("option", { value: p.id }, p.name)));
+        select.value = u.project || "";
+        return select;
+      })()),
     renderReview(s.review),
     h("h4", {}, t("drawer.guidance")), renderText(d.text),
     h("h4", {}, t("drawer.conditions")),
@@ -870,7 +1180,7 @@ function renderDrawer() {
     h("h4", {}, t("drawer.evidence")),
     h("div", {}, d.evidence.length ? d.evidence.map((e) => renderEvidence(e)) : h("p", { class: "muted" }, t("common.none"))),
     h("h4", {}, t("drawer.keys")),
-    h("div", {}, d.keys.map((k) => h("div", { class: "item" }, badge(k.kind, "accent"), short(k.text, 240)))),
+    h("div", {}, d.keys.map((k) => h("div", { class: "item" }, badge(k.kind, "accent"), shortExpandable(k.text, 240)))),
     h("h4", {}, t("drawer.relations")),
     d.relations.length ? table([t("drawer.relType"), "", t("col.check")], d.relations.map((r) => {
       const other = r.src === u.id ? r.dst : r.src;
@@ -882,6 +1192,22 @@ function renderDrawer() {
       h("td", { class: "num" }, x.version), h("td", {}, tag("op", x.operation)), h("td", {}, x.check_level),
       h("td", {}, x.reason), h("td", { class: "mono muted" }, (x.mechanism_id || "").replace("mech_", "").slice(0, 6))))),
   );
+}
+
+async function rescopeUnit(id, select) {
+  select.disabled = true;
+  try {
+    await api(`/api/units/${encodeURIComponent(id)}/project`, { project: select.value || null }, "PATCH");
+    toast(t("project.rescoped", { name: select.value ? projectName(select.value) : t("project.general") }));
+  } catch (err) {
+    toast(err.message, true);
+  } finally {
+    select.disabled = false;
+  }
+  await openUnit(id);
+  loadProjects();
+  if (state.tab === "experience") loadExperience();
+  if (state.tab === "library") loadLibrary();
 }
 
 function isDocumentUnit(u) {
@@ -897,7 +1223,7 @@ function renderEvidence(e) {
     h("div", { class: "text" }, e.task || ""),
     h("div", { class: "steps" }, e.steps.map((step, i) => h("div", { class: `step${i >= start && i <= end ? " cited" : ""}` },
       h("div", { class: "mono" }, `${i}. ${step.action}`),
-      step.observation ? h("div", { class: "obs" }, short(step.observation, 300)) : ""))));
+      step.observation ? h("div", { class: "obs" }, shortExpandable(step.observation, 300)) : ""))));
 }
 
 // A document's evidence: only the cited passages, with the quote the unit rests on.
@@ -912,7 +1238,7 @@ function renderPassages(e, start, end) {
         : doc.source ? h("span", { class: "muted" }, ` · ${doc.source}`) : ""),
     quote ? h("div", { class: "quote" }, quote) : "",
     e.steps.slice(start, end + 1).map((step, i) => h("div", { class: "passage" },
-      h("span", { class: "mono" }, `[${start + i}] `), short(step.observation, 600))));
+      h("span", { class: "mono" }, `[${start + i}] `), shortExpandable(step.observation, 600))));
 }
 
 // --- theory learning -------------------------------------------------------------------------
@@ -940,6 +1266,7 @@ async function learnDocument() {
   const body = {
     kind,
     maintain: $("#rd-maintain").checked,
+    project: $("#rd-project").value || null,
   };
   if (kind === "text") body.text = $("#rd-text").value;
   if (kind === "url") body.url = $("#rd-url").value.trim();
@@ -951,7 +1278,8 @@ async function learnDocument() {
     body.data_base64 = await fileAsBase64(file);
   }
   if ((kind === "text" && !body.text.trim()) || (kind === "url" && !body.url)) return toast(t("reading.needInput"), true);
-  const data = await busy($("#rd-run"), () => api("/api/documents", body), $("#rd-note"));
+  const data = await withProgress($("#rd-progress"), (id) =>
+    busy($("#rd-run"), () => api("/api/documents", { ...body, progress_id: id }), $("#rd-note")));
   if (!data) return;
   state.reading = data;
   renderReadingResult();
@@ -960,14 +1288,14 @@ async function learnDocument() {
 
 // A candidate's review: overall score, feedback, and the per-criterion scores with comments.
 const reviewLevel = (score) => (score >= 4 ? "good" : score >= 3 ? "warn" : "bad");
-function renderReview(r) {
+function renderReview(r, { open = false } = {}) {
   if (!r) return "";
   return h("div", { class: `review ${reviewLevel(r.score)}` },
     h("div", { class: "review-head" },
       h("span", { class: "review-score" }, `${fmt(r.score, 1)}/5`),
       h("span", { class: "review-title" }, t("reading.reviewScore"))),
     h("div", { class: "review-feedback" }, `${t("reading.feedback")}: ${r.feedback}`),
-    h("details", { class: "folded" },
+    h("details", { class: "folded", open },
       h("summary", {}, t("reading.criteria")),
       h("table", { class: "review-criteria" }, r.criteria.map((c) =>
         h("tr", {},
@@ -983,9 +1311,10 @@ function renderFormedUnit(u, i) {
     h("div", { class: "learned-head" }, h("span", { class: "learned-no" }, `${i + 1}.`),
       tag("state", u.status), tag("form", u.form, "accent"), unitLink(u.id),
       u.review ? badge(`${t("reading.reviewScore")} ${fmt(u.review.score, 1)}`, reviewLevel(u.review.score)) : ""),
+    h("div", { class: "unit-title" }, u.title),
     h("div", { class: "text" }, u.text),
     u.when ? h("div", { class: "sub" }, `${t("col.when")}: ${u.when}`) : "",
-    renderReview(u.review),
+    renderReview(u.review, { open: true }),
     evidence.length ? h("details", { class: "folded" },
       h("summary", {}, t("reading.supports", { n: evidence.length })),
       h("div", { class: "folded-body" }, evidence.map((e) => {
@@ -995,8 +1324,11 @@ function renderFormedUnit(u, i) {
 }
 
 function renderReadingResult() {
-  const data = state.reading;
-  if (!data) return;
+  if (state.reading) $("#rd-result").replaceChildren(renderReadingOutcome(state.reading));
+}
+
+// What one reading produced: the formed units, the rejected ones, and admission decisions.
+function renderReadingOutcome(data) {
   const doc = data.document;
   const header = h("div", { class: "item" },
     h("div", {}, badge(doc.kind, "accent"), `📄 ${doc.title}`),
@@ -1010,7 +1342,7 @@ function renderReadingResult() {
     parts.push(h("details", { class: "folded" },
       h("summary", {}, `${t("formation.rejected")} (${data.rejected.length})`),
       h("div", { class: "folded-body" }, data.rejected.map((r) => h("div", { class: "item" },
-        h("div", { class: "text" }, short(r.text, 200)), h("div", { class: "sub" }, r.reason))))));
+        h("div", { class: "text" }, r.text), h("div", { class: "sub" }, r.reason))))));
   }
   if (data.errors && data.errors.length) {
     parts.push(h("h4", {}, t("reading.errors")));
@@ -1020,42 +1352,201 @@ function renderReadingResult() {
     parts.push(h("h4", {}, t("compare.decisions")));
     parts.push(decisionsTable(data.decisions));
   }
-  $("#rd-result").replaceChildren(h("div", {}, parts));
+  return h("div", {}, parts);
+}
+
+// --- skills ------------------------------------------------------------------------------------
+
+function skillKind() {
+  return $("#sk-kind button.active").dataset.kind;
+}
+
+function setSkillKind(kind) {
+  document.querySelectorAll("#sk-kind button").forEach((b) => b.classList.toggle("active", b.dataset.kind === kind));
+  document.querySelectorAll(".sk-input").forEach((el) => el.classList.toggle("hidden", el.dataset.kind !== kind));
+}
+
+async function loadSkills() {
+  const kind = skillKind();
+  const body = { kind };
+  if (kind === "path") body.path = $("#sk-path").value.trim();
+  if (kind === "url") body.url = $("#sk-url").value.trim();
+  if (kind === "file") {
+    const file = $("#sk-file").files[0];
+    if (!file) return toast(t("skills.needInput"), true);
+    if (file.size > 20 * 1024 * 1024) return toast(t("reading.fileTooLarge"), true);
+    body.filename = file.name;
+    body.data_base64 = await fileAsBase64(file);
+  }
+  if ((kind === "path" && !body.path) || (kind === "url" && !body.url)) return toast(t("skills.needInput"), true);
+  const data = await busy($("#sk-load"), () => api("/api/skills/load", body), $("#sk-load-note"));
+  if (!data) return;
+  state.skills = data.skills.map((s) => ({ ...s, checked: data.skills.length === 1 }));
+  state.skillResults = [];
+  $("#sk-filter").value = "";
+  renderSkills();
+  renderSkillResults();
+}
+
+function shownSkills() {
+  const q = $("#sk-filter").value.trim().toLowerCase();
+  return (state.skills || []).filter((s) => !q || `${s.name} ${s.description}`.toLowerCase().includes(q));
+}
+
+function renderSkills() {
+  if (!state.skills) return;
+  $("#sk-picker").classList.remove("hidden");
+  $("#sk-list").replaceChildren(...shownSkills().map((s) => h("label", { class: "sk-item" },
+    h("input", {
+      type: "checkbox", checked: s.checked, disabled: state.skillsRunning,
+      onchange: (e) => { s.checked = e.target.checked; renderSkillCount(); },
+    }),
+    h("div", {},
+      h("strong", {}, s.name),
+      s.description ? h("div", { class: "sub" }, short(s.description, 240)) : "",
+      h("div", { class: "sub" }, [t("skills.size", { n: s.references.length, chars: s.chars }), s.location].join(" · "))))));
+  renderSkillCount();
+}
+
+function renderSkillCount() {
+  const shown = shownSkills();
+  const checked = shown.filter((s) => s.checked).length;
+  $("#sk-all").checked = shown.length > 0 && checked === shown.length;
+  $("#sk-all").indeterminate = checked > 0 && checked < shown.length;
+  $("#sk-all").disabled = Boolean(state.skillsRunning);
+  $("#sk-count").textContent = t("skills.selected", { n: state.skills.filter((s) => s.checked).length, total: state.skills.length });
+}
+
+// One request per skill, so each result shows as it arrives and one failure does not lose the rest.
+async function learnSkills() {
+  const picked = (state.skills || []).filter((s) => s.checked);
+  if (!picked.length) return toast(t("skills.needSelection"), true);
+  const options = {
+    references: $("#sk-references").checked,
+    whole: $("#sk-whole").checked,
+    maintain: $("#sk-maintain").checked,
+    project: $("#sk-project").value || null,
+    task_family: $("#sk-family").value.trim() || null,
+    focus: $("#sk-focus").value.trim(),
+  };
+  const run = $("#sk-run");
+  const note = $("#sk-note");
+  state.skillsRunning = true;
+  state.skillResults = [];
+  run.disabled = $("#sk-load").disabled = true;
+  note.classList.remove("error");
+  renderSkills();
+  renderSkillResults();
+  for (const [i, s] of picked.entries()) {
+    note.textContent = t("skills.busy", { i: i + 1, n: picked.length, name: s.name });
+    try {
+      const request = { ...options, files: s.files, location: s.location, folder: s.folder };
+      // Each skill takes an equal part of the bar, split between reading and review.
+      const share = (f, stage) => (i + (stage === "review" ? 0.6 + 0.4 * f : 0.6 * f)) / picked.length;
+      const data = await withProgress($("#sk-progress"),
+        (id) => api("/api/skills/learn", { ...request, progress_id: id }),
+        { prefix: `${i + 1}/${picked.length}`, share });
+      state.skillResults.push({ name: s.name, data });
+      s.checked = false;
+    } catch (err) {
+      state.skillResults.push({ name: s.name, error: err.message });
+    }
+    renderSkillResults();
+  }
+  note.textContent = "";
+  state.skillsRunning = false;
+  run.disabled = $("#sk-load").disabled = false;
+  renderSkills();
+  refreshStatus();
+}
+
+function renderSkillResults() {
+  $("#sk-result").replaceChildren(...(state.skillResults || []).map((r) => h("div", { class: "sk-result" },
+    r.error ? h("div", { class: "item" }, h("strong", {}, r.name), h("div", { class: "sub" }, `${t("error.generic")}: ${r.error}`))
+      : renderReadingOutcome(r.data))));
 }
 
 // --- formation -------------------------------------------------------------
 
-const EXAMPLE_TRAJECTORY = {
-  task: "Make the failing tests of the inventory service pass",
-  steps: [
-    { action: "run: pytest", observation: "ModuleNotFoundError: No module named 'yaml'", error: "ModuleNotFoundError: No module named 'yaml'" },
-    { action: "read: pyproject.toml", observation: "dependencies = [\"pyyaml>=6\", \"fastapi\"]" },
-    { action: "run: pip install -e .", observation: "Successfully installed PyYAML-6.0.2" },
-    { action: "run: pytest", observation: "31 passed in 1.12s" },
-  ],
-  outcome: "success",
-  task_family: "python-test-repair",
-};
+const TRAJECTORY_BATCH = 50;
 
-async function formTrajectory() {
-  const body = {
-    format: $("#tr-format").value,
-    content: $("#tr-content").value,
-    outcome: $("#tr-outcome").value,
-    task: $("#tr-task").value.trim() || null,
-    task_family: $("#tr-family").value.trim() || null,
-    feedback: $("#tr-feedback").value,
-    maintain: $("#tr-maintain").checked,
-  };
-  const data = await busy($("#tr-run"), () => api("/api/trajectories", body));
+// The library's stored episodes; selections are kept by id across filtering.
+async function loadTrajectories() {
+  const query = new URLSearchParams();
+  for (const [key, id] of [["outcome", "tr-outcome"], ["project", "tr-project"], ["q", "tr-q"]]) {
+    const value = $(`#${id}`).value.trim();
+    if (value) query.set(key, value);
+  }
+  const request = (state.trajectoryRequest || 0) + 1;
+  state.trajectoryRequest = request;
+  try {
+    const data = await api(`/api/trajectories?${query}`);
+    if (request !== state.trajectoryRequest) return;
+    state.trajectories = data.trajectories;
+  } catch (err) {
+    return toast(`${t("error.generic")}: ${err.message}`, true);
+  }
+  renderTrajectories();
+}
+
+function shownTrajectories() {
+  const unformed = $("#tr-unformed").checked;
+  return (state.trajectories || []).filter((x) => !unformed || !x.units);
+}
+
+// Only what is on screen is formed, so a filter never leaves hidden rows selected.
+function pickedTrajectories() {
+  return shownTrajectories().filter((x) => state.picked.has(x.id));
+}
+
+function renderTrajectories() {
+  if (!state.trajectories) return;
+  const shown = shownTrajectories();
+  $("#tr-list").replaceChildren(...(shown.length ? shown.map((x) => {
+    const project = state.projects.find((p) => p.id === x.project);
+    return h("label", { class: "sk-item" },
+      h("input", {
+        type: "checkbox", checked: state.picked.has(x.id),
+        onchange: (e) => { state.picked[e.target.checked ? "add" : "delete"](x.id); renderTrajectoryCount(); },
+      }),
+      h("div", {},
+        h("div", {}, tag("outcome", x.outcome), h("strong", {}, short(x.task, 200))),
+        h("div", { class: "sub" }, [t("formation.steps", { n: x.steps }), x.task_family, project && project.name,
+          new Date(x.created_at).toLocaleString(), x.units ? t("formation.cited", { n: x.units }) : ""]
+          .filter(Boolean).join(" · "))));
+  }) : [h("p", { class: "muted" }, t("formation.none"))]));
+  renderTrajectoryCount();
+}
+
+function renderTrajectoryCount() {
+  const shown = shownTrajectories();
+  const n = pickedTrajectories().length;
+  $("#tr-all").checked = shown.length > 0 && n === shown.length;
+  $("#tr-all").indeterminate = n > 0 && n < shown.length;
+  $("#tr-count").textContent = t("formation.selected", { n, total: shown.length });
+}
+
+async function formTrajectories() {
+  const ids = pickedTrajectories().map((x) => x.id);
+  if (!ids.length) return toast(t("formation.needSelection"), true);
+  if (ids.length > TRAJECTORY_BATCH) return toast(t("formation.tooMany", { n: TRAJECTORY_BATCH }), true);
+  // The list is oldest-last; form in the order the episodes happened.
+  const body = { ids: ids.reverse(), maintain: $("#tr-maintain").checked };
+  const data = await withProgress($("#tr-progress"), (id) =>
+    busy($("#tr-run"), () => api("/api/trajectories/form", { ...body, progress_id: id }), $("#tr-note")));
   if (!data) return;
   state.formation = data;
+  state.picked.clear();
   renderFormationResult();
+  loadTrajectories();
   refreshStatus();
 }
 
 function renderFormationResult() {
-  if (state.formation) $("#tr-result").replaceChildren(renderFormation(state.formation));
+  if (!state.formation) return;
+  const errors = state.formation.errors || [];
+  $("#tr-result").replaceChildren(renderFormation(state.formation),
+    ...errors.map((x) => h("div", { class: "sub muted" }, x)));
 }
 
 // --- retrieval -------------------------------------------------------------------------------
@@ -1063,7 +1554,7 @@ function renderFormationResult() {
 async function runSearch() {
   const query = $("#rt-query").value.trim();
   if (!query) return $("#rt-query").focus();
-  const data = await busy($("#rt-run"), () => api("/api/search", { query, ...contextFrom("rt") }));
+  const data = await busy($("#rt-run"), () => api("/api/search", { query, project: $("#rt-project").value || null }));
   if (!data) return;
   state.search = data;
   renderSearch();
@@ -1085,7 +1576,8 @@ function renderSearch() {
           h("td", { class: "num" }, i + 1),
           h("td", {}, badge(label("retrieval", outcomeKey(c.outcome)), c.outcome === "selected" ? "selected" : c.outcome === "excluded" ? "excluded" : "")),
           h("td", { class: "num" }, fmt(c.score, 4)), h("td", {}, c.source),
-          h("td", { class: "text" }, short(c.text), h("div", { class: "sub muted" }, short(c.when, 100))),
+          h("td", { class: "text" }, h("div", { class: "unit-title" }, c.title), short(c.text),
+            h("div", { class: "sub muted" }, short(c.when, 100))),
           h("td", { class: "muted" }, c.why || "")))) : h("p", { class: "muted" }, t("retrieval.none"))),
     h("div", { class: "card" }, h("h3", {}, t("retrieval.decision")),
       h("p", {}, badge(label("retrieval", d.decision), d.decision === "use" ? "good" : "flag"), d.reason || "", d.explored ? badge(t("retrieval.explored")) : ""),
@@ -1583,12 +2075,12 @@ async function saveSettings(reindex) {
     $("#st-saved").textContent = data.saved_to ? t("settings.saved", { path: data.saved_to }) : data.note || "";
     toast(t("settings.applied"));
     // A new library or model: everything shown so far belonged to the old one.
-    state.turns.forEach((turn) => turn.el.remove());
-    state.turns = [];
+    clearThread();
+    state.session = { id: null, project: null };
     state.library = null; state.experience = null; state.drawer = null;
     $("#drawer").classList.add("hidden"); $("#drawer-scrim").classList.add("hidden");
-    renderHistory();
-    $("#cmp-empty").classList.remove("hidden");
+    loadProjects();
+    loadSessions();
     refreshStatus();
   } catch (err) {
     if (err.code === "embedder_mismatch") {
@@ -1605,7 +2097,7 @@ async function saveSettings(reindex) {
 
 // --- wiring ----------------------------------------------------------------------------------
 
-const TABS = ["compare", "reading", "experience", "library", "formation", "retrieval", "eval", "quality", "settings"];
+const TABS = ["compare", "reading", "experience", "library", "formation", "skills", "retrieval", "eval", "quality", "settings"];
 
 function showTab(name) {
   if (state.tab === "settings" && name !== "settings" && state.settingsDirty) {
@@ -1623,6 +2115,7 @@ function showTab(name) {
   renderPageTitle();
   if (name === "library") loadLibrary();
   if (name === "experience") loadExperience();
+  if (name === "formation") loadTrajectories();
   if (name === "quality") loadQuality();
   if (name === "settings") loadSettings();
   if (location.hash.slice(1) !== name) history.replaceState(null, "", `#${name}`);
@@ -1650,13 +2143,17 @@ function rerender() {
   $("#lang span").textContent = LANG === "zh" ? "English" : "中文";
   renderPageTitle();
   renderSuggestions();
+  fillProjectSelects();
   renderHistory();
   state.turns.forEach((turn) => { applyI18n(turn.el); renderTurn(turn); });
   renderLibrary();
   renderExperience();
   renderDrawer();
+  renderTrajectories();
   renderFormationResult();
   renderReadingResult();
+  renderSkills();
+  renderSkillResults();
   renderSearch();
   renderEval();
   renderLibraryReviews();
@@ -1667,7 +2164,17 @@ function rerender() {
 
 function init() {
   document.querySelectorAll(".sidebar [data-tab]").forEach((b) => b.addEventListener("click", () => showTab(b.dataset.tab)));
-  $("#new-session").addEventListener("click", newSession);
+  $("#new-session").addEventListener("click", () => newSession());
+  $("#project-add").addEventListener("click", () => openProjectDialog(null));
+  $("#project-form").addEventListener("submit", saveProject);
+  $("#pj-cancel").addEventListener("click", () => $("#project-dialog").close());
+  $("#pj-delete").addEventListener("click", deleteProject);
+  $("#cmp-project").addEventListener("change", (e) => {
+    state.session.project = e.target.value || null;
+    setCurrentProject(state.session.project);
+    renderHistory();
+  });
+  $("#rd-project").addEventListener("change", (e) => { e.target.dataset.touched = "1"; });
   $("#sidebar-open").addEventListener("click", openSidebar);
   $("#sidebar-close").addEventListener("click", closeSidebar);
   $("#scrim").addEventListener("click", closeSidebar);
@@ -1682,21 +2189,15 @@ function init() {
     if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); if (!$("#cmp-run").disabled) runCompare(); }
   });
   $("#cmp-run").addEventListener("click", runCompare);
-  $("#cmp-options-toggle").addEventListener("click", () => {
-    const open = $("#cmp-options").classList.toggle("hidden") === false;
-    $("#cmp-options-toggle").classList.toggle("on", open);
-    $("#cmp-options-toggle").setAttribute("aria-expanded", String(open));
-  });
-  for (const k of ["executor", "role", "family", "permissions", "reference"]) $(`#cmp-${k}`).addEventListener("input", updateOptionsCount);
   const debouncedLibrary = debounce(loadLibrary, 300);
   const debouncedExperience = debounce(loadExperience, 300);
-  for (const id of ["lib-status", "lib-form"]) $(`#${id}`).addEventListener("change", loadLibrary);
+  for (const id of ["lib-status", "lib-form", "lib-project"]) $(`#${id}`).addEventListener("change", loadLibrary);
   for (const id of ["lib-family", "lib-q"]) {
     $(`#${id}`).addEventListener("input", debouncedLibrary);
     $(`#${id}`).addEventListener("keydown", (e) => e.key === "Enter" && loadLibrary());
   }
   $("#lib-refresh").addEventListener("click", loadLibrary);
-  for (const id of ["xp-candidates", "xp-form", "xp-sort"]) $(`#${id}`).addEventListener("change", loadExperience);
+  for (const id of ["xp-candidates", "xp-form", "xp-sort", "xp-project"]) $(`#${id}`).addEventListener("change", loadExperience);
   $("#xp-q").addEventListener("input", debouncedExperience);
   $("#xp-q").addEventListener("keydown", (e) => e.key === "Enter" && loadExperience());
   $("#xp-refresh").addEventListener("click", loadExperience);
@@ -1708,13 +2209,23 @@ function init() {
     closeDrawer();
     closeSidebar();
   });
-  $("#tr-example").addEventListener("click", () => {
-    $("#tr-format").value = "trajectory";
-    $("#tr-content").value = JSON.stringify(EXAMPLE_TRAJECTORY, null, 2);
+  state.picked = new Set();
+  for (const id of ["tr-outcome", "tr-project"]) $(`#${id}`).addEventListener("change", loadTrajectories);
+  $("#tr-q").addEventListener("input", debounce(loadTrajectories));
+  $("#tr-refresh").addEventListener("click", loadTrajectories);
+  $("#tr-unformed").addEventListener("change", renderTrajectories);
+  $("#tr-all").addEventListener("change", (e) => {
+    for (const x of shownTrajectories()) state.picked[e.target.checked ? "add" : "delete"](x.id);
+    renderTrajectories();
   });
-  $("#tr-run").addEventListener("click", formTrajectory);
+  $("#tr-run").addEventListener("click", formTrajectories);
   document.querySelectorAll("#rd-kind button").forEach((b) => b.addEventListener("click", () => setReadingKind(b.dataset.kind)));
   $("#rd-run").addEventListener("click", learnDocument);
+  document.querySelectorAll("#sk-kind button").forEach((b) => b.addEventListener("click", () => setSkillKind(b.dataset.kind)));
+  $("#sk-load").addEventListener("click", loadSkills);
+  $("#sk-run").addEventListener("click", learnSkills);
+  $("#sk-filter").addEventListener("input", renderSkills);
+  $("#sk-all").addEventListener("change", (e) => { shownSkills().forEach((s) => { s.checked = e.target.checked; }); renderSkills(); });
   $("#rt-run").addEventListener("click", runSearch);
   $("#ev-run").addEventListener("click", runEval);
   $("#au-ref").value = localStorage.getItem(AUDIT_KEY) || "";
@@ -1752,9 +2263,12 @@ function init() {
   window.addEventListener("hashchange", () => TABS.includes(location.hash.slice(1)) && showTab(location.hash.slice(1)));
   const start = location.hash.slice(1);
   state.tab = TABS.includes(start) ? start : "compare";
+  state.session.project = state.currentProject;
   rerender();
   showTab(state.tab);
   refreshStatus();
+  loadProjects();
+  loadSessions();
   resumeEvalIfRunning();
 }
 

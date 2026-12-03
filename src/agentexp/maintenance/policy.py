@@ -23,7 +23,6 @@ Operation = Literal[
     "consolidate_region",
 ]
 
-
 @dataclass
 class CheckTask:
     """A task for a paired or collection check, with the context it would be run in.
@@ -96,9 +95,6 @@ class MaintenancePolicy:
     symptoms: a rarely needed recovery can still prevent a costly failure, and a unit that
     seems redundant may hold the one prerequisite the others lack. Retirement for low
     reliability (wrong guidance) is not held."""
-    block_per_recipient: bool = True
-    """Stop supplying a unit to a role or executor for which its observed gain is confidently
-    none (same thresholds as retirement), while others keep receiving it."""
     nominate_below: float = 0.2
     """A success rate this low among episodes that applied the unit flags it for review. It
     does not retire it: the rate mixes the unit's contribution with how hard its tasks were."""
@@ -106,6 +102,7 @@ class MaintenancePolicy:
 
 class MaintenanceDecision(BaseModel):
     operation: Operation
+    stage: Literal["admission", "consolidation", "refinement", "retirement"] | None = None
     unit_id: str
     check_level: CheckLevel = "none"
     reason: str = ""

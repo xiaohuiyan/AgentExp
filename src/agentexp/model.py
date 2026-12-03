@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import uuid
 from datetime import UTC, datetime
 from typing import Annotated, Any, Literal
@@ -111,6 +112,9 @@ class Trajectory(_Record):
     executor: Executor = Field(default_factory=Executor)
     environment: dict[str, Any] = Field(default_factory=dict)
     task_family: str | None = None
+    project: str | None = None
+    """Id of the project the episode belongs to; ``None`` for an episode outside any project.
+    Units formed from it are scoped to the same project."""
     attempt_group: str | None = None
     """Attempts at the same goal share a group (a retry after failure, parallel samples), so
     formation can compare what changed between them."""
@@ -201,14 +205,15 @@ class _Reasoned(_Record):
     """The problem behind the guidance: what goes wrong, why (cause or mechanism), and how it
     shows up, stated generally enough to recognize it in a differently described task."""
     reasoning: str = ""
-    """How to decide: the signals to check, the alternatives and why they lose, the trade-off,
-    and when the guidance should not be followed."""
+    """How to decide at the points where the choice matters: the signals to check, the
+    alternatives the evidence shows and why they lose, and the trade-off. When the guidance
+    should not be followed at all is an applicability condition (``excludes``), not this."""
 
-    def _reasoned_lines(self) -> list[str]:
+    def _reasoned_lines(self, reasoning: bool = True) -> list[str]:
         lines = []
         if self.analysis.strip():
             lines.append(f"Why: {self.analysis.strip()}")
-        if self.reasoning.strip():
+        if reasoning and self.reasoning.strip():
             lines.append(f"How to decide: {self.reasoning.strip()}")
         return lines
 
@@ -240,13 +245,22 @@ Guidance = Annotated[Precedent | Lesson | Procedure, Field(discriminator="kind")
 
 class Condition(_Record):
     """One applicability condition. ``key`` makes it machine-checkable against a Context:
-    ``tool:<name>``, ``permission:<name>``, ``fact:<name>``, ``executor:<substring>``, or
-    ``role:<name>``."""
+    ``tool:<name>``, ``permission:<name>``, ``fact:<name>``, or ``executor:<substring>``.
+
+    With ``excludes`` the condition names a situation in which the unit does not apply (when
+    not to follow it): it is met when that situation does not hold, so the checker reports it
+    contradicted when the key holds. It is not an index key: a request in that situation should
+    not find the unit by it."""
 
     kind: ConditionKind
     statement: str
     essential: bool = True
     key: str | None = None
+    excludes: bool = False
+
+    def describe(self) -> str:
+        """The condition as the agent and the maintainer read it."""
+        return f"not when {self.statement}" if self.excludes else self.statement
 
 
 class Conditions(_Record):
@@ -317,9 +331,10 @@ class Review(_Record):
     """The unit's version when reviewed, for the record; applicability follows the content."""
     content_hash: str
     """``ExperienceUnit.content_hash()`` of what was reviewed."""
-    rubric: int = 2
+    rubric: int = 3
     """Rubric version. 1 is the rubric before it was aligned with the survey's §7.2 questions;
-    its ``faithfulness`` scores are kept under ``evidential_support``."""
+    its ``faithfulness`` scores are kept under ``evidential_support``. 3 moves "when not to
+    follow it" from ``reasoning`` to ``applicability`` (exclusion conditions)."""
     score: float = Field(ge=1.0, le=5.0)
     """The mean of the criterion scores."""
     criteria: list[CriterionScore] = Field(default_factory=list)
@@ -331,10 +346,34 @@ class Review(_Record):
     reviewed_at: datetime = Field(default_factory=utcnow)
 
 
+_SENTENCE_END = re.compile(r"[。！？；]|[.!?;](?=\s|$)")
+TITLE_CHARS = 80
+
+
+def default_title(guidance: Precedent | Lesson | Procedure) -> str:
+    """The title of guidance that was given none: a procedure's name, otherwise the first
+    sentence of a lesson's text or a precedent's summary, clipped at a word boundary."""
+    if isinstance(guidance, Procedure):
+        text = guidance.name.replace("_", " ")
+    else:
+        text = guidance.text if isinstance(guidance, Lesson) else guidance.summary
+        text = _SENTENCE_END.split(text.strip().split("\n")[0], maxsplit=1)[0]
+    text = " ".join(text.split())
+    if len(text) <= TITLE_CHARS:
+        return text
+    cut = text[: TITLE_CHARS - 3]
+    space = cut.rfind(" ")
+    return (cut[:space] if space > TITLE_CHARS // 2 else cut).rstrip(" ,:，、：") + "..."
+
+
 class ExperienceUnit(_Record):
     """E = <g, c, e, r>: guidance, applicability conditions, execution evidence, reliability."""
 
     id: str = Field(default_factory=lambda: new_id("exp"))
+    title: str = ""
+    """What the unit is about, in a few words, like a web page's title: for people scanning a
+    library. Never blank (``default_title`` fills it). It labels the unit and is not guidance:
+    it is not supplied to agents, indexed, or part of ``content_hash``."""
     guidance: Guidance
     conditions: Conditions
     evidence: list[EvidenceRef] = Field(default_factory=list)
@@ -353,19 +392,23 @@ class ExperienceUnit(_Record):
     """The learning mechanism (see ``agentexp.mechanism``) it was formed under; ``None`` for
     imported and authored units."""
     task_family: str | None = None
+    project: str | None = None
+    """Id of the project the unit is scoped to; ``None`` for general experience. Scope only
+    ranks: a consultation in a project prefers that project's units, then general ones,
+    then other projects'. It is not part of the content (``content_hash``)."""
     tags: list[str] = Field(default_factory=list)
     flags: list[str] = Field(default_factory=list)
     version: int = 1
     producers: list[str] = Field(default_factory=list)
-    """Executor models whose trajectories the unit was formed from. A constraint learned from
-    one model's errors may not hold for another, so selection can allocate by it."""
+    """Executor models whose trajectories the unit was formed from (provenance)."""
     lineage: list[str] = Field(default_factory=list)
     """Ids of the units this one absorbed or was merged from, so an error found in one can be
     traced to the units that carry it forward."""
     source: str | None = None
     """Where the unit entered this library when it was not formed from an episode here:
-    ``skills:<dir>``, ``pack:<file>``, or ``doc:<title>`` for experience learned by reading a
-    document. A pack's claims about authorship and evidence come from elsewhere."""
+    ``skills:<dir>``, ``pack:<file>``, or ``doc:<title>`` / ``skill:<name>`` for experience
+    learned by reading a document or a skill. A pack's claims about authorship and evidence
+    come from elsewhere."""
     created_at: datetime = Field(default_factory=utcnow)
     updated_at: datetime = Field(default_factory=utcnow)
 
@@ -377,6 +420,11 @@ class ExperienceUnit(_Record):
         if isinstance(data, dict) and "review" in data:
             data = {k: v for k, v in data.items() if k != "review"}
         return data
+
+    @model_validator(mode="after")
+    def _titled(self) -> ExperienceUnit:
+        self.title = " ".join(self.title.split()) or default_title(self.guidance)
+        return self
 
     @property
     def form(self) -> Form:
@@ -395,16 +443,19 @@ class ExperienceUnit(_Record):
         )
         return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
 
-    def guidance_text(self) -> str:
+    def guidance_text(self, *, reasoning: bool = True) -> str:
+        """The guidance as the agent reads it. ``reasoning=False`` leaves out the decision
+        reasoning, as the index keys do: its general words (alternatives, trade-off) would
+        match unrelated requests."""
         g = self.guidance
         if isinstance(g, Lesson):
-            return "\n".join([g.text, *g._reasoned_lines()])
+            return "\n".join([g.text, *g._reasoned_lines(reasoning)])
         if isinstance(g, Precedent):
             return g.summary
         parts = [g.name.replace("_", " ")]
         if g.description:
             parts.append(g.description)
-        parts.extend(g._reasoned_lines())
+        parts.extend(g._reasoned_lines(reasoning))
         parts.extend(f"{i + 1}. {s}" for i, s in enumerate(g.steps))
         if not g.steps and g.body:
             parts.append(g.body)
@@ -462,8 +513,8 @@ class UsageEvent(_Record):
     episode_id: str | None = None
     step: int | None = None
     executor: str | None = None
-    role: str | None = None
     task_family: str | None = None
+    project: str | None = None
     trigger: str = "manual"
     retrieved: list[str] = Field(default_factory=list)
     selected: list[str] = Field(default_factory=list)
@@ -483,6 +534,14 @@ class UsageEvent(_Record):
     """Selection ranked without observed gain for this consultation (see ``Selector``)."""
     created_at: datetime = Field(default_factory=utcnow)
 
+    @model_validator(mode="before")
+    @classmethod
+    def _drop_legacy_role(cls, data: Any) -> Any:
+        """Events recorded while selection allocated experience by role carried one."""
+        if isinstance(data, dict) and "role" in data:
+            data = {k: v for k, v in data.items() if k != "role"}
+        return data
+
 
 class HistoryRecord(_Record):
     """Append-only record of one change to a unit, with the check that justified it."""
@@ -496,3 +555,27 @@ class HistoryRecord(_Record):
     mechanism_id: str | None = None
     """The learning mechanism active when the change was made."""
     created_at: datetime = Field(default_factory=utcnow)
+
+
+class Project(_Record):
+    """A named group of sessions and the experience scoped to them. ``path`` is a note of
+    where the work lives; nothing reads it."""
+
+    id: str = Field(default_factory=lambda: new_id("proj"))
+    name: str
+    description: str = ""
+    path: str | None = None
+    created_at: datetime = Field(default_factory=utcnow)
+    updated_at: datetime = Field(default_factory=utcnow)
+
+
+class Session(_Record):
+    """A conversation in the web UI, inside a project or outside any. Each turn is kept as
+    the page needs it to show, judge, and learn from it again."""
+
+    id: str = Field(default_factory=lambda: new_id("sess"))
+    project: str | None = None
+    title: str = ""
+    turns: list[dict[str, Any]] = Field(default_factory=list)
+    created_at: datetime = Field(default_factory=utcnow)
+    updated_at: datetime = Field(default_factory=utcnow)

@@ -18,6 +18,13 @@
       <button class="icon-btn" id="sidebar-close" data-i18n-title="nav.close"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6L6 18M6 6l12 12"/></svg></button>
     </div>
     <button class="new-session" id="new-session"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg><span data-i18n="nav.new"></span></button>
+    <div class="history projects">
+      <div class="nav-label-row">
+        <span class="nav-label" data-i18n="nav.projects"></span>
+        <button class="icon-btn tiny" id="project-add" type="button" data-i18n-title="nav.newProject"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg></button>
+      </div>
+      <div id="history"></div>
+    </div>
     <nav class="nav" id="nav">
       <div class="nav-group" role="group" aria-labelledby="nav-knowledge">
         <div id="nav-knowledge" class="nav-label" data-i18n="nav.knowledge"></div>
@@ -29,16 +36,14 @@
         <div id="nav-acquisition" class="nav-label" data-i18n="nav.acquisition"></div>
         <button class="nav-item" data-tab="reading"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 5.5A2.5 2.5 0 0 1 6.5 3H20v15H6.5A2.5 2.5 0 0 0 4 20.5z"/><path d="M4 20.5A2.5 2.5 0 0 0 6.5 23H20v-5"/><path d="M8 7h8M8 11h6"/></svg><span data-i18n="tab.reading"></span></button>
         <button class="nav-item" data-tab="formation"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v4M12 17v4M3 12h4M17 12h4"/><circle cx="12" cy="12" r="3"/><path d="M5.6 5.6l2.8 2.8M15.6 15.6l2.8 2.8M5.6 18.4l2.8-2.8M15.6 8.4l2.8-2.8"/></svg><span data-i18n="tab.formation"></span></button>
+        <button class="nav-item" data-tab="skills"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3l9 5-9 5-9-5z"/><path d="M3 13l9 5 9-5"/></svg><span data-i18n="tab.skills"></span></button>
       </div>
       <div class="nav-group" role="group" aria-labelledby="nav-debugging">
         <div id="nav-debugging" class="nav-label" data-i18n="nav.debugging"></div>
         <button class="nav-item" data-tab="retrieval"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="6"/><path d="M20 20l-4.5-4.5"/></svg><span data-i18n="tab.retrieval"></span></button>
+        <button class="nav-item" data-tab="eval"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 19h16M7 15v-4M12 15V7M17 15v-6"/></svg><span data-i18n="tab.eval"></span></button>
       </div>
     </nav>
-    <div class="history">
-      <div class="nav-label" data-i18n="nav.history"></div>
-      <div id="history"></div>
-    </div>
     <div class="side-foot">
       <button class="nav-item" data-tab="settings"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></svg><span data-i18n="tab.settings"></span></button>
       <div id="status"></div>
@@ -75,18 +80,8 @@
       <div class="composer-wrap">
         <div class="composer" id="composer">
           <textarea id="cmp-task" rows="1" data-i18n-placeholder="compare.taskHint"></textarea>
-          <div class="composer-options hidden" id="cmp-options">
-            <div class="grid4">
-              <label class="field"><span data-i18n="common.executor"></span><input id="cmp-executor"></label>
-              <label class="field"><span data-i18n="common.role"></span><input id="cmp-role"></label>
-              <label class="field"><span data-i18n="common.family"></span><input id="cmp-family"></label>
-              <label class="field"><span data-i18n="common.permissions"></span><input id="cmp-permissions" data-i18n-placeholder="common.commaList"></label>
-            </div>
-            <label class="field"><span data-i18n="compare.reference"></span>
-              <textarea id="cmp-reference" rows="2" data-i18n-placeholder="compare.referenceHint"></textarea></label>
-          </div>
           <div class="composer-bar">
-            <button class="chip-btn" id="cmp-options-toggle" aria-expanded="false" aria-controls="cmp-options"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h10M18 6h2M4 12h4M12 12h8M4 18h12M20 18h0"/><circle cx="16" cy="6" r="2"/><circle cx="10" cy="12" r="2"/><circle cx="18" cy="18" r="2"/></svg><span data-i18n="common.context"></span><span class="count hidden" id="cmp-options-count"></span></button>
+            <label class="chip-btn project-pick" data-i18n-title="project.pickHint"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg><select id="cmp-project" data-project-select="none"></select></label>
             <span class="composer-hint" id="cmp-busy"></span>
             <button class="send" id="cmp-run" data-i18n-title="compare.run"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 19V5M5 12l7-7 7 7"/></svg></button>
           </div>
@@ -115,12 +110,64 @@
         <label class="field"><span>URL</span>
           <input id="rd-url" placeholder="https://arxiv.org/abs/..."></label>
       </div>
+      <label class="field narrow"><span data-i18n="common.project"></span>
+        <select id="rd-project" data-project-select="general"></select></label>
       <div class="actions">
+        <label class="check"><input type="checkbox" id="rd-maintain" checked> <span data-i18n="reading.admit"></span></label>
         <span class="muted" id="rd-note" data-busy="reading.busy"></span>
         <button id="rd-run" class="primary" data-i18n="reading.run"></button>
-        <label class="check"><input type="checkbox" id="rd-maintain" checked> <span data-i18n="reading.admit"></span></label>
       </div>
+      <div class="progress hidden" id="rd-progress" role="status"><div class="bar"><span></span></div><span class="muted"></span></div>
       <div id="rd-result"></div>
+    </div>
+  </section>
+
+    <section id="tab-skills" class="view page hidden">
+    <div class="card">
+      <p class="muted" data-i18n="skills.hint"></p>
+      <div class="seg" id="sk-kind">
+        <button data-kind="path" class="active" data-i18n="skills.kindPath"></button>
+        <button data-kind="file" data-i18n="reading.kindFile"></button>
+        <button data-kind="url" data-i18n="skills.kindUrl"></button>
+      </div>
+      <div class="sk-input" data-kind="path">
+        <label class="field"><span data-i18n="skills.path"></span>
+          <input id="sk-path" placeholder="~/.claude/skills"></label>
+      </div>
+      <div class="sk-input hidden" data-kind="file">
+        <label class="field"><span data-i18n="skills.file"></span>
+          <input type="file" id="sk-file" accept=".md,.markdown,.zip,.skill"></label>
+      </div>
+      <div class="sk-input hidden" data-kind="url">
+        <label class="field"><span>URL</span>
+          <input id="sk-url" placeholder="https://github.com/anthropics/skills/tree/main/skills/pdf"></label>
+      </div>
+      <div class="actions">
+        <span class="muted" id="sk-load-note" data-busy="skills.loading"></span>
+        <button id="sk-load" data-i18n="skills.load"></button>
+      </div>
+      <div id="sk-picker" class="hidden">
+        <div class="sk-head">
+          <label class="check"><input type="checkbox" id="sk-all"> <span id="sk-count"></span></label>
+          <input id="sk-filter" data-i18n-placeholder="skills.filter">
+        </div>
+        <div id="sk-list" class="sk-list"></div>
+        <div class="grid3">
+          <label class="field"><span data-i18n="common.project"></span>
+            <select id="sk-project" data-project-select="general"></select></label>
+          <label class="field"><span data-i18n="common.family"></span><input id="sk-family"></label>
+          <label class="field"><span data-i18n="skills.focus"></span><input id="sk-focus"></label>
+        </div>
+        <div class="actions">
+          <label class="check"><input type="checkbox" id="sk-references" checked> <span data-i18n="skills.references"></span></label>
+          <label class="check" data-i18n-title="skills.wholeHint"><input type="checkbox" id="sk-whole"> <span data-i18n="skills.whole"></span></label>
+          <label class="check"><input type="checkbox" id="sk-maintain" checked> <span data-i18n="reading.admit"></span></label>
+          <span class="muted" id="sk-note" data-busy="common.working"></span>
+          <button id="sk-run" class="primary" data-i18n="skills.run"></button>
+        </div>
+      </div>
+      <div class="progress hidden" id="sk-progress" role="status"><div class="bar"><span></span></div><span class="muted"></span></div>
+      <div id="sk-result"></div>
     </div>
   </section>
 
@@ -140,6 +187,7 @@
         <option value="applied" data-i18n="xp.sortApplied"></option>
         <option value="recent" data-i18n="xp.sortRecent"></option>
       </select>
+      <select id="xp-project" data-project-select="filter"></select>
       <input id="xp-q" data-i18n-placeholder="library.search">
       <button id="xp-refresh" data-i18n="common.refresh"></button>
     </div>
@@ -159,6 +207,7 @@
         <option value="semantic" data-i18n="form.semantic"></option><option value="procedural" data-i18n="form.procedural"></option>
         <option value="trajectory" data-i18n="form.trajectory"></option>
       </select>
+      <select id="lib-project" data-project-select="filter"></select>
       <input id="lib-family" data-i18n-placeholder="common.family">
       <input id="lib-q" data-i18n-placeholder="library.search">
       <span class="muted" id="lib-count"></span>
@@ -171,28 +220,27 @@
       <div class="card">
         <h3 data-i18n="formation.title"></h3>
         <p class="muted" data-i18n="formation.hint"></p>
-        <div class="grid4">
-          <label class="field"><span data-i18n="formation.format"></span>
-            <select id="tr-format">
-              <option value="trajectory">AgentExp Trajectory JSON</option>
-              <option value="openai">OpenAI messages</option>
-              <option value="anthropic">Anthropic messages</option>
-            </select></label>
-          <label class="field"><span data-i18n="formation.outcome"></span>
-            <select id="tr-outcome">
-              <option value="unknown" data-i18n="outcome.unknown"></option><option value="success" data-i18n="outcome.success"></option>
-              <option value="failure" data-i18n="outcome.failure"></option><option value="partial" data-i18n="outcome.partial"></option>
-            </select></label>
-          <label class="field"><span data-i18n="common.family"></span><input id="tr-family"></label>
-          <label class="field"><span data-i18n="formation.task"></span><input id="tr-task"></label>
+        <div class="filters">
+          <label class="check"><input type="checkbox" id="tr-unformed" checked> <span data-i18n="formation.unformed"></span></label>
+          <select id="tr-outcome">
+            <option value="" data-i18n="formation.allOutcomes"></option>
+            <option value="success" data-i18n="outcome.success"></option><option value="failure" data-i18n="outcome.failure"></option>
+            <option value="partial" data-i18n="outcome.partial"></option><option value="unknown" data-i18n="outcome.unknown"></option>
+          </select>
+          <select id="tr-project" data-project-select="filter"></select>
+          <input id="tr-q" data-i18n-placeholder="formation.search">
+          <button id="tr-refresh" data-i18n="common.refresh"></button>
         </div>
-        <label class="field"><span>JSON</span><textarea id="tr-content" rows="12" class="mono"></textarea></label>
-        <label class="field"><span data-i18n="formation.feedback"></span><input id="tr-feedback"></label>
+        <div class="sk-head">
+          <label class="check"><input type="checkbox" id="tr-all"> <span id="tr-count"></span></label>
+        </div>
+        <div id="tr-list" class="sk-list"></div>
         <div class="actions">
-          <button id="tr-example" class="ghost" data-i18n="formation.example"></button>
           <label class="check"><input type="checkbox" id="tr-maintain" checked> <span data-i18n="formation.admit"></span></label>
+          <span class="muted" id="tr-note" data-busy="common.working"></span>
           <button id="tr-run" class="primary" data-i18n="formation.run"></button>
         </div>
+        <div class="progress hidden" id="tr-progress" role="status"><div class="bar"><span></span></div><span class="muted"></span></div>
         <div id="tr-result"></div>
       </div>
     </section>
@@ -201,12 +249,8 @@
     <div class="card">
       <label class="field"><span data-i18n="retrieval.query"></span>
         <textarea id="rt-query" rows="2" data-i18n-placeholder="retrieval.queryHint"></textarea></label>
-      <div class="grid4">
-        <label class="field"><span data-i18n="common.executor"></span><input id="rt-executor"></label>
-        <label class="field"><span data-i18n="common.role"></span><input id="rt-role"></label>
-        <label class="field"><span data-i18n="common.family"></span><input id="rt-family"></label>
-        <label class="field"><span data-i18n="common.permissions"></span><input id="rt-permissions" data-i18n-placeholder="common.commaList"></label>
-      </div>
+      <label class="field narrow"><span data-i18n="common.project"></span>
+        <select id="rt-project" data-project-select="none"></select></label>
       <div class="actions">
         <span class="muted" data-i18n="retrieval.hint"></span>
         <button id="rt-run" class="primary" data-i18n="retrieval.run"></button>
@@ -368,11 +412,26 @@
   <div id="drawer-body"></div>
 </aside>
 
+<dialog id="project-dialog" class="dialog">
+  <form method="dialog" id="project-form">
+    <h3 id="project-dialog-title"></h3>
+    <label class="field"><span data-i18n="project.name"></span><input id="pj-name" required maxlength="200"></label>
+    <label class="field"><span data-i18n="project.description"></span><textarea id="pj-description" rows="3" maxlength="4000"></textarea></label>
+    <label class="field"><span data-i18n="project.path"></span><input id="pj-path" maxlength="1000" data-i18n-placeholder="project.pathHint"></label>
+    <div class="actions">
+      <button type="button" class="ghost danger hidden" id="pj-delete" data-i18n="project.delete"></button>
+      <span class="spacer"></span>
+      <button type="button" class="ghost" id="pj-cancel" data-i18n="common.cancel"></button>
+      <button type="submit" class="primary" id="pj-save" data-i18n="common.save"></button>
+    </div>
+  </form>
+</dialog>
+
 <template id="turn-template">
   <article class="turn">
     <div class="msg user">
       <div class="bubble" data-task></div>
-      <div class="msg-meta" data-context></div>
+      <div class="msg-ref hidden" data-ref></div>
     </div>
     <div class="msg assistant">
       <div class="avatar"><svg viewBox="0 0 32 32" aria-hidden="true"><path d="M9 22l7-13 7 13M12 17h8"/></svg></div>

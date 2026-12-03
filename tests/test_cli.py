@@ -171,3 +171,24 @@ def test_read_learns_from_a_document(tmp_path, monkeypatch):
         app, ["read", str(tmp_path / "none.md"), "--db", str(tmp_path / "x.db"), "--llm", "s"]
     )
     assert missing.exit_code != 0
+
+
+def test_projects_scope_imported_skills(tmp_path):
+    from agentexp import ExperienceLibrary
+
+    db = str(tmp_path / "exp.db")
+    assert "created" in invoke("projects", "--db", db, "--add", "inventory")
+    assert "inventory" in invoke("projects", "--db", db)
+    skill = tmp_path / "skills" / "lint"
+    skill.mkdir(parents=True)
+    (skill / "SKILL.md").write_text(
+        "---\nname: lint\ndescription: Before commits.\n---\n1. ruff\n", encoding="utf-8"
+    )
+    invoke("import-skills", str(tmp_path / "skills"), "--db", db, "--project", "inventory")
+    with ExperienceLibrary.open(db) as lib:
+        project = lib.project("inventory")
+        assert {u.project for u in lib.units()} == {project.id}
+    missing = runner.invoke(
+        app, ["import-skills", str(tmp_path / "skills"), "--db", db, "--project", "nope"]
+    )
+    assert missing.exit_code != 0
