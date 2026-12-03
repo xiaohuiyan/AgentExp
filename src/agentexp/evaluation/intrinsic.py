@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from typing import TYPE_CHECKING
 
 from agentexp.evaluation.models import (
@@ -188,6 +188,7 @@ class IntrinsicQualityEvaluator:
         *,
         detector: ConflictDetector | None = None,
         reference_description: str = "unit groups with overlapping conditions",
+        progress: Callable[[], None] | None = None,
     ) -> CoherenceResult:
         return evaluate_coherence(
             self.store,
@@ -195,6 +196,7 @@ class IntrinsicQualityEvaluator:
             detector=detector,
             llm=self.llm,
             reference_description=reference_description,
+            progress=progress,
         )
 
     def coherence_revision(

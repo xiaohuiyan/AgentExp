@@ -184,6 +184,67 @@ def test_batch_evaluation_runs_on_a_copy(seeded, lib):
     assert len(lib.store.list_usage()) == usage
 
 
+def _finish(client, path, job):
+    for _ in range(200):
+        job = client.get(f"{path}/{job['id']}").json()
+        if job["status"] != "running":
+            break
+        time.sleep(0.05)
+    assert job["status"] == "finished", job["error"]
+    return job
+
+
+def test_quality_audit_reports_each_declared_question_on_a_copy(seeded, lib):
+    before = sorted((u.id, u.version, u.status) for u in lib.units())
+    usage = len(lib.store.list_usage())
+    unit = next(u for u in lib.units(status="admitted") if u.form == "semantic")
+    reference = {
+        "evidential_support": {
+            unit.id: [{"claim_id": "s1", "text": "ModuleNotFoundError", "kind": "observation"}]
+        },
+        "actionability": {
+            unit.id: {
+                "decisions": [
+                    {"decision_id": "d1", "description": "what to run", "keywords": ["install"]},
+                    {"decision_id": "d2", "description": "which version", "keywords": ["semver"]},
+                ]
+            }
+        },
+        "coverage": [
+            {"requirement_id": "r1", "description": "install deps", "keywords": ["install"]},
+            {"requirement_id": "r2", "description": "roll back", "keywords": ["rollback"]},
+        ],
+        "validity": {"known_invalid": ["exp_gone"], "required_valid": [unit.id]},
+    }
+    job = seeded.post("/api/audit", json={"reference": reference}).json()
+    assert job["status"] == "running"
+    data = _finish(seeded, "/api/audit", job)["result"]
+    report = data["report"]
+    # Declared questions are audited, the others are not, and nothing is collapsed.
+    assert report["correctness"] == {} and report["applicability"] == {}
+    action = report["actionability"][unit.id]
+    assert (action["answered"], action["missing"], action["answered_rate"]) == (1, 1, 0.5)
+    assert report["evidential_support"][unit.id]["observations"]["total"] == 1
+    assert report["coverage"]["covered"] == 1 and report["coverage"]["uncovered"] == 1
+    assert report["validity"]["selective_repair_success"] is True
+    # Coherence runs without a reference, over discovered pairs, by relations alone.
+    assert report["coherence"]["scorer"] == "relations" and report["coherence"]["denominator"] > 0
+    assert data["units"][unit.id]["status"] == "admitted"
+    assert data["cost"]["llm_calls"] == 0
+    # A second audit compares coherence with the first.
+    again = _finish(seeded, "/api/audit", seeded.post("/api/audit", json={}).json())["result"]
+    assert again["report"]["coherence_revision"]["before_conflicts"] == 0
+    assert sorted((u.id, u.version, u.status) for u in lib.units()) == before
+    assert len(lib.store.list_usage()) == usage
+
+
+def test_quality_audit_refuses_a_malformed_reference(seeded):
+    res = seeded.post("/api/audit", json={"reference": {"corectness": {}}})
+    assert res.status_code == 422 and "corectness" in res.json()["detail"]
+    res = seeded.post("/api/audit", json={"reference": {"correctness": {"exp_nope": []}}})
+    assert res.status_code == 422 and "exp_nope" in res.json()["detail"]
+
+
 def test_experience_page_groups_cards_with_their_sources(seeded, lib):
     data = seeded.get("/api/experience").json()
     admitted = lib.units(status="admitted")
@@ -287,7 +348,7 @@ def test_existing_experience_is_reviewed_from_the_page(reading_client):
     assert not again["reviewed"] and again["skipped"] == 1
     xp = client.get("/api/experience?candidates=true&sort=review").json()
     assert xp["overview"]["reviewed"] == 1 and xp["overview"]["review"] == 4.0
-    reviews = client.get("/api/experience", params={"q": "no such text"}).json()["reviews"]
+    reviews = client.get("/api/quality").json()["reviews"]
     assert reviews["units"] == 1 and reviews["reviewed"] == 1 and reviews["score"] == 4.0
     assert reviews["bands"] == {"good": 1, "warn": 0, "bad": 0}
     assert len(reviews["criteria"]) == 5 and reviews["lowest"][0]["feedback"]

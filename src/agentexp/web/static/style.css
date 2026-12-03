@@ -510,6 +510,33 @@ pre.block, .output pre {
 .acts .err { color: var(--bad); }
 .transitions { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; }
 
+/* --- quality: the model's review, then the audit against declared references ------------ */
+
+.q-part { margin: 6px 0 12px; }
+.q-part + .q-part, .q-actions + .q-part { margin-top: 32px; }
+.q-part h2 { margin: 0 0 4px; font-size: 16px; font-weight: 650; }
+.q-part p { margin: 0; font-size: 13px; max-width: 80ch; }
+.q-actions .primary { margin-left: auto; }
+
+.au-tiles { margin-top: 16px; }
+.au-tile { color: inherit; text-decoration: none; transition: border-color .12s; }
+.au-tile:hover { border-color: var(--line-strong); }
+.au-tile .label .mono { color: var(--faint); font-size: 11px; }
+.au-tile .value { font-size: 20px; }
+.au-tile.off .value { font-size: 14px; font-weight: 500; }
+.au-tile .sub { font-size: 12px; margin-top: 2px; }
+.au-section { scroll-margin-top: 16px; }
+.au-head { display: flex; align-items: baseline; flex-wrap: wrap; gap: 4px 10px; }
+.au-head h3 { margin: 0; }
+.au-head .muted { font-size: 12.5px; }
+.au-ref { font-size: 12px; margin: 4px 0 8px; }
+.au-block { padding-top: 10px; margin-top: 10px; border-top: 1px solid var(--line); }
+.au-block:first-of-type { border-top: 0; }
+.au-unit { display: flex; align-items: baseline; flex-wrap: wrap; gap: 2px 6px; font-size: 13px; }
+.au-section .table-scroll { margin-top: 8px; }
+.au-section .sub { font-size: 12.5px; margin-top: 6px; }
+.au-cost { font-size: 12px; text-align: right; }
+
 /* --- drawer ----------------------------------------------------------------------------- */
 
 .drawer {

@@ -18,9 +18,23 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
+from agentexp.cost import meter
 from agentexp.evaluation.downstream import EvalTask, compare_access
+from agentexp.evaluation.intrinsic import IntrinsicQualityEvaluator
+from agentexp.evaluation.models import (
+    ActionabilitySpec,
+    AuditedClaim,
+    CoherenceResult,
+    CorrectnessClaimSpec,
+    IntrinsicQualityReport,
+    LabeledContext,
+    RequirementSpec,
+    UnitGroup,
+    ValidityReference,
+)
+from agentexp.evaluation.repo_quality import candidate_groups
 from agentexp.io.documents import (
     Document,
     DocumentError,
@@ -175,6 +189,36 @@ class EvalTaskIn(BaseModel):
 class EvalIn(BaseModel):
     tasks: list[EvalTaskIn] = Field(min_length=1, max_length=50)
     repeats: int = Field(default=1, ge=1, le=5)
+
+
+class AuditReference(BaseModel):
+    """The references the intrinsic quality audit (survey §7.2) compares experience against,
+    declared beforehand and independently of the units: unit-level ones keyed by unit id. A
+    question without a reference is not audited and the report says so."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    correctness: dict[str, list[CorrectnessClaimSpec]] = Field(default_factory=dict)
+    evidential_support: dict[str, list[AuditedClaim]] = Field(default_factory=dict)
+    actionability: dict[str, ActionabilitySpec] = Field(default_factory=dict)
+    applicability: dict[str, list[LabeledContext]] = Field(default_factory=dict)
+    coverage: list[RequirementSpec] | None = None
+    validity: ValidityReference | None = None
+    coherence: list[UnitGroup] | None = None
+    """Groups to check for conflicts; omitted, candidate pairs are found in the library."""
+
+
+class AuditIn(BaseModel):
+    reference: dict[str, Any] = Field(default_factory=dict)
+    """An ``AuditReference`` as JSON. Validated in the endpoint: its models allow Python
+    callables (test verifiers), which have no JSON schema."""
+    coherence: bool = True
+    use_llm: bool = False
+    """Let the model judge what the deterministic checks leave open (one call per item)."""
+    aces: bool = False
+    """Add the ACES rubric to each actionability audit (one model call per unit)."""
+    max_groups: int = Field(default=50, ge=1, le=1000)
+    """With the model on, at most this many discovered coherence groups are judged."""
 
 
 # --- the app --------------------------------------------------------------------------------
@@ -686,7 +730,6 @@ def create_app(
             events = rt.library.store.list_usage()
             trajectories: dict[str, Trajectory | None] = {}
             cards = [_card(rt.library, u, events, trajectories) for u in found]
-            scores = _review_summary(rt.library.units(status=REVIEWABLE))
         key = {
             "reliability": lambda c: -c["reliability"],
             "review": lambda c: -(c["review"]["score"] if c["review"] else 0.0),
@@ -702,7 +745,6 @@ def create_app(
         return respond(
             {
                 "overview": _overview(cards, trajectories),
-                "reviews": scores,
                 "groups": [
                     {"family": family or None, "units": units}
                     for family, units in sorted(groups.items(), key=lambda g: (-len(g[1]), g[0]))
@@ -805,6 +847,141 @@ def create_app(
                 raise HTTPException(404, f"no evaluation {job_id}")
             return respond(dict(job))
 
+    @app.get("/api/quality")
+    def quality() -> JSONResponse:
+        """The quality view's first part: the model's review scores over every candidate,
+        deferred, and admitted unit. The second part, the audit against declared references,
+        is ``/api/audit``."""
+        with lock:
+            return respond({"reviews": _review_summary(rt.library.units(status=REVIEWABLE))})
+
+    last_coherence: dict[str, CoherenceResult] = {}
+
+    @app.post("/api/audit")
+    def audit(body: AuditIn) -> JSONResponse:
+        """Start the intrinsic quality audit (survey §7.2) in the background; poll
+        ``/api/audit/{job}``. Each question is audited only against the reference declared for
+        it, and reported on its own. It runs on a copy, so the library is never changed."""
+        try:
+            reference = AuditReference.model_validate(body.reference)
+        except ValidationError as exc:
+            raise HTTPException(422, f"invalid reference: {_validation_message(exc)}") from exc
+        unit_specs = {
+            "correctness": reference.correctness,
+            "evidential_support": reference.evidential_support,
+            "actionability": reference.actionability,
+            "applicability": reference.applicability,
+        }
+        with lock:
+            if body.use_llm and rt.library.llm is None:
+                raise HTTPException(422, "judging needs a model; configure one in Settings")
+            unknown = sorted(
+                {uid for specs in unit_specs.values() for uid in specs}
+                - {u.id for u in rt.library.units()}
+            )
+            if unknown:
+                raise HTTPException(422, f"invalid reference: no unit {', '.join(unknown)}")
+            copy = rt.library.fork()
+            db = rt.settings.db or ""
+        groups = None
+        discovered = 0
+        if body.coherence:
+            groups = reference.coherence
+            if groups is None:
+                groups = candidate_groups(copy.store)
+                discovered = len(groups)
+                if body.use_llm:
+                    groups = groups[: body.max_groups]
+        steps = sum(len(specs) for specs in unit_specs.values())
+        steps += (reference.coverage is not None) + (reference.validity is not None)
+        job_id = new_id("audit")
+        job: dict[str, Any] = {
+            "id": job_id,
+            "status": "running",
+            "done": 0,
+            "total": steps + len(groups or []),
+            "result": None,
+            "error": None,
+        }
+
+        def step() -> None:
+            with lock:
+                job["done"] += 1
+
+        def work() -> None:
+            llm = copy.llm if body.use_llm else None
+            evaluator = IntrinsicQualityEvaluator(copy.store, llm=llm)
+            report = IntrinsicQualityReport()
+            try:
+                with meter() as metered:
+                    for uid, claims in reference.correctness.items():
+                        report.correctness[uid] = evaluator.correctness(uid, claims)
+                        step()
+                    for uid, claims in reference.evidential_support.items():
+                        report.evidential_support[uid] = evaluator.evidential_support(uid, claims)
+                        step()
+                    for uid, spec in reference.actionability.items():
+                        report.actionability[uid] = evaluator.actionability(
+                            uid, spec, include_aces_rubric=body.aces and body.use_llm
+                        )
+                        step()
+                    for uid, contexts in reference.applicability.items():
+                        report.applicability[uid] = evaluator.applicability(uid, contexts)
+                        step()
+                    if reference.coverage is not None:
+                        report.coverage = evaluator.coverage(reference.coverage)
+                        step()
+                    if reference.validity is not None:
+                        report.validity = evaluator.validity(reference.validity)
+                        step()
+                    if groups is not None:
+                        report.coherence = evaluator.coherence(groups, progress=step)
+                        with lock:
+                            before = last_coherence.get(db)
+                            last_coherence[db] = report.coherence
+                        # A revision audit compares like with like: the same scorer, and
+                        # groups found the same way.
+                        if before is not None and before.scorer == report.coherence.scorer:
+                            report.coherence_revision = evaluator.coherence_revision(
+                                before, report.coherence
+                            )
+                result = {
+                    **_audit_view(report, copy),
+                    "options": {
+                        "use_llm": body.use_llm,
+                        "aces": body.aces and body.use_llm,
+                        "coherence": body.coherence,
+                        "declared_groups": reference.coherence is not None,
+                        "discovered_groups": discovered,
+                    },
+                    "cost": metered.cost.model_dump(),
+                }
+                with lock:
+                    job["result"] = result
+                    job["status"] = "finished"
+            except Exception as exc:  # reported to the page; the library is untouched
+                with lock:
+                    job["status"] = "failed"
+                    job["error"] = f"{type(exc).__name__}: {exc}"
+            finally:
+                copy.close()
+
+        with lock:
+            jobs[job_id] = job
+            while len(jobs) > MAX_JOBS:
+                jobs.popitem(last=False)
+            snapshot = dict(job)
+        threading.Thread(target=work, name=job_id, daemon=True).start()
+        return respond(snapshot)
+
+    @app.get("/api/audit/{job_id}")
+    def audit_job(job_id: str) -> JSONResponse:
+        with lock:
+            job = jobs.get(job_id)
+            if job is None or not job_id.startswith("audit"):
+                raise HTTPException(404, f"no audit {job_id}")
+            return respond(dict(job))
+
     app.mount("/static", StaticFiles(directory=STATIC), name="static")
     return app
 
@@ -831,6 +1008,50 @@ def _report(report, texts: dict[str, str]) -> dict[str, Any]:
         "cost_without": report.cost_without.model_dump(),
         "preparation": report.preparation.model_dump(),
     }
+
+
+def _validation_message(exc: ValidationError) -> str:
+    return "; ".join(
+        f"{'.'.join(str(p) for p in e['loc']) or 'reference'}: {e['msg']}" for e in exc.errors()
+    )[:1000]
+
+
+def _audit_view(report: IntrinsicQualityReport, library: ExperienceLibrary) -> dict[str, Any]:
+    """The report with each result's rates (properties on the models) and the text and status
+    of every unit it names, so the page can show what was audited."""
+    data = _with_properties(report)
+    ids: set[str] = set()
+    for key in ("correctness", "evidential_support", "actionability", "applicability"):
+        ids.update(data[key])
+    if report.coverage:
+        ids.update(i for v in report.coverage.verdicts for i in v.covering_unit_ids)
+    if report.validity:
+        ids.update(v.unit_id for v in report.validity.verdicts)
+    if report.coherence:
+        ids.update(i for v in report.coherence.verdicts for i in v.unit_ids)
+    units = {}
+    for uid in sorted(ids):
+        u = library.get(uid)
+        units[uid] = {"text": u.guidance_text(), "status": u.status} if u else None
+    return {"report": data, "units": units}
+
+
+def _with_properties(value: Any) -> Any:
+    """A model as JSON with its computed properties (rates, P/R/F1) alongside its fields."""
+    if isinstance(value, BaseModel):
+        data = {name: _with_properties(getattr(value, name)) for name in type(value).model_fields}
+        for cls in type(value).__mro__:
+            if cls is BaseModel:
+                break
+            for name, attr in vars(cls).items():
+                if isinstance(attr, property):
+                    data[name] = getattr(value, name)
+        return data
+    if isinstance(value, dict):
+        return {k: _with_properties(v) for k, v in value.items()}
+    if isinstance(value, list | tuple):
+        return [_with_properties(v) for v in value]
+    return value
 
 
 def _common_family(units: list[ExperienceUnit]) -> str | None:

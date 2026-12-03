@@ -104,19 +104,34 @@ becomes a drawer.
    - Applicability conditions, with the essential ones highlighted.
    - Reliability, supplied/applied counts, and utility gain.
    - The source trajectories and the cited steps each unit was distilled from.
-   - *Library review scores* at the top, over every candidate, deferred, and admitted unit
-     whatever the filters: how many are reviewed, the mean score, how the scores spread
-     (≥4 / 3-4 / <3), the mean of each criterion, the mean per status, and the lowest-scored
-     units with their feedback, which open in the detail drawer.
    - The review score (1-5) on each card with its feedback and per-criterion scores; cards
-     can be sorted by it. *Review unscored experience* reviews every
-     candidate, deferred, and admitted unit without a review (one model call each), or all of
-     them again with *Re-review scored units*. Reviews are advisory and stored as a new version.
+     can be sorted by it. Library-wide scores and reviewing are on the **Quality** page.
 3. **All units**: a filterable table of every unit, in any status (deferred, rejected, and
    retired included), for checking what maintenance did.
    - The detail drawer shows guidance, evidence linked to trajectory steps, version history
      with the mechanism id, relations, index keys, usage, and gain.
-4. **Learn from reading** (theory learning): experience from an article or paper.
+4. **Quality**: two parts, kept apart because they answer different questions.
+   - *The model's review* (advisory): how well each unit is written, read next to the evidence
+     it cites. Library review scores over every candidate, deferred, and admitted unit: how
+     many are reviewed, the mean score, how the scores spread (≥4 / 3-4 / <3), the mean of
+     each criterion, the mean per status, and the lowest-scored units with their feedback,
+     which open in the detail drawer. *Review unscored experience* reviews every unit without
+     a review (one model call each), or all of them again with *Re-review scored units*.
+     Reviews are stored as a new version and change neither status nor reliability.
+   - *Audit against declared references* (survey §7.2, `IntrinsicQualityEvaluator`): whether
+     experience holds against references declared beforehand and independently of the units.
+     Paste or load a reference JSON (*Insert template* shows the format): claims with tests
+     (correctness), claims marked observation or inferred (evidential support), required
+     decisions (actionability), labeled contexts (applicability), all keyed by unit id; and
+     for the library, weighted requirements (coverage), known-invalid and required-valid
+     lists (validity), and unit groups (coherence). A question without a reference is not
+     audited; coherence, if checked, finds candidate pairs itself. Each question is reported
+     on its own, with its reference, scorer, counting unit, rates, and a verdict per item;
+     there is no composite score. The checks are deterministic unless *Let the model judge
+     open items* is on (one call per item; at most 50 discovered coherence groups). Coherence
+     is compared with the previous audit of the same library and scorer. The audit runs in
+     the background on a copy of the library; the reference is kept in the browser.
+5. **Learn from reading** (theory learning): experience from an article or paper.
    - Paste the text, upload a `.txt` / `.md` / `.pdf` / `.html` file, or give a URL (an arXiv
      abstract page is fetched as its PDF). PDF needs `pypdf`, which the `ui` extra installs.
    - The document becomes a reading trajectory, one step per passage. The model reads it in
@@ -131,22 +146,22 @@ becomes a drawer.
      mean, and feedback on what to fix. The review is advisory and does not affect admission.
    - These units are admitted as *not yet observed in execution* and badged so on their cards;
      their use is measured on the comparison page like any other unit's.
-5. **Formation & maintenance**:
+6. **Formation & maintenance**:
    - Paste a trajectory (AgentExp JSON, OpenAI messages, or Anthropic messages) to see the
      candidates and check results.
    - **Preview** a maintenance plan (admit, consolidate, region proposals, retire) with
      reasons, then **apply** it.
-6. **Retrieval**: a retrieval debugger. For a query and context it shows:
+7. **Retrieval**: a retrieval debugger. For a query and context it shows:
    - every candidate with its score and where it came from (a direct match, or reached through a
      typed relation);
    - the outcome of selection for each candidate and the reason;
    - the final text the agent would receive.
-7. **Batch evaluation**: one task per line, optionally `task || reference`.
+8. **Batch evaluation**: one task per line, optionally `task || reference`.
    - Runs `compare_access` in the background on a copy of the library, with a progress bar,
      and reports success rates, the paired difference with its standard error, the four
      transition counts, and cost.
 
-8. **Settings** (at the bottom of the sidebar): the library file, the model, and the embedder.
+9. **Settings** (at the bottom of the sidebar): the library file, the model, and the embedder.
    - **Library**: the SQLite file (relative paths are relative to the folder the UI was started
      in; a new name creates a new library), recently opened files, and whether admission asks
      the model to check that the cited segments support each candidate.
@@ -180,8 +195,9 @@ The UI follows the library's invariants (see [`docs/design.md`](../../../docs/de
   - A run can be learned once, and only after it has been judged.
   - The two sides share an attempt group, so a success/failure pair can form contrastive
     lessons.
-- **Batch evaluation runs on `ExperienceLibrary.fork()`.** The library you are viewing is
-  unchanged afterwards.
+- **Batch evaluation and the quality audit run on `ExperienceLibrary.fork()`.** The library
+  you are viewing is unchanged afterwards. Reviewing stores each review as a new version
+  of the unit, without changing its status or reliability.
 - **All model calls are metered**, so their cost shows up in `agentexp stats` and in the
   library's cost report.
 
@@ -213,6 +229,11 @@ The page uses only these JSON endpoints. Interactive docs are at `/api/docs`.
 | GET | `/api/units` | unit list (`status`, `form`, `family`, `q`) |
 | GET | `/api/units/{id}` | unit detail: history, relations, keys, usage, evidence |
 | GET | `/api/experience` | distilled experience cards and overview (`status`, `form`, `family`, `q`, `sort`) |
+| GET | `/api/quality` | review scores over every candidate, deferred, and admitted unit |
+| POST | `/api/review` | review units with the model (`unit_ids`, empty for all unreviewed; `redo`) |
+| POST | `/api/review/jobs` | the same in the background; poll `GET /api/review/jobs/{job}` for progress |
+| POST | `/api/audit` | start the §7.2 audit on a fork (`reference`, `coherence`, `use_llm`, `aces`, `max_groups`); returns a job |
+| GET | `/api/audit/{job}` | progress and, when finished, the report with rates and the units it names |
 | POST | `/api/search` | retrieval and selection trace without recording usage |
 | POST | `/api/eval` | start a batch with/without comparison on a fork; returns a job |
 | GET | `/api/eval/{job}` | progress (`done` / `total`) and, when finished, the report |

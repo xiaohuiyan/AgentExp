@@ -540,7 +540,6 @@ function renderExperience() {
       ? h("div", { class: "bar" }, h("span", { style: `width:${Math.round(o.reliability * 100)}%` })) : ""),
     stat(t("xp.applied"), o.applied),
   );
-  renderLibraryReviews(d.reviews);
   const box = $("#xp-groups");
   if (!d.groups.length) return box.replaceChildren(h("div", { class: "card muted" }, t("xp.empty")));
   box.replaceChildren(...d.groups.map((g) => h("div", { class: "xp-group" },
@@ -548,13 +547,26 @@ function renderExperience() {
     h("div", { class: "xp-grid" }, g.units.map(experienceCard)))));
 }
 
-// Review scores over the whole library, whatever the filters below: coverage, the mean and how
-// the scores spread, each criterion's mean, and the lowest-scored units to rewrite first.
-function renderLibraryReviews(r) {
+// --- quality: the model's review of each unit, and the audit against declared references ------
+
+async function loadQuality() {
+  try {
+    state.quality = await api("/api/quality");
+    renderLibraryReviews();
+  } catch (err) {
+    toast(err.message, true);
+  }
+}
+
+// Review scores over the whole library: coverage, the mean and how the scores spread, each
+// criterion's mean, and the lowest-scored units to rewrite first.
+function renderLibraryReviews() {
+  if (!state.quality) return;
+  const r = state.quality.reviews;
   const head = h("div", { class: "xp-reviews-head" }, h("h3", {}, t("xp.libReviews")),
     h("span", { class: "muted" }, t("xp.libReviewsScope", { total: r.units })));
   if (!r.reviewed) {
-    return $("#xp-reviews").replaceChildren(head, h("div", { class: "muted" }, t("xp.libReviewsNone")));
+    return $("#q-reviews").replaceChildren(head, h("div", { class: "muted" }, t("xp.libReviewsNone")));
   }
   const share = (n) => `${(n / r.reviewed) * 100}%`;
   const lv = (score) => `lv-${reviewLevel(score)}`;
@@ -580,7 +592,7 @@ function renderLibraryReviews(r) {
     r.lowest.map((u) => h("button", { class: "low-item", type: "button", onclick: () => openUnit(u.id) },
       h("div", {}, badge(`${fmt(u.score, 1)}/5`, reviewLevel(u.score)), tag("state", u.status), short(u.text, 90)),
       u.feedback ? h("div", { class: "sub muted" }, short(u.feedback, 140)) : "")));
-  $("#xp-reviews").replaceChildren(head, h("div", { class: "xp-reviews-body" }, summary, criteria, lowest));
+  $("#q-reviews").replaceChildren(head, h("div", { class: "xp-reviews-body" }, summary, criteria, lowest));
 }
 
 function experienceCard(u) {
@@ -651,10 +663,10 @@ function experienceCard(u) {
 
 // Review every unit shown on this page's statuses that has no review yet (or all, with redo).
 async function reviewExperience() {
-  const redo = $("#xp-redo").checked;
-  const button = $("#xp-review");
-  const note = $("#xp-review-note");
-  const progress = $("#xp-review-progress");
+  const redo = $("#q-redo").checked;
+  const button = $("#q-review");
+  const note = $("#q-review-note");
+  const progress = $("#q-review-progress");
   const job = await busy(button, () => api("/api/review/jobs", { redo }), note);
   if (!job) return;
   if (job.status === "finished") {
@@ -676,7 +688,8 @@ async function reviewExperience() {
     const errCount = (current.errors || []).length;
     toast(t("xp.reviewDone", { n: current.reviewed, skipped: current.skipped }) +
       (errCount ? ` · ${t("xp.reviewFailed", { n: errCount })}` : ""), errCount > 0);
-    loadExperience();
+    loadQuality();
+    state.experience = null;  // its cards show each unit's review; reloaded when next opened
   } catch (err) {
     toast(`${t("error.generic")}: ${err.message}`, true);
   } finally {
@@ -1141,6 +1154,269 @@ function renderEval() {
   );
 }
 
+// The audit (survey §7.2): seven questions, each audited against a reference declared beforehand and reported on its
+// own: no composite score, since a strength on one question could hide a defect on another.
+
+const AUDIT_KEY = "agentexp.auditReference";
+const AUDIT_QUESTIONS = [
+  ["correctness", "g"], ["evidential_support", "e"], ["actionability", "g"], ["applicability", "c"],
+  ["coverage", "g, c"], ["validity", "e, r"], ["coherence", "g, c"],
+];
+const VERDICT_LEVEL = {
+  passed: "good", supported: "good", answered: "good", covered: "good", compatible: "good",
+  invalid_removed: "good", valid_preserved: "good", admitted: "good", excluded: "good",
+  failed: "bad", contradicted: "bad", missing: "bad", uncovered: "bad", conflict: "bad",
+  invalid_still_valid: "bad", valid_missing: "bad", valid_not_admitted: "bad",
+  valid_conditions_lost: "bad", valid_evidence_lost: "bad",
+};
+const verdict = (status) => badge(label("verdict", status), VERDICT_LEVEL[status] || "warn");
+const ratio = (n, d) => (d ? `${n}/${d} · ${pct(n / d)}` : "–");
+
+async function auditTemplate() {
+  let units = [];
+  try { units = await api("/api/units?status=admitted"); } catch (err) { toast(err.message, true); }
+  const id = units.length ? units[0].id : "<unit id>";
+  const reference = {
+    correctness: { [id]: [{ claim_id: "c1", text: "<a claim the guidance makes>",
+      tests: [{ case_id: "t1", expected_output: "<reference output>", observed_output: "<output when the guidance was followed>" }] }] },
+    evidential_support: { [id]: [
+      { claim_id: "s1", text: "<an outcome the unit reports>", kind: "observation" },
+      { claim_id: "s2", text: "<an explanation or advice it infers>", kind: "inferred" }] },
+    actionability: { [id]: { decisions: [{ decision_id: "d1", description: "<a decision an applicable task requires>", keywords: ["<marker>"] }] } },
+    applicability: { [id]: [
+      { context_id: "x1", task: "<a task it should apply to>", context: { task_family: units[0] ? units[0].task_family : null }, reference_applies: true },
+      { context_id: "x2", task: "<a task it should not apply to>", context: { task_family: "<another family>" }, reference_applies: false }] },
+    coverage: [{ requirement_id: "r1", description: "<a requirement the library should cover>", weight: 1, keywords: ["<marker>"] }],
+    validity: { known_invalid: [], required_valid: units.length ? [id] : [] },
+  };
+  $("#au-ref").value = JSON.stringify(reference, null, 2);
+  localStorage.setItem(AUDIT_KEY, $("#au-ref").value);
+}
+
+function auditReference() {
+  const text = $("#au-ref").value.trim();
+  if (!text) return {};
+  const value = JSON.parse(text);
+  if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error(t("audit.notObject"));
+  return value;
+}
+
+async function runAudit() {
+  let reference;
+  try { reference = auditReference(); } catch (err) { return toast(`${t("audit.badJson")}: ${err.message}`, true); }
+  localStorage.setItem(AUDIT_KEY, $("#au-ref").value);
+  const body = {
+    reference,
+    coherence: $("#au-coherence").checked,
+    use_llm: $("#au-llm").checked,
+    aces: $("#au-aces").checked,
+  };
+  const button = $("#au-run");
+  const job = await busy(button, () => api("/api/audit", body));
+  if (!job) return;
+  button.disabled = true;
+  const progress = $("#au-progress");
+  progress.classList.remove("hidden");
+  try {
+    let current = job;
+    while (current.status === "running") {
+      $(".bar span", progress).style.width = `${current.total ? Math.round((current.done / current.total) * 100) : 0}%`;
+      $(":scope > .muted", progress).textContent = t("audit.progress", current);
+      await new Promise((resolve) => setTimeout(resolve, 600));
+      current = await api(`/api/audit/${encodeURIComponent(current.id)}`);
+    }
+    if (current.status === "failed") throw new Error(current.error);
+    state.audit = { ...current.result, reference };
+    renderAudit();
+  } catch (err) {
+    toast(`${t("audit.failed")}: ${err.message}`, true);
+  } finally {
+    button.disabled = false;
+    progress.classList.add("hidden");
+  }
+}
+
+// Unit-level results summed over the audited units, for the overview tiles only.
+function auditTotals(results, fields) {
+  const out = Object.fromEntries(fields.map((f) => [f, 0]));
+  for (const r of Object.values(results)) for (const f of fields) out[f] += r[f] || 0;
+  return out;
+}
+
+function auditTiles(rep) {
+  const tile = (key, comp, value, lines) => h("a", { class: `stat au-tile${value === null ? " off" : ""}`, href: `#au-${key}`,
+    onclick: (e) => { e.preventDefault(); const el = $(`#au-${key}`); if (el) el.scrollIntoView({ behavior: "smooth" }); } },
+    h("div", { class: "label" }, label("aq", key), " ", h("span", { class: "mono" }, comp)),
+    h("div", { class: "value" }, value === null ? h("span", { class: "muted" }, t("audit.notDeclared")) : value),
+    (lines || []).map((l) => h("div", { class: "sub muted" }, l)));
+  const any = (o) => o && Object.keys(o).length;
+  const tiles = [];
+  for (const [key, comp] of AUDIT_QUESTIONS) {
+    const r = rep[key];
+    if (!(key === "coverage" || key === "validity" || key === "coherence" ? r : any(r))) { tiles.push(tile(key, comp, null)); continue; }
+    if (key === "correctness") {
+      const s = auditTotals(r, ["denominator", "passed", "failed", "unresolved", "untested"]);
+      tiles.push(tile(key, comp, pct(s.denominator ? s.passed / s.denominator : null), [
+        t("audit.tile.correctness", s), t("audit.units", { n: Object.keys(r).length })]));
+    } else if (key === "evidential_support") {
+      const obs = { total: 0, supported: 0, contradicted: 0 }, inf = { total: 0, supported: 0, contradicted: 0 };
+      for (const u of Object.values(r)) for (const k of Object.keys(obs)) { obs[k] += u.observations[k]; inf[k] += u.inferred[k]; }
+      tiles.push(tile(key, comp, pct(obs.total ? obs.supported / obs.total : null), [
+        t("audit.tile.observations", obs), t("audit.tile.inferred", inf)]));
+    } else if (key === "actionability") {
+      const s = auditTotals(r, ["denominator", "answered", "missing", "unresolved"]);
+      tiles.push(tile(key, comp, pct(s.denominator ? s.answered / s.denominator : null), [
+        t("audit.tile.actionability", s), t("audit.units", { n: Object.keys(r).length })]));
+    } else if (key === "applicability") {
+      const s = auditTotals(r, ["wrongly_admitted", "reference_inapplicable", "wrongly_excluded", "reference_applicable", "unresolved", "unlabeled"]);
+      // A side whose contexts were all unresolved has no rate to show, not a rate of 0%.
+      const c = auditTotals(r, ["correctly_admitted", "correctly_excluded"]);
+      const over = s.wrongly_admitted + c.correctly_excluded ? s.wrongly_admitted / s.reference_inapplicable : null;
+      const under = s.wrongly_excluded + c.correctly_admitted ? s.wrongly_excluded / s.reference_applicable : null;
+      tiles.push(tile(key, comp, `${pct(over)} / ${pct(under)}`, [
+        t("audit.tile.applicability", s), t("audit.tile.unresolved", s)]));
+    } else if (key === "coverage") {
+      tiles.push(tile(key, comp, pct(r.weighted_coverage), [t("audit.tile.coverage", r)]));
+    } else if (key === "validity") {
+      tiles.push(tile(key, comp, r.selective_repair_success ? t("audit.repairOk") : t("audit.repairNo"), [
+        `${t("audit.invalidRemoved")} ${ratio(r.invalid_removed, r.invalid_total)}`,
+        `${t("audit.validPreserved")} ${ratio(r.valid_preserved, r.valid_total)}`]));
+    } else if (key === "coherence") {
+      tiles.push(tile(key, comp, pct(r.conflict_rate), [t("audit.tile.coherence", r)]));
+    }
+  }
+  return h("div", { class: "stats au-tiles" }, tiles);
+}
+
+function auditUnitHead(d, uid) {
+  const u = d.units[uid];
+  return h("div", { class: "au-unit" }, unitLink(uid), u ? tag("state", u.status) : badge(t("audit.gone"), "bad"),
+    u ? h("span", { class: "muted" }, short(u.text, 140)) : "");
+}
+
+function auditSection(key, comp, r, body) {
+  return h("div", { class: "card au-section", id: `au-${key}` },
+    h("div", { class: "au-head" }, h("h3", {}, label("aq", key)), h("span", { class: "badge plain mono" }, comp),
+      h("span", { class: "muted" }, t(`audit.q.${key}`))),
+    r ? h("div", { class: "sub muted au-ref" }, `${t("audit.reference")}: ${r.reference_description} · ${t("audit.scorer")}: ${r.scorer} · ${t("audit.counted")}: ${label("unitOf", r.counting_unit)}`) : "",
+    body);
+}
+
+// The task of a labelled context, from the reference the audit ran with.
+function auditContextTask(d, uid, contextId) {
+  const contexts = ((d.reference || {}).applicability || {})[uid] || [];
+  const found = contexts.find((c) => c && c.context_id === contextId);
+  return found ? found.task || "" : "";
+}
+
+function renderAudit() {
+  const d = state.audit;
+  const box = $("#au-result");
+  if (!d) return box.replaceChildren();
+  const rep = d.report;
+  const sections = [];
+  const perUnit = (key, comp, headers, row, extra) => {
+    const results = rep[key];
+    if (!Object.keys(results).length) return;
+    const first = Object.values(results)[0];
+    sections.push(auditSection(key, comp, first, Object.entries(results).map(([uid, r]) => h("div", { class: "au-block" },
+      auditUnitHead(d, uid), extra ? extra(r) : "",
+      r.verdicts.length ? table(headers, r.verdicts.map((v) => row(v, uid))) : h("div", { class: "muted" }, t("audit.nothing"))))));
+  };
+  perUnit("correctness", "g", ["", t("audit.col.claim"), t("audit.col.verdict"), t("audit.col.tests"), t("audit.col.reason")],
+    (v) => h("tr", {}, h("td", { class: "mono" }, v.claim_id), h("td", { class: "text" }, v.text), h("td", {}, verdict(v.status)),
+      h("td", { class: "num" }, `${v.tests_passed}/${v.tests_applicable}/${v.tests_total}`), h("td", { class: "muted" }, v.reason)),
+    (r) => h("div", { class: "dist" }, ["passed", "failed", "unresolved", "untested"].map((k) => badge(`${label("verdict", k)} ${ratio(r[k], r.denominator)}`, VERDICT_LEVEL[k] || "warn"))));
+  perUnit("evidential_support", "e", ["", t("audit.col.claim"), t("audit.col.kind"), t("audit.col.verdict"), t("audit.col.reason")],
+    (v) => h("tr", {}, h("td", { class: "mono" }, v.claim_id), h("td", { class: "text" }, v.text), h("td", {}, label("kind", v.kind)),
+      h("td", {}, verdict(v.status)), h("td", { class: "muted" }, v.reason)),
+    (r) => h("div", {},
+      h("div", { class: "dist" }, ["observations", "inferred"].map((k) => badge(`${label("kind", k === "observations" ? "observation" : "inferred")}: ${label("verdict", "supported")} ${ratio(r[k].supported, r[k].total)} · ${label("verdict", "contradicted")} ${r[k].contradicted}`, "accent"))),
+      r.missing_trajectories.length || r.invalid_spans.length
+        ? h("div", { class: "warn" }, t("audit.brokenEvidence", { missing: r.missing_trajectories.length, spans: r.invalid_spans.length })) : ""));
+  perUnit("actionability", "g", ["", t("audit.col.decision"), t("audit.col.verdict"), t("audit.col.source"), t("audit.col.reason")],
+    (v) => h("tr", {}, h("td", { class: "mono" }, v.decision_id), h("td", { class: "text" }, v.description), h("td", {}, verdict(v.status)),
+      h("td", {}, v.source || "–"), h("td", { class: "muted" }, v.reason)),
+    (r) => h("div", {},
+      h("div", { class: "dist" }, ["answered", "missing", "unresolved"].map((k) => badge(`${label("verdict", k)} ${ratio(r[k], r.denominator)}`, VERDICT_LEVEL[k] || "warn"))),
+      r.rubric_scores.length ? h("div", { class: "dist" }, h("span", { class: "muted" }, "ACES"),
+        r.rubric_scores.map((c) => badge(`${label("aces", c.criterion)} ${fmt(c.score)}`, c.passed ? "good" : "bad"))) : ""));
+  perUnit("applicability", "c", ["", t("audit.col.task"), t("audit.col.expected"), t("audit.col.decided"), t("audit.col.pair"), t("audit.col.reason")],
+    (v, uid) => {
+      const ok = v.reference_applies === null || v.scope_decision === "unresolved" ? null
+        : (v.scope_decision === "admitted") === v.reference_applies;
+      return h("tr", {}, h("td", { class: "mono" }, v.context_id),
+        h("td", { class: "text" }, auditContextTask(d, uid, v.context_id)),
+        h("td", {}, v.reference_applies === null ? t("audit.unlabeled") : v.reference_applies ? t("audit.applies") : t("audit.notApplies")),
+        h("td", {}, badge(label("verdict", v.scope_decision), ok === null ? "warn" : ok ? "good" : "bad")),
+        h("td", {}, v.pair_id ? `${v.pair_id} · ${label("pair", v.pair_kind)}` : ""), h("td", { class: "muted" }, v.reason));
+    },
+    (r) => h("div", { class: "dist" },
+      badge(`${t("audit.over")} ${ratio(r.wrongly_admitted, r.reference_inapplicable)}`, r.wrongly_admitted ? "bad" : "good"),
+      badge(`${t("audit.under")} ${ratio(r.wrongly_excluded, r.reference_applicable)}`, r.wrongly_excluded ? "bad" : "good"),
+      badge(`${label("verdict", "unresolved")} ${r.unresolved} · ${t("audit.unlabeled")} ${r.unlabeled}`, "warn"),
+      r.decisive_flip_pairs ? badge(`${label("pair", "decisive_flip")} ${ratio(r.decisive_flip_passed, r.decisive_flip_pairs)}`, "accent") : "",
+      r.surface_variant_pairs ? badge(`${label("pair", "surface_variant")} ${ratio(r.surface_variant_passed, r.surface_variant_pairs)}`, "accent") : ""));
+  if (rep.coverage) {
+    const r = rep.coverage;
+    sections.push(auditSection("coverage", "g, c", r, [
+      h("div", { class: "dist" }, badge(`${t("audit.weighted")} ${pct(r.weighted_coverage)} (${fmt(r.covered_weight)}/${fmt(r.total_weight)})`, "accent"),
+        ["covered", "partial", "uncovered", "unresolved"].map((k) => badge(`${label("verdict", k)} ${r[k]}`, VERDICT_LEVEL[k] || "warn"))),
+      table(["", t("audit.col.requirement"), t("audit.col.weight"), t("audit.col.verdict"), t("audit.col.units"), t("audit.col.reason")],
+        r.verdicts.map((v) => h("tr", {}, h("td", { class: "mono" }, v.requirement_id), h("td", { class: "text" }, v.description),
+          h("td", { class: "num" }, fmt(v.weight, 1)), h("td", {}, verdict(v.status)),
+          h("td", {}, v.covering_unit_ids.map((id) => h("div", {}, unitLink(id)))), h("td", { class: "muted" }, v.reason)))),
+    ]));
+  }
+  if (rep.validity) {
+    const r = rep.validity;
+    sections.push(auditSection("validity", "e, r", r, [
+      h("div", { class: "dist" },
+        badge(r.selective_repair_success ? t("audit.repairOk") : t("audit.repairNo"), r.selective_repair_success ? "good" : "bad"),
+        badge(`${t("audit.invalidRemoved")} ${ratio(r.invalid_removed, r.invalid_total)}`, r.invalid_still_valid ? "bad" : "good"),
+        badge(`${t("audit.validPreserved")} ${ratio(r.valid_preserved, r.valid_total)}`, r.valid_lost_or_damaged ? "bad" : "good"),
+        r.unresolved ? badge(`${label("verdict", "unresolved")} ${r.unresolved}`, "warn") : ""),
+      r.verdicts.length ? table([t("audit.col.unit"), t("audit.col.expected"), t("audit.col.verdict"), t("audit.col.reason")],
+        r.verdicts.map((v) => h("tr", {}, h("td", {}, d.units[v.unit_id] ? unitLink(v.unit_id) : h("span", { class: "mono" }, v.unit_id),
+          d.units[v.unit_id] ? h("div", { class: "muted" }, short(d.units[v.unit_id].text, 90)) : ""),
+          h("td", {}, label("expect", v.expected)), h("td", {}, verdict(v.status)), h("td", { class: "muted" }, v.detail)))) : "",
+    ]));
+  }
+  if (rep.coherence) {
+    const r = rep.coherence;
+    const o = d.options || {};
+    const flagged = r.verdicts.filter((v) => v.status !== "compatible");
+    const compatible = r.verdicts.filter((v) => v.status === "compatible");
+    const row = (v) => h("tr", {}, h("td", {}, v.unit_ids.map((id) => h("div", { class: "au-unit" }, unitLink(id),
+        d.units[id] ? h("span", { class: "muted" }, short(d.units[id].text, 80)) : ""))),
+      h("td", {}, v.decision), h("td", {}, verdict(v.status)), h("td", { class: "muted" }, v.reason));
+    const headers = [t("audit.col.group"), t("audit.col.decision"), t("audit.col.verdict"), t("audit.col.reason")];
+    const m = r.detector_metrics;
+    const rev = rep.coherence_revision;
+    sections.push(auditSection("coherence", "g, c", r, [
+      h("div", { class: "dist" },
+        badge(`${t("audit.conflictRate")} ${pct(r.conflict_rate)}`, r.conflicting ? "bad" : "good"),
+        ["conflict", "compatible", "unresolved"].map((k) => badge(`${label("verdict", k)} ${k === "conflict" ? r.conflicting : r[k]}`, VERDICT_LEVEL[k] || "warn")),
+        m ? badge(`P ${pct(m.precision)} · R ${pct(m.recall)} · F1 ${pct(m.f1)}`, "accent") : ""),
+      !o.declared_groups && o.discovered_groups > r.denominator
+        ? h("div", { class: "warn" }, t("audit.groupsCapped", { n: r.denominator, total: o.discovered_groups })) : "",
+      !o.declared_groups && !o.use_llm ? h("div", { class: "sub muted" }, t("audit.relationsOnly")) : "",
+      rev ? h("div", { class: "sub" }, t("audit.revision", { before: rev.before_conflicts, after: rev.after_conflicts,
+        traced: rev.resolved_traced.length, untraced: rev.dropped_untraced.length, fresh: rev.new_conflict_group_ids.length })) : "",
+      flagged.length ? table(headers, flagged.map(row)) : h("div", { class: "muted", style: "margin:8px 0" }, t("audit.noConflict")),
+      compatible.length ? h("details", { class: "raw" }, h("summary", {}, t("audit.compatibleList", { n: compatible.length })),
+        table(headers, compatible.map(row))) : "",
+    ]));
+  }
+  const declared = sections.length;
+  box.replaceChildren(
+    auditTiles(rep),
+    declared ? "" : h("div", { class: "card muted" }, t("audit.empty")),
+    ...sections,
+    d.cost ? h("p", { class: "muted au-cost" }, t("audit.cost", { calls: d.cost.llm_calls, tokens: tokens(d.cost) })) : "",
+  );
+}
+
 // --- settings ------------------------------------------------------------------------------
 // The model, embedder, and library file the app serves. Saving opens them and switches the
 // whole app over; API keys entered here stay in the server process and are never shown again.
@@ -1304,7 +1580,7 @@ async function saveSettings(reindex) {
 
 // --- wiring ----------------------------------------------------------------------------------
 
-const TABS = ["compare", "reading", "experience", "library", "formation", "retrieval", "eval", "settings"];
+const TABS = ["compare", "reading", "experience", "library", "formation", "retrieval", "eval", "quality", "settings"];
 
 function showTab(name) {
   if (state.tab === "settings" && name !== "settings" && state.settingsDirty) {
@@ -1322,6 +1598,7 @@ function showTab(name) {
   renderPageTitle();
   if (name === "library") loadLibrary();
   if (name === "experience") loadExperience();
+  if (name === "quality") loadQuality();
   if (name === "settings") loadSettings();
   if (location.hash.slice(1) !== name) history.replaceState(null, "", `#${name}`);
   closeSidebar();
@@ -1358,6 +1635,8 @@ function rerender() {
   renderPlan();
   renderSearch();
   renderEval();
+  renderLibraryReviews();
+  renderAudit();
   renderSettings();
   if (state.status) refreshStatus();
 }
@@ -1397,7 +1676,7 @@ function init() {
   $("#xp-q").addEventListener("input", debouncedExperience);
   $("#xp-q").addEventListener("keydown", (e) => e.key === "Enter" && loadExperience());
   $("#xp-refresh").addEventListener("click", loadExperience);
-  $("#xp-review").addEventListener("click", reviewExperience);
+  $("#q-review").addEventListener("click", reviewExperience);
   $("#drawer-close").addEventListener("click", closeDrawer);
   $("#drawer-scrim").addEventListener("click", closeDrawer);
   document.addEventListener("keydown", (e) => {
@@ -1416,6 +1695,18 @@ function init() {
   $("#mt-apply").addEventListener("click", () => maintain(false));
   $("#rt-run").addEventListener("click", runSearch);
   $("#ev-run").addEventListener("click", runEval);
+  $("#au-ref").value = localStorage.getItem(AUDIT_KEY) || "";
+  $("#au-ref").addEventListener("change", () => localStorage.setItem(AUDIT_KEY, $("#au-ref").value));
+  $("#au-template").addEventListener("click", auditTemplate);
+  $("#au-load").addEventListener("click", () => $("#au-file").click());
+  $("#au-file").addEventListener("change", async () => {
+    const file = $("#au-file").files[0];
+    if (!file) return;
+    $("#au-ref").value = await file.text();
+    localStorage.setItem(AUDIT_KEY, $("#au-ref").value);
+    $("#au-file").value = "";
+  });
+  $("#au-run").addEventListener("click", runAudit);
   $("#st-llm-provider").addEventListener("change", () => {
     // Swap in the new provider's model and base URL, unless the old ones were edited by hand.
     const defaults = (state.settings && state.settings.llm_defaults) || {};
