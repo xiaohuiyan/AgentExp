@@ -2120,7 +2120,8 @@ async function saveSettings(reindex) {
     state.settings = data;
     fillSettings();
     markDirty(false);
-    $("#st-saved").textContent = data.saved_to ? t("settings.saved", { path: data.saved_to }) : data.note || "";
+    const savedTo = [data.saved_to, data.keys_saved_to].filter(Boolean).join(", ");
+    $("#st-saved").textContent = [savedTo && t("settings.saved", { path: savedTo }), data.note].filter(Boolean).join(" · ");
     toast(t("settings.applied"));
     // A new library or model: everything shown so far belonged to the old one.
     clearThread();

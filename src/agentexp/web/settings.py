@@ -4,13 +4,16 @@ indexes it, which web search (if any) adds a third answer, and which library fil
 They live in ``settings.yaml`` in the working directory (or the file named by ``--config`` or
 ``AGENTEXP_SETTINGS``). The web UI reads that file at start-up, and saving on the Settings page
 rewrites it, so the next ``agentexp ui`` opens the same library with the same model. Settings
-are saved without secrets. API keys entered on the page are kept in this process's environment
-only: they are never written to disk and never sent back to the browser."""
+are saved without secrets. API keys entered on the page are saved, on *Save and apply*, to the
+``.env`` file beside the settings file, which ``agentexp ui`` reads at start-up; they are never
+sent back to the browser."""
 
 from __future__ import annotations
 
 import json
 import os
+import re
+import tempfile
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
@@ -29,11 +32,13 @@ from agentexp.web.agent import AnswerAgent
 
 CONFIG_ENV = "AGENTEXP_SETTINGS"
 CONFIG_FILE = "settings.yaml"  # in the working directory, unless a path is given
+ENV_FILE = ".env"  # beside the settings file; holds the API keys
 LEGACY_CONFIG = Path.home() / ".agentexp" / "ui.json"  # read once if no settings.yaml exists
 _HEADER = """\
 # AgentExp settings, read by `agentexp ui` and the web UI's Settings page.
 # Saving on the page rewrites this file. API keys are never stored here: set them in the
-# environment (for example ZHIPUAI_API_KEY) or enter them on the page for this run only.
+# environment (for example ZHIPUAI_API_KEY) or enter them on the page, which saves them to
+# the .env file beside this one.
 """
 MAX_RECENT = 6
 
@@ -281,15 +286,111 @@ def key_status() -> dict[str, bool]:
     }
 
 
-def apply_keys(keys: dict[str, str]) -> None:
-    """Set entered API keys for this process only. Unknown variable names are refused, so
-    the page cannot set arbitrary environment variables."""
+def _checked(keys: dict[str, str]) -> dict[str, str]:
+    """The non-empty entered keys. Unknown variable names are refused, so the page cannot set
+    arbitrary environment variables; so are values that would break out of a ``.env`` line."""
     allowed = set(key_status())
+    entered = {}
     for name, value in keys.items():
         if name not in allowed:
             raise SettingsError(f"not an API key variable: {name}")
-        if value.strip():
-            os.environ[name] = value.strip()
+        value = value.strip()
+        if "\n" in value or "\r" in value:
+            raise SettingsError(f"{name}: an API key is a single line")
+        if value:
+            entered[name] = value
+    return entered
+
+
+def apply_keys(keys: dict[str, str]) -> None:
+    """Set entered API keys in this process."""
+    os.environ.update(_checked(keys))
+
+
+# --- the .env file ------------------------------------------------------------------------
+
+_ASSIGNMENT = re.compile(r"^\s*(?:export\s+)?([A-Za-z_]\w*)\s*=(.*)$")
+_BARE = re.compile(r"[\w.:/+=@-]+")
+
+
+def env_path(config: str | Path | None = None) -> Path:
+    """The ``.env`` file beside the settings file."""
+    return config_path(config).parent / ENV_FILE
+
+
+def _unquoted(text: str) -> str:
+    text = text.strip()
+    if text[:1] == "'":
+        return text[1:].partition("'")[0]
+    if text[:1] == '"':
+        quoted = re.match(r'"((?:\\.|[^"\\])*)"', text)
+        return re.sub(r"\\(.)", r"\1", quoted.group(1)) if quoted else text[1:]
+    return re.split(r"\s+#", text)[0].strip()
+
+
+def _quoted(value: str) -> str:
+    if _BARE.fullmatch(value):
+        return value
+    if "'" not in value:
+        return f"'{value}'"
+    escaped = re.sub(r'([\\"$`])', r"\\\1", value)
+    return f'"{escaped}"'
+
+
+def load_keys(path: str | Path) -> list[str]:
+    """Set the API keys the ``.env`` file at ``path`` holds and the environment lacks; a
+    variable already set wins. Only API key variables are read. Returns the names set. A
+    missing or unreadable file sets nothing."""
+    try:
+        lines = Path(path).read_text(encoding="utf-8-sig").splitlines()
+    except (OSError, UnicodeDecodeError):
+        return []
+    names = set(key_status())
+    names.update(other for others in _ALTERNATIVE_KEYS.values() for other in others)
+    found = {}
+    for line in lines:
+        match = _ASSIGNMENT.match(line)
+        if match and match.group(1) in names:
+            found[match.group(1)] = _unquoted(match.group(2))  # the last assignment holds
+    loaded = [name for name, value in found.items() if value and not os.environ.get(name)]
+    os.environ.update({name: found[name] for name in loaded})
+    return loaded
+
+
+def save_keys(keys: dict[str, str], path: str | Path) -> Path | None:
+    """Write the entered keys into the ``.env`` file at ``path``, replacing their assignments
+    and keeping every other line. A new file is readable by its owner only. Returns None,
+    writing nothing, when no key was entered."""
+    entered = _checked(keys)
+    if not entered:
+        return None
+    file = Path(path).resolve()  # a linked .env stays a link
+    try:
+        text = file.read_bytes().decode("utf-8")
+        mode = file.stat().st_mode & 0o777
+    except FileNotFoundError:
+        text, mode = "", 0o600
+    newline = "\r\n" if "\r\n" in text else "\n"
+    lines, written = [], set()
+    for line in text.splitlines():
+        match = _ASSIGNMENT.match(line)
+        name = match.group(1) if match else None
+        if name in entered:
+            prefix = "export " if line.lstrip().startswith("export ") else ""
+            line = f"{prefix}{name}={_quoted(entered[name])}"
+            written.add(name)
+        lines.append(line)
+    lines += [f"{name}={_quoted(v)}" for name, v in entered.items() if name not in written]
+    file.parent.mkdir(parents=True, exist_ok=True)
+    handle, tmp = tempfile.mkstemp(prefix=".env.", suffix=".tmp", dir=file.parent)
+    try:
+        with os.fdopen(handle, "wb") as out:
+            out.write((newline.join(lines) + newline).encode("utf-8"))
+        os.chmod(tmp, mode)
+        os.replace(tmp, file)
+    finally:
+        Path(tmp).unlink(missing_ok=True)
+    return file
 
 
 @contextmanager

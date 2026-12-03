@@ -1,11 +1,20 @@
 """The web UI's settings file: settings.yaml read at start-up and rewritten on save."""
 
 import json
+import os
 
+import pytest
 import yaml
 
 from agentexp.web import settings as settings_module
-from agentexp.web.settings import UISettings, load_settings, save_settings
+from agentexp.web.settings import (
+    SettingsError,
+    UISettings,
+    load_keys,
+    load_settings,
+    save_keys,
+    save_settings,
+)
 
 
 def test_settings_round_trip_through_yaml_without_secrets(tmp_path):
@@ -86,3 +95,39 @@ def test_an_old_ui_json_is_read_once_when_there_is_no_settings_yaml(tmp_path, mo
     save_settings(load_settings())
     assert (tmp_path / "settings.yaml").exists()
     assert load_settings().db == "old.db"
+
+
+def test_saved_keys_replace_their_lines_and_keep_the_rest(tmp_path):
+    env = tmp_path / ".env"
+    env.write_bytes(b"# mine\r\nAGENTEXP_DB=x.db\r\nexport TAVILY_API_KEY=old\r\n")
+    save_keys({"TAVILY_API_KEY": " tvly-new ", "OPENAI_API_KEY": "a b#c", "DEEPSEEK_API_KEY": ""},
+              env)
+    assert env.read_bytes() == (
+        b"# mine\r\nAGENTEXP_DB=x.db\r\nexport TAVILY_API_KEY=tvly-new\r\n"
+        b"OPENAI_API_KEY='a b#c'\r\n"
+    )
+    assert list(tmp_path.iterdir()) == [env]
+    assert save_keys({"TAVILY_API_KEY": ""}, tmp_path / "none") is None
+    with pytest.raises(SettingsError):
+        save_keys({"TAVILY_API_KEY": "a\nPATH=/evil"}, env)
+
+
+@pytest.mark.parametrize("value", ["sk-1", "a b #c", "it's \"$x\" \\ here"])
+def test_saved_keys_are_read_back(tmp_path, monkeypatch, value):
+    monkeypatch.setenv("TAVILY_API_KEY", "")
+    save_keys({"TAVILY_API_KEY": value}, tmp_path / ".env")
+    assert load_keys(tmp_path / ".env") == ["TAVILY_API_KEY"]
+    assert os.environ["TAVILY_API_KEY"] == value
+
+
+def test_loading_keys_reads_only_keys_and_the_environment_wins(tmp_path, monkeypatch):
+    monkeypatch.setenv("OPENAI_API_KEY", "from-shell")
+    monkeypatch.setenv("TAVILY_API_KEY", "")
+    monkeypatch.delenv("AGENTEXP_DB", raising=False)
+    env = tmp_path / ".env"
+    env.write_text("OPENAI_API_KEY=file\nTAVILY_API_KEY=tvly  # note\nAGENTEXP_DB=x.db\n",
+                   encoding="utf-8")
+    assert load_keys(env) == ["TAVILY_API_KEY"]
+    assert os.environ["OPENAI_API_KEY"] == "from-shell" and os.environ["TAVILY_API_KEY"] == "tvly"
+    assert "AGENTEXP_DB" not in os.environ
+    assert load_keys(tmp_path / "missing") == []

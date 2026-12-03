@@ -13,3 +13,5 @@ build/
 *.db-wal
 *.db-shm
 .env
+.env.*.tmp
+settings.yaml
