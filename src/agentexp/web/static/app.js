@@ -47,17 +47,32 @@ function toast(message, error = false) {
   toastTimer = setTimeout(() => el.classList.add("hidden"), error ? 6000 : 3000);
 }
 
-async function busy(button, work, note) {
+function actionNote(button) {
+  const group = button.parentElement;
+  let note = group.querySelector(":scope > .action-feedback");
+  if (!note) {
+    note = h("span", { class: "action-feedback", role: "status" });
+    group.append(note);
+  }
+  return note;
+}
+
+async function busy(button, work, note = actionNote(button)) {
   button.disabled = true;
-  if (note) note.textContent = t(note.dataset.busy || "");
+  button.setAttribute("aria-busy", "true");
+  note.classList.remove("error");
+  note.textContent = t(note.dataset.busy || "common.working");
   try {
-    return await work();
+    const result = await work();
+    note.textContent = "";
+    return result;
   } catch (err) {
-    toast(`${t("error.generic")}: ${err.message}`, true);
+    note.classList.add("error");
+    note.textContent = `${t("error.generic")}: ${err.message}`;
     return null;
   } finally {
     button.disabled = false;
-    if (note) note.textContent = "";
+    button.removeAttribute("aria-busy");
   }
 }
 
@@ -101,9 +116,9 @@ function contextFrom(prefix) {
 }
 
 function table(headers, rows) {
-  return h("table", { class: "table" },
+  return h("div", { class: "table-scroll" }, h("table", { class: "table" },
     h("thead", {}, h("tr", {}, headers.map((x) => h("th", {}, x)))),
-    h("tbody", {}, rows));
+    h("tbody", {}, rows)));
 }
 
 // --- status (sidebar footer) -------------------------------------------------------------
@@ -135,22 +150,22 @@ async function refreshStatus() {
 state.turns = [];
 
 const SUGGESTIONS = [
-  { task: "Make the failing tests of the inventory service pass: pytest fails with ModuleNotFoundError: No module named 'yaml'", family: "python-test-repair" },
-  { task: "Publish version 2.0.0 of the docs-site package", family: "python-release" },
-  { task: "The billing service tests fail with ModuleNotFoundError: No module named 'stripe'. Fix it.", family: "python-test-repair" },
+  { title: "compare.inventory", task: "Make the failing tests of the inventory service pass: pytest fails with ModuleNotFoundError: No module named 'yaml'", family: "python-test-repair" },
+  { title: "compare.release", task: "Publish version 2.0.0 of the docs-site package", family: "python-release" },
+  { title: "compare.billing", task: "The billing service tests fail with ModuleNotFoundError: No module named 'stripe'. Fix it.", family: "python-test-repair" },
 ];
 
 function renderSuggestions() {
   $("#cmp-suggestions").replaceChildren(...SUGGESTIONS.map((s) => h("button", {
-    class: "suggestion",
+    class: "suggestion", title: s.task,
     onclick: () => { $("#cmp-task").value = s.task; $("#cmp-family").value = s.family; autosize(); updateOptionsCount(); $("#cmp-task").focus(); },
-  }, s.task, h("small", {}, s.family))));
+  }, t(s.title), h("small", {}, s.family))));
 }
 
 function autosize() {
   const el = $("#cmp-task");
   el.style.height = "auto";
-  el.style.height = `${Math.min(el.scrollHeight, window.innerHeight * 0.4)}px`;
+  el.style.height = `${Math.min(el.scrollHeight, window.innerHeight * 0.22)}px`;
 }
 
 function updateOptionsCount() {
@@ -191,7 +206,7 @@ async function runCompare() {
 }
 
 function scrollToTurn(turn) {
-  turn.el.scrollIntoView({ behavior: "smooth", block: "start" });
+  turn.el.scrollIntoView({ behavior: matchMedia("(prefers-reduced-motion: reduce)").matches ? "instant" : "smooth", block: "start" });
 }
 
 function renderHistory() {
@@ -308,8 +323,13 @@ function renderConflict(turn) {
 }
 
 async function learn(turn) {
-  if (!Object.keys(turn.judgements).length) return toast(t("compare.judgeFirst"), true);
   const button = $("[data-learn-btn]", turn.el);
+  if (!Object.keys(turn.judgements).length) {
+    const note = actionNote(button);
+    note.classList.add("error");
+    note.textContent = t("compare.judgeFirst");
+    return;
+  }
   const data = await busy(button, () => api("/api/learn", {
     compare_id: turn.data.id,
     task_family: $("[data-learn-family]", turn.el).value.trim() || null,
@@ -1053,8 +1073,8 @@ async function saveSettings(reindex) {
       $("#st-reindex").classList.remove("hidden");
       $("#st-saved").textContent = "";
     } else {
-      $("#st-saved").textContent = "";
-      toast(`${t("error.generic")}: ${err.message}`, true);
+      $("#st-saved").className = "setting-note bad";
+      $("#st-saved").textContent = `${t("error.generic")}: ${err.message}`;
     }
   } finally {
     button.disabled = false;
@@ -1066,7 +1086,12 @@ async function saveSettings(reindex) {
 const TABS = ["compare", "reading", "experience", "library", "formation", "retrieval", "eval", "settings"];
 
 function showTab(name) {
-  document.querySelectorAll(".sidebar [data-tab]").forEach((b) => b.classList.toggle("active", b.dataset.tab === name));
+  document.querySelectorAll(".sidebar [data-tab]").forEach((b) => {
+    const active = b.dataset.tab === name;
+    b.classList.toggle("active", active);
+    if (active) b.setAttribute("aria-current", "page");
+    else b.removeAttribute("aria-current");
+  });
   document.querySelectorAll(".view").forEach((s) => s.classList.toggle("hidden", s.id !== `tab-${name}`));
   state.tab = name;
   renderPageTitle();
@@ -1084,8 +1109,14 @@ function renderPageTitle() {
   document.title = `${t(`tab.${name}`)} · AgentExp`;
 }
 
-function openSidebar() { $("#app").classList.add("nav-open"); }
-function closeSidebar() { $("#app").classList.remove("nav-open"); }
+function openSidebar() {
+  $("#app").classList.add("nav-open");
+  $("#sidebar-open").setAttribute("aria-expanded", "true");
+}
+function closeSidebar() {
+  $("#app").classList.remove("nav-open");
+  $("#sidebar-open").setAttribute("aria-expanded", "false");
+}
 
 function rerender() {
   applyI18n();
@@ -1126,6 +1157,7 @@ function init() {
   $("#cmp-options-toggle").addEventListener("click", () => {
     const open = $("#cmp-options").classList.toggle("hidden") === false;
     $("#cmp-options-toggle").classList.toggle("on", open);
+    $("#cmp-options-toggle").setAttribute("aria-expanded", String(open));
   });
   for (const k of ["executor", "role", "family", "permissions", "reference"]) $(`#cmp-${k}`).addEventListener("input", updateOptionsCount);
   for (const id of ["lib-status", "lib-form"]) $(`#${id}`).addEventListener("change", loadLibrary);
