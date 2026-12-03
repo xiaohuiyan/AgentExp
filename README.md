@@ -209,7 +209,7 @@ agentexp ui        # later: reopens the library and model last used
 A local page shows a real model's answers to the same task without and with experience, side by
 side, and lets you judge them and learn from the run. It also has pages for distilled
 experience, the library, learning from reading (lessons and procedures from an article or paper,
-pasted, uploaded, or fetched by URL), formation and maintenance, a retrieval debugger, batch
+pasted, uploaded, or fetched by URL), formation, a retrieval debugger, batch
 evaluation, and settings for the model, embedder, and library file.
 The interface is available in Chinese and English. See [`src/agentexp/web/README.md`](src/agentexp/web/README.md).
 

@@ -74,7 +74,7 @@ the units formed from it. No model is needed for this step.
 ## Layout
 
 An app shell like a desktop chat client: a **sidebar** on the left (navigation grouped as
-Workspace / Experience / Lifecycle, the comparisons of this session, and the library status:
+Experience / Experience acquisition / Experience debugging, the comparisons of this session, and the library status:
 model, embedder, mechanism id, admitted and candidate counts, language switch), and the
 current page on the right. Light and dark follow the system; below 900 px the sidebar
 becomes a drawer.
@@ -139,33 +139,30 @@ becomes a drawer.
      is compared with the previous audit of the same library and scorer. The audit runs in
      the background on a copy of the library; the reference is kept in the browser.
      Representative requests entered below the reference add the unreachable diagnostic.
-5. **Learn from reading** (theory learning): experience from an article or paper.
+5. **Learn from materials** (theory learning): experience from an article or paper.
    - Paste the text, upload a `.txt` / `.md` / `.pdf` / `.html` file, or give a URL (an arXiv
      abstract page is fetched as its PDF). PDF needs `pypdf`, which the `ui` extra installs.
    - The document becomes a reading trajectory, one step per passage. The model reads it in
-     windows and keeps only guidance an agent can act on, optionally for a stated *focus*
+     windows and keeps only guidance an agent can act on; the API also takes a stated *focus*
      ("who the experience is for").
    - Each unit cites its passages and quotes one verbatim; a quote that is not in the cited
      passages rejects it. The result shows the cited passages and quotes, rejected candidates,
      admission decisions, and cost.
-   - With *Review each candidate* (on by default), every candidate that passed the checks is
+   - With the API's `review` (on by default), every candidate that passed the checks is
      reviewed against its cited passages, one model call each: a 1-5 score on evidential
      support, actionability, applicability, reasoning, and generality (with a comment each),
      their mean, and feedback on what to fix. The review is advisory and does not affect
      admission.
    - These units are admitted as *not yet observed in execution* and badged so on their cards;
      their use is measured on the comparison page like any other unit's.
-6. **Formation & maintenance**:
-   - Paste a trajectory (AgentExp JSON, OpenAI messages, or Anthropic messages) to see the
-     candidates and check results.
-   - **Preview** a maintenance plan (admit, consolidate, region proposals, retire) with
-     reasons, then **apply** it.
+6. **Distill from trajectories** accepts a trajectory (AgentExp JSON, OpenAI messages, or Anthropic messages)
+   and shows the candidates and check results.
 7. **Retrieval**: a retrieval debugger. For a query and context it shows:
    - every candidate with its score and where it came from (a direct match, or reached through a
      typed relation);
    - the outcome of selection for each candidate and the reason;
    - the final text the agent would receive.
-8. **Batch evaluation**: one task per line, optionally `task || reference`.
+8. **Batch evaluation** (open `/#eval` directly): one task per line, optionally `task || reference`.
    - Runs `compare_access` in the background on a copy of the library, with a progress bar,
      and reports success rates, the paired difference with its standard error, the four
      transition counts, and cost.
@@ -199,7 +196,7 @@ The UI follows the library's invariants (see [`docs/design.md`](../../../docs/de
     single-turn agent sees all of them.
   - The retrieval page and the experience page record nothing.
 - **Learning happens only when you ask.** This means *Learn* on a comparison, *Read and learn*, *Run formation*,
-  *Apply* maintenance, or *Load examples*. New units enter as candidates and only maintenance
+  or *Load examples*. New units enter as candidates and only maintenance
   admits them.
   - A run can be learned once, and only after it has been judged.
   - The two sides share an attempt group, so a success/failure pair can form contrastive

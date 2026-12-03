@@ -506,8 +506,9 @@ function renderFormation(data) {
 function decisionsTable(decisions) {
   return table([t("col.operation"), t("col.unit"), t("col.check"), t("col.reason")],
     decisions.map((d) => h("tr", {},
-      h("td", {}, tag("op", d.operation)), h("td", {}, unitLink(d.unit_id)),
-      h("td", {}, d.check_level), h("td", {}, d.reason))));
+      h("td", {}, tag("op", d.operation)), h("td", {}, unitLink(d.unit_id),
+        d.target_id ? [" → ", unitLink(d.target_id)] : ""),
+      h("td", {}, label("check", d.check_level)), h("td", {}, d.reason))));
 }
 
 // --- distilled experience ------------------------------------------------------------------
@@ -697,8 +698,9 @@ function experienceCard(u) {
       .map(([key, text]) => h("div", {}, h("div", { class: "label" }, t(key)), h("div", { class: "body" }, text)));
     body.splice(g.kind === "procedure" ? 2 : 1, 0, ...why);
   }
-  const conditions = u.conditions.map((c) => h("span", { class: `chip${c.essential ? " essential" : ""}` },
-    c.statement, c.key ? h("code", {}, c.key) : ""));
+  // An exclusion names a situation in which the unit should not be followed.
+  const conditions = u.conditions.map((c) => h("span", { class: `chip${c.essential ? " essential" : ""}${c.excludes ? " excludes" : ""}` },
+    c.excludes ? `${t("xp.notWhen")} ` : "", c.statement, c.key ? h("code", {}, c.key) : ""));
   const success = u.usage.applied ? ` · ${pct(u.usage.success / u.usage.applied)} ✓` : "";
   return h("article", { class: `xp-card ${u.form}` },
     h("div", { class: "head" },
@@ -850,7 +852,7 @@ function renderDrawer() {
     h("h4", {}, t("drawer.conditions")),
     h("p", {}, u.conditions.when),
     u.conditions.items.length ? table([t("col.condition"), t("drawer.key"), ""], u.conditions.items.map((c) => h("tr", {},
-      h("td", {}, c.statement), h("td", { class: "mono" }, c.key || "–"), h("td", {}, c.essential ? badge(t("drawer.essential"), "bad") : "")))) : "",
+      h("td", {}, c.excludes ? `${t("xp.notWhen")} ` : "", c.statement), h("td", { class: "mono" }, c.key || "–"), h("td", {}, c.essential ? badge(t("drawer.essential"), "bad") : "")))) : "",
     h("h4", {}, t("drawer.usage")),
     kv([
       [t("col.reliability"), fmt(s.reliability)],
@@ -937,12 +939,6 @@ async function learnDocument() {
   const kind = readingKind();
   const body = {
     kind,
-    title: $("#rd-title").value.trim(),
-    source: $("#rd-source").value.trim(),
-    focus: $("#rd-focus").value.trim(),
-    task_family: $("#rd-family").value.trim() || null,
-    max_units: Number($("#rd-max").value) || 12,
-    review: $("#rd-review").checked,
     maintain: $("#rd-maintain").checked,
   };
   if (kind === "text") body.text = $("#rd-text").value;
@@ -1027,7 +1023,7 @@ function renderReadingResult() {
   $("#rd-result").replaceChildren(h("div", {}, parts));
 }
 
-// --- formation and maintenance -------------------------------------------------------------
+// --- formation -------------------------------------------------------------
 
 const EXAMPLE_TRAJECTORY = {
   task: "Make the failing tests of the inventory service pass",
@@ -1060,26 +1056,6 @@ async function formTrajectory() {
 
 function renderFormationResult() {
   if (state.formation) $("#tr-result").replaceChildren(renderFormation(state.formation));
-}
-
-async function maintain(dryRun) {
-  const button = dryRun ? $("#mt-preview") : $("#mt-apply");
-  const data = await busy(button, () => api("/api/maintain", { dry_run: dryRun, sweep: $("#mt-sweep").checked }));
-  if (!data) return;
-  state.plan = data;
-  renderPlan();
-  if (!dryRun) refreshStatus();
-}
-
-function renderPlan() {
-  const p = state.plan;
-  if (!p) return;
-  $("#mt-result").replaceChildren(
-    h("p", {}, badge(p.applied ? t("maintain.applied_note") : t("maintain.preview_note"), p.applied ? "good" : "flag"),
-      ...Object.entries(p.summary).map(([op, n]) => badge(`${label("op", op)} ${n}`, op))),
-    p.decisions.length ? decisionsTable(p.decisions) : h("p", { class: "muted" }, t("maintain.empty")),
-    ...(p.notes || []).map((n) => h("p", { class: "muted" }, n)),
-  );
 }
 
 // --- retrieval -------------------------------------------------------------------------------
@@ -1681,7 +1657,6 @@ function rerender() {
   renderDrawer();
   renderFormationResult();
   renderReadingResult();
-  renderPlan();
   renderSearch();
   renderEval();
   renderLibraryReviews();
@@ -1740,8 +1715,6 @@ function init() {
   $("#tr-run").addEventListener("click", formTrajectory);
   document.querySelectorAll("#rd-kind button").forEach((b) => b.addEventListener("click", () => setReadingKind(b.dataset.kind)));
   $("#rd-run").addEventListener("click", learnDocument);
-  $("#mt-preview").addEventListener("click", () => maintain(true));
-  $("#mt-apply").addEventListener("click", () => maintain(false));
   $("#rt-run").addEventListener("click", runSearch);
   $("#ev-run").addEventListener("click", runEval);
   $("#au-ref").value = localStorage.getItem(AUDIT_KEY) || "";
