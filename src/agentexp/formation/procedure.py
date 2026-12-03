@@ -5,12 +5,14 @@ from __future__ import annotations
 from collections.abc import Callable
 
 from agentexp.formation.base import (
+    ANALYSIS_HELP,
     CONDITION_KEY_HELP,
-    REASONING_HELP,
+    DEFAULT_LANGUAGE,
     ConditionOut,
     FormationContext,
     FormationResult,
     ReasonedOut,
+    language_help,
     modifies_environment,
     write_permission,
 )
@@ -51,9 +53,8 @@ parameters written as {{param}} and describe each parameter. State preconditions
 and the conditions under which the procedure applies. evidence_span is the [start, end] step
 range (0-based, inclusive) that the procedure is drawn from.
 
-{reasoning_help} For a procedure, the analysis says what the workflow is for and what goes
-wrong without it; the reasoning names the decision points between steps and how to choose at
-each.
+{analysis_help} For a procedure, the analysis says what the workflow is for and what goes
+wrong without it.
 
 {key_help}"""
 
@@ -65,8 +66,15 @@ class ProcedureFormer:
 
     name = "procedure"
 
-    def __init__(self, llm: LLM | None = None, verifier: Verifier | None = None) -> None:
+    def __init__(
+        self,
+        llm: LLM | None = None,
+        verifier: Verifier | None = None,
+        *,
+        language: str = DEFAULT_LANGUAGE,
+    ) -> None:
         self.llm = llm
+        self.language = language
         self.verifier = verifier
 
     def form(self, trajectory: Trajectory, context: FormationContext) -> FormationResult:
@@ -98,21 +106,31 @@ class ProcedureFormer:
         if len(set(steps)) < 2:
             return None
         span = (0, len(trajectory.steps) - 1)
+        zh = self.language == "zh"
         conditions = [
-            Condition(kind="tool", statement=f"the {t} tool is available", key=f"tool:{t}")
+            Condition(
+                kind="tool",
+                statement=f"可以使用 {t} 工具" if zh else f"the {t} tool is available",
+                key=f"tool:{t}",
+            )
             for t in trajectory.executor.tools
         ]
         # Following the steps repeats their changes, so permission to make them is essential.
         if any(modifies_environment(s) for s in steps):
-            conditions.append(write_permission(essential=True))
+            conditions.append(write_permission(True, self.language))
         return ExperienceUnit(
             guidance=Procedure(
                 name=trajectory.task,
-                description="Steps that completed this task, in order.",
+                description="按顺序完成该任务的步骤。"
+                if zh
+                else "Steps that completed this task, in order.",
                 steps=steps,
                 termination=trajectory.output,
             ),
-            conditions=Conditions(when=f"Tasks like: {trajectory.task}", items=conditions),
+            conditions=Conditions(
+                when=f"类似的任务：{trajectory.task}" if zh else f"Tasks like: {trajectory.task}",
+                items=conditions,
+            ),
             evidence=[EvidenceRef(trajectory_id=trajectory.id, step_span=span)],
             reliability=Reliability(label_source=trajectory.label_source()),
             types=["success"],
@@ -125,12 +143,14 @@ class ProcedureFormer:
         prompt = _PROMPT.format(
             trajectory=trajectory.render(),
             key_help=CONDITION_KEY_HELP,
-            reasoning_help=REASONING_HELP,
+            analysis_help=ANALYSIS_HELP,
         )
+        prompt += f"\n\n{language_help(self.language)}"
         out = complete_json(self.llm, prompt, _ProcedureOut)
         if out is None:
             return None
         return ExperienceUnit(
+            title=out.title,
             guidance=Procedure(
                 name=out.name,
                 description=out.description,
@@ -138,8 +158,7 @@ class ProcedureFormer:
                 params=out.params,
                 preconditions=out.preconditions,
                 termination=out.termination,
-                analysis=out.analysis,
-                reasoning=out.reasoning,
+                analysis=out.analysis,  # one run: decision reasoning is not asked for
             ),
             conditions=Conditions(when=out.when, items=[c.to_condition() for c in out.conditions]),
             evidence=[

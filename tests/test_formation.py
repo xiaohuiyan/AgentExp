@@ -53,6 +53,24 @@ def test_corrective_former_links_failure_to_observed_fix(repair_trajectory: Traj
     assert "<value>" in fix.conditions.when  # error specifics are normalized
 
 
+def test_corrective_former_with_a_model_asks_for_the_analysis_only(
+    repair_trajectory: Trajectory,
+):
+    reply = {
+        "text": "On ModuleNotFoundError, install the declared dependencies and rerun.",
+        "when": "a Python import fails for a declared package",
+        "analysis": "The package is declared but not installed in the active environment.",
+        "reasoning": "Unasked: other causes were never tried in this run.",
+    }
+    llm = ScriptedLLM(lambda prompt: json.dumps(reply))
+    result = CorrectiveFormer(llm).form(repair_trajectory, FormationContext())
+    [fix] = [u for u in result.units if u.form == "semantic"]
+    assert fix.guidance.analysis.startswith("The package is declared")
+    assert fix.guidance.reasoning == ""
+    prompt = llm.calls[0].prompt
+    assert 'Give no "reasoning"' in prompt and "how to tell this cause" not in prompt
+
+
 def test_corrective_former_needs_an_error(repair_trajectory: Trajectory):
     clean = repair_trajectory.model_copy(update={"steps": repair_trajectory.steps[1:]})
     assert CorrectiveFormer().form(clean, FormationContext()).units == []
@@ -104,6 +122,7 @@ def test_procedure_former_uses_llm_to_parameterize(repair_trajectory: Trajectory
     assert unit.conditions.items[0].key == "permission:write_env"
     assert unit.evidence[0].step_span == (0, 4)
     assert unit.evidence[0].derived  # parameterized content is derived, not observed
+    assert 'Give no "reasoning"' in llm.calls[0].prompt and unit.guidance.reasoning == ""
 
 
 def test_reflective_former_maps_llm_lessons(repair_trajectory: Trajectory):
@@ -141,10 +160,12 @@ def test_reflective_former_maps_llm_lessons(repair_trajectory: Trajectory):
     [unit] = result.units
     assert unit.guidance.text.startswith("Check declared dependencies")
     assert unit.guidance.analysis.startswith("An import failure")
+    # One run cannot show the alternatives: reasoning is not asked for, and dropped if given.
     assert unit.guidance_text().splitlines()[1:] == [
         "Why: An import failure usually means a declared package is not installed.",
-        "How to decide: Editing code cannot fix a missing package; check the environment first.",
     ]
+    assert unit.guidance.reasoning == ""
+    assert '"analysis"' in llm.calls[0].prompt and 'Give no "reasoning"' in llm.calls[0].prompt
     assert unit.evidence == [
         EvidenceRef(trajectory_id=repair_trajectory.id, step_span=(0, 2), derived=True)
     ]
@@ -163,6 +184,7 @@ def test_contrastive_former_compares_with_an_opposite_outcome(
                         {
                             "text": "Check the environment before changing application code when imports fail.",
                             "when": "imports fail in a comparable setup",
+                            "reasoning": "The failed run edited code and still failed; check the environment first.",
                             "evidence": [
                                 {"trajectory": "A", "span": [0, 3]},
                                 {"trajectory": "B", "span": [0, 2]},
@@ -176,6 +198,9 @@ def test_contrastive_former_compares_with_an_opposite_outcome(
     ctx = FormationContext(history=[failed_attempt])
     [unit] = ContrastiveLessonFormer(llm=llm).form(repair_trajectory, ctx).units
     assert unit.types == ["comparative"]
+    # Comparing runs can show the alternatives, so decision reasoning is asked for and kept.
+    assert unit.guidance.reasoning.startswith("The failed run edited code")
+    assert '"reasoning": how to decide' in llm.calls[0].prompt
     assert {e.trajectory_id for e in unit.evidence} == {repair_trajectory.id, failed_attempt.id}
     assert ContrastiveLessonFormer(llm=llm).form(repair_trajectory, FormationContext()).units == []
 
@@ -275,9 +300,9 @@ def test_single_turn_answers_form_a_precedent_of_the_answer_not_a_procedure():
     succeeded = answer.model_copy(update={"outcome": "success"})
     assert ProcedureFormer().form(succeeded, FormationContext()).units == []
     [unit] = PrecedentFormer().form(answer, FormationContext()).units
-    assert "Answer: Wrap the import" in unit.guidance.summary
+    assert "回答：Wrap the import" in unit.guidance.summary
     assert "Steps:" not in unit.guidance.summary
-    assert unit.guidance.summary.endswith("Feedback: hides the missing dependency")
+    assert unit.guidance.summary.endswith("反馈：hides the missing dependency")
 
 
 def test_guidance_without_analysis_renders_as_before():
@@ -291,3 +316,30 @@ def test_guidance_without_analysis_renders_as_before():
     procedure = Procedure(name="ship", description="d", steps=["a"], analysis="Because.")
     unit = ExperienceUnit(guidance=procedure, conditions=Conditions(when="w"))
     assert unit.guidance_text() == "ship\nd\nWhy: Because.\n1. a"
+
+
+def test_units_are_titled():
+    unit = _titled_lesson("Check the lock file first. Then install the package.", "an import fails")
+    assert unit.title == "Check the lock file first"
+    assert ExperienceUnit.model_validate({**unit.model_dump(), "title": ""}).title == unit.title
+    named = unit.model_copy(update={"title": "Missing dependency"})
+    assert ExperienceUnit.model_validate(named.model_dump()).title == "Missing dependency"
+    assert named.content_hash() == unit.content_hash()
+    assert "Missing dependency" not in named.guidance_text()
+    long = _titled_lesson("word " * 60, "x").title
+    assert len(long) <= 80 and long.endswith("...")
+    assert _titled_lesson("先检查锁文件。然后安装依赖。", "导入失败").title == "先检查锁文件"
+
+
+def _titled_lesson(text: str, when: str) -> ExperienceUnit:
+    return ExperienceUnit(guidance=Lesson(text=text), conditions=Conditions(when=when))
+
+
+def test_experience_is_formed_in_chinese_unless_set_otherwise(repair_trajectory):
+    cases = [("zh", "in Simplified Chinese", "尝试"), ("en", "in English", "attempt")]
+    for language, asked, wording in cases:
+        llm = ScriptedLLM(['{"lessons": []}'])
+        ReflectiveLessonFormer(llm, language=language).form(repair_trajectory, FormationContext())
+        assert asked in llm.calls[0].prompt
+        [unit] = PrecedentFormer(language).form(repair_trajectory, FormationContext()).units
+        assert wording in unit.guidance.summary

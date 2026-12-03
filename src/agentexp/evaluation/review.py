@@ -43,7 +43,7 @@ from agentexp.model import (
 )
 from agentexp.store.base import GraphStore
 
-RUBRIC = 2
+RUBRIC = 3
 """Version of the criteria below; reviews keep the version they were scored with."""
 
 CRITERIA: dict[str, str] = {
@@ -56,12 +56,13 @@ CRITERIA: dict[str, str] = {
     "act on, not as a summary of findings or a description of the source",
     "applicability": "'when' and the conditions admit the tasks it should apply to and exclude "
     "the rest: no wider than the setting its evidence covers, no narrower than it needs to be, "
-    "and checkable by an agent before acting",
+    "checkable by an agent before acting, and, where the evidence shows situations in which it "
+    "should not be followed, stating them as exclusion ('not when') conditions",
     "reasoning": "the analysis explains the problem and its cause; where the evidence compares "
     "alternatives (several runs, or a document that argues the choice), the decision reasoning "
-    "gives the signals, the trade-off, and when not to follow it. Evidence from one run cannot "
-    "show the alternatives, so no decision reasoning is no fault there; reasoning it cannot "
-    "support is",
+    "gives the signals to check, why the other alternatives lose, and the trade-off. Evidence "
+    "from one run cannot show the alternatives, so no decision reasoning is no fault there; "
+    "reasoning it cannot support is",
     "generality": "stated so it transfers to differently worded tasks, without the source's "
     "specific values, names, or examples where they are incidental",
 }
@@ -103,7 +104,7 @@ that names the specific problem or strength:
 
 Then give "feedback": two to four sentences a maintainer can act on. Say what is good, what is
 wrong or missing, and how to fix it (for example: narrow the condition to X, drop the claim
-about Y that the evidence does not show, add when not to follow it). Do not rewrite the unit.
+about Y that the evidence does not show, add a 'not when' condition). Do not rewrite the unit.
 Judge only against the evidence above; do not reward claims it does not support. If no evidence
 is cited, score evidential_support by whether the unit makes specific claims it could not back,
 and say in the comment that it cites none."""
@@ -141,7 +142,7 @@ class Reviewer:
             guidance=unit.guidance_text(),
             when=unit.conditions.when or "(not stated)",
             conditions="\n".join(
-                f"- [{c.kind}{', essential' if c.essential else ''}] {c.statement}"
+                f"- [{c.kind}{', essential' if c.essential else ''}] {c.describe()}"
                 for c in unit.conditions.items
             )
             or "(none)",
@@ -268,6 +269,7 @@ def summarize(
         "lowest": [
             {
                 "id": u.id,
+                "title": u.title,
                 "status": u.status,
                 "text": u.guidance_text(),
                 "score": review.score,

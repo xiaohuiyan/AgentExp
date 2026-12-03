@@ -20,7 +20,7 @@ from urllib.parse import urlparse
 
 from agentexp.model import Step, Trajectory
 
-DocumentKind = Literal["text", "markdown", "pdf", "html"]
+DocumentKind = Literal["text", "markdown", "pdf", "html", "skill"]
 DOCUMENT_TAG = "document"
 MAX_FETCH_BYTES = 20 * 1024 * 1024
 
@@ -57,9 +57,9 @@ def read_bytes(
     if suffix == ".pdf":
         doc = read_pdf(data, title=title, source=source)
     elif suffix in (".html", ".htm"):
-        doc = read_html(_decode(data), title=title, source=source)
+        doc = read_html(decode(data), title=title, source=source)
     else:
-        doc = read_text(_decode(data), title=title, source=source)
+        doc = read_text(decode(data), title=title, source=source)
         if not title and not re.match(r"#\s", doc.text):  # no leading heading to name it
             doc.title = Path(filename).stem
     return doc
@@ -115,11 +115,24 @@ def fetch_url(
     max_bytes: int = MAX_FETCH_BYTES,
 ) -> Document:
     """Fetch an article or paper over http(s). An arXiv abstract page is fetched as its PDF."""
+    data, content_type = fetch_bytes(
+        _arxiv_pdf(url.strip()), timeout=timeout, max_bytes=max_bytes
+    )
+    if "pdf" in content_type or data[:5] == b"%PDF-":
+        return read_pdf(data, title=title, source=url)
+    if "html" in content_type or b"<html" in data[:2048].lower():
+        return read_html(decode(data), title=title, source=url)
+    return read_text(decode(data), title=title, source=url)
+
+
+def fetch_bytes(
+    url: str, *, timeout: float = 30.0, max_bytes: int = MAX_FETCH_BYTES
+) -> tuple[bytes, str]:
+    """The body and content type of an http(s) URL, refused beyond ``max_bytes``."""
     parsed = urlparse(url.strip())
     if parsed.scheme not in ("http", "https") or not parsed.netloc:
         raise DocumentError("only http and https URLs can be fetched")
-    target = _arxiv_pdf(url.strip())
-    request = urllib.request.Request(target, headers={"User-Agent": "agentexp"})
+    request = urllib.request.Request(url.strip(), headers={"User-Agent": "agentexp"})
     try:
         with urllib.request.urlopen(request, timeout=timeout) as response:  # noqa: S310
             content_type = (response.headers.get("Content-Type") or "").lower()
@@ -128,11 +141,7 @@ def fetch_url(
         raise DocumentError(f"could not fetch {url}: {exc}") from exc
     if len(data) > max_bytes:
         raise DocumentError(f"the document is larger than {max_bytes // (1024 * 1024)} MB")
-    if "pdf" in content_type or data[:5] == b"%PDF-":
-        return read_pdf(data, title=title, source=url)
-    if "html" in content_type or b"<html" in data[:2048].lower():
-        return read_html(_decode(data), title=title, source=url)
-    return read_text(_decode(data), title=title, source=url)
+    return data, content_type
 
 
 def _arxiv_pdf(url: str) -> str:
@@ -202,7 +211,11 @@ def _split_long(block: str, max_chars: int) -> list[str]:
 
 
 def to_trajectory(
-    document: Document, *, task_family: str | None = None, max_chars: int = 1200
+    document: Document,
+    *,
+    task_family: str | None = None,
+    project: str | None = None,
+    max_chars: int = 1200,
 ) -> Trajectory:
     """The reading trajectory: one step per passage. Its outcome is unknown, since reading
     shows what the author reports, not what happens when an agent acts on it."""
@@ -225,6 +238,7 @@ def to_trajectory(
             }
         },
         task_family=task_family,
+        project=project,
         tags=[DOCUMENT_TAG],
     )
 
@@ -276,7 +290,7 @@ def _first_line(text: str) -> str:
     return line[:120] or "Untitled document"
 
 
-def _decode(data: bytes) -> str:
+def decode(data: bytes) -> str:
     for encoding in ("utf-8-sig", "gb18030"):
         try:
             return data.decode(encoding)

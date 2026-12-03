@@ -5,16 +5,15 @@ permissions."""
 from __future__ import annotations
 
 import json
-from collections.abc import Callable, Sequence
-from dataclasses import dataclass, field
+from collections.abc import Sequence
 from typing import TYPE_CHECKING, Literal
 
 from pydantic import BaseModel, ConfigDict
 
-from agentexp.model import Condition, ExperienceUnit, Granularity
+from agentexp.model import Condition, ExperienceUnit
 from agentexp.store.base import GraphStore
 from agentexp.utilization.context import Context, Query
-from agentexp.utilization.retrieval import Candidate
+from agentexp.utilization.retrieval import SCOPE_WEIGHTS, Candidate, Scope, scope_of, scope_weight
 
 if TYPE_CHECKING:
     from agentexp.utilization.judge import Judge
@@ -50,55 +49,10 @@ class ApplicabilityChecker:
                 status = "supported" if holds else "contradicted"
         elif kind == "executor" and context.executor is not None:
             status = "supported" if value.lower() in context.executor.lower() else "contradicted"
-        elif kind == "role" and context.role is not None:
-            status = "supported" if value.lower() == context.role.lower() else "contradicted"
+        if condition.excludes and status != "unresolved":
+            # The key names the excluded situation: it holding contradicts the condition.
+            status = "contradicted" if status == "supported" else "supported"
         return ConditionCheck(condition=condition, status=status)
-
-
-def blocked_flag(kind: Literal["role", "executor"], recipient: str) -> str:
-    """The flag that stops a unit from being supplied to one recipient (see maintenance)."""
-    return f"blocked_for:{kind}:{recipient.lower()}"
-
-
-def model_family(model: str) -> str:
-    """Default family of an executor model: its first name segment (``claude-sonnet-5-5`` ->
-    ``claude``). Pass a function of your own when that is too coarse."""
-    return model.lower().replace(":", "-").split("-", 1)[0]
-
-
-@dataclass
-class AllocationPolicy:
-    """Which recipient receives which experience when several agents share one repository.
-
-    ``roles`` limits experience to agents in those roles (the placement of experience);
-    ``granularity`` gives each role the granularities it receives (an orchestrator the
-    task-level units, a subtask agent the subtask- and step-level ones); ``producers`` keeps
-    units formed from the recipient's own model (``same``) or model family (``family``).
-    A unit with no recorded producer, or a request with no role or executor, is not
-    excluded on that ground: nothing says it does not fit. The default allocates nothing:
-    every recipient may receive every unit."""
-
-    roles: set[str] | None = None
-    granularity: dict[str, set[Granularity]] = field(default_factory=dict)
-    producers: Literal["any", "same", "family"] = "any"
-    family: Callable[[str], str] = model_family
-
-    def exclusion(self, unit: ExperienceUnit, context: Context) -> str | None:
-        role = context.role
-        if self.roles is not None and (role is None or role not in self.roles):
-            return f"allocation: role {role!r} does not receive experience"
-        allowed = self.granularity.get(role) if role is not None else None
-        if allowed is not None and unit.granularity not in allowed:
-            return f"allocation: {unit.granularity}-level units do not go to role {role!r}"
-        executor = context.executor
-        if self.producers != "any" and executor and unit.producers:
-            if self.producers == "same":
-                fits = executor.lower() in {p.lower() for p in unit.producers}
-            else:
-                fits = self.family(executor) in {self.family(p) for p in unit.producers}
-            if not fits:
-                return f"allocation: formed from {', '.join(unit.producers)}, not {executor}"
-        return None
 
 
 def gain_weight(store: GraphStore, unit_id: str) -> float:
@@ -108,13 +62,6 @@ def gain_weight(store: GraphStore, unit_id: str) -> float:
     if not record or not record.get("sufficient") or record.get("gain") is None:
         return 0.5
     return 0.5 + 0.5 * max(-1.0, min(1.0, float(record["gain"])))
-
-
-def recipient_block(unit: ExperienceUnit, context: Context) -> str | None:
-    for kind, recipient in (("role", context.role), ("executor", context.executor)):
-        if recipient and blocked_flag(kind, recipient) in unit.flags:
-            return f"blocked for {kind} {recipient}: no added benefit there"
-    return None
 
 
 class JudgeError(RuntimeError):
@@ -136,6 +83,11 @@ class Selected(BaseModel):
     gain of the whole success rate."""
     adapted: str | None = None
     """The judge's restatement for the current request; the unit itself is unchanged."""
+    scope: Scope = "general"
+    """The unit's project relative to the request's: its own, general, or another's."""
+    text: str = ""
+    """The guidance as it is delivered (see ``Selector.deliver_reasoning``); empty means the
+    unit's full guidance text."""
     reminder: str | None = None
 
 
@@ -177,9 +129,15 @@ class Selector:
         weights: tuple[float, float, float] = (0.6, 0.2, 0.2),
         add_required: bool = True,
         judge: Judge | None = None,
-        allocation: AllocationPolicy | None = None,
         explore_every: int = 10,
+        deliver_reasoning: bool = True,
+        scope_weights: tuple[float, float, float] = SCOPE_WEIGHTS,
     ) -> None:
+        """``deliver_reasoning=False`` leaves a unit's decision reasoning ("How to decide") out
+        of what the agent reads; it stays stored, for maintenance and review. On by default:
+        a threshold or branch stated only there is lost without it, and leaving it out saves
+        no delivery budget, which fills up with further, usually less relevant units (see
+        design.md and experiments/reasoning)."""
         self.store = store
         self.checker = checker or ApplicabilityChecker()
         self.max_units = max_units
@@ -187,8 +145,11 @@ class Selector:
         self.weights = weights
         self.add_required = add_required
         self.judge = judge
-        self.allocation = allocation or AllocationPolicy()
         self.explore_every = explore_every
+        self.deliver_reasoning = deliver_reasoning
+        self.scope_weights = scope_weights
+        """Scales a unit's score by its project relative to ``context.project`` (see
+        ``scope_weight``): scope ranks, it never excludes."""
 
     def select(
         self, candidates: Sequence[Candidate], context: Context, query: Query | None = None
@@ -232,7 +193,7 @@ class Selector:
                 conflicts.append((item.unit.id, clash))
                 excluded.append((item.unit.id, f"conflicts with {clash}"))
                 continue
-            size = len(item.unit.guidance_text())
+            size = len(item.text or item.unit.guidance_text())
             if chosen and chars + size > self.max_chars:
                 excluded.append((item.unit.id, "over the delivery budget"))
                 continue
@@ -307,17 +268,15 @@ class Selector:
         w_reliability: float,
         w_utility: float,
     ) -> Selected | str:
-        withheld = recipient_block(c.unit, context) or self.allocation.exclusion(c.unit, context)
-        if withheld:
-            return withheld
         checks = self.checker.check(c.unit, context)
         for check in checks:
             if check.status == "contradicted" and check.condition.essential:
-                return f"contradicted: {check.condition.statement}"
-        open_checks = [ch.condition.statement for ch in checks if ch.status == "unresolved"]
-        unmet = [ch.condition.statement for ch in checks if ch.status == "contradicted"]
+                return f"contradicted: {check.condition.describe()}"
+        open_checks = [ch.condition.describe() for ch in checks if ch.status == "unresolved"]
+        unmet = [ch.condition.describe() for ch in checks if ch.status == "contradicted"]
         u = gain_weight(self.store, c.unit.id)
         score = w_rel * (c.score / top) + w_reliability * c.unit.reliability.mean + w_utility * u
+        score *= scope_weight(c.unit, context.project, self.scope_weights)
         return Selected(
             unit=c.unit,
             score=score,
@@ -326,6 +285,8 @@ class Selector:
             open_checks=open_checks,
             unmet=unmet,
             utility=u,
+            scope=scope_of(c.unit, context.project),
+            text=c.unit.guidance_text(reasoning=self.deliver_reasoning),
         )
 
     def _explore_turn(self) -> bool:

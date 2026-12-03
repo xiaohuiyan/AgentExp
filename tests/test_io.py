@@ -1,8 +1,20 @@
+import zipfile
+from io import BytesIO
 from pathlib import Path
 
+import pytest
+
 from agentexp.evaluation import current_reviews
+from agentexp.io.documents import DocumentError
 from agentexp.io.packs import export_pack, import_pack
-from agentexp.io.skills import import_skills, load_skill
+from agentexp.io.skills import (
+    fetch_skills,
+    import_skills,
+    load_skill,
+    skill_document,
+    skills_from_bytes,
+    skills_from_path,
+)
 from agentexp.model import (
     Conditions,
     EvidenceRef,
@@ -122,3 +134,72 @@ def test_export_pack_can_filter_by_status(tmp_path):
         )
     )
     assert export_pack(s, tmp_path / "p.jsonl", status="admitted")["unit"] == 1
+
+
+def zipped(files: dict[str, str]) -> bytes:
+    buffer = BytesIO()
+    with zipfile.ZipFile(buffer, "w") as archive:
+        for name, text in files.items():
+            archive.writestr(name, text)
+    return buffer.getvalue()
+
+
+def test_skills_are_loaded_with_their_reference_files(tmp_path):
+    folder = write_skill(tmp_path)
+    (folder / "references").mkdir()
+    (folder / "references" / "pip.md").write_text("Use the project's installer.", encoding="utf-8")
+    (folder / "run.py").write_text("raise SystemExit", encoding="utf-8")
+    write_skill(folder, "nested")
+    (tmp_path / "notes.md").write_text("not part of a skill", encoding="utf-8")
+    outer, inner = skills_from_path(tmp_path)
+    assert outer.name == "restore-python-dependency" and outer.references == ["references/pip.md"]
+    assert inner.folder == "nested" and inner.references == []
+    document = skill_document(outer)
+    assert document.kind == "skill" and "# references/pip.md" in document.text
+    assert "installer" not in skill_document(outer, references=False).text
+    [one] = skills_from_path(inner and folder / "nested" / "SKILL.md")
+    assert one.folder == "nested"
+
+
+def test_skills_are_read_from_archives(tmp_path):
+    data = zipped({"a/SKILL.md": SKILL_MD, "a/ref.md": "More.", "../b/SKILL.md": SKILL_MD})
+    [bundle] = skills_from_bytes(data, "pack.zip")
+    assert bundle.location == "pack.zip/a" and bundle.references == ["ref.md"]
+    with pytest.raises(DocumentError, match="no SKILL.md"):
+        skills_from_bytes(zipped({"readme.md": "x"}), "pack.zip")
+    with pytest.raises(DocumentError, match="zip"):
+        skills_from_bytes(b"not a zip", "pack.zip")
+    with pytest.raises(DocumentError):
+        skills_from_path(tmp_path / "missing")
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://github.com/o/r/tree/main/skills/a",
+        "https://github.com/o/r/blob/main/skills/a/SKILL.md",
+    ],
+)
+def test_github_skills_come_from_the_repository_archive(monkeypatch, url):
+    fetched = []
+    data = zipped({"r-main/skills/a/SKILL.md": SKILL_MD, "r-main/skills/b/SKILL.md": SKILL_MD})
+
+    def fetch(target, **_):
+        fetched.append(target)
+        return data, "application/zip"
+
+    monkeypatch.setattr("agentexp.io.skills.fetch_bytes", fetch)
+    [bundle] = fetch_skills(url)
+    assert bundle.folder == "a" and bundle.location == url
+    assert fetched == ["https://codeload.github.com/o/r/zip/main"]
+    assert len(fetch_skills("https://github.com/o/r")) == 2
+
+
+def test_a_raw_skill_url_is_read_and_a_web_page_refused(monkeypatch):
+    reply = [SKILL_MD.encode(), "text/plain"]
+    monkeypatch.setattr("agentexp.io.skills.fetch_bytes", lambda url, **_: tuple(reply))
+    [bundle] = fetch_skills("https://example.org/skills/deps/SKILL.md")
+    assert bundle.folder == "deps" and bundle.name == "restore-python-dependency"
+    reply[:] = [b"<html></html>", "text/html"]
+    with pytest.raises(DocumentError, match="web page"):
+        fetch_skills("https://example.org/page")

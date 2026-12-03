@@ -14,6 +14,7 @@ from pydantic import BaseModel
 
 from agentexp.library import ExperienceLibrary
 from agentexp.model import (
+    Condition,
     Conditions,
     EvidenceRef,
     ExperienceUnit,
@@ -58,10 +59,17 @@ class ExperienceTools:
         tools: list[str] | None = None,
         permissions: list[str] | None = None,
         executor: str | None = None,
+        next_action: str | None = None,
+        project: str | None = None,
     ) -> dict[str, Any]:
         history = [Step(**s) for s in recent_steps or []]
-        context = Context(tools=tools, permissions=permissions, executor=executor)
-        g = self.library.utilize(task, history, context, subgoal=subgoal)
+        context = Context(
+            tools=tools,
+            permissions=permissions,
+            executor=executor,
+            project=self._project(project),
+        )
+        g = self.library.utilize(task, history, context, subgoal=subgoal, next_action=next_action)
         return {
             "decision": g.decision,
             "usage_id": g.usage_id,
@@ -80,6 +88,7 @@ class ExperienceTools:
         feedback: str | None = None,
         feedback_source: FeedbackSource = "self",
         task_family: str | None = None,
+        project: str | None = None,
     ) -> dict[str, Any]:
         trajectory = Trajectory(
             task=task,
@@ -88,6 +97,7 @@ class ExperienceTools:
             outcome=outcome,
             feedback=[Feedback(source=feedback_source, text=feedback)] if feedback else [],
             task_family=task_family,
+            project=self._project(project),
         )
         result = self.library.form(trajectory)
         plan = self.library.maintain() if self.auto_maintain else None
@@ -97,6 +107,11 @@ class ExperienceTools:
             "rejected": [reason for _, reason in result.rejected],
             "maintenance": plan.summary() if plan else None,
         }
+
+    def _project(self, ref: str | None) -> str | None:
+        """A project by id or name; an unknown one is ignored (general scope)."""
+        found = self.library.project(ref) if ref else None
+        return found.id if found else None
 
     def feedback(
         self, usage_id: str, outcome: Outcome, applied: list[str] | None = None
@@ -115,6 +130,8 @@ class ExperienceTools:
         name: str | None = None,
         analysis: str = "",
         reasoning: str = "",
+        not_when: list[str] | None = None,
+        title: str = "",
     ) -> dict[str, Any]:
         carrier = (
             Procedure(
@@ -138,8 +155,16 @@ class ExperienceTools:
             else []
         )
         unit = ExperienceUnit(
+            title=title,
             guidance=carrier,
-            conditions=Conditions(when=when),
+            conditions=Conditions(
+                when=when,
+                items=[
+                    Condition(kind="task", statement=s, excludes=True)
+                    for s in not_when or []
+                    if s.strip()
+                ],
+            ),
             evidence=evidence,
             formed_by="agent:proposed",
         )
@@ -189,7 +214,9 @@ def create_server(library: ExperienceLibrary, *, auto_maintain: bool = True):
         name="exp_consult",
         description="Get guidance from earlier tasks for the current decision. Returns a "
         "usage_id to report back with exp_feedback, or no guidance if nothing applies. "
-        "Keep any reminders in view at each later step of the task.",
+        "Before an action that is hard to undo, pass it as next_action, so pitfalls known for "
+        "that action are found. Keep any reminders in view at each later step of the task. "
+        "Pass the project (name or id) you work in, so its own experience ranks first.",
     )
     def exp_consult(
         task: str,
@@ -198,9 +225,13 @@ def create_server(library: ExperienceLibrary, *, auto_maintain: bool = True):
         tools_available: list[str] | None = None,
         permissions: list[str] | None = None,
         executor: str | None = None,
+        next_action: str | None = None,
+        project: str | None = None,
     ) -> dict[str, Any]:
         steps = [s.model_dump() for s in recent_steps or []]
-        return tools.consult(task, steps, subgoal, tools_available, permissions, executor)
+        return tools.consult(
+            task, steps, subgoal, tools_available, permissions, executor, next_action, project
+        )
 
     @server.tool(
         name="exp_record_trajectory",
@@ -215,6 +246,7 @@ def create_server(library: ExperienceLibrary, *, auto_maintain: bool = True):
         feedback: str | None = None,
         feedback_source: FeedbackSource = "self",
         task_family: str | None = None,
+        project: str | None = None,
     ) -> dict[str, Any]:
         return tools.record_trajectory(
             task,
@@ -224,6 +256,7 @@ def create_server(library: ExperienceLibrary, *, auto_maintain: bool = True):
             feedback,
             feedback_source,
             task_family,
+            project,
         )
 
     @server.tool(
@@ -240,8 +273,9 @@ def create_server(library: ExperienceLibrary, *, auto_maintain: bool = True):
         name="exp_propose",
         description="Propose one piece of experience. Cite the trajectory (and step span) it "
         "comes from; candidates without evidence are rejected. Give the analysis (what goes "
-        "wrong and why) and reasoning (how to decide, alternatives, when not to follow it) so "
-        "the experience transfers to differently described tasks.",
+        "wrong and why) and, where your evidence compares alternatives, the reasoning (how to "
+        "decide between them), so the experience transfers to differently described tasks. "
+        "List situations in which it should not be followed in not_when.",
     )
     def exp_propose(
         guidance: str,
@@ -253,9 +287,21 @@ def create_server(library: ExperienceLibrary, *, auto_maintain: bool = True):
         name: str | None = None,
         analysis: str = "",
         reasoning: str = "",
+        not_when: list[str] | None = None,
+        title: str = "",
     ) -> dict[str, Any]:
         return tools.propose(
-            guidance, when, trajectory_id, step_span, form, steps, name, analysis, reasoning
+            guidance,
+            when,
+            trajectory_id,
+            step_span,
+            form,
+            steps,
+            name,
+            analysis,
+            reasoning,
+            not_when,
+            title,
         )
 
     @server.tool(

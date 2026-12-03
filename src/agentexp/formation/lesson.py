@@ -6,13 +6,16 @@ from __future__ import annotations
 from pydantic import BaseModel
 
 from agentexp.formation.base import (
+    ANALYSIS_HELP,
     CONDITION_KEY_HELP,
+    DEFAULT_LANGUAGE,
     REASONING_HELP,
     ConditionOut,
     FormationContext,
     FormationResult,
     ReasonedOut,
     Spans,
+    language_help,
     outcome_types,
 )
 from agentexp.llm.base import LLM, complete_json
@@ -40,8 +43,11 @@ Return at most {n} lessons, one per distinct problem. If nothing reusable can be
 an empty list."""
 
 
-def _rules(n: int) -> str:
-    return _RULES.format(key_help=CONDITION_KEY_HELP, reasoning_help=REASONING_HELP, n=n)
+def _rules(n: int, language: str, *, single: bool = False) -> str:
+    """The lesson rules; ``single`` (one trajectory) asks for the analysis only."""
+    guide = ANALYSIS_HELP if single else REASONING_HELP
+    rules = _RULES.format(key_help=CONDITION_KEY_HELP, reasoning_help=guide, n=n)
+    return f"{rules}\n\n{language_help(language)}"
 
 
 class _LessonOut(ReasonedOut):
@@ -81,9 +87,15 @@ def _lesson_unit(
     types: list[ExperienceType],
     trajectory: Trajectory,
     formed_by: str,
+    *,
+    reasoned: bool = True,
 ) -> ExperienceUnit:
+    """``reasoned=False`` drops decision reasoning the model gave unasked: a single trajectory
+    cannot ground it."""
+    reasoning = out.reasoning if reasoned else ""
     return ExperienceUnit(
-        guidance=Lesson(text=out.text, analysis=out.analysis, reasoning=out.reasoning),
+        title=out.title,
+        guidance=Lesson(text=out.text, analysis=out.analysis, reasoning=reasoning),
         conditions=Conditions(when=out.when, items=[c.to_condition() for c in out.conditions]),
         evidence=evidence,
         reliability=Reliability(label_source=trajectory.label_source()),
@@ -101,15 +113,18 @@ class ReflectiveLessonFormer:
 
     name = "reflective"
 
-    def __init__(self, llm: LLM, max_lessons: int = 3) -> None:
+    def __init__(
+        self, llm: LLM, max_lessons: int = 3, *, language: str = DEFAULT_LANGUAGE
+    ) -> None:
         self.llm = llm
+        self.language = language
         self.max_lessons = max_lessons
 
     def form(self, trajectory: Trajectory, context: FormationContext) -> FormationResult:
         prompt = (
             "Form reusable experience for an LLM agent from this task trajectory.\n\n"
             f"{trajectory.render()}\n\n"
-            + _rules(self.max_lessons)
+            + _rules(self.max_lessons, self.language, single=True)
         )
         out = complete_json(self.llm, prompt, _LessonsOut)
         if out is None:
@@ -124,6 +139,7 @@ class ReflectiveLessonFormer:
                 outcome_types(trajectory),
                 trajectory,
                 self.name,
+                reasoned=False,
             )
             for lesson in out.lessons[: self.max_lessons]
         ]
@@ -136,8 +152,11 @@ class ContrastiveLessonFormer:
 
     name = "contrastive"
 
-    def __init__(self, llm: LLM, max_lessons: int = 2) -> None:
+    def __init__(
+        self, llm: LLM, max_lessons: int = 2, *, language: str = DEFAULT_LANGUAGE
+    ) -> None:
         self.llm = llm
+        self.language = language
         self.max_lessons = max_lessons
 
     def form(self, trajectory: Trajectory, context: FormationContext) -> FormationResult:
@@ -152,7 +171,7 @@ class ContrastiveLessonFormer:
             f"Attempt A ({trajectory.outcome}):\n{trajectory.render()}\n\n"
             f"Attempt B ({other.outcome}):\n{other.render()}\n\n"
             "Make sure the difference you name is not explained by a different environment or "
-            "task difficulty.\n" + _rules(self.max_lessons)
+            "task difficulty.\n" + _rules(self.max_lessons, self.language)
         )
         return _multi(
             self.llm, prompt, labels, trajectory, self.name, ["comparative"], self.max_lessons
@@ -165,8 +184,16 @@ class GeneralizingLessonFormer:
 
     name = "generalizing"
 
-    def __init__(self, llm: LLM, min_group: int = 3, max_lessons: int = 3) -> None:
+    def __init__(
+        self,
+        llm: LLM,
+        min_group: int = 3,
+        max_lessons: int = 3,
+        *,
+        language: str = DEFAULT_LANGUAGE,
+    ) -> None:
         self.llm = llm
+        self.language = language
         self.min_group = min_group
         self.max_lessons = max_lessons
 
@@ -186,7 +213,7 @@ class GeneralizingLessonFormer:
             "These trajectories come from related tasks. State lessons that several of them "
             'support. Cite evidence as {"trajectory": "T1", "span": [start, end]}, citing '
             "every trajectory that supports a lesson.\n\n"
-            f"{body}\n\n" + _rules(self.max_lessons)
+            f"{body}\n\n" + _rules(self.max_lessons, self.language)
         )
         return _multi(self.llm, prompt, labels, trajectory, self.name, [], self.max_lessons)
 

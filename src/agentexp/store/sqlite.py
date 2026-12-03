@@ -18,9 +18,11 @@ from agentexp.model import (
     Form,
     HistoryRecord,
     Origin,
+    Project,
     Relation,
     RelationType,
     Review,
+    Session,
     Status,
     Trajectory,
     UsageEvent,
@@ -29,7 +31,7 @@ from agentexp.model import (
 from agentexp.store.base import Direction, IndexKey
 from agentexp.text import content_words
 
-SCHEMA_VERSION = "3"
+SCHEMA_VERSION = "4"
 
 _RUBRIC_1 = {"faithfulness": "evidential_support"}
 """Criteria renamed when the review rubric was aligned with the survey's §7.2 questions."""
@@ -61,6 +63,11 @@ CREATE TABLE IF NOT EXISTS usage_units (
 CREATE INDEX IF NOT EXISTS usage_units_unit ON usage_units (unit_id);
 CREATE TABLE IF NOT EXISTS reviews (id TEXT PRIMARY KEY, unit_id TEXT, data TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS reviews_unit ON reviews (unit_id);
+CREATE TABLE IF NOT EXISTS projects (id TEXT PRIMARY KEY, data TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS sessions (
+    id TEXT PRIMARY KEY, project TEXT, updated_at TEXT, data TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS sessions_project ON sessions (project, updated_at);
 """
 
 
@@ -88,7 +95,9 @@ class SQLiteGraphStore:
     def _migrate(self, version: str | None) -> None:
         """Version 2 stores index keys in FTS5 as word-segmented text (see ``agentexp.text``);
         earlier libraries are re-tokenized from their stored key text. Version 3 keeps reviews
-        as their own records; a review stored inside a unit moves to the ``reviews`` table."""
+        as their own records; a review stored inside a unit moves to the ``reviews`` table.
+        Version 4 adds projects and sessions; their tables are created with the schema, and
+        units and trajectories stored before it have no project (general)."""
         before = int(version) if version and version.isdigit() else 1
         with self.transaction():
             if before < 2:
@@ -496,3 +505,67 @@ class SQLiteGraphStore:
     def list_usage(self) -> list[UsageEvent]:
         rows = self._conn.execute("SELECT data FROM usage ORDER BY rowid")
         return [UsageEvent.model_validate_json(r[0]) for r in rows]
+
+    # --- projects and sessions --------------------------------------------------------------
+
+    def put_project(self, project: Project) -> None:
+        with self.transaction():
+            self._conn.execute(
+                """INSERT INTO projects (id, data) VALUES (?, ?)
+                   ON CONFLICT (id) DO UPDATE SET data = excluded.data""",
+                (project.id, project.model_dump_json()),
+            )
+
+    def get_project(self, project_id: str) -> Project | None:
+        row = self._conn.execute(
+            "SELECT data FROM projects WHERE id = ?", (project_id,)
+        ).fetchone()
+        return Project.model_validate_json(row[0]) if row else None
+
+    def list_projects(self) -> list[Project]:
+        rows = self._conn.execute("SELECT data FROM projects ORDER BY rowid")
+        return [Project.model_validate_json(r[0]) for r in rows]
+
+    def delete_project(self, project_id: str) -> None:
+        with self.transaction():
+            self._conn.execute("DELETE FROM projects WHERE id = ?", (project_id,))
+
+    def put_session(self, session: Session) -> None:
+        with self.transaction():
+            self._conn.execute(
+                """INSERT INTO sessions (id, project, updated_at, data) VALUES (?, ?, ?, ?)
+                   ON CONFLICT (id) DO UPDATE SET project = excluded.project,
+                   updated_at = excluded.updated_at, data = excluded.data""",
+                (
+                    session.id,
+                    session.project,
+                    session.updated_at.isoformat(),
+                    session.model_dump_json(),
+                ),
+            )
+
+    def get_session(self, session_id: str) -> Session | None:
+        row = self._conn.execute(
+            "SELECT data FROM sessions WHERE id = ?", (session_id,)
+        ).fetchone()
+        return Session.model_validate_json(row[0]) if row else None
+
+    def list_sessions(
+        self, *, project: str | None = None, unscoped: bool = False
+    ) -> list[Session]:
+        if unscoped:
+            rows = self._conn.execute(
+                "SELECT data FROM sessions WHERE project IS NULL ORDER BY updated_at DESC"
+            )
+        elif project is not None:
+            rows = self._conn.execute(
+                "SELECT data FROM sessions WHERE project = ? ORDER BY updated_at DESC",
+                (project,),
+            )
+        else:
+            rows = self._conn.execute("SELECT data FROM sessions ORDER BY updated_at DESC")
+        return [Session.model_validate_json(r[0]) for r in rows]
+
+    def delete_session(self, session_id: str) -> None:
+        with self.transaction():
+            self._conn.execute("DELETE FROM sessions WHERE id = ?", (session_id,))

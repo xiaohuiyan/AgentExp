@@ -203,8 +203,15 @@ def replay(
     query = Query(task=task)
 
     def deliver(u: ExperienceUnit) -> SituatedGuidance:
+        reasoning = bool(library.selector_options.get("deliver_reasoning", True))
         item = Selected(
-            unit=u, score=1.0, source="replay", checks=[], open_checks=[], utility=0.5
+            unit=u,
+            score=1.0,
+            source="replay",
+            checks=[],
+            open_checks=[],
+            utility=0.5,
+            text=u.guidance_text(reasoning=reasoning),
         )
         return library.adapter.adapt(Selection(decision="use", items=[item]), query, context)
 

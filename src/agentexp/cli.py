@@ -64,6 +64,24 @@ def _open(db: str, llm: str | None = None, embedder: str = LEXICAL, **kw) -> Exp
     return ExperienceLibrary.open(db, llm=_llm(llm), embedder=_embedder(embedder), **kw)
 
 
+ProjectRef = Annotated[
+    str | None,
+    typer.Option("--project", help="Scope the units to this project (name or id)."),
+]
+
+
+def _project(lib: ExperienceLibrary, ref: str | None) -> str | None:
+    if not ref:
+        return None
+    found = lib.project(ref)
+    if found is None:
+        raise typer.BadParameter(
+            f"no project {ref!r}; create it with `agentexp projects --add NAME`",
+            param_hint="--project",
+        )
+    return found.id
+
+
 def _echo_json(data: object) -> None:
     typer.echo(json.dumps(data, indent=2, ensure_ascii=False))
 
@@ -112,7 +130,7 @@ def ingest(
         f"{len(result.rejected)} rejected"
     )
     for unit in result.units:
-        typer.echo(f"  {unit.id}  {unit.form:<10}  {_first_line(unit.guidance_text())}")
+        typer.echo(f"  {unit.id}  {unit.form:<10}  {unit.title}")
     for unit, reason in result.rejected:
         typer.echo(f"  rejected {unit.form}: {reason}")
     typer.echo("run `agentexp maintain` to decide which candidates to admit")
@@ -128,6 +146,7 @@ def read(
     ] = "",
     family: Annotated[str | None, typer.Option(help="Task family of the units.")] = None,
     max_units: Annotated[int, typer.Option(help="At most this many units.")] = 12,
+    project: ProjectRef = None,
     review: Annotated[
         bool,
         typer.Option(help="Review each candidate with the model (one call each; see assess)."),
@@ -148,7 +167,12 @@ def read(
         )
         with _open(db, llm, embedder) as lib:
             result = lib.learn_from_document(
-                doc, focus=focus, task_family=family, max_units=max_units, review=review
+                doc,
+                focus=focus,
+                task_family=family,
+                max_units=max_units,
+                review=review,
+                project=_project(lib, project),
             )
             reviews = {u.id: lib.review_of(u.id) for u in result.units}
     except (DocumentError, OSError) as exc:
@@ -159,7 +183,7 @@ def read(
         f"{len(result.rejected)} rejected"
     )
     for unit in result.units:
-        typer.echo(f"  {unit.id}  {unit.form:<10}  {_first_line(unit.guidance_text())}")
+        typer.echo(f"  {unit.id}  {unit.form:<10}  {unit.title}")
         _echo_review(reviews.get(unit.id))
     for unit, reason in result.rejected:
         typer.echo(f"  rejected {unit.form}: {reason}")
@@ -245,7 +269,7 @@ def assess(
     if run is not None:
         for r in run.reviewed:
             u = next(x for x in report.units if x.id == r.unit_id)
-            typer.echo(f"{u.id}  {u.status:<9}  {u.form:<10}  {_first_line(u.guidance_text())}")
+            typer.echo(f"{u.id}  {u.status:<9}  {u.form:<10}  {u.title}")
             _echo_review(r, indent="    ")
         for error in run.errors:
             typer.echo(f"note: {error}")
@@ -303,7 +327,7 @@ def search(
         hits = lib.search(query, limit=limit)
     for c in hits:
         typer.echo(
-            f"{c.unit.id}  {c.unit.form:<10}  {c.score:.4f}  {_first_line(c.unit.guidance_text())}"
+            f"{c.unit.id}  {c.unit.form:<10}  {c.score:.4f}  {c.unit.title}"
             + ("" if c.source == "match" else f"  ({c.source})")
         )
     if not hits:
@@ -333,15 +357,17 @@ def list_units(
     for u in units:
         score = f"{reviews[u.id].score:.1f}" if u.id in reviews else "  - "
         typer.echo(
-            f"{u.id}  {u.status:<9}  {u.form:<10}  {score}  {_first_line(u.guidance_text())}"
+            f"{u.id}  {u.status:<9}  {u.form:<10}  {score}  {u.title}"
         )
 
 
 @app.command("import-skills")
-def import_skills_command(path: Path, db: Db = "agentexp.db") -> None:
+def import_skills_command(
+    path: Path, db: Db = "agentexp.db", project: ProjectRef = None
+) -> None:
     """Import Agent Skills folders (SKILL.md) as authored candidates."""
     with ExperienceLibrary.open(db, embedder=_stored_embedder(db)) as lib:
-        units = lib.import_skills(path)
+        units = lib.import_skills(path, project=_project(lib, project))
     typer.echo(f"imported {len(units)} authored skills as candidates; run `agentexp maintain`")
 
 
@@ -353,10 +379,33 @@ def export(path: Path, db: Db = "agentexp.db", status: str = "admitted") -> None
 
 
 @app.command("import-pack")
-def import_pack_command(path: Path, db: Db = "agentexp.db") -> None:
-    """Import a JSONL pack; its units re-enter as candidates."""
+def import_pack_command(
+    path: Path, db: Db = "agentexp.db", project: ProjectRef = None
+) -> None:
+    """Import a JSONL pack; its units re-enter as candidates. ``--project`` scopes the units
+    that carry no project of their own."""
     with ExperienceLibrary.open(db, embedder=_stored_embedder(db)) as lib:
-        typer.echo(json.dumps(lib.import_pack(path)))
+        typer.echo(json.dumps(lib.import_pack(path, project=_project(lib, project))))
+
+
+@app.command()
+def projects(
+    db: Db = "agentexp.db",
+    add: Annotated[str | None, typer.Option(help="Create a project with this name.")] = None,
+    description: Annotated[str, typer.Option(help="Description of the new project.")] = "",
+) -> None:
+    """List projects, or create one with --add."""
+    with ExperienceLibrary.open(db, embedder=_stored_embedder(db)) as lib:
+        if add:
+            if lib.project(add) is not None:
+                raise typer.BadParameter(f"project {add!r} exists", param_hint="--add")
+            created = lib.create_project(add, description=description)
+            typer.echo(f"created {created.id}  {created.name}")
+            return
+        units = lib.units()
+        for p in lib.projects():
+            n = sum(u.project == p.id and u.status == "admitted" for u in units)
+            typer.echo(f"{p.id}  {p.name}  ({n} admitted units)")
 
 
 @app.command()

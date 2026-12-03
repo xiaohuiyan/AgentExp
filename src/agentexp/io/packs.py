@@ -50,7 +50,11 @@ def export_pack(
     }
 
 
-def import_pack(store: GraphStore, path: str | Path) -> dict[str, int]:
+def import_pack(
+    store: GraphStore, path: str | Path, *, project: str | None = None
+) -> dict[str, int]:
+    """Units enter as candidates. ``project`` scopes the units that carry no project of
+    their own."""
     counts = {"unit": 0, "trajectory": 0, "relation": 0, "review": 0}
     relations: list[Relation] = []
     reviews: list[Review] = []
@@ -76,6 +80,7 @@ def import_pack(store: GraphStore, path: str | Path) -> dict[str, int]:
                                 "origin": origin,
                                 "version": 1,
                                 "source": f"pack:{Path(path).name}",
+                                "project": unit.project or project,
                             }
                         ),
                         operation="import",

@@ -18,10 +18,10 @@ class Context(BaseModel):
     permissions: list[str] | None = None
     facts: dict[str, bool | str] = Field(default_factory=dict)
     executor: str | None = None
-    role: str | None = None
-    """The recipient's role when several agents share a repository (orchestrator, coder, ...);
-    selection can allocate experience by it."""
     task_family: str | None = None
+    project: str | None = None
+    """The project the request is made in; ``None`` outside any project. Selection ranks the
+    project's own experience first, then general experience, then other projects'."""
     environment: dict[str, Any] = Field(default_factory=dict)
 
 
@@ -34,6 +34,9 @@ class Query(BaseModel):
     symptoms: list[str] = Field(default_factory=list)
     observations: list[str] = Field(default_factory=list)
     help: str | None = None
+    next_action: str | None = None
+    """The action the agent is about to take, when it consults before acting: a pitfall is
+    found by what the agent is about to do, not by the task it is doing."""
 
     @classmethod
     def from_history(
@@ -43,6 +46,7 @@ class Query(BaseModel):
         *,
         subgoal: str | None = None,
         help: str | None = None,
+        next_action: str | None = None,
         window: int = 3,
     ) -> Query:
         recent = list(history)[-window:]
@@ -52,15 +56,17 @@ class Query(BaseModel):
             symptoms=[s.error for s in recent if s.error],
             observations=[s.observation[-300:] for s in recent[-1:] if s.observation],
             help=help,
+            next_action=next_action,
         )
 
     def text(self) -> str:
-        parts = [self.task, self.subgoal or "", *self.symptoms, self.help or ""]
+        parts = [self.task, self.subgoal or "", self.next_action or "", *self.symptoms]
+        parts.append(self.help or "")
         return "\n".join(p for p in parts if p)
 
     def focus_text(self) -> str:
         """What sets this consultation apart from the others of the episode. Every
         consultation shares the task; on its own, the task would bring every step the same
         experience."""
-        parts = [self.subgoal or "", *self.symptoms, self.help or ""]
+        parts = [self.subgoal or "", self.next_action or "", *self.symptoms, self.help or ""]
         return "\n".join(p for p in parts if p)

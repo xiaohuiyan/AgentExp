@@ -37,6 +37,8 @@ class GuidanceItem(BaseModel):
     adapted: bool = False
     judged: bool = False
     """A judge already checked the conditions against this request."""
+    scope: Literal["project", "general", "other"] = "general"
+    """The unit's project relative to the request's (see ``scope_of``)."""
 
 
 class SituatedGuidance(BaseModel):
@@ -97,7 +99,7 @@ class Adapter(Protocol):
 
 def _item(selected: Selected) -> GuidanceItem:
     unit: ExperienceUnit = selected.unit
-    text = unit.guidance_text()
+    text = selected.text or unit.guidance_text()
     return GuidanceItem(
         unit_id=unit.id,
         form=unit.form,
@@ -114,6 +116,7 @@ def _item(selected: Selected) -> GuidanceItem:
         reminder=selected.reminder or unit.reminder,
         adapted=selected.adapted is not None,
         judged=selected.adapted is not None,
+        scope=selected.scope,
     )
 
 

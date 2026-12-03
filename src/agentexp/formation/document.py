@@ -13,17 +13,20 @@ admission records that they are not yet observed in execution.
 from __future__ import annotations
 
 import re
+from collections.abc import Callable
 
 from pydantic import BaseModel
 
 from agentexp.formation.base import (
     CONDITION_KEY_HELP,
+    DEFAULT_LANGUAGE,
     REASONING_HELP,
     ConditionOut,
     FormationContext,
     FormationResult,
     ReasonedOut,
     Spans,
+    language_help,
 )
 from agentexp.io.documents import section_path
 from agentexp.llm.base import LLM, complete_json
@@ -113,11 +116,16 @@ class DocumentFormer:
         focus: str = "",
         max_units: int = 12,
         window_chars: int = 12_000,
+        progress: Callable[[int, int], None] | None = None,
+        language: str = DEFAULT_LANGUAGE,
     ) -> None:
         self.llm = llm
+        self.language = language
         self.focus = focus.strip()
         self.max_units = max_units
         self.window_chars = window_chars
+        self.progress = progress
+        """Called with (windows read, windows in all) as the document is read."""
 
     def windows(self, trajectory: Trajectory) -> list[tuple[int, int]]:
         """Consecutive passage ranges [start, end] of about ``window_chars`` each."""
@@ -146,8 +154,11 @@ class DocumentFormer:
         seen: set[str] = set()
         info = trajectory.environment.get("document") or {}
         title = str(info.get("title") or trajectory.task)
+        kind = "skill" if info.get("kind") == "skill" else "doc"
         windows = self.windows(trajectory)
         for index, (start, end) in enumerate(windows):
+            if self.progress is not None:
+                self.progress(index, len(windows))
             room = self.max_units - len(result.units)
             if room <= 0:
                 break
@@ -163,13 +174,14 @@ class DocumentFormer:
                 reasoning_help=REASONING_HELP,
                 n=quota,
             )
+            prompt += f"\n\n{language_help(self.language)}"
             out = complete_json(self.llm, prompt, _ReadOut)
             if out is None:
                 result.errors.append(f"{self.name}: no valid output for passages {start}-{end}")
                 continue
             items: list[_LessonOut | _ProcedureOut] = [*out.lessons, *out.procedures]
             for item in items[:quota]:
-                unit = self._unit(item, trajectory, title)
+                unit = self._unit(item, trajectory, title, kind)
                 # The directive identifies an item; its analysis may be worded differently.
                 key = _norm(item.text if isinstance(item, _LessonOut) else item.name)
                 if key in seen:
@@ -180,10 +192,12 @@ class DocumentFormer:
                     result.rejected.append((unit, problem))
                 else:
                     result.units.append(unit)
+        if self.progress is not None:
+            self.progress(len(windows), len(windows))
         return result
 
     def _unit(
-        self, item: _LessonOut | _ProcedureOut, trajectory: Trajectory, title: str
+        self, item: _LessonOut | _ProcedureOut, trajectory: Trajectory, title: str, kind: str
     ) -> ExperienceUnit:
         if isinstance(item, _LessonOut):
             guidance: Lesson | Procedure = Lesson(
@@ -202,6 +216,7 @@ class DocumentFormer:
             )
             application = "procedure_reuse"
         return ExperienceUnit(
+            title=item.title,
             guidance=guidance,
             conditions=Conditions(
                 when=item.when, items=[c.to_condition() for c in item.conditions]
@@ -220,10 +235,10 @@ class DocumentFormer:
             granularity=item.granularity,
             application=application,
             origin="imported",
-            source=f"doc:{title}",
+            source=f"{kind}:{title}",
             formed_by=self.name,
             task_family=trajectory.task_family,
-            tags=["document"],
+            tags=["document", "skill"] if kind == "skill" else ["document"],
         )
 
 

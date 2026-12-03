@@ -71,6 +71,7 @@ def test_the_only_recovery_for_a_symptom_is_kept_for_review(store, repair_trajec
     assert [(d.operation, d.patch) for d in plan.decisions] == [
         ("flag", {"flag": "review:sole_recovery"})
     ]
+    assert plan.decisions[0].stage == "retirement"
     assert store.get_unit(a.id).status == "admitted"
 
 

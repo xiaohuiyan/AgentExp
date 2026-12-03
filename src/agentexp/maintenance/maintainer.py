@@ -16,7 +16,7 @@ import numpy as np
 from pydantic import BaseModel
 
 from agentexp.cost import meter
-from agentexp.formation.base import ConditionOut
+from agentexp.formation.base import DEFAULT_LANGUAGE, ConditionOut, language_help
 from agentexp.llm.base import LLM, Embedder, complete_json, embed
 from agentexp.maintenance import regions
 from agentexp.maintenance.checks import (
@@ -45,13 +45,14 @@ from agentexp.model import (
     Outcome,
     Precedent,
     Relation,
+    default_title,
 )
 from agentexp.organization import index_unit, link_provenance, link_similar
 from agentexp.store.base import GraphStore
 from agentexp.utilization.adaptation import Adapter, DirectUse, SituatedGuidance
 from agentexp.utilization.context import Query
 from agentexp.utilization.retrieval import Candidate, Retriever
-from agentexp.utilization.selection import Selector, blocked_flag
+from agentexp.utilization.selection import Selector
 from agentexp.utilization.usage import utility, utility_gain
 
 _DEPENDENT_TYPES = ["part_of", "specializes", "variant_of", "requires", "implemented_by"]
@@ -67,6 +68,7 @@ class _RefineOut(BaseModel):
     when: str | None = None
     add_conditions: list[ConditionOut] = []
     revised_text: str | None = None
+    revised_title: str | None = None
     revised_analysis: str | None = None
     revised_reasoning: str | None = None
     span: tuple[int, int] | None = None
@@ -87,7 +89,8 @@ stated; "unrelated" if the failure had another cause; "unclear" otherwise. If it
 prefer narrowing the conditions (a new "when" and added conditions) over rewriting the guidance;
 give revised_text only if the guidance itself was wrong: the directive alone, without its "Why"
 or "How to decide" lines, plus revised_analysis and revised_reasoning where those no longer
-hold. Give span: the [start, end] step numbers of the failed episode that show it."""
+hold, and revised_title if the title no longer names what the unit says.
+Give span: the [start, end] step numbers of the failed episode that show it."""
 
 
 class Maintainer:
@@ -102,8 +105,10 @@ class Maintainer:
         adapter: Adapter | None = None,
         retriever_options: dict[str, Any] | None = None,
         selector_options: dict[str, Any] | None = None,
+        language: str = DEFAULT_LANGUAGE,
     ) -> None:
         self.store = store
+        self.language = language
         self.embedder = embedder
         self.llm = llm
         self.policy = policy or MaintenancePolicy()
@@ -139,14 +144,19 @@ class Maintainer:
             statuses = ["candidate", "deferred"] if sweep else ["candidate"]
             candidates = self.store.list_units(status=statuses)
         plan = MaintenancePlan(decisions=[self._admission(u) for u in candidates])
-        if self.policy.review_failures:
-            self._review_failures(plan)
-        if sweep:
-            if self.policy.consolidate:
-                self._consolidation(plan)
-            if self.policy.nominate_regions or self.policy.consolidate_regions:
-                self._regions(plan)
-            self._retirement(plan)
+        review_regions = self.policy.nominate_regions or self.policy.consolidate_regions
+        stages = (
+            ("refinement", self.policy.review_failures, self._review_failures),
+            ("consolidation", sweep and self.policy.consolidate, self._consolidation),
+            ("consolidation", sweep and review_regions, self._regions),
+            ("retirement", sweep, self._retirement),
+        )
+        for stage, enabled, review in stages:
+            if enabled:
+                start = len(plan.decisions)
+                review(plan)
+                for decision in plan.decisions[start:]:
+                    decision.stage = stage
         return plan
 
     def apply(self, plan: MaintenancePlan) -> MaintenancePlan:
@@ -363,6 +373,7 @@ class Maintainer:
             return MaintenanceDecision(
                 operation=op,
                 unit_id=unit.id,
+                stage="admission",
                 check_level=level,
                 reason=reason,
                 target_id=target,
@@ -552,6 +563,7 @@ class Maintainer:
             conditions="; ".join(c.statement for c in unit.conditions.items) or "-",
             trajectory=trajectory.render(),
         )
+        prompt += f"\n\n{language_help(self.language)}"
         out = complete_json(self.llm, prompt, _RefineOut)
         if out is None or out.verdict == "unclear":
             return failed
@@ -566,6 +578,7 @@ class Maintainer:
             "when": out.when,
             "add_conditions": [c.model_dump() for c in out.add_conditions],
             "revised_text": out.revised_text,
+            "revised_title": out.revised_title,
             "revised_analysis": out.revised_analysis,
             "revised_reasoning": out.revised_reasoning,
             "evidence": EvidenceRef(
@@ -730,8 +743,6 @@ class Maintainer:
                         # Two units that each seem to cover the other cannot both go.
                         symptoms.drop(unit.id)
                 continue
-            if p.block_per_recipient:
-                plan.decisions += self._recipient_blocks(unit, events)
             u = utility(self.store, unit.id)
             flag = "review:low_success_rate"
             if (
@@ -791,33 +802,6 @@ class Maintainer:
             and gain.baseline >= p.min_baseline
             and upper <= p.max_retire_gain
         )
-
-    def _recipient_blocks(self, unit: ExperienceUnit, events) -> list[MaintenanceDecision]:
-        """A unit that helps one recipient can be useless or harmful to another (an
-        orchestrator's plan distracting a subtask agent, one model's constraint misleading
-        another). Where the gain for one role or executor alone is confidently none, stop
-        supplying it there rather than retiring it for everyone."""
-        applied = [e for e in events if unit.id in (e.applied or [])]
-        recipients = sorted(
-            {("role", e.role) for e in applied if e.role}
-            | {("executor", e.executor) for e in applied if e.executor}
-        )
-        decisions = []
-        for kind, recipient in recipients:
-            flag = blocked_flag(kind, recipient)
-            if flag in unit.flags:
-                continue
-            gain = utility_gain(self.store, unit.id, events=events, **{kind: recipient})
-            if self._no_gain(gain):
-                decisions.append(
-                    MaintenanceDecision(
-                        operation="flag",
-                        unit_id=unit.id,
-                        reason=f"no added benefit for {kind} {recipient}: {gain.describe()}",
-                        patch={"flag": flag},
-                    )
-                )
-        return decisions
 
     def _confirm_retirement(self, unit: ExperienceUnit, reason: str) -> MaintenanceDecision | None:
         """Observed gain is observational: the agent chose what to apply. With a runner, a
@@ -879,7 +863,12 @@ class Maintainer:
     def _apply_absorb(self, d: MaintenanceDecision) -> None:
         unit = self._current(d)
         target = self.store.get_unit(d.target_id)
-        self._write(_absorb(target, unit), "absorb", d.check_level, f"absorbed {unit.id}")
+        self._write(
+            _absorb(target, unit),
+            "absorb",
+            d.check_level,
+            f"absorbed {unit.id}{_promoted(target, unit)}",
+        )
         self._set_status(d, "rejected", "reject")
         self.store.add_relation(
             Relation(type="merged_into", src=unit.id, dst=target.id, check="similarity")
@@ -888,7 +877,12 @@ class Maintainer:
     def _apply_merge(self, d: MaintenanceDecision) -> None:
         loser = self.store.get_unit(d.unit_id)
         survivor = self.store.get_unit(d.target_id)
-        self._write(_absorb(survivor, loser), "merge", d.check_level, f"merged {loser.id}")
+        self._write(
+            _absorb(survivor, loser),
+            "merge",
+            d.check_level,
+            f"merged {loser.id}{_promoted(survivor, loser)}",
+        )
         self._set_status(d, "retired", "merge")
         self.store.add_relation(
             Relation(type="merged_into", src=loser.id, dst=survivor.id, check="similarity")
@@ -1015,8 +1009,17 @@ def _absorb(target: ExperienceUnit, source: ExperienceUnit) -> ExperienceUnit:
             "reliability": reliability,
             "lineage": [*target.lineage, *carried],
             "producers": producers,
+            # Experience found in two projects is no longer one project's: it becomes general.
+            "project": target.project if target.project == source.project else None,
         }
     )
+
+
+def _promoted(target: ExperienceUnit, source: ExperienceUnit) -> str:
+    """The history note for a merge across projects."""
+    if target.project == source.project:
+        return ""
+    return "; promoted to general: merged across projects"
 
 
 def _precedent_of(unit: ExperienceUnit) -> str | None:
@@ -1036,8 +1039,15 @@ def _refined(unit: ExperienceUnit, patch: dict[str, Any]) -> ExperienceUnit:
                 "reasoning": patch.get("revised_reasoning") or guidance.reasoning,
             }
         )
+    title = unit.title
+    if guidance is not unit.guidance:
+        title = " ".join((patch.get("revised_title") or "").split()) or (
+            # A title read off the old text follows the new one; a written one is kept.
+            default_title(guidance) if title == default_title(unit.guidance) else title
+        )
     return unit.model_copy(
         update={
+            "title": title,
             "guidance": guidance,
             "conditions": Conditions(when=patch.get("when") or unit.conditions.when, items=items),
             "evidence": [*unit.evidence, EvidenceRef(**patch["evidence"])],
@@ -1067,4 +1077,4 @@ def _unit_vector(values) -> np.ndarray:
 
 
 def _from_document(unit: ExperienceUnit) -> bool:
-    return (unit.source or "").startswith("doc:")
+    return (unit.source or "").startswith(("doc:", "skill:"))

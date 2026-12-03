@@ -77,7 +77,6 @@ def _episodes(
     events: Iterable[UsageEvent],
     executor: str | None,
     task_family: str | None = None,
-    role: str | None = None,
 ) -> dict[str, tuple[str | None, str, set[str]]]:
     """One record per episode: (task family, outcome, units applied in any consultation).
 
@@ -92,8 +91,6 @@ def _episodes(
             continue
         if task_family is not None and event.task_family != task_family:
             continue
-        if role is not None and event.role != role:
-            continue
         key = event.episode_id or event.id
         family, outcome, applied = episodes.get(key, (event.task_family, event.outcome, set()))
         applied |= set(event.applied or [])
@@ -107,11 +104,10 @@ def utility(
     *,
     executor: str | None = None,
     task_family: str | None = None,
-    role: str | None = None,
 ) -> UtilityEstimate:
     """Only applied units with a known outcome count: retrieval or supply alone is not use."""
     successes = failures = 0
-    episodes = _episodes(store.usage_for(unit_id), executor, task_family, role)
+    episodes = _episodes(store.usage_for(unit_id), executor, task_family)
     for _, outcome, applied in episodes.values():
         if unit_id not in applied:
             continue
@@ -127,17 +123,16 @@ def utility_gain(
     unit_id: str,
     *,
     executor: str | None = None,
-    role: str | None = None,
     events: Iterable[UsageEvent] | None = None,
 ) -> UtilityGain:
     """Compare episodes that applied the unit with episodes of the same task family that did
     not. Stratifying by family keeps a unit that is used only on hard tasks from looking
-    harmful, and one used only on easy tasks from looking useful. ``executor`` and ``role``
-    restrict both sides to one recipient. Pass ``events`` to reuse one read of the usage log
+    harmful, and one used only on easy tasks from looking useful. ``executor`` restricts
+    both sides to one executor. Pass ``events`` to reuse one read of the usage log
     across units."""
     counts: dict[str | None, list[int]] = {}  # family -> [n_with, s_with, n_without, s_without]
     events = store.list_usage() if events is None else events
-    for family, outcome, applied in _episodes(events, executor, role=role).values():
+    for family, outcome, applied in _episodes(events, executor).values():
         c = counts.setdefault(family, [0, 0, 0, 0])
         offset = 0 if unit_id in applied else 2
         c[offset] += 1

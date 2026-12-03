@@ -134,6 +134,37 @@ def test_applicability_checker_resolves_keyed_conditions():
     assert unknown == ["unresolved"] * 5
 
 
+def test_an_exclusion_condition_is_met_when_its_situation_does_not_hold(store, repair_trajectory):
+    store.put_trajectory(repair_trajectory)
+    vendored = Condition(
+        kind="environment",
+        statement="the package is vendored in the repository",
+        key="fact:vendored",
+        excludes=True,
+    )
+    unit = env_check_lesson(repair_trajectory.id)
+    unit = admit(
+        store,
+        unit.model_copy(
+            update={"conditions": unit.conditions.model_copy(update={"items": [vendored]})}
+        ),
+    )
+    checker = ApplicabilityChecker()
+    assert [c.status for c in checker.check(unit, Context(facts={"vendored": True}))] == [
+        "contradicted"
+    ]
+    assert [c.status for c in checker.check(unit, Context(facts={"vendored": False}))] == [
+        "supported"
+    ]
+    pool = Retriever(store, EMBEDDER).retrieve(IMPORT_QUERY)
+    excluded = Selector(store).select(pool, Context(facts={"vendored": True}))
+    assert excluded.excluded == [
+        (unit.id, "contradicted: not when the package is vendored in the repository")
+    ]
+    unknown = Selector(store).select(pool, Context())
+    assert unknown.items[0].open_checks == ["not when the package is vendored in the repository"]
+
+
 def test_selection_excludes_installation_in_a_read_only_environment(store, repair_trajectory):
     """Survey Figure 'experience selection': with read-only permissions the agent selects
     environment inspection over an installation procedure it may not run."""
@@ -407,3 +438,48 @@ def test_the_current_focus_outranks_the_task_every_step_shares(store):
     assert pool[0].score > pool[1].score
     task_only = [c.unit.id for c in Retriever(store, EMBEDDER).retrieve(Query(task=query.task))]
     assert task_only[0] == task_unit.id
+
+
+def test_decision_reasoning_is_delivered_unless_turned_off(store, repair_trajectory):
+    store.put_trajectory(repair_trajectory)
+    lesson = env_check_lesson(repair_trajectory.id)
+    lesson = lesson.model_copy(
+        update={
+            "guidance": lesson.guidance.model_copy(
+                update={"analysis": "The package is missing.", "reasoning": "Weigh it up."}
+            )
+        }
+    )
+    unit = admit(store, lesson)
+    pool = Retriever(store, EMBEDDER).retrieve(IMPORT_QUERY)
+
+    def delivered(**options):
+        selection = Selector(store, **options).select(pool, Context())
+        [item] = [s for s in selection.items if s.unit.id == unit.id]
+        return DirectUse().adapt(selection, IMPORT_QUERY, Context()).render(), item
+
+    text, _ = delivered()
+    assert "Why: The package is missing." in text and "How to decide: Weigh it up." in text
+    text, item = delivered(deliver_reasoning=False)
+    assert "Why: The package is missing." in text and "How to decide" not in text
+    assert len(item.text) < len(unit.guidance_text())  # the budget counts what is delivered
+    assert store.get_unit(unit.id).guidance.reasoning == "Weigh it up."
+
+
+def test_a_pitfall_is_found_by_the_action_about_to_be_taken(store):
+    def lesson(text: str, when: str) -> ExperienceUnit:
+        return admit(store, ExperienceUnit(guidance=Lesson(text=text), conditions=Conditions(when=when)))
+
+    pitfall = lesson(
+        "Never rm the shared workspace directory: it corrupts the incremental cache.",
+        "freeing space on a shared build agent",
+    )
+    for i in range(4):
+        lesson(f"Build agent disk check {i}: free space on the build agent disk.", "build agent disk")
+    task = "Free disk space on the build agent"
+    assert Query(task=task, next_action="rm -rf workspace").focus_text() == "rm -rf workspace"
+    retriever = Retriever(store, EMBEDDER, pool_size=3)
+    by_task = [c.unit.id for c in retriever.retrieve(Query(task=task))]
+    before_acting = retriever.retrieve(Query(task=task, next_action="rm -rf workspace"))
+    assert pitfall.id not in by_task
+    assert before_acting[0].unit.id == pitfall.id

@@ -97,6 +97,7 @@ class AnswerAgent:
         task_family: str | None = None,
         attempt_group: str | None = None,
         tags: list[str] | None = None,
+        project: str | None = None,
     ) -> Trajectory:
         notes = []
         if feedback.strip() or outcome != "unknown":
@@ -114,6 +115,7 @@ class AnswerAgent:
             outcome=outcome,
             feedback=notes,
             task_family=task_family,
+            project=project,
             attempt_group=attempt_group,
             executor=Executor(model=self.model, agent="agentexp-web"),
             tags=tags or [],

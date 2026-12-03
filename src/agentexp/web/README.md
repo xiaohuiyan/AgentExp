@@ -73,30 +73,53 @@ the units formed from it. No model is needed for this step.
 
 ## Layout
 
-An app shell like a desktop chat client: a **sidebar** on the left (navigation grouped as
-Experience / Experience acquisition / Experience debugging, the comparisons of this session, and the library status:
+An app shell like a desktop chat client: a **sidebar** on the left (the projects with their
+sessions at the top, then navigation grouped as Experience / Experience acquisition /
+Experience debugging, and the library status:
 model, embedder, mechanism id, admitted and candidate counts, language switch), and the
 current page on the right. Light and dark follow the system; below 900 px the sidebar
 becomes a drawer.
 
+### Projects and sessions
+
+Sessions are organized by project, as in Codex or Claude Code. A project is a name with an
+optional description and local path (a note; nothing reads it). The sidebar lists each
+project with its sessions, then the sessions outside any project. *+* next to *Projects*
+creates one; *+* on a project starts a session in it; *⋯* edits or deletes it. Sessions are
+stored in the library, so they survive a reload and can be judged and learned from later.
+
+- **Consulting.** A session in a project ranks that project's experience first, then general
+  experience (units of no project), then other projects'. Scope only weighs the ranking, so a
+  clearly better unit of another project can still be supplied; the consultation step marks
+  each unit *this project*, *general*, or *other project*. A session outside any project ranks
+  general experience first. A session's project is chosen in the composer before its first
+  turn and is fixed after that.
+- **Learning.** What is learned from a session's turns is scoped to its project. *Read and
+  learn* has a *Project* field (general by default, or the current project); experience formed
+  from a stored trajectory keeps that trajectory's project.
+- **Browsing.** The experience overview and *All units* filter by project; a unit's drawer
+  changes its project (a versioned `rescope` you can roll back).
+- **Maintenance.** Merging similar units of one project keeps the project; a merge across
+  projects makes the result general. Deleting a project makes its units general and moves its
+  sessions to *No project*; deleting a session keeps what was learned from it.
+
 ## Pages
 
 1. **Compare** (the main page) is a conversation thread with a composer at the bottom.
-   - Type a task and press Enter (Shift+Enter for a new line). *Context* opens the optional
-     executor, role, task family, permissions, and reference answer; the chip shows how many
-     are set. Example tasks are offered on an empty thread.
+   - Type a task and press Enter (Shift+Enter for a new line). Example tasks are offered on an
+     empty thread.
    - Each turn shows the task, then a collapsible *Consulted the library* step with the funnel
      *retrieved → selected → supplied*, each supplied unit with its conditions and reliability,
      the exact text placed in the prompt, and why each other candidate was excluded.
    - The two answers sit side by side, without and with experience, with time and tokens.
-     Mark each 👍/👎 with feedback, or **auto-judge** with the model against the reference.
+     Mark each 👍/👎 with feedback, or **auto-judge** with the model.
    - **Learn** stores both runs as trajectories, forms candidates, and runs
      admission on them. The task family is suggested from the supplied units, and admission
      can be skipped so the new units wait as candidates.
    - When a person and the model disagree on the same answer, the turn flags it and unchecks
      admission.
-   - Earlier turns stay in the thread and in the sidebar's session list; *New comparison*
-     clears the composer.
+   - Earlier turns stay in the thread; the session is listed under its project in the
+     sidebar. *New session* starts an empty one in the current project.
 2. **Experience overview**: what the library has learned, as cards grouped by task family.
    Only admitted units are shown (the units an agent can be supplied); *Include candidates*
    adds those waiting for admission. Units in any other status are under *All units*.
@@ -155,19 +178,31 @@ becomes a drawer.
      admission.
    - These units are admitted as *not yet observed in execution* and badged so on their cards;
      their use is measured on the comparison page like any other unit's.
-6. **Distill from trajectories** accepts a trajectory (AgentExp JSON, OpenAI messages, or Anthropic messages)
-   and shows the candidates and check results.
-7. **Retrieval**: a retrieval debugger. For a query and context it shows:
+6. **Distill from trajectories** lists the episodes stored in the library file (from comparisons
+   you learned from, MCP recording, or the API), newest first, filtered by outcome, project, or
+   text; by default only those no unit cites yet. Form the selected ones (at most 50 at a time)
+   to see the candidates, rejections, and admission decisions. Document and skill readings and
+   invalidated trajectories are not listed.
+7. **Distill from skills**: experience from Agent Skills (folders with a `SKILL.md`).
+   - Load a path on the server (a skill folder, a folder of skills such as `~/.claude/skills`,
+     a `SKILL.md`, or a zip), an uploaded `SKILL.md` / zip / `.skill`, or a URL (a GitHub
+     repository, folder, or file; a zip; a raw `SKILL.md`). Loading changes nothing.
+   - Pick the skills to distill. Each is read like a document, with its Markdown reference files
+     unless unchecked (one model call per window, plus one per review). Only Markdown is read;
+     scripts are never run.
+   - *Also import whole as a procedure* stores the skill itself as an authored unit, which is
+     admitted on its stated conditions without an evidence check (off by default).
+8. **Retrieval**: a retrieval debugger. For a query (in a project, optionally) it shows:
    - every candidate with its score and where it came from (a direct match, or reached through a
      typed relation);
    - the outcome of selection for each candidate and the reason;
    - the final text the agent would receive.
-8. **Batch evaluation** (open `/#eval` directly): one task per line, optionally `task || reference`.
+9. **Batch evaluation** (open `/#eval` directly): one task per line, optionally `task || reference`.
    - Runs `compare_access` in the background on a copy of the library, with a progress bar,
      and reports success rates, the paired difference with its standard error, the four
      transition counts, and cost.
 
-9. **Settings** (at the bottom of the sidebar): the library file, the model, and the embedder.
+10. **Settings** (at the bottom of the sidebar): the library file, the model, and the embedder.
    - **Library**: the SQLite file (relative paths are relative to the folder the UI was started
      in; a new name creates a new library), recently opened files, and whether admission asks
      the model to check that the cited segments support each candidate.
@@ -186,6 +221,10 @@ becomes a drawer.
 
 The language follows the browser until you switch it in the sidebar.
 
+While experience is being formed (*Learn*, *Read and learn*, *Form experience*, and
+distilling skills), a progress bar shows the stage: passage windows read, candidates reviewed,
+or formers run, then admission.
+
 ## What changes the library
 
 The UI follows the library's invariants (see [`docs/design.md`](../../../docs/design.md)):
@@ -195,7 +234,7 @@ The UI follows the library's invariants (see [`docs/design.md`](../../../docs/de
   - Judging it reports the outcome. Every supplied unit counts as applied, because the
     single-turn agent sees all of them.
   - The retrieval page and the experience page record nothing.
-- **Learning happens only when you ask.** This means *Learn* on a comparison, *Read and learn*, *Run formation*,
+- **Learning happens only when you ask.** This means *Learn* on a comparison, *Read and learn*, *Form experience*,
   or *Load examples*. New units enter as candidates and only maintenance
   admits them.
   - A run can be learned once, and only after it has been judged.
@@ -214,8 +253,9 @@ credits. It binds to `127.0.0.1` by default, and `agentexp ui` warns when `--hos
 else. Model output and unit text are always inserted as text, never as HTML. The settings page
 can open any SQLite file the server can reach and sets API key variables (only those listed
 above) in the server process, so the same caution applies. *Learn from
-reading* fetches the URLs you enter from the server (http and https only, up to 20 MB), so on a
-shared host it can reach whatever the server can.
+reading* fetches the URLs you enter from the server (http and https only, up to 20 MB, 50 MB for
+skill archives), so on a shared host it can reach whatever the server can. *Distill from skills*
+also reads Markdown files from whatever server path you enter.
 
 ## HTTP API
 
@@ -225,16 +265,26 @@ The page uses only these JSON endpoints. Interactive docs are at `/api/docs`.
 |---|---|---|
 | GET | `/api/status` | provider, model, embedder, mechanism id, counts, cost |
 | POST | `/api/seed` | load the example trajectories and admit what forms |
-| POST | `/api/compare` | answer a task without and with experience |
+| POST | `/api/compare` | answer a task without and with experience, as a turn of a session (`session_id`, or a new one in `project`) |
 | POST | `/api/judge` | record a manual or model verdict for each side |
 | POST | `/api/learn` | form (and optionally admit) candidates from a judged comparison |
-| POST | `/api/trajectories` | form candidates from pasted JSON (`trajectory`, `openai`, `anthropic`) |
-| POST | `/api/documents` | learn from a document (`kind`: `text`, `file` as base64, or `url`) |
+| GET / POST | `/api/projects` | list projects (with session and unit counts) / create one |
+| PATCH / DELETE | `/api/projects/{id}` | edit a project / delete it (its units become general) |
+| GET / POST | `/api/sessions` | session headers (`project`: an id or `none`) / create an empty session |
+| GET / PATCH / DELETE | `/api/sessions/{id}` | a session with its turns / rename or move it / delete it |
+| PATCH | `/api/units/{id}/project` | scope a unit to a project, or make it general |
+| POST | `/api/trajectories` | form candidates from pasted JSON (`trajectory`, `openai`, `anthropic`; `project`) |
+| POST | `/api/documents` | learn from a document (`kind`: `text`, `file` as base64, or `url`; `project`) |
+| POST | `/api/skills/load` | list the skills at a `path`, in an uploaded `file`, or behind a `url` |
+| POST | `/api/skills/learn` | distill one loaded skill (`references`, `whole`, `project`) |
+| GET | `/api/trajectories` | stored episodes (`project`: an id or `general`, `outcome`, `q`) with how many units cite each |
+| POST | `/api/trajectories/form` | form (and optionally admit) candidates from stored trajectories (`ids`) |
 | GET | `/api/trajectories/{id}` | one stored trajectory |
+| GET | `/api/progress/{progress_id}` | stage and `done` / `total` of a running `/api/learn`, `/api/documents`, `/api/skills/learn`, or `/api/trajectories/form` request that sent this `progress_id` |
 | POST | `/api/maintain` | maintenance plan (`dry_run`) or apply it (`sweep` for the whole library) |
-| GET | `/api/units` | unit list (`status`, `form`, `family`, `q`) |
+| GET | `/api/units` | unit list (`status`, `form`, `family`, `project`: an id or `general`, `q`) |
 | GET | `/api/units/{id}` | unit detail: history, relations, keys, usage, evidence |
-| GET | `/api/experience` | distilled experience cards and overview (`status`, `form`, `family`, `q`, `sort`) |
+| GET | `/api/experience` | distilled experience cards and overview (`status`, `form`, `family`, `project`, `q`, `sort`) |
 | GET | `/api/quality` | stored review scores over every candidate, deferred, and admitted unit; the criteria; long and case-bound findings |
 | POST | `/api/assess` | start an assessment (`review`: `none`/`missing`/`all`, `unit_ids`; `reference`, `coherence`, `judge`, `aces`, `max_groups`; `queries`); returns a job |
 | GET | `/api/assess/{job}` | progress (`stage`, `done` / `total`) and, when finished, the review counts, the audit with rates and the units it names, and the findings |

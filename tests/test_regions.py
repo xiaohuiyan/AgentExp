@@ -76,6 +76,7 @@ def test_related_units_are_nominated_without_changing_guidance(store, repair_tra
     units = region(store, repair_trajectory)
     plan = Maintainer(store, EMBEDDER, policy=MaintenancePolicy(**QUIET)).maintain()
     flags = {d.patch["flag"] for d in plan.decisions}
+    assert {d.stage for d in plan.decisions} == {"consolidation"}
     assert len(flags) == 1 and next(iter(flags)).startswith("review:region:region_")
     assert sorted(d.unit_id for d in plan.decisions) == sorted(u.id for u in units)
     assert all(store.get_unit(u.id).guidance == u.guidance for u in units)

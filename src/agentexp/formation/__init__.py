@@ -2,9 +2,14 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 
-from agentexp.formation.base import FormationContext, FormationResult, Former
+from agentexp.formation.base import (
+    DEFAULT_LANGUAGE,
+    FormationContext,
+    FormationResult,
+    Former,
+)
 from agentexp.formation.checks import check_candidate
 from agentexp.formation.corrective import CorrectiveFormer
 from agentexp.formation.document import DocumentFormer
@@ -19,15 +24,22 @@ from agentexp.llm.base import LLM, LLMError
 from agentexp.model import ExperienceUnit, Precedent, Trajectory
 
 
-def default_formers(llm: LLM | None = None) -> list[Former]:
+def default_formers(
+    llm: LLM | None = None, *, language: str = DEFAULT_LANGUAGE
+) -> list[Former]:
     """Heuristic formers work offline; an LLM adds reflection, comparison, generalization, and
-    parameterized procedures."""
-    formers: list[Former] = [PrecedentFormer(), CorrectiveFormer(llm), ProcedureFormer(llm)]
+    parameterized procedures. ``language`` is what they write experience in (see
+    ``DEFAULT_LANGUAGE``)."""
+    formers: list[Former] = [
+        PrecedentFormer(language),
+        CorrectiveFormer(llm, language=language),
+        ProcedureFormer(llm, language=language),
+    ]
     if llm is not None:
         formers += [
-            ReflectiveLessonFormer(llm),
-            ContrastiveLessonFormer(llm),
-            GeneralizingLessonFormer(llm),
+            ReflectiveLessonFormer(llm, language=language),
+            ContrastiveLessonFormer(llm, language=language),
+            GeneralizingLessonFormer(llm, language=language),
         ]
     return formers
 
@@ -36,16 +48,23 @@ def form(
     trajectory: Trajectory,
     formers: Sequence[Former] | None = None,
     context: FormationContext | None = None,
+    *,
+    progress: Callable[[int, int], None] | None = None,
 ) -> FormationResult:
-    """Run the formers and keep the candidates that pass the formation checks."""
+    """Run the formers and keep the candidates that pass the formation checks.
+    ``progress(done, total)`` counts the formers run."""
     context = context or FormationContext()
     formers = default_formers() if formers is None else formers
     raw = FormationResult()
-    for former in formers:
+    for done, former in enumerate(formers):
+        if progress is not None:
+            progress(done, len(formers))
         try:
             raw.extend(former.form(trajectory, context))
         except LLMError as exc:
             raw.errors.append(f"{former.name}: {exc}")
+    if progress is not None:
+        progress(len(formers), len(formers))
 
     known = {t.id: t for t in context.history}
     known.update({t.id: t for t in raw.trajectories})
@@ -81,6 +100,7 @@ def _with_producers(
 
 __all__ = [
     "ContrastiveLessonFormer",
+    "DEFAULT_LANGUAGE",
     "CorrectiveFormer",
     "DocumentFormer",
     "FormationContext",
