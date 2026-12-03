@@ -86,7 +86,9 @@ from agentexp.web.settings import (
     build_llm,
     build_search,
     config_path,
+    env_path,
     key_status,
+    save_keys,
     save_settings,
     temporary_keys,
 )
@@ -441,13 +443,25 @@ def create_app(
             rt.__init__(library, llm, settings.llm_provider, settings, searcher)
             if old is not library:
                 old.close()
-        saved, note = None, None
+        saved, keys_saved, notes = None, None, []
         try:
             saved = str(save_settings(settings, config_file))
         except OSError as exc:  # served anyway; the page says it was not saved
-            note = f"not saved: {exc}"
+            notes.append(f"not saved: {exc}")
+        try:
+            written = save_keys(body.api_keys, env_path(config_file))
+            keys_saved = str(written) if written else None
+        except (OSError, UnicodeDecodeError) as exc:  # the keys still serve this run
+            notes.append(f"keys not saved: {_scrub(str(exc), body.api_keys)}")
         with lock:
-            return respond({**settings_view(), "saved_to": saved, "note": note})
+            return respond(
+                {
+                    **settings_view(),
+                    "saved_to": saved,
+                    "keys_saved_to": keys_saved,
+                    "note": "; ".join(notes) or None,
+                }
+            )
 
     @app.post("/api/settings/test")
     def test_model(body: SettingsIn) -> JSONResponse:

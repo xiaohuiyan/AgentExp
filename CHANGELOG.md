@@ -2,6 +2,10 @@
 
 ## Unreleased (0.1.0)
 
+- Web UI: API keys entered on the Settings page are saved to the `.env` file beside
+  `settings.yaml`, and `agentexp ui` reads the API keys in it at start-up.
+- `settings.yaml` holds one machine's setup and is no longer tracked in the repository.
+
 ### Experience utilization
 
 - A unit whose requirement is excluded or does not fit the budget is no longer supplied.

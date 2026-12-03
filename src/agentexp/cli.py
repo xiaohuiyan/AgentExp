@@ -514,11 +514,14 @@ def ui(
             UISettings,
             build_search,
             default_factory,
+            env_path,
+            load_keys,
             load_settings,
             save_settings,
         )
     except ImportError as exc:
         raise typer.BadParameter('the web UI needs: pip install "agentexp[ui]"') from exc
+    load_keys(env_path(config))  # keys saved from the settings page, or written by hand
     saved = load_settings(config)
     base = saved or UISettings()  # default model: GLM-5.4 on the Zhipu Coding Plan
     settings = UISettings.from_specs(

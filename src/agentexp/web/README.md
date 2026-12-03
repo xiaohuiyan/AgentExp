@@ -61,7 +61,8 @@ endpoint for `glm`, `deepseek-chat` on `https://api.deepseek.com` for `deepseek`
 page fills those in and swaps them when you change provider. An empty value also means the
 provider's default.
 
-API keys are read from the environment on the server and never reach the browser or the file:
+API keys are read from the environment on the server, never reach the browser, and are never
+written to `settings.yaml`:
 
 | `--llm` | Key |
 |---|---|
@@ -227,10 +228,12 @@ stored in the library, so they survive a reload and can be judged and learned fr
    - *Save and apply* opens the library and model and switches the whole app to them. If
      anything fails, the app keeps serving what it had. Comparisons of the previous setup are
      cleared; a running batch evaluation finishes on its own copy.
-   - Settings are read from and saved without keys to `settings.yaml`. An API key entered on the page
-     is set in the server process for this run only: it is never written to disk, never sent
-     back to the page (the page only shows whether each key variable is set), and is removed
-     from provider error messages.
+   - Settings are read from and saved without keys to `settings.yaml`. *Save and apply* writes
+     an API key entered on the page, in plain text, to the `.env` file beside it (other lines
+     are kept), and `agentexp ui` reads the API keys in that file at start-up; a variable
+     already set in the environment wins over the file. Keep `.env` out of version control.
+     *Test connection* saves nothing. A key is never sent back to the page (which only shows
+     whether each key variable is set) and is removed from provider error messages.
    - When the app is embedded with `create_app(...)` and no factory, the page is read-only.
 
 The language follows the browser until you switch it in the sidebar.
@@ -270,7 +273,7 @@ The UI has no authentication. Anyone who can reach it can read the library and s
 credits. It binds to `127.0.0.1` by default, and `agentexp ui` warns when `--host` is anything
 else. Model output and unit text are always inserted as text, never as HTML. The settings page
 can open any SQLite file the server can reach and sets API key variables (only those listed
-above) in the server process, so the same caution applies. *Learn from
+above) in the server process and in `.env`, so the same caution applies. *Learn from
 reading* fetches the URLs you enter from the server (http and https only, up to 20 MB, 50 MB for
 skill archives), so on a shared host it can reach whatever the server can. *Distill from skills*
 also reads Markdown files from whatever server path you enter. With web search on, each task is
@@ -337,7 +340,7 @@ web/
   app.py      FastAPI app and endpoints (one lock serializes library access)
   agent.py    single-turn answer agent (optionally with web search), LLM judge, run → Trajectory
   seed.py     example trajectories for an empty library
-  settings.py settings model, saving without keys, key handling, factory that opens a setup
+  settings.py settings model, saving (keys to .env), factory that opens a setup
   static/     index.html, app.js, i18n.js (zh/en strings), style.css
 ```
 

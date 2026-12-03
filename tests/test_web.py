@@ -497,6 +497,8 @@ def test_saving_settings_switches_the_library_and_persists_them(tmp_path, monkey
     saved = yaml.safe_load((tmp_path / "settings.yaml").read_text(encoding="utf-8"))
     assert saved["db"] == second and saved["llm"]["model"] == "deepseek-chat"
     assert "sk-new" not in json.dumps(saved) and "sk-new" not in (tmp_path / "settings.yaml").read_text()
+    assert data["keys_saved_to"] == str((tmp_path / ".env").resolve())
+    assert (tmp_path / ".env").read_text(encoding="utf-8") == "DEEPSEEK_API_KEY=sk-new\n"
     assert not c.get("/api/status").json()["stats"]["units"].get("admitted")  # the new, empty one
     assert built[-1][0].db == second
 
