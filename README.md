@@ -228,6 +228,8 @@ DEEPSEEK_API_KEY=... agentexp ui --db demo.db --llm deepseek   # http://127.0.0.
 agentexp ui        # later: reopens the library and model last used
 ```
 
+![AgentExp web UI: one task answered without and with experience, side by side](docs/images/web-ui.png)
+
 A local page shows a real model's answers to the same task without and with experience, side by
 side, and lets you judge them and learn from the run. Sessions are kept in the library and
 grouped by project, as in a desktop chat client. Other pages show the experience learned, every
