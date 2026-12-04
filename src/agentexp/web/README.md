@@ -89,7 +89,8 @@ the units formed from it. No model is needed for this step.
 
 An app shell like a desktop chat client: a **sidebar** on the left (the projects with their
 sessions at the top, then navigation grouped as Experience / Experience acquisition /
-Experience debugging, and the library status:
+Experience maintenance / Experience debugging, each group folding open and shut on its caret
+(open by default; a group you close stays closed), and the library status:
 model, embedder, mechanism id, admitted and candidate counts, language switch), and the
 current page on the right. Light and dark follow the system; below 900 px the sidebar
 becomes a drawer.
@@ -98,7 +99,8 @@ becomes a drawer.
 
 Sessions are organized by project, as in Codex or Claude Code. A project is a name with an
 optional description and local path (a note; nothing reads it). The sidebar lists each
-project with its sessions, then the sessions outside any project. *+* next to *Projects*
+project with its sessions, then the sessions outside any project (no heading and no
+placeholder when a list is empty). *+* next to *Projects*
 creates one; *+* on a project starts a session in it; *⋯* edits or deletes it. Sessions are
 stored in the library, so they survive a reload and can be judged and learned from later.
 
@@ -115,7 +117,7 @@ stored in the library, so they survive a reload and can be judged and learned fr
   changes its project (a versioned `rescope` you can roll back).
 - **Maintenance.** Merging similar units of one project keeps the project; a merge across
   projects makes the result general. Deleting a project makes its units general and moves its
-  sessions to *No project*; deleting a session keeps what was learned from it.
+  sessions outside any project; deleting a session keeps what was learned from it.
 
 ## Pages
 

@@ -423,7 +423,7 @@ function projectNode(p, sessions) {
       svgButton(ICON_DOTS, { class: "icon-btn", title: t("project.edit"), "aria-label": t("project.edit"),
         onclick: () => openProjectDialog(p) })),
     h("div", { class: "project-sessions" },
-      sessions.length ? sessions.map(sessionRow) : h("div", { class: "history-empty" }, t("nav.historyEmpty"))));
+      sessions.map(sessionRow)));
 }
 
 function renderHistory() {
@@ -438,8 +438,7 @@ function renderHistory() {
   const loose = byProject.get("") || [];
   box.replaceChildren(
     ...state.projects.map((p) => projectNode(p, byProject.get(p.id) || [])),
-    h("div", { class: "nav-label" }, t("nav.noProject")),
-    loose.length ? h("div", {}, loose.map(sessionRow)) : h("div", { class: "history-empty" }, t("nav.historyEmpty")),
+    ...loose.map(sessionRow),
   );
 }
 
@@ -2298,6 +2297,26 @@ async function saveSettings(reindex) {
 
 const TABS = ["compare", "reading", "experience", "library", "formation", "skills", "dedup", "conflicts", "refine", "merge", "retire", "distill", "retrieval", "eval", "quality", "settings"];
 
+// Sidebar menu groups fold open and shut; every group starts open and remembers being closed.
+const NAV_CLOSED_KEY = "agentexp.navClosed";
+
+function setNavGroupOpen(group, open) {
+  group.classList.toggle("open", open);
+  group.querySelector(".nav-group-toggle").setAttribute("aria-expanded", String(open));
+  const closed = new Set(JSON.parse(localStorage.getItem(NAV_CLOSED_KEY) || "[]"));
+  if (open) closed.delete(group.id); else closed.add(group.id);
+  localStorage.setItem(NAV_CLOSED_KEY, JSON.stringify([...closed]));
+}
+
+function initNavGroups() {
+  const closed = new Set(JSON.parse(localStorage.getItem(NAV_CLOSED_KEY) || "[]"));
+  document.querySelectorAll(".nav-group.collapsible").forEach((group) => {
+    if (closed.has(group.id)) setNavGroupOpen(group, false);
+    group.querySelector(".nav-group-toggle").addEventListener("click", () =>
+      setNavGroupOpen(group, !group.classList.contains("open")));
+  });
+}
+
 function showTab(name) {
   if (state.tab === "settings" && name !== "settings" && state.settingsDirty) {
     if (!confirm(t("settings.unsavedLeave"))) return;
@@ -2308,6 +2327,8 @@ function showTab(name) {
     b.classList.toggle("active", active);
     if (active) b.setAttribute("aria-current", "page");
     else b.removeAttribute("aria-current");
+    const group = b.closest(".nav-group.collapsible");
+    if (active && group && !group.classList.contains("open")) setNavGroupOpen(group, true);
   });
   document.querySelectorAll(".view").forEach((s) => s.classList.toggle("hidden", s.id !== `tab-${name}`));
   state.tab = name;
@@ -2460,6 +2481,7 @@ function init() {
   $("#st-save").addEventListener("click", () => saveSettings(false));
   $("#st-reindex-btn").addEventListener("click", () => saveSettings(true));
   $("#st-reset").addEventListener("click", () => { fillSettings(); markDirty(false); });
+  initNavGroups();
   if (typeof initMaintenance === "function") initMaintenance();
   window.addEventListener("hashchange", () => TABS.includes(location.hash.slice(1)) && showTab(location.hash.slice(1)));
   const start = location.hash.slice(1);
