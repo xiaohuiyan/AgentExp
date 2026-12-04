@@ -23,6 +23,8 @@ out rather than guessed.
 from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Sequence
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -198,29 +200,29 @@ def review_units(
     redo: bool = False,
     progress: Callable[[int, int], None] | None = None,
     language: str = DEFAULT_LANGUAGE,
+    max_concurrency: int = 1,
+    store_lock: Any | None = None,
 ) -> ReviewRun:
     """Review ``units`` and store each review as soon as it is given, so an interrupted run
     keeps what it did. Units with a current review are skipped unless ``redo``. A unit whose
-    guidance or conditions changed while it was being reviewed gets no review."""
-    current = current_reviews(store, units)
+    guidance or conditions changed while it was being reviewed gets no review.
+
+    When ``max_concurrency > 1``, model review calls run concurrently in a thread pool while
+    all store reads and writes remain serialized (guarded by ``store_lock`` if provided)."""
+    guard = store_lock if store_lock is not None else nullcontext()
+    with guard:
+        current = current_reviews(store, units)
     todo = [u for u in units if redo or u.id not in current]
     run = ReviewRun(skipped=len(units) - len(todo))
+    if not todo:
+        return run
     reviewer = Reviewer(llm, language=language)
-    cache: dict[str, Trajectory | None] = {}
+    workers = max(1, int(max_concurrency))
 
-    def lookup(trajectory_id: str) -> Trajectory | None:
-        if trajectory_id not in cache:
-            cache[trajectory_id] = store.get_trajectory(trajectory_id)
-        return cache[trajectory_id]
-
-    with meter() as metered:
-        for done, unit in enumerate(todo):
-            try:
-                review = reviewer.review(unit, lookup)
-            except Exception as exc:  # a provider error costs this unit's review, not the run's
-                review, failure = None, f"{type(exc).__name__}: {exc}"
-            else:
-                failure = "no valid review"
+    def store_result(
+        unit: ExperienceUnit, review: Review | None, failure: str = "no valid review"
+    ) -> None:
+        with guard:
             stored = store.get_unit(unit.id)
             if review is None:
                 run.errors.append(f"{reviewer.name}: {failure} for {unit.id}")
@@ -232,9 +234,68 @@ def review_units(
                 )
                 store.put_review(review)
                 run.reviewed.append(review)
+
+    if workers == 1 or len(todo) == 1:
+        cache: dict[str, Trajectory | None] = {}
+
+        def lookup(trajectory_id: str) -> Trajectory | None:
+            if trajectory_id not in cache:
+                with guard:
+                    cache[trajectory_id] = store.get_trajectory(trajectory_id)
+            return cache[trajectory_id]
+
+        with meter() as metered:
+            for done, unit in enumerate(todo):
+                try:
+                    review = reviewer.review(unit, lookup)
+                except Exception as exc:  # a provider error costs this unit's review, not the run's
+                    review, failure = None, f"{type(exc).__name__}: {exc}"
+                else:
+                    failure = "no valid review"
+                store_result(unit, review, failure)
+                if progress is not None:
+                    progress(done + 1, len(todo))
+        run.cost = metered.cost
+        return run
+
+    # Preload cited trajectories into memory so worker threads never touch SQLite.
+    traj_ids: set[str] = set()
+    for unit in todo:
+        for ref in unit.evidence:
+            traj_ids.add(ref.trajectory_id)
+        if isinstance(unit.guidance, Precedent):
+            traj_ids.add(unit.guidance.trajectory_id)
+    with guard:
+        trajectories: dict[str, Trajectory | None] = {
+            tid: store.get_trajectory(tid) for tid in traj_ids
+        }
+
+    def mem_lookup(trajectory_id: str) -> Trajectory | None:
+        return trajectories.get(trajectory_id)
+
+    def review_one(unit: ExperienceUnit) -> tuple[ExperienceUnit, Review | None, Cost, str | None]:
+        with meter() as metered:
+            try:
+                rev = reviewer.review(unit, mem_lookup)
+            except Exception as exc:
+                return unit, None, metered.cost, f"{reviewer.name}: {unit.id} failed: {exc}"
+        return unit, rev, metered.cost, None
+
+    total_cost = Cost()
+    done = 0
+    with ThreadPoolExecutor(max_workers=min(workers, len(todo))) as pool:
+        futures = [pool.submit(review_one, unit) for unit in todo]
+        for fut in as_completed(futures):
+            unit, review, cost, err = fut.result()
+            total_cost = total_cost + cost
+            if err is not None:
+                run.errors.append(err)
+            else:
+                store_result(unit, review)
+            done += 1
             if progress is not None:
-                progress(done + 1, len(todo))
-    run.cost = metered.cost
+                progress(done, len(todo))
+    run.cost = total_cost
     return run
 
 

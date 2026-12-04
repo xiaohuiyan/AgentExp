@@ -1,6 +1,11 @@
 """AgentExp: an experience library for LLM agents."""
 
-from agentexp.library import Episode, ExperienceLibrary
+from agentexp.library import (
+    DocumentBatchItem,
+    DocumentBatchResult,
+    Episode,
+    ExperienceLibrary,
+)
 from agentexp.mechanism import MechanismRecord, Provenance
 from agentexp.model import (
     Condition,
@@ -31,6 +36,8 @@ __all__ = [
     "Condition",
     "Conditions",
     "Context",
+    "DocumentBatchItem",
+    "DocumentBatchResult",
     "Episode",
     "EvidenceRef",
     "Executor",

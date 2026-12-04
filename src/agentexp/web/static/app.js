@@ -1808,6 +1808,7 @@ function fileAsBase64(file) {
 
 async function learnDocument() {
   const kind = readingKind();
+  if (kind === "directory") return learnDirectory();
   const body = {
     kind,
     maintain: $("#rd-maintain").checked,
@@ -1832,6 +1833,45 @@ async function learnDocument() {
       throw err;
     }), $("#rd-note")));
   if (limit) return offerReadLimit(limit);
+  if (!data) return;
+  state.reading = data;
+  renderReadingResult();
+  refreshStatus();
+}
+
+async function learnDirectory() {
+  const path = $("#rd-dir").value.trim();
+  if (!path) return toast(t("reading.needDir"), true);
+  const body = {
+    path,
+    recursive: $("#rd-recursive").checked,
+    skip_existing: $("#rd-skip-existing").checked,
+    maintain: $("#rd-maintain").checked,
+    project: $("#rd-project").value || null,
+  };
+  const bar = $("#rd-progress");
+  const fill = bar.querySelector(".bar span");
+  const labelEl = bar.querySelector("span.muted");
+  const data = await busy($("#rd-run"), async () => {
+    bar.classList.remove("hidden");
+    fill.style.width = "0%";
+    labelEl.textContent = t("progress.wait");
+    try {
+      let job = await api("/api/documents/batch", body);
+      while (job.status === "running") {
+        const pct = job.total ? Math.min(100, Math.round((job.done / job.total) * 100)) : 0;
+        fill.style.width = `${pct}%`;
+        const key = job.stage === "read" ? "progress.batchRead" : `progress.${job.stage || "wait"}`;
+        labelEl.textContent = t(key, { done: job.done, total: job.total });
+        await new Promise((r) => setTimeout(r, 400));
+        job = await api(`/api/documents/batch/${job.id}`);
+      }
+      if (job.status === "failed") throw new Error(job.error || "batch failed");
+      return job.result;
+    } finally {
+      bar.classList.add("hidden");
+    }
+  }, $("#rd-note"));
   if (!data) return;
   state.reading = data;
   renderReadingResult();
@@ -1908,7 +1948,56 @@ function offerReadLimit({ needed, limit, max }) {
 }
 
 function renderReadingResult() {
-  if (state.reading) $("#rd-result").replaceChildren(renderReadingOutcome(state.reading));
+  if (!state.reading) return;
+  const el = state.reading.items
+    ? renderBatchReadingOutcome(state.reading)
+    : renderReadingOutcome(state.reading);
+  $("#rd-result").replaceChildren(el);
+}
+
+function renderBatchReadingOutcome(data) {
+  const header = h("div", { class: "item" },
+    h("div", {}, badge("batch", "accent"), `📁 ${data.directory}`),
+    h("div", { class: "sub" }, [
+      t("reading.batchSummary", {
+        ok: data.succeeded,
+        total: data.total_files,
+        failed: data.failed,
+        skipped: data.skipped,
+      }),
+      t("reading.batchConcurrency", { n: data.max_concurrency }),
+      data.cost ? `${tokens(data.cost)} ${t("meta.tokens")} · ${fmt(data.cost.seconds, 1)} ${t("meta.seconds")}` : "",
+    ].filter(Boolean).join(" · ")));
+  const fileRows = h("details", { class: "folded", open: data.failed > 0 },
+    h("summary", {}, `${t("reading.batchFiles")} (${data.items.length})`),
+    h("div", { class: "folded-body" }, data.items.map((item) => h("div", { class: "item" },
+      h("div", {},
+        badge(item.error ? "failed" : item.skipped ? "skipped" : item.kind || "ok",
+          item.error ? "bad" : item.skipped ? "warn" : "good"),
+        " ", h("span", { class: "mono" }, item.path)),
+      h("div", { class: "sub" }, item.error
+        ? item.error
+        : item.skipped
+          ? t("reading.batchSkipped")
+          : `${item.title || ""} · ${t("reading.passages", { n: item.passages })} · ${t("common.count", { n: item.formed })}`)))));
+  const formed = data.formed.map((u, i) => renderFormedUnit(u, i));
+  const parts = [header, fileRows, h("h4", {}, t("compare.formed")),
+    formed.length ? h("div", { class: "learned-list" }, formed) : h("p", { class: "muted" }, t("compare.nothingFormed"))];
+  if (data.rejected.length) {
+    parts.push(h("details", { class: "folded" },
+      h("summary", {}, `${t("formation.rejected")} (${data.rejected.length})`),
+      h("div", { class: "folded-body" }, data.rejected.map((r) => h("div", { class: "item" },
+        h("div", { class: "text" }, r.text), h("div", { class: "sub" }, r.reason))))));
+  }
+  if (data.errors && data.errors.length) {
+    parts.push(h("h4", {}, t("reading.errors")));
+    parts.push(data.errors.map((x) => h("div", { class: "sub muted" }, x)));
+  }
+  if (data.decisions.length) {
+    parts.push(h("h4", {}, t("compare.decisions")));
+    parts.push(decisionsTable(data.decisions));
+  }
+  return h("div", {}, parts);
 }
 
 // What one reading produced: the formed units, the rejected ones, and admission decisions.
@@ -2296,6 +2385,7 @@ function fillSettings() {
   const llmDefault = (data.llm_defaults || {})[s.llm_provider] || {};
   $("#st-llm-model").value = s.llm_model || llmDefault.model || "";
   $("#st-llm-url").value = s.llm_base_url || llmDefault.base_url || "";
+  $("#st-llm-concurrency").value = s.llm_max_concurrency || 4;
   state.llmProvider = s.llm_provider;
   $("#st-emb-model").value = s.embedder_model;
   $("#st-emb-url").value = s.embedder_base_url;
@@ -2386,6 +2476,7 @@ function settingsBody(reindex = false) {
     const n = Math.round(Number($(el).value));
     return n >= 1 && n <= max ? n : fallback;
   };
+  const concurrency = Math.round(Number($("#st-llm-concurrency").value));
   return {
     settings: {
       ...data.settings,
@@ -2393,6 +2484,7 @@ function settingsBody(reindex = false) {
       llm_provider: $("#st-llm-provider").value,
       llm_model: $("#st-llm-model").value.trim(),
       llm_base_url: $("#st-llm-url").value.trim(),
+      llm_max_concurrency: concurrency >= 1 && concurrency <= 32 ? concurrency : 4,
       embedder_provider: $("#st-emb-provider").value,
       embedder_model: $("#st-emb-model").value.trim(),
       embedder_base_url: $("#st-emb-url").value.trim(),

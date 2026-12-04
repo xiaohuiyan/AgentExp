@@ -44,6 +44,7 @@ llm:
   provider: glm
   model: GLM-5.4
   base_url: https://open.bigmodel.cn/api/coding/paas/v4
+  max_concurrency: 4
 embedder:
   provider: auto
   model: ''
@@ -349,6 +350,7 @@ The page uses only these JSON endpoints. Interactive docs are at `/api/docs`.
 | PATCH | `/api/units/{id}/project` | scope a unit to a project, or make it general |
 | POST | `/api/trajectories` | form candidates from pasted JSON (`trajectory`, `openai`, `anthropic`; `project`) |
 | POST | `/api/documents` | learn from a document (`kind`: `text`, `file` as base64, or `url`; `project`) |
+| POST / GET | `/api/documents/batch` / `/api/documents/batch/{job}` | start / poll concurrent batch learning from a directory of `.txt`/`.md`/`.pdf`/`.html` files using `llm_max_concurrency` |
 | POST | `/api/skills/load` | list the skills at a `path`, in an uploaded `file`, or behind a `url` |
 | POST | `/api/skills/learn` | distill one loaded skill (`references`, `whole`, `project`) |
 | GET | `/api/trajectories` | stored episodes (`project`: an id or `general`, `outcome`, `q`) with how many units cite each |

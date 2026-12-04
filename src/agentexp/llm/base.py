@@ -173,14 +173,16 @@ class ScriptedLLM:
     responses: Sequence[str] | Callable[[str], str]
     name: str = "scripted"
     calls: list[Call] = field(default_factory=list)
+    _lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False)
 
     def complete(
         self, prompt: str, *, system: str | None = None, max_tokens: int | None = None
     ) -> str:
-        self.calls.append(Call(prompt, system))
+        with self._lock:
+            self.calls.append(Call(prompt, system))
+            index = len(self.calls) - 1
         if callable(self.responses):
             return self.responses(prompt)
-        index = len(self.calls) - 1
         if index >= len(self.responses):
             raise LLMError("ScriptedLLM has no response left")
         return self.responses[index]

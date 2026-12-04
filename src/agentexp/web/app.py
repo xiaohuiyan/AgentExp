@@ -39,9 +39,11 @@ from agentexp.evaluation.review import (
     summarize,
 )
 from agentexp.io.documents import (
+    DOCUMENT_EXTENSIONS,
     Document,
     DocumentError,
     ReadLimitError,
+    discover_documents,
     document_info,
     fetch_url,
     is_reading,
@@ -85,6 +87,7 @@ from agentexp.web.settings import (
     EMBEDDER_KEYS,
     LLM_DEFAULTS,
     LLM_KEYS,
+    MAX_LLM_CONCURRENCY,
     MAX_READ_CALLS,
     MAX_READ_UNITS,
     SEARCH_KEYS,
@@ -243,6 +246,21 @@ class DocumentIn(Tracked):
             data = _unbase64(self.data_base64)
             return read_bytes(data, self.filename or "document.txt", title=title, source=source)
         return read_text(self.text, title=title, source=source)
+
+
+class DocumentBatchIn(BaseModel):
+    path: str = Field(min_length=1, max_length=1000)
+    recursive: bool = True
+    extensions: list[str] | None = None
+    focus: str = ""
+    task_family: str | None = None
+    project: str | None = None
+    max_units: int = Field(default=12, ge=1, le=30)
+    max_windows: int = Field(default=20, ge=1, le=100)
+    review: bool = True
+    maintain: bool = True
+    skip_existing: bool = False
+    max_concurrency: int | None = Field(default=None, ge=1, le=MAX_LLM_CONCURRENCY)
 
 
 class SkillLoadIn(BaseModel):
@@ -924,6 +942,130 @@ def create_app(
                 raise HTTPException(422, f"could not read the document: {exc}") from exc
             report("wait")
             return learn_reading(document, body, report)
+
+    @app.post("/api/documents/batch")
+    def learn_from_documents_batch(body: DocumentBatchIn) -> JSONResponse:
+        """Batch theory learning from a directory of txt/md/pdf/html files. Runs in the
+        background using the configured LLM concurrency; poll ``/api/documents/batch/{job}``."""
+        exts = tuple(body.extensions) if body.extensions else DOCUMENT_EXTENSIONS
+        try:
+            paths = discover_documents(body.path.strip(), recursive=body.recursive, extensions=exts)
+        except DocumentError as exc:
+            raise HTTPException(422, f"could not scan directory: {exc}") from exc
+        if not paths:
+            raise HTTPException(422, f"no matching documents found in {body.path.strip()}")
+
+        with lock:
+            if rt.library.llm is None:
+                raise HTTPException(422, "this needs a model; configure one in Settings")
+            project = project_ref(body.project)
+            lib = rt.library  # keep the library instance the job started with
+            concurrency = body.max_concurrency or rt.settings.llm_max_concurrency
+
+        job_id = new_id("batch")
+        job: dict[str, Any] = {
+            "id": job_id,
+            "status": "running",
+            "stage": "read",
+            "done": 0,
+            "total": len(paths),
+            "files_total": len(paths),
+            "max_concurrency": concurrency,
+            "result": None,
+            "error": None,
+        }
+
+        def progress(stage: str, done: int, total: int) -> None:
+            with lock:
+                job.update(stage=stage, done=done, total=total)
+
+        def work() -> None:
+            try:
+                batch = lib.learn_from_documents(
+                    paths,
+                    directory=body.path.strip(),
+                    focus=body.focus,
+                    task_family=body.task_family or None,
+                    max_units=body.max_units,
+                    max_windows=body.max_windows,
+                    review=body.review,
+                    maintain=body.maintain,
+                    skip_existing=body.skip_existing,
+                    project=project,
+                    max_concurrency=concurrency,
+                    progress=progress,
+                    store_lock=lock,
+                )
+                with lock:
+                    stored = [lib.get(u.id) or u for u in batch.units]
+                    reviews = current_reviews(lib.store, stored)
+                    formed_view = [
+                        _summary(u, reviews.get(u.id))
+                        | {"evidence": [_evidence(lib, e) for e in u.evidence]}
+                        for u in stored
+                    ]
+                items_view = [
+                    {
+                        "path": item.path,
+                        "title": item.title,
+                        "kind": item.kind,
+                        "trajectory_id": item.trajectory_id,
+                        "passages": item.passages,
+                        "formed": len(item.units),
+                        "rejected": len(item.rejected),
+                        "errors": item.errors,
+                        "error": item.error,
+                        "skipped": item.skipped,
+                        "cost": item.cost.model_dump(),
+                    }
+                    for item in batch.items
+                ]
+                result = _finite(
+                    {
+                        "directory": batch.directory,
+                        "max_concurrency": concurrency,
+                        "total_files": batch.total_files,
+                        "succeeded": batch.succeeded,
+                        "failed": batch.failed,
+                        "skipped": batch.skipped,
+                        "items": items_view,
+                        "formed": formed_view,
+                        "rejected": [
+                            {"text": u.guidance_text(), "reason": r} for u, r in batch.rejected
+                        ],
+                        "errors": batch.errors,
+                        "cost": batch.cost.model_dump(),
+                        "costs": {
+                            "formation": batch.formation_cost.model_dump(),
+                            "evaluation": batch.evaluation_cost.model_dump(),
+                            "maintenance": batch.maintenance_cost.model_dump(),
+                        },
+                        **(_plan(batch.plan) if batch.plan else {"decisions": [], "notes": []}),
+                    }
+                )
+                with lock:
+                    job["result"] = result
+                    job["status"] = "finished"
+            except Exception as exc:
+                with lock:
+                    job["status"] = "failed"
+                    job["error"] = f"{type(exc).__name__}: {exc}"
+
+        with lock:
+            jobs[job_id] = job
+            while len(jobs) > MAX_JOBS:
+                jobs.popitem(last=False)
+            snapshot = dict(job)
+        threading.Thread(target=work, name=job_id, daemon=True).start()
+        return respond(snapshot)
+
+    @app.get("/api/documents/batch/{job_id}")
+    def document_batch_job(job_id: str) -> JSONResponse:
+        with lock:
+            job = jobs.get(job_id)
+            if job is None or not job_id.startswith("batch"):
+                raise HTTPException(404, f"no batch job {job_id}")
+            return respond(dict(job))
 
     @app.post("/api/skills/load")
     def load_skills(body: SkillLoadIn) -> JSONResponse:

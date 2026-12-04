@@ -1075,3 +1075,50 @@ def test_long_decision_points_are_cut_at_a_word_not_dropped():
     points, _ = agent.analyze(TASK, max_chars=60)
     assert len(points) == 2 and len(points[0]) <= 60 and points[1] == "short one"
     assert long.startswith(points[0]) and not points[0].endswith(" ")
+
+
+def test_batch_documents_endpoint_uses_settings_concurrency(tmp_path):
+    import time
+
+    from test_documents import ARTICLE, reader
+
+    from agentexp.web.settings import UISettings
+
+    docs = tmp_path / "docs"
+    docs.mkdir()
+    (docs / "a.md").write_text(ARTICLE, encoding="utf-8")
+    (docs / "b.txt").write_text(
+        "Read the project's dependency list before changing any code.", encoding="utf-8"
+    )
+
+    llm = reader()
+    lib = ExperienceLibrary.open(":memory:", llm=llm)
+    app = create_app(lib, llm, settings=UISettings(db=":memory:", llm_max_concurrency=3))
+    client = TestClient(app)
+
+    bad = client.post("/api/documents/batch", json={"path": str(tmp_path / "missing")})
+    assert bad.status_code == 422
+
+    start = client.post(
+        "/api/documents/batch",
+        json={"path": str(docs), "review": True, "maintain": True},
+    )
+    assert start.status_code == 200
+    job = start.json()
+    assert job["id"].startswith("batch")
+    assert job["max_concurrency"] == 3
+    assert job["files_total"] == 2
+
+    deadline = time.monotonic() + 10
+    while job["status"] == "running" and time.monotonic() < deadline:
+        time.sleep(0.05)
+        job = client.get(f"/api/documents/batch/{job['id']}").json()
+
+    assert job["status"] == "finished", job
+    res = job["result"]
+    assert res["total_files"] == 2 and res["succeeded"] == 2 and res["failed"] == 0
+    assert res["max_concurrency"] == 3
+    assert len(res["formed"]) >= 1
+    assert all(u["review"] is not None for u in res["formed"])
+    assert res["decisions"]
+    assert client.get("/api/documents/batch/batch_missing").status_code == 404
