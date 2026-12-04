@@ -2012,6 +2012,7 @@ function fillSettings() {
   $("#st-reindex").classList.add("hidden");
   $("#st-test-result").textContent = "";
   renderSettings();
+  if (typeof renderMaintenance === "function") renderMaintenance();
 }
 
 function renderSettings() {
@@ -2127,6 +2128,7 @@ async function saveSettings(reindex) {
     clearThread();
     state.session = { id: null, project: null };
     state.library = null; state.experience = null; state.drawer = null;
+    if (typeof resetMaintenanceState === "function") resetMaintenanceState();
     $("#drawer").classList.add("hidden"); $("#drawer-scrim").classList.add("hidden");
     loadProjects();
     loadSessions();
@@ -2146,7 +2148,7 @@ async function saveSettings(reindex) {
 
 // --- wiring ----------------------------------------------------------------------------------
 
-const TABS = ["compare", "reading", "experience", "library", "formation", "skills", "retrieval", "eval", "quality", "settings"];
+const TABS = ["compare", "reading", "experience", "library", "formation", "skills", "dedup", "conflicts", "refine", "merge", "retire", "distill", "retrieval", "eval", "quality", "settings"];
 
 function showTab(name) {
   if (state.tab === "settings" && name !== "settings" && state.settingsDirty) {
@@ -2167,6 +2169,7 @@ function showTab(name) {
   if (name === "formation") loadTrajectories();
   if (name === "quality") loadQuality();
   if (name === "settings") loadSettings();
+  if (typeof loadMaintenanceTab === "function") loadMaintenanceTab(name);
   if (location.hash.slice(1) !== name) history.replaceState(null, "", `#${name}`);
   closeSidebar();
 }
@@ -2208,6 +2211,7 @@ function rerender() {
   renderLibraryReviews();
   renderAudit();
   renderSettings();
+  if (typeof renderMaintenance === "function") renderMaintenance();
   if (state.status) refreshStatus();
 }
 
@@ -2311,6 +2315,7 @@ function init() {
   $("#st-save").addEventListener("click", () => saveSettings(false));
   $("#st-reindex-btn").addEventListener("click", () => saveSettings(true));
   $("#st-reset").addEventListener("click", () => { fillSettings(); markDirty(false); });
+  if (typeof initMaintenance === "function") initMaintenance();
   window.addEventListener("hashchange", () => TABS.includes(location.hash.slice(1)) && showTab(location.hash.slice(1)));
   const start = location.hash.slice(1);
   state.tab = TABS.includes(start) ? start : "compare";
