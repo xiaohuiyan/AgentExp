@@ -230,7 +230,22 @@ procedural experience ([`examples/02_import_skills.py`](examples/02_import_skill
 `Trajectory.from_anthropic_messages(...)` turn tool-calling transcripts into trajectories.
 
 **Packs.** `lib.export_pack("pack.jsonl")` / `lib.import_pack(...)` share experience between
-libraries; imported units re-enter as candidates.
+libraries; imported units re-enter as candidates. By default maintenance defers a pack's units
+until a paired or collection check supports them; trust a pack you know with
+`MaintenancePolicy(trust_packs=True)`. For example,
+[`docs/packs/agentExp-paper.jsonl`](docs/packs/agentExp-paper.jsonl) holds 40 units (in
+Chinese) that a model learned from reading the survey:
+
+```python
+from agentexp import Context, ExperienceLibrary
+from agentexp.maintenance import MaintenancePolicy
+
+lib = ExperienceLibrary.open("exp.db", policy=MaintenancePolicy(trust_packs=True))
+lib.import_pack("docs/packs/agentExp-paper.jsonl")   # {'unit': 40, 'trajectory': 1, ...}
+lib.maintain()                                       # admits the 40 units
+guidance = lib.utilize("判断一条信息是否值得作为经验存入库中", [], Context())
+print(guidance.render() if guidance else "no matching experience")
+```
 
 ## Web UI
 
