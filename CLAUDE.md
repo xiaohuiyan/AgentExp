@@ -8,7 +8,8 @@ AgentExp is an experience library for LLM agents and the reference implementatio
 *From Trajectories to Experience* (PDF in `docs/agentExp-paper.pdf`). Module boundaries and
 terminology follow the survey. **`docs/design.md` is the spec**: it fixes the concepts, data
 model, module boundaries, and invariants. When code and design.md disagree, fix one of them in the
-same change — do not let them drift.
+same change — do not let them drift. Each package under `src/agentexp/` has a `README.md`
+summarizing its part of design.md; update it in the same change too.
 
 ## Commands
 

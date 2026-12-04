@@ -5,10 +5,16 @@
 - Web UI: API keys entered on the Settings page are saved to the `.env` file beside
   `settings.yaml`, and `agentexp ui` reads the API keys in it at start-up.
 - `settings.yaml` holds one machine's setup and is no longer tracked in the repository.
+- Each package under `src/agentexp/` has a README describing its part of the design.
 
 ### Experience utilization
 
 - A unit whose requirement is excluded or does not fit the budget is no longer supplied.
+- Decision reasoning is delivered for the first `reasoning_units` supplied units in rank
+  order (`Selector(reasoning_units=1)` by default; `None` for all); the rest are delivered
+  condensed, with directive and analysis. A unit that does not fit the budget in full is
+  condensed before it is skipped. Condensed text is recorded on the usage event
+  (`supplied_text`) and marked on `GuidanceItem.condensed`.
 - Procedures are delivered with preconditions, parameters, and completion criterion; the
   heuristic former no longer records the source task's output as a completion criterion.
 - Observed gain ranks per executor when there is enough data.

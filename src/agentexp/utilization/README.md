@@ -1,0 +1,69 @@
+# `agentexp.utilization`
+
+`Utilize(R_k, q_k, h_{k,<=t}) -> A_{k,t}`: decide when to consult experience, what to supply,
+and in what words, for one decision of a running agent. Spec: [design.md §7](../../../docs/design.md#7-utilization).
+
+The output is `SituatedGuidance`, possibly empty. Utilization never writes a unit
+(invariant 3): an in-episode correction becomes experience only through formation and
+maintenance.
+
+## Pipeline
+
+| Step | Module | What it does |
+|---|---|---|
+| Triggering | `triggers.py` | When to consult. `default_trigger()` is `AnyTrigger` of `TaskStartTrigger`, `ErrorTrigger`, `LoopTrigger`, `BeforeIrreversibleTrigger`, and `ManualTrigger`. |
+| Retrieval | `retrieval.py` | `Retriever` builds a candidate pool: BM25 (FTS5) over index keys, plus vector matching when an embedder is set, fused by reciprocal rank, then expanded along `fixed_by`, `requires`, `implemented_by`, `alternative_to`. A high rank reflects only the matcher. |
+| Selection | `selection.py` | `Selector` checks applicability against `Context`, ranks, builds the set, and stops at the delivery budget. Optional `Judge` (`judge.py`) decides fit in one model call. |
+| Adaptation | `adaptation.py` | `Adapter`s turn the selected set into `SituatedGuidance`: `DirectUse` (default), `ContextualGrounding`, `GuidanceSpecialization`, `ProceduralReconfiguration`, `FeedbackRevision`. |
+| Usage | `usage.py` | Utility from usage events: `utility()` (success rate when applied) and `utility_gain()` (against episodes of the same task family without the unit). |
+
+`context.py` holds `Context` (facts conditions are checked against; `None` means unknown, so
+the condition stays open) and `Query` (the retrieval request; observed symptoms stay observed).
+
+## Selection
+
+- **Applicability.** `ApplicabilityChecker` checks keyed conditions against the `Context`. A
+  violated required condition excludes the unit; unkeyed or unknown conditions travel on as
+  open checks for the agent.
+- **Ranking.** `weights=(0.6, 0.2, 0.2)` over relevance, reliability, and observed gain (the
+  executor's own once it rests on enough episodes). `scope_weights` ranks the request's
+  project first, then general units, then other projects'; scope never excludes.
+  `min_relevance` drops weak matches (off by default). Every `explore_every`-th consultation
+  ranks without the gain term, so disuse caused by downweighting is not taken as evidence.
+- **Set construction.** Drops near-duplicates and one of two `alternative_to` units, flags
+  `conflicts_with`, and supplies a unit only together with the units it `requires`.
+- **Budget.** At most `max_units` units (5) and `max_chars` characters (4000).
+- **Decision reasoning.** The first `reasoning_units` supplied units, in rank order (1 by
+  default; `None` for all), carry their decision reasoning ("How to decide"); the rest are
+  delivered *condensed*, with directive and analysis but without the reasoning. A unit that
+  does not fit the budget in full is condensed before it is skipped, so a shorter,
+  lower-ranked unit never takes the room of a higher one. `deliver_reasoning=False` leaves
+  the reasoning out of every unit. The stored unit always keeps it. See design.md §7 and
+  `experiments/reasoning`, `experiments/openended` for the measurements behind the default.
+
+Condensed or adapted items are marked on `GuidanceItem` (`condensed`, `adapted`), and the text
+the agent read is recorded on the usage event (`supplied_text`).
+
+```python
+lib = ExperienceLibrary.open(
+    "exp.db",
+    selector_options={"max_units": 8, "max_chars": 6000, "reasoning_units": 2},
+)
+```
+
+## Judge
+
+`Judge(llm, limit=...)` reads the pooled candidates against the request, keeps those whose
+conditions hold (possibly none), keeps the set free of contradictions, and restates each one.
+A rewrite may only remove, bind to entities the request names, and reorder; an over-long
+rewrite is discarded, not truncated. A failed or malformed call supplies nothing.
+
+## Rendering
+
+`SituatedGuidance.render()` is the block placed ahead of the work; `render_reminders()` the
+short tail appended to every later request. Rendered text omits unit ids.
+
+## Tests
+
+`tests/test_utilization.py` and `tests/test_usage.py`; offline, with `ScriptedLLM` for the judge
+and LLM adapters.

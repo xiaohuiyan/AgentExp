@@ -1,0 +1,51 @@
+# `agentexp.formation`
+
+`Form(T_k, R_k, H_<k) -> E_k`: propose candidate experience units from a finished trajectory.
+Spec: [design.md §6](../../../docs/design.md#6-formation).
+
+Formation only proposes. Every unit it returns has `status="candidate"`; admission, and every
+later status change, belongs to maintenance (invariant 1).
+
+## Entry point
+
+```python
+from agentexp.formation import FormationContext, default_formers, form
+
+result = form(
+    trajectory,
+    default_formers(llm),
+    FormationContext(history=earlier_trajectories, existing=retained_units),
+)
+result.units        # candidates that passed check_candidate, with result.relations
+result.rejected     # (unit, problem) pairs that did not
+```
+
+`ExperienceLibrary.form()` wraps this and stores the trajectory and candidates.
+
+## Formers
+
+| Former | Module | Level | Needs an LLM |
+|---|---|---|---|
+| `PrecedentFormer` | `precedent.py` | trajectory: the informative segment, to consult | no |
+| `CorrectiveFormer` | `corrective.py` | failure precedent + corrective lesson, linked by `fixed_by` | no (LLM improves it) |
+| `ProcedureFormer` | `procedure.py` | procedure: steps in order; with an LLM, a parameterized workflow; optional `Verifier` replay | no (LLM improves it) |
+| `ReflectiveLessonFormer` | `lesson.py` | lesson from one trajectory and its feedback | yes |
+| `ContrastiveLessonFormer` | `lesson.py` | lesson from a pair with opposite outcomes | yes |
+| `GeneralizingLessonFormer` | `lesson.py` | lesson shared by `min_group` trajectories of a task family | yes |
+| `DocumentFormer` | `document.py` | lessons and procedures from a reading trajectory (article, paper, skill) | yes |
+
+`default_formers(llm, language=...)` returns the first three always and the lesson formers
+when an LLM is given. Experience is written in Chinese by default (`DEFAULT_LANGUAGE`).
+
+## Checks
+
+`checks.check_candidate` rejects a candidate whose evidence refs do not point to existing step
+spans (invariant 4) or that states no applicability conditions (invariant 5). Correctness and
+benefit are left to maintenance. `DocumentFormer` also drops a unit whose verbatim quote is not
+in the passages it cites.
+
+LLM formers validate structured output; malformed output yields nothing rather than a guess.
+
+## Tests
+
+`tests/test_formation.py`, `tests/test_documents.py`.

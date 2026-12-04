@@ -1,0 +1,40 @@
+# `agentexp.store`
+
+Storage for the one typed property graph: trajectories, experience units, relations, index
+keys, usage events, reviews, projects, sessions, and library metadata. Spec:
+[design.md §5](../../../docs/design.md#5-storage).
+
+## `GraphStore` (`base.py`)
+
+The protocol every backend implements:
+
+| Group | Methods |
+|---|---|
+| Units | `put_unit`, `update_unit` (each writes a history record stamped with the store's `mechanism_id`), `get_unit`, `list_units`, `history`, `purge_unit` (tombstone) |
+| Trajectories | `put_trajectory`, `get_trajectory`, `list_trajectories` |
+| Relations | `add_relation`, `remove_relation`, `relations` |
+| Index keys | `put_keys`, `keys`, `search_lexical`, `search_vectors` |
+| Usage | `put_usage`, `get_usage`, `usage_for`, `usage_for_episode`, `list_usage` |
+| Reviews | `put_review`, `reviews` |
+| Projects, sessions | `put_project`, `get_project`, `list_projects`, `delete_project`, and the same for sessions |
+| Other | `get_meta` / `set_meta`, `transaction()`, `clone(path)`, `close()` |
+
+`IndexKey` is an access point for a unit: a task description, a condition, a symptom, or the
+guidance text, with an optional vector.
+
+## `SQLiteGraphStore` (`sqlite.py`)
+
+The default, embedded backend; needs no external service.
+
+- one SQLite file (`SQLiteGraphStore("exp.db")`), or `":memory:"` in tests;
+- records stored as JSON payloads of the pydantic models in `agentexp.model`;
+- FTS5 for lexical (BM25) search over index keys, with CJK text segmented by `agentexp.text`;
+- exact cosine search over key vectors with numpy;
+- `transaction()` nests through savepoints, so maintenance applies a whole plan atomically;
+- `clone()` copies the store, which `ExperienceLibrary.fork()` uses for evaluation.
+
+Keep paths and file handling Windows-safe: CI runs on Windows too.
+
+## Tests
+
+`tests/test_store.py`.
