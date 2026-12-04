@@ -62,8 +62,10 @@ def seeded(client):
 
 
 def test_the_page_and_status_are_served(client):
-    assert "AgentExp" in client.get("/").text
-    assert client.get("/static/app.js").status_code == 200
+    page = client.get("/")
+    assert "AgentExp" in page.text and page.headers["cache-control"] == "no-cache"
+    script = client.get("/static/app.js")
+    assert script.status_code == 200 and script.headers["cache-control"] == "no-cache"
     status = client.get("/api/status").json()
     assert status["llm"]["provider"] == "scripted" and status["mechanism"].startswith("mech_")
 

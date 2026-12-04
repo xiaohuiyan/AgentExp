@@ -1212,9 +1212,11 @@ function renderLibrary() {
   if (countEl) countEl.textContent = state.library ? t("common.count", { n: rows.length }) : "";
   const el = $("#lib-table");
   if (!rows.length) return el.replaceChildren(h("tr", {}, h("td", { class: "muted" }, t("library.empty"))));
+  const cols = ["status", "form", "guidance", "when", "reliability", "project"];
   el.replaceChildren(
+    h("colgroup", {}, cols.map((c) => h("col", { class: `col-${c}` }))),
     h("thead", {}, h("tr", {}, [t("col.status"), t("col.form"), t("col.guidance"), t("col.when"),
-      t("col.reliability"), t("col.family"), t("common.project")].map((x) => h("th", {}, x)))),
+      t("col.reliability"), t("common.project")].map((x) => h("th", {}, x)))),
     h("tbody", {}, rows.map((u) => h("tr", {
       class: "clickable",
       tabindex: "0",
@@ -1225,7 +1227,7 @@ function renderLibrary() {
       h("td", { class: "text", title: u.text }, h("div", { class: "unit-title" }, u.title),
         h("div", { class: "sub muted" }, short(u.text)), u.flags.length ? h("div", { class: "sub muted" }, u.flags.join(" · ")) : ""),
       h("td", { class: "muted", title: u.when }, short(u.when, 90)),
-      h("td", { class: "num" }, fmt(u.reliability)), h("td", {}, u.task_family || "–"),
+      h("td", { class: "num" }, fmt(u.reliability)),
       h("td", {}, u.project ? projectName(u.project) : h("span", { class: "muted" }, t("project.general")))))),
   );
 }
@@ -2354,6 +2356,58 @@ function openSidebar() {
   $("#app").classList.add("nav-open");
   $("#sidebar-open").setAttribute("aria-expanded", "true");
 }
+// The sidebar's width: dragged on its right edge, kept between visits, double-click resets it.
+const SIDEBAR_W_KEY = "agentexp.sidebarWidth";
+const SIDEBAR_W = { min: 200, max: 480 };
+
+function setSidebarWidth(px, save = true) {
+  const root = document.documentElement;
+  if (px == null) {
+    root.style.removeProperty("--sidebar-w");
+    localStorage.removeItem(SIDEBAR_W_KEY);
+  } else {
+    px = Math.round(Math.min(SIDEBAR_W.max, Math.max(SIDEBAR_W.min, px)));
+    root.style.setProperty("--sidebar-w", `${px}px`);
+    if (save) localStorage.setItem(SIDEBAR_W_KEY, String(px));
+  }
+  $("#sidebar-resizer").setAttribute("aria-valuenow", String(Math.round($("#sidebar").getBoundingClientRect().width)));
+}
+
+function initSidebarResize() {
+  const handle = $("#sidebar-resizer");
+  const saved = Number(localStorage.getItem(SIDEBAR_W_KEY));
+  setSidebarWidth(saved || null, false);
+  handle.addEventListener("pointerdown", (e) => {
+    if (e.button !== 0) return;
+    e.preventDefault();
+    handle.setPointerCapture(e.pointerId);
+    $("#app").classList.add("resizing");
+    const left = $("#sidebar").getBoundingClientRect().left;
+    const move = (ev) => setSidebarWidth(ev.clientX - left, false);
+    const up = () => {
+      handle.removeEventListener("pointermove", move);
+      handle.removeEventListener("pointerup", up);
+      handle.removeEventListener("pointercancel", up);
+      $("#app").classList.remove("resizing");
+      setSidebarWidth($("#sidebar").getBoundingClientRect().width);
+    };
+    handle.addEventListener("pointermove", move);
+    handle.addEventListener("pointerup", up);
+    handle.addEventListener("pointercancel", up);
+  });
+  handle.addEventListener("dblclick", () => setSidebarWidth(null));
+  handle.addEventListener("keydown", (e) => {
+    const step = e.shiftKey ? 40 : 10;
+    const width = $("#sidebar").getBoundingClientRect().width;
+    if (e.key === "ArrowLeft") setSidebarWidth(width - step);
+    else if (e.key === "ArrowRight") setSidebarWidth(width + step);
+    else if (e.key === "Home") setSidebarWidth(SIDEBAR_W.min);
+    else if (e.key === "End") setSidebarWidth(SIDEBAR_W.max);
+    else return;
+    e.preventDefault();
+  });
+}
+
 function closeSidebar() {
   $("#app").classList.remove("nav-open");
   $("#sidebar-open").setAttribute("aria-expanded", "false");
@@ -2482,6 +2536,7 @@ function init() {
   $("#st-reindex-btn").addEventListener("click", () => saveSettings(true));
   $("#st-reset").addEventListener("click", () => { fillSettings(); markDirty(false); });
   initNavGroups();
+  initSidebarResize();
   if (typeof initMaintenance === "function") initMaintenance();
   window.addEventListener("hashchange", () => TABS.includes(location.hash.slice(1)) && showTab(location.hash.slice(1)));
   const start = location.hash.slice(1);

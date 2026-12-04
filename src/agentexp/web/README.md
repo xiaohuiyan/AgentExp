@@ -92,8 +92,10 @@ sessions at the top, then navigation grouped as Experience / Experience acquisit
 Experience maintenance / Experience debugging, each group folding open and shut on its caret
 (open by default; a group you close stays closed), and the library status:
 model, embedder, mechanism id, admitted and candidate counts, language switch), and the
-current page on the right. Light and dark follow the system; below 900 px the sidebar
-becomes a drawer.
+current page on the right. Drag the sidebar's right edge (or focus it and use the arrow keys)
+to resize it between 200 and 480 px; the width is kept, and a double-click resets it. Light and
+dark follow the system; below 900 px the sidebar becomes a drawer. The page and its static
+files are served with `Cache-Control: no-cache`, so an upgrade shows on the next reload.
 
 ### Projects and sessions
 

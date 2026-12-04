@@ -36,6 +36,7 @@ const MESSAGES = {
     "nav.new": "新会话",
     "nav.close": "关闭导航",
     "nav.menu": "打开导航",
+    "nav.resize": "拖动调整宽度，双击恢复默认",
     "drawer.close": "关闭详情",
     "common.working": "处理中…",
     "compare.inventory": "修复库存服务测试",
@@ -714,6 +715,7 @@ const MESSAGES = {
   en: {
     "nav.close": "Close navigation",
     "nav.menu": "Open navigation",
+    "nav.resize": "Drag to resize; double-click to reset",
     "drawer.close": "Close details",
     "common.working": "Working…",
     "compare.inventory": "Fix inventory tests",
