@@ -546,6 +546,25 @@ def test_a_unit_counts_by_the_decision_point_it_matches_best(store):
     assert both.id not in {c.unit.id for c in pool}
 
 
+def test_decision_points_that_miss_what_the_task_names_do_not_lose_it(store):
+    def lesson(text: str, when: str) -> ExperienceUnit:
+        return admit(store, ExperienceUnit(guidance=Lesson(text=text), conditions=Conditions(when=when)))
+
+    named = lesson("Database password changes restart connection pools.", "ledger database password")
+    lesson("Secret rotation overlap: keep both keys valid.", "secret rotation overlap")
+    lesson("Settlement run window: no pool restarts.", "settlement run window")
+    lesson("Secret handling and overlap.", "secret handling")
+    lesson("Run window planning.", "planning a run window")
+    pool = Retriever(store, None, pool_size=3).retrieve(
+        Query(
+            task="Change the ledger database password",
+            points=["secret rotation overlap", "settlement run window"],
+        )
+    )
+    # The analysis named neither the password nor the database; the task did.
+    assert named.id in {c.unit.id for c in pool}
+
+
 def test_decision_points_share_one_consultation(store):
     lib = ExperienceLibrary(store)
     unit = admit(

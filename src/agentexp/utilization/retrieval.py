@@ -62,7 +62,8 @@ class Retriever:
     the task counts at ``context_weight``: the task is the same for every consultation of an
     episode, and at full weight it would hand every step the same units. Without a focus the
     task counts in full. Each of the query's decision points (``Query.points``) is searched
-    as a focus of its own, and a unit counts by the point it matches best rather than by the
+    as a focus of its own beside the task, which keeps its full weight unless the step has a
+    focus, and a unit counts by the point it matches best rather than by the
     sum over points: summed, a unit touching several points weakly would outrank the one
     that answers a point, and the delivery budget would then drop that point's experience."""
 
@@ -111,11 +112,11 @@ class Retriever:
     def retrieve(self, query: Query) -> list[Candidate]:
         focus = query.focus_text()
         foci = [focus, *query.points] if focus else list(query.points)
-        texts = (
-            [*((text, 1.0) for text in foci), (query.task, self.context_weight)]
-            if foci
-            else [(query.task, 1.0)]
-        )
+        # The task is discounted only against a focus of the episode's current step; decision
+        # points are drawn from the task itself, and an analysis that misses a situation the
+        # task names must not lose the unit the task alone would find.
+        task_weight = self.context_weight if focus else 1.0
+        texts = [*((text, 1.0) for text in foci), (query.task, task_weight)]
         texts = [(text, weight) for text, weight in texts if text.strip() and weight > 0]
         if texts and self.embedder is not None:
             vectors: list[list[float] | None] = [
