@@ -9,6 +9,18 @@ from agentexp.store import SQLiteGraphStore
 IMPORT_ERROR = "ModuleNotFoundError: No module named 'requests'"
 
 
+@pytest.fixture(autouse=True)
+def _no_embedding_keys(monkeypatch):
+    """The command line and the web UI default to ``auto``, which picks an embedder when its
+    key is set. Without the keys here it resolves to ``bm25``, so the suite stays offline on a
+    machine that has them; a test that wants one sets it."""
+    from agentexp.llm.specs import AUTO_EMBEDDERS
+
+    for _, keys in AUTO_EMBEDDERS:
+        for key in keys:
+            monkeypatch.delenv(key, raising=False)
+
+
 @pytest.fixture
 def repair_trajectory() -> Trajectory:
     """The agent traces an import failure to a missing dependency, restores it, and reruns."""

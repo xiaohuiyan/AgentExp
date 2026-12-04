@@ -25,7 +25,7 @@ agentexp ui --db demo.db               # model defaults to glm (GLM-5.4)
 |---|---|---|
 | `--db` | last used, else `agentexp.db` | SQLite library file; created if missing |
 | `--llm` | last used (required the first time) | `provider[:model][@base_url]` |
-| `--embedder` | last used, else `bm25` | `bm25` (no vectors), `aliyun[:model]`, `zhipu[:model]`, `openai:<model>`, `st:<model>` |
+| `--embedder` | last used, else `auto` | `auto` (the library's own; for a new library `aliyun` when `DASHSCOPE_API_KEY` is set, else `bm25`), `bm25` (no vectors), `aliyun[:model]`, `zhipu[:model]`, `openai:<model>`, `st:<model>` |
 | `--config` | `settings.yaml` in the working directory | settings file read and saved (or `AGENTEXP_SETTINGS`) |
 | `--host` | `127.0.0.1` | interface to bind |
 | `--port` | `8765` | port |
@@ -45,7 +45,7 @@ llm:
   model: GLM-5.4
   base_url: https://open.bigmodel.cn/api/coding/paas/v4
 embedder:
-  provider: bm25
+  provider: auto
   model: ''
   base_url: ''
 judge_support: false
@@ -75,8 +75,11 @@ written to `settings.yaml`:
 | `openai:<model>@<base_url>` | `OPENAI_API_KEY` (any OpenAI-compatible endpoint) |
 | web search `tavily` | `TAVILY_API_KEY` |
 
-The default `bm25` needs no model or network: matching is by keyword (BM25), with Chinese text
-segmented into words. Choose an embedding model if you want paraphrases to match.
+The default `auto` keeps a library on the embedder it was indexed with. A new library gets
+Aliyun's Qwen embedding model when `DASHSCOPE_API_KEY` is set, which also finds experience
+worded differently from the request, and otherwise `bm25`, which needs no model or network:
+matching by keyword, with Chinese text segmented into words. A GLM Coding Plan key does not
+cover Zhipu embeddings, so `auto` never picks `zhipu`; choose it, or `openai:<model>`, by name.
 
 If the library is empty, a banner offers to **load examples**. This adds the survey's running
 example (a missing-dependency test failure, its failed attempt, and a release task) and admits

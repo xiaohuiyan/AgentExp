@@ -48,7 +48,9 @@ lifecycle packages, mapping the survey's closed loop:
   conditions, evidence, reliability>`), `Relation`, etc.
 - `llm/` — small `LLM` / `Embedder` protocols with Anthropic and OpenAI-compatible
   implementations, plus deterministic `ScriptedLLM` used by tests. No embedder (`"bm25"`) is
-  the default: retrieval is BM25 over index keys (`text.py` tokenizes, segmenting CJK text).
+  a library's default: retrieval is BM25 over index keys (`text.py` tokenizes, segmenting CJK
+  text). The CLI and web UI default to `auto` (`specs.resolve_embedder_spec`): the library's
+  recorded embedder, else Qwen (`aliyun`) when `DASHSCOPE_API_KEY` is set, else bm25.
 - `mechanism.py` — the learning mechanism's id (hash of the library configuration plus
   lifecycle source), registry with provenance in store meta, stamped on formed units, history,
   and usage. Any edit under formation/maintenance/organization/utilization changes the id.

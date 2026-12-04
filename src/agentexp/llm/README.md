@@ -29,7 +29,8 @@ rather than a guess.
 
 | Embedder spec | Class | Module |
 |---|---|---|
-| `bm25` (default) | none: lexical retrieval only, no network | — |
+| `auto` (CLI and web UI default) | resolved per library by `specs.resolve_embedder_spec`: the embedder it recorded; for a new library `aliyun` when `DASHSCOPE_API_KEY` is set, else `bm25` | `specs.py` |
+| `bm25` (library default) | none: lexical retrieval only, no network | — |
 | `aliyun` | `AliyunEmbedder` (`qwen3.7-text-embedding`) | `aliyun.py` |
 | `zhipu` | `ZhipuEmbedder` (`embedding-3`) | `glm.py` |
 | `openai:<model>` | `OpenAICompatEmbedder` | `openai_compat.py` |

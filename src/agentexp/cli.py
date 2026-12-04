@@ -11,7 +11,7 @@ import typer
 from agentexp.io.trajectories import from_anthropic_messages, from_openai_messages
 from agentexp.library import ExperienceLibrary
 from agentexp.llm.base import LEXICAL, LLM, Embedder, embedder_name
-from agentexp.llm.specs import embedder_from_spec, llm_from_spec
+from agentexp.llm.specs import AUTO, embedder_from_spec, llm_from_spec, resolve_embedder_spec
 from agentexp.maintenance import MaintenancePolicy
 from agentexp.model import Outcome, Review, Status, Trajectory
 from agentexp.utilization import Judge
@@ -39,7 +39,9 @@ EmbedderSpec = Annotated[
         "--embedder",
         envvar="AGENTEXP_EMBEDDER",
         help=(
-            "bm25 (default: no vectors; lexical search over index keys), "
+            "auto (default: the embedder the library was indexed with; for a new library, "
+            "aliyun when DASHSCOPE_API_KEY is set, else bm25), "
+            "bm25 (no vectors; lexical search over index keys), "
             "aliyun[:model][@base_url] (default: qwen3.7-text-embedding), "
             "zhipu[:model][@base_url] (default: embedding-3), "
             "openai:<model>[@base_url], or st:<sentence-transformers model>."
@@ -62,8 +64,15 @@ def _embedder(spec: str) -> Embedder | None:
         raise typer.BadParameter(str(exc)) from exc
 
 
-def _open(db: str, llm: str | None = None, embedder: str = LEXICAL, **kw) -> ExperienceLibrary:
-    return ExperienceLibrary.open(db, llm=_llm(llm), embedder=_embedder(embedder), **kw)
+def _resolved(db: str, spec: str) -> Embedder | None:
+    """The embedder for ``spec`` on the library at ``db``; ``auto`` follows what it recorded."""
+    from agentexp.store.sqlite import recorded_embedder
+
+    return _embedder(resolve_embedder_spec(spec, recorded_embedder(db)))
+
+
+def _open(db: str, llm: str | None = None, embedder: str = AUTO, **kw) -> ExperienceLibrary:
+    return ExperienceLibrary.open(db, llm=_llm(llm), embedder=_resolved(db, embedder), **kw)
 
 
 ProjectRef = Annotated[
@@ -111,7 +120,7 @@ def ingest(
     ] = "unknown",
     no_form: Annotated[bool, typer.Option("--no-form", help="Store without forming.")] = False,
     llm: LlmSpec = None,
-    embedder: EmbedderSpec = LEXICAL,
+    embedder: EmbedderSpec = AUTO,
 ) -> None:
     """Store a trajectory and form candidate experience from it."""
     data = json.loads(file.read_text(encoding="utf-8"))
@@ -157,7 +166,7 @@ def read(
         typer.Option(help="Review each candidate with the model (one call each; see assess)."),
     ] = True,
     llm: LlmSpec = None,
-    embedder: EmbedderSpec = LEXICAL,
+    embedder: EmbedderSpec = AUTO,
 ) -> None:
     """Learn candidate experience by reading an article or paper (theory learning)."""
     from agentexp.io.documents import DocumentError, fetch_url, read_file
@@ -234,7 +243,7 @@ def assess(
         bool, typer.Option("--aces", help="Add the ACES rubric to actionability (with --judge).")
     ] = False,
     llm: LlmSpec = None,
-    embedder: EmbedderSpec = LEXICAL,
+    embedder: EmbedderSpec = AUTO,
 ) -> None:
     """Assess experience quality: the model's review, structural diagnostics, and the §7.2
     audit against a declared reference, side by side. Changes no unit."""
@@ -308,7 +317,7 @@ def maintain(
     db: Db = "agentexp.db",
     dry_run: Annotated[bool, typer.Option("--dry-run", help="Show the plan only.")] = False,
     llm: LlmSpec = None,
-    embedder: EmbedderSpec = LEXICAL,
+    embedder: EmbedderSpec = AUTO,
     relate: Annotated[
         bool,
         typer.Option(
@@ -349,7 +358,7 @@ def search(
     query: str,
     db: Db = "agentexp.db",
     limit: int = 10,
-    embedder: EmbedderSpec = LEXICAL,
+    embedder: EmbedderSpec = AUTO,
 ) -> None:
     """Show what retrieval finds for a request (records no usage)."""
     with _open(db, embedder=embedder) as lib:
@@ -446,14 +455,17 @@ def stats(db: Db = "agentexp.db") -> None:
 
 
 @app.command()
-def reindex(db: Db = "agentexp.db", embedder: EmbedderSpec = LEXICAL) -> None:
+def reindex(db: Db = "agentexp.db", embedder: EmbedderSpec = AUTO) -> None:
     """Re-embed index keys with another embedder."""
     from agentexp.store.sqlite import SQLiteGraphStore
 
     store = SQLiteGraphStore(db)
     indexed_with = store.get_meta("embedder")
     store.close()
-    with _open(db, embedder=embedder, reindex=True) as lib:
+    # ``auto`` here means the best embedder available, not the one recorded: switching is
+    # what reindexing is for.
+    spec = resolve_embedder_spec(embedder, None)
+    with _open(db, embedder=spec, reindex=True) as lib:
         # Opening with another embedder already re-embeds; only the same one needs a pass here.
         count = (
             lib.reindex()
@@ -467,7 +479,7 @@ def reindex(db: Db = "agentexp.db", embedder: EmbedderSpec = LEXICAL) -> None:
 def mcp(
     db: Db = "agentexp.db",
     llm: LlmSpec = None,
-    embedder: EmbedderSpec = LEXICAL,
+    embedder: EmbedderSpec = AUTO,
     no_auto_maintain: Annotated[
         bool, typer.Option("--no-auto-maintain", help="Leave candidates for `agentexp maintain`.")
     ] = False,
@@ -497,7 +509,7 @@ def mcp(
     if min_relevance:
         selection["min_relevance"] = min_relevance
     lib = ExperienceLibrary.open(
-        db, llm=model, embedder=_embedder(embedder), selector_options=selection
+        db, llm=model, embedder=_resolved(db, embedder), selector_options=selection
     )
     create_server(lib, auto_maintain=not no_auto_maintain).run("stdio")
 

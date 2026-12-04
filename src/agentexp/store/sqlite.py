@@ -33,6 +33,28 @@ from agentexp.text import content_words
 
 SCHEMA_VERSION = "4"
 
+def recorded_embedder(path: str | Path) -> str | None:
+    """The embedder a library file was indexed with (its ``embedder`` meta), read without
+    creating, migrating, or writing the file; ``None`` for ``:memory:``, a file that does not
+    exist yet, or one that records none."""
+    if str(path) == ":memory:":
+        return None
+    file = Path(path).expanduser()
+    if not file.is_file():
+        return None
+    try:
+        conn = sqlite3.connect(f"{file.resolve().as_uri()}?mode=ro", uri=True)
+    except sqlite3.Error:
+        return None
+    try:
+        row = conn.execute("SELECT value FROM meta WHERE key = 'embedder'").fetchone()
+    except sqlite3.Error:  # not a library file: no meta table
+        return None
+    finally:
+        conn.close()
+    return row[0] if row else None
+
+
 _RUBRIC_1 = {"faithfulness": "evidential_support"}
 """Criteria renamed when the review rubric was aligned with the survey's §7.2 questions."""
 

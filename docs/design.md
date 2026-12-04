@@ -220,8 +220,17 @@ nestable transactions (nested levels are savepoints).
 The default `SQLiteGraphStore` needs no external service: one file (or `":memory:"` for
 tests), `units` / `trajectories` / `relations` / `history` / `keys` / `usage` tables with JSON
 payloads, an FTS5 table over key text, and exact cosine search over key vectors with numpy.
-Retrieval is BM25 over index keys by default: a library has no embedder unless one is given,
-and then keys carry no vectors. Key text is tokenized by `agentexp.text.content_words` before
+A library has no embedder unless one is given, and then retrieval is BM25 over index keys,
+which carry no vectors. The command line and the web UI default to `auto` instead
+(`resolve_embedder_spec`): an indexed library stays on the embedder it recorded, so opening it
+never re-embeds; a new one gets Aliyun's Qwen embedding model when a DashScope key is set, and
+BM25 otherwise. Only that key counts, because it serves nothing but embedding: the default
+model's GLM Coding Plan key does not cover Zhipu embeddings, and an OpenAI key often serves a
+compatible model elsewhere. Vectors matter when a request is worded differently from the
+experience: on tasks reworded to avoid a library's terms (`experiments/openended`), the share
+of needed situations supplied rose from 0.83 with BM25 to 0.92 with Qwen embeddings, with no
+loss on tasks in the library's own terms. Keys written by a model for each unit (questions it
+answers) did not help on either. Key text is tokenized by `agentexp.text.content_words` before
 it reaches FTS5 (function words dropped; CJK runs segmented into words by `jieba` when it is
 installed, otherwise into character bigrams). A version-1 library is re-tokenized on open.
 Schema 4 adds `projects` and `sessions` tables; units and trajectories stored before it have
@@ -548,8 +557,9 @@ same reuse budget with `compare_access`, and watch for a rise-then-decline with
 `LLM` and `Embedder` are small protocols. Shipped implementations: `AnthropicLLM`,
 `OpenAICompatLLM` (OpenAI and any compatible endpoint), `OpenAICompatEmbedder`,
 `SentenceTransformerEmbedder` (optional extra), and the deterministic `ScriptedLLM` used by
-the tests. No embedder (`"bm25"`) is the default and needs no model or network; the test
-suite's `FakeEmbedder` exercises the vector path. Web search (`WebSearch`, `TavilySearch`) is
+the tests. A library has no embedder (`"bm25"`) by default and needs no model or network;
+the command line and the web UI default to `auto` (section 5). The test suite's
+`FakeEmbedder` exercises the vector path. Web search (`WebSearch`, `TavilySearch`) is
 optional and outside the lifecycle; see section 14.
 
 ## 11. Cost accounting

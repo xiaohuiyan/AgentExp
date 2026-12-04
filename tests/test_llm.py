@@ -413,3 +413,54 @@ def test_create_embedder_and_cli_parse(monkeypatch):
     assert isinstance(cli_zp, ZhipuEmbedder)
     assert cli_zp.model == "embedding-3"
     assert cli_zp.base_url == ZHIPU_BASE_URL
+
+
+def test_auto_keeps_a_library_on_its_embedder_and_picks_one_for_a_new_library():
+    from agentexp.llm.specs import resolve_embedder_spec
+
+    assert resolve_embedder_spec("bm25", "aliyun:m") == "bm25"  # an explicit spec is kept
+    assert resolve_embedder_spec("zhipu:x", None, {"DASHSCOPE_API_KEY": "k"}) == "zhipu:x"
+    # An indexed library stays on what it was indexed with, whatever keys are set.
+    keys = {"DASHSCOPE_API_KEY": "k"}
+    assert resolve_embedder_spec("auto", "bm25", keys) == "bm25"
+    assert resolve_embedder_spec("auto", "zhipu:embedding-3", keys) == "zhipu:embedding-3"
+    assert resolve_embedder_spec("auto", "openai-compat:small", keys) == "openai:small"
+    assert resolve_embedder_spec("auto", "sentence-transformers:mini", keys) == "st:mini"
+    assert resolve_embedder_spec("auto", "fake", keys) == "bm25"
+    # A new library: the first embedder whose key is set, else bm25.
+    assert resolve_embedder_spec("AUTO", None, keys) == "aliyun"
+    assert resolve_embedder_spec("auto", None, {"ALIYUN_API_KEY": "k"}) == "aliyun"
+    assert resolve_embedder_spec("auto", None, {"DASHSCOPE_API_KEY": ""}) == "bm25"
+    # Model keys do not count: a GLM Coding Plan key does not cover embeddings.
+    models = {"ZHIPUAI_API_KEY": "k", "OPENAI_API_KEY": "k"}
+    assert resolve_embedder_spec("auto", None, models) == "bm25"
+
+
+def test_the_recorded_embedder_is_read_without_touching_the_file(tmp_path):
+    import sqlite3
+
+    from agentexp import ExperienceLibrary
+    from agentexp.store.sqlite import recorded_embedder
+
+    missing = tmp_path / "new.db"
+    assert recorded_embedder(missing) is None and not missing.exists()
+    assert recorded_embedder(":memory:") is None
+    path = tmp_path / "lib.db"
+    ExperienceLibrary.open(str(path)).close()
+    assert recorded_embedder(path) == "bm25"
+    other = tmp_path / "other.db"
+    sqlite3.connect(other).close()
+    assert recorded_embedder(other) is None
+
+
+def test_the_cli_opens_an_existing_lexical_library_as_it_was_indexed(tmp_path, monkeypatch):
+    from agentexp import ExperienceLibrary
+    from agentexp.cli import _open
+
+    path = str(tmp_path / "lib.db")
+    ExperienceLibrary.open(path).close()
+    monkeypatch.setenv("DASHSCOPE_API_KEY", "k")
+    with _open(path) as lib:  # auto: no mismatch error, no re-embedding
+        assert lib.embedder is None
+    with _open(str(tmp_path / "new.db")) as lib:
+        assert lib.embedder is not None and lib.embedder.name.startswith("aliyun:")

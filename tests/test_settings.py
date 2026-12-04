@@ -48,7 +48,7 @@ def test_yaml_fields_left_out_keep_their_defaults(tmp_path):
     file.write_text("llm:\n  provider: glm\n", encoding="utf-8")
     loaded = load_settings(file)
     assert loaded.llm_spec == "glm:GLM-5.4@https://open.bigmodel.cn/api/coding/paas/v4"
-    assert loaded.db == "agentexp.db" and loaded.embedder_provider == "bm25"
+    assert loaded.db == "agentexp.db" and loaded.embedder_provider == "auto"
     assert loaded.search_provider == "" and loaded.search_max_results == 5
     assert (loaded.reading_max_units, loaded.reading_max_windows) == (12, 20)
 
@@ -135,3 +135,25 @@ def test_loading_keys_reads_only_keys_and_the_environment_wins(tmp_path, monkeyp
     assert os.environ["OPENAI_API_KEY"] == "from-shell" and os.environ["TAVILY_API_KEY"] == "tvly"
     assert "AGENTEXP_DB" not in os.environ
     assert load_keys(tmp_path / "missing") == []
+
+
+def test_the_ui_defaults_to_auto_and_follows_the_library(tmp_path, monkeypatch):
+    from agentexp import ExperienceLibrary
+    from agentexp.llm.base import embedder_name
+    from agentexp.web.settings import default_factory
+
+    monkeypatch.setenv("ZHIPUAI_API_KEY", "k")  # the default model's key
+    monkeypatch.setenv("DASHSCOPE_API_KEY", "k")
+    lexical = str(tmp_path / "lexical.db")
+    ExperienceLibrary.open(lexical).close()
+    assert UISettings().embedder_spec == "auto"
+    lib, _ = default_factory(UISettings(db=lexical))
+    assert embedder_name(lib.embedder) == "bm25"
+    lib.close()
+    lib, _ = default_factory(UISettings(db=str(tmp_path / "new.db")))
+    assert embedder_name(lib.embedder).startswith("aliyun:")
+    lib.close()
+    monkeypatch.delenv("DASHSCOPE_API_KEY")  # the model's GLM key alone picks no embedder
+    lib, _ = default_factory(UISettings(db=str(tmp_path / "other.db")))
+    assert embedder_name(lib.embedder) == "bm25"
+    lib.close()
