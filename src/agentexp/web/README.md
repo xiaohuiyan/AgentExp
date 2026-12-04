@@ -127,8 +127,24 @@ stored in the library, so they survive a reload and can be judged and learned fr
    - Type a task and press Enter (Shift+Enter for a new line). Example tasks are offered on an
      empty thread.
    - Each turn shows the task, then a collapsible *Consulted the library* step with the funnel
-     *retrieved → selected → supplied*, each supplied unit with its conditions and reliability,
-     the exact text placed in the prompt, and why each other candidate was excluded.
+     *retrieved → selected → supplied* and the consultation's trace, one numbered step each
+     (`right.trace` in `/api/compare`, kept with the session turn):
+     1. *Trigger*: why the library was consulted (a single-turn answer: manually, at task start).
+     2. *Decision points* (staged only): the points the model named, with their cost.
+     3. *Query*: the task, the points, and the project scope it ranks by.
+     4. *Retrieval*: every candidate with its score, relevance, source (a match or a relation),
+        scope, and what selection did with it (selected, excluded with the reason, not reached).
+     5. *Selection*: the ranking formula and delivery budget, each selected unit with its
+        score, reliability, gain weight, length, and every condition checked against the
+        context (holds / does not hold / to check), then the excluded units and conflicts.
+     6. *Adaptation*: the adapter and how each unit was delivered (as stored, condensed,
+        adapted), with its length against the budget.
+     7. *Prompt*: the exact text placed in the prompt.
+     8. *Answer*: the units the answer says it applied and, when staged, whether the check
+        revised it.
+
+     Turns stored before the trace existed show the earlier view: supplied units, prompt text,
+     and excluded candidates.
    - The two answers sit side by side, without and with experience, with time and tokens.
      Mark each 👍/👎 with feedback, or **auto-judge** with the model.
    - **Staged** (composer toggle, `staged` in `/api/compare`): the model first names the
