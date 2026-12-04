@@ -20,6 +20,19 @@ maintenance.
 `context.py` holds `Context` (facts conditions are checked against; `None` means unknown, so
 the condition stays open) and `Query` (the retrieval request; observed symptoms stay observed).
 
+## Retrieval foci
+
+- **Step focus.** With a subgoal, symptoms, `next_action`, or a request for help, the focus
+  decides and the task counts at `context_weight` (0.5), so steps of one episode do not all
+  receive the same units.
+- **Decision points.** `Query.points` names the decisions a task turns on, known before acting
+  (`ExperienceLibrary.consult_inspected(points=...)`; the web UI's staged mode draws them from
+  `AnswerAgent.analyze`). Each point is searched on its own, and a unit counts by the point it
+  matches best, not the sum over points, so a unit touching several points weakly does not push
+  out the one answering a point. The task keeps its full weight beside them, so an analysis
+  that misses a situation the task names loses nothing the task alone finds. The points share
+  one selection, budget, judge call, and usage event.
+
 ## Selection
 
 - **Applicability.** `ApplicabilityChecker` checks keyed conditions against the `Context`. A
