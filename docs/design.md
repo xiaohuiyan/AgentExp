@@ -255,6 +255,12 @@ protocol.
 LLM-backed formers ask for structured output and validate it; malformed output yields no
 candidates rather than a guess. `agentexp.formation.checks` enforces invariants 4 and 5.
 
+After the checks, `form()` links each lesson to each procedure formed from the same run whose
+steps carried it out (`link_implementations`): an observed `implemented_by` when every step
+span the lesson cites lies within a span the procedure was drawn from. A lesson citing another
+run (contrastive, generalizing) is not linked, nor are units learned from a document, which
+name each problem once, as a lesson or as a procedure.
+
 Every unit has a `title`: a few words naming its problem or decision, for people scanning a
 library. LLM-backed formers ask for one, `exp_propose` accepts one, and a unit given none (rule
 formers, imports, units stored before titles) takes `default_title`: a procedure's name, or the

@@ -41,7 +41,9 @@ Each relation records how it was established:
 
 Selection acts on these: a unit is supplied with what it `requires` or not at all, one of two
 `alternative_to` units is kept, and `conflicts_with` is flagged. `CorrectiveFormer` adds the observed
-`fixed_by` link itself; maintenance adds the lineage relations.
+`fixed_by` link itself, `form()` adds the observed `implemented_by` from a lesson to the
+procedure of the same run that carried it out (`formation.link_implementations`), and
+maintenance adds the lineage relations.
 
 ## Tests
 
