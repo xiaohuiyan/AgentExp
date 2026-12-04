@@ -656,7 +656,9 @@ class ExperienceLibrary:
             selected=[s.unit.id for s in selection.items],
             supplied=guidance.unit_ids(),
             versions={i.unit_id: i.version for i in guidance.items},
-            supplied_text={i.unit_id: i.text for i in guidance.items if i.adapted},
+            supplied_text={
+                i.unit_id: i.text for i in guidance.items if i.adapted or i.condensed
+            },
             cost=metered.cost,
             mechanism_id=self.mechanism.id,
             explored=selection.explored,

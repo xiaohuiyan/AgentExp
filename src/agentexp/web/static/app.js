@@ -620,6 +620,7 @@ function renderGuidance(turn) {
   $("[data-items]", box).replaceChildren(...g.items.map((item) => h("div", { class: "item" },
     h("div", {}, badge(t(`form.${item.form}`), "accent"),
       state.projects.length && item.scope ? badge(t(`scope.${item.scope}`), `scope-${item.scope}`) : "",
+      item.condensed ? h("span", { class: "badge condensed", title: t("compare.condensedHint") }, t("compare.condensed")) : "",
       unitLink(item.unit_id)),
     h("div", { class: "text" }, item.text),
     h("div", { class: "sub" }, `${t("col.when")}: ${item.when} · ${t("col.reliability")} ${fmt(item.reliability)}`),
