@@ -186,26 +186,12 @@
   </section>
 
     <section id="tab-experience" class="view page hidden">
-    <div class="stats" id="xp-overview"></div>
-    <div class="card filters">
-      <label class="check"><input type="checkbox" id="xp-candidates"> <span data-i18n="xp.withCandidates"></span></label>
-      <select id="xp-form">
-        <option value="" data-i18n="library.allForms"></option>
-        <option value="semantic" data-i18n="form.semantic"></option>
-        <option value="procedural" data-i18n="form.procedural"></option>
-        <option value="trajectory" data-i18n="form.trajectory"></option>
-      </select>
-      <select id="xp-sort">
-        <option value="reliability" data-i18n="xp.sortReliability"></option>
-        <option value="review" data-i18n="xp.sortReview"></option>
-        <option value="applied" data-i18n="xp.sortApplied"></option>
-        <option value="recent" data-i18n="xp.sortRecent"></option>
-      </select>
+    <div class="xp-toolbar">
       <select id="xp-project" data-project-select="filter"></select>
-      <input id="xp-q" data-i18n-placeholder="library.search">
       <button id="xp-refresh" data-i18n="common.refresh"></button>
     </div>
-    <div id="xp-groups"></div>
+    <div class="stats" id="xp-overview"></div>
+    <div id="xp-dashboard"></div>
   </section>
 
     <section id="tab-library" class="view page hidden">

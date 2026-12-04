@@ -272,22 +272,21 @@ def test_assessment_refuses_a_malformed_reference(seeded):
     assert res.status_code == 422 and "exp_nope" in res.json()["detail"]
 
 
-def test_experience_page_groups_cards_with_their_sources(seeded, lib):
+def test_experience_overview_returns_aggregate_metrics_only(seeded, lib):
     data = seeded.get("/api/experience").json()
+    all_units = lib.units()
     admitted = lib.units(status="admitted")
-    assert data["overview"]["units"] == len(admitted) > 0
+    assert "groups" not in data
+    assert data["overview"]["total"] == len(all_units) > 0
+    assert data["overview"]["admitted"] == len(admitted) > 0
     assert data["overview"]["trajectories"] >= 2
-    cards = [c for g in data["groups"] for c in g["units"]]
-    assert {c["id"] for c in cards} == {u.id for u in admitted}
-    assert {g["family"] for g in data["groups"]} >= {"python-test-repair"}
-    procedure = next(c for c in cards if c["form"] == "procedural")
-    assert procedure["guidance"]["steps"]
-    for card in cards:
-        assert card["sources"] and all(s["task"] and s["steps"] for s in card["sources"])
-        assert set(card["usage"]) == {"supplied", "applied", "success"}
-    lessons = seeded.get("/api/experience", params={"form": "semantic", "sort": "recent"}).json()
-    assert all(c["form"] == "semantic" for g in lessons["groups"] for c in g["units"])
-    assert seeded.get("/api/experience", params={"q": "no such text"}).json()["groups"] == []
+    assert set(data["overview"]["usage"]) == {"supplied", "applied", "success", "success_rate"}
+    assert data["admitted"]["units"] == len(admitted)
+    assert data["candidate"]["units"] == len(lib.units(status="candidate"))
+    assert sum(row["total"] for row in data["by_family"]) == len(all_units)
+    assert {row["family"] for row in data["by_family"]} >= {"python-test-repair"}
+    assert sum(row["total"] for row in data["by_project"]) == len(all_units)
+    assert any(row["project"] is None for row in data["by_project"])
 
 
 # --- theory learning ------------------------------------------------------------------------
@@ -347,8 +346,9 @@ def test_documents_are_read_from_pasted_text(reading_client):
     assert unit["review"]["score"] == 4.0 and "when not to follow" in unit["review"]["feedback"]
     assert len(unit["review"]["criteria"]) == 5
     assert lib.store.get_trajectory(data["trajectory_id"])
-    cards = client.get("/api/experience").json()["groups"][0]["units"]
-    assert cards[0]["sources"][0]["document"]["title"] == "Fixing test failures"
+    xp = client.get("/api/experience").json()
+    assert xp["overview"]["documents"] == 1
+    assert xp["admitted"]["by_source_kind"]["document"] == 1
 
 
 def test_documents_are_read_from_uploaded_files_and_urls(reading_client, monkeypatch):
@@ -362,8 +362,9 @@ def test_documents_are_read_from_uploaded_files_and_urls(reading_client, monkeyp
     data = client.post("/api/documents", json={**upload, "review": False}).json()
     assert data["formed"][0]["status"] == "candidate" and data["decisions"] == []
     assert data["formed"][0]["review"] is None
-    assert client.get("/api/experience").json()["groups"] == []
-    assert client.get("/api/experience?candidates=true").json()["overview"]["units"] == 1
+    xp = client.get("/api/experience").json()
+    assert xp["overview"]["total"] == 1
+    assert xp["admitted"]["units"] == 0 and xp["candidate"]["units"] == 1
 
     monkeypatch.setattr(web_app, "fetch_url", lambda url, title=None: web_app.read_text(
         ARTICLE, title=title, source=url))
@@ -384,9 +385,9 @@ def test_existing_experience_is_reviewed_from_the_page(reading_client):
     job = client.post("/api/assess", json={"review": "missing"}).json()
     again = _finish(client, "/api/assess", job)
     assert again["result"]["review"]["reviewed"] == 0 and again["result"]["review"]["skipped"] == 1
-    xp = client.get("/api/experience?candidates=true&sort=review").json()
+    xp = client.get("/api/experience").json()
     assert xp["overview"]["reviewed"] == 1 and xp["overview"]["review"] == 4.0
-    assert xp["groups"][0]["units"][0]["review"]["feedback"]
+    assert xp["admitted"]["review"] == 4.0
     quality = client.get("/api/quality").json()
     reviews = quality["reviews"]
     assert reviews["units"] == 1 and reviews["reviewed"] == 1 and reviews["score"] == 4.0
@@ -732,8 +733,10 @@ def test_units_are_filtered_and_rescoped_by_project(seeded, lib):
     assert summary["project"] == project["id"]
     assert [u["id"] for u in seeded.get(f"/api/units?project={project['id']}").json()] == [unit_id]
     assert unit_id not in {u["id"] for u in seeded.get("/api/units?project=general").json()}
-    cards = seeded.get(f"/api/experience?project={project['id']}").json()["groups"]
-    assert [c["id"] for g in cards for c in g["units"]] == [unit_id]
+    xp_all = seeded.get("/api/experience").json()
+    proj_row = next(r for r in xp_all["by_project"] if r["project"] == project["id"])
+    assert proj_row["name"] == "inventory" and proj_row["total"] == 1
+    assert seeded.get(f"/api/experience?project={project['id']}").json()["overview"]["total"] == 1
     assert seeded.get("/api/projects").json()[0]["units"] == 1
     history = seeded.get(f"/api/units/{unit_id}").json()["history"]
     assert history[-1]["operation"] == "rescope"

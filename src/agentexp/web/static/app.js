@@ -793,42 +793,220 @@ function decisionsTable(decisions) {
       h("td", {}, label("check", d.check_level)), h("td", {}, d.reason))));
 }
 
-// --- distilled experience ------------------------------------------------------------------
+// --- experience overview (aggregate metrics only) ------------------------------------------
 
 async function loadExperience() {
-  const params = new URLSearchParams({ sort: $("#xp-sort").value });
-  if ($("#xp-candidates").checked) params.set("candidates", "true");
-  if ($("#xp-form").value) params.set("form", $("#xp-form").value);
+  const params = new URLSearchParams();
   if ($("#xp-project").value) params.set("project", $("#xp-project").value);
-  if ($("#xp-q").value.trim()) params.set("q", $("#xp-q").value.trim());
+  const qs = params.toString();
   try {
-    state.experience = await api(`/api/experience?${params}`);
+    state.experience = await api(qs ? `/api/experience?${qs}` : "/api/experience");
     renderExperience();
   } catch (err) {
     toast(err.message, true);
   }
 }
 
+function openLibraryFiltered({ status = "", project = "", family = "" } = {}) {
+  $("#lib-status").value = status;
+  $("#lib-form").value = "";
+  $("#lib-project").value = project;
+  $("#lib-family").value = family;
+  $("#lib-q").value = "";
+  showTab("library");
+}
+
 function renderExperience() {
   const d = state.experience;
   if (!d) return;
   const o = d.overview;
-  const stat = (label, value, extra) => h("div", { class: "stat" }, h("div", { class: "label" }, label),
-    h("div", { class: "value" }, value), extra || "");
-  const dist = (counts, prefix) => h("div", { class: "dist" },
-    Object.entries(counts).map(([k, n]) => badge(`${t(`${prefix}.${k}`)} ${n}`, "accent")));
+  const u = o.usage || { supplied: 0, applied: 0, success: 0, success_rate: null };
+  const stat = (labelText, value, extra) => h("div", { class: "stat" },
+    h("div", { class: "label" }, labelText),
+    h("div", { class: "value" }, value),
+    extra || "");
+
+  const statusOrder = ["admitted", "candidate", "deferred", "rejected", "retired"];
+  const statusBadges = statusOrder
+    .filter((k) => (o.by_status || {})[k])
+    .map((k) => badge(`${label("state", k)} ${o.by_status[k]}`, k));
+
+  const reviewSub = o.review !== null
+    ? t("xp.reviewSummary", { score: fmt(o.review, 1), n: o.reviewed, total: o.reviewable })
+    : t("xp.reviewNone");
+  const usageSub = u.applied
+    ? t("xp.usageSub", { supplied: u.supplied, rate: pct(u.success_rate) })
+    : t("xp.usageNoApply", { supplied: u.supplied });
+
   $("#xp-overview").replaceChildren(
-    stat(t("xp.total"), o.units, h("div", {}, dist(o.by_form, "form"), dist(o.by_type, "type"))),
-    stat(t("xp.sources"), o.trajectories, h("div", { class: "dist" }, badge(t("xp.families", { n: o.families })))),
-    stat(t("xp.avgReliability"), fmt(o.reliability), o.reliability !== null
-      ? h("div", { class: "bar" }, h("span", { style: `width:${Math.round(o.reliability * 100)}%` })) : ""),
-    stat(t("xp.applied"), o.applied),
+    stat(t("xp.total"), o.total, h("div", { class: "dist" }, statusBadges)),
+    stat(t("xp.avgReliability"), fmt(o.reliability), h("div", {},
+      o.reliability !== null
+        ? h("div", { class: "bar" }, h("span", { style: `width:${Math.round(o.reliability * 100)}%` }))
+        : "",
+      h("div", { class: "stat-sub muted" }, reviewSub))),
+    stat(t("xp.sources"), `${o.families} / ${o.projects}`, h("div", {},
+      h("div", { class: "dist" },
+        badge(t("xp.families", { n: o.families }), "accent"),
+        badge(t("xp.projectsCount", { n: o.projects }), "plain")),
+      h("div", { class: "stat-sub muted" }, t("xp.sourceStats", { t: o.trajectories, d: o.documents })))),
+    stat(t("xp.applied"), u.applied, h("div", { class: "stat-sub muted" }, usageSub)),
   );
-  const box = $("#xp-groups");
-  if (!d.groups.length) return box.replaceChildren(h("div", { class: "card muted" }, t("xp.empty")));
-  box.replaceChildren(...d.groups.map((g) => h("div", { class: "xp-group" },
-    h("h3", {}, g.family || t("xp.noFamily"), badge(String(g.units.length))),
-    h("div", { class: "xp-grid" }, g.units.map(experienceCard)))));
+
+  const dash = $("#xp-dashboard");
+  if (!o.total) {
+    return dash.replaceChildren(h("div", { class: "card muted" }, t("xp.empty")));
+  }
+
+  const currentProj = $("#xp-project").value || "";
+
+  // 1. Status distribution stacked bar
+  const statusCard = h("div", { class: "card xp-section" },
+    h("div", { class: "xp-section-head" },
+      h("h3", {}, t("xp.statusDist")),
+      h("span", { class: "muted" }, t("xp.statusDistHint"))),
+    h("div", { class: "xp-stack" },
+      statusOrder.filter((k) => (o.by_status || {})[k]).map((k) => {
+        const n = o.by_status[k];
+        return h("span", {
+          class: `seg-${k}`,
+          style: `width:${(n / o.total) * 100}%`,
+          title: `${label("state", k)}: ${n} (${pct(n / o.total)})`,
+        });
+      })),
+    h("div", { class: "xp-legend" },
+      statusOrder.filter((k) => (o.by_status || {})[k]).map((k) => {
+        const n = o.by_status[k];
+        return h("span", { class: "xp-legend-item" },
+          h("i", { class: `dot seg-${k}` }),
+          h("span", {}, label("state", k)),
+          h("strong", {}, String(n)),
+          h("span", { class: "muted" }, pct(n / o.total)));
+      })));
+
+  // 2. Admitted vs Candidate overview cards
+  const bucketCard = (statusKey, titleKey, emptyKey, bucket, showUsage) => {
+    const bu = bucket.usage || { supplied: 0, applied: 0, success: 0, success_rate: null };
+    const formBadges = Object.entries(bucket.by_form || {})
+      .sort((a, b) => b[1] - a[1])
+      .map(([k, n]) => badge(`${label("form", k)} ${n}`, "accent"));
+    const secondBadges = showUsage
+      ? Object.entries(bucket.by_type || {})
+        .sort((a, b) => b[1] - a[1])
+        .map(([k, n]) => badge(`${label("type", k)} ${n}`, k === "failure" ? "bad" : k === "success" ? "good" : "plain"))
+      : Object.entries(bucket.by_source_kind || {})
+        .sort((a, b) => b[1] - a[1])
+        .map(([k, n]) => badge(`${t(`xp.sourceKind.${k}`)} ${n}`, "plain"));
+    const body = bucket.units ? [
+      h("div", { class: "xp-bucket-metrics" },
+        h("div", {}, h("div", { class: "label" }, t("xp.statReliability")),
+          h("div", { class: "v" }, fmt(bucket.reliability))),
+        h("div", {}, h("div", { class: "label" }, t("xp.statReview")),
+          h("div", { class: "v" }, bucket.review !== null ? `${fmt(bucket.review, 1)}/5` : "–"),
+          bucket.reviewed ? h("div", { class: "sub muted" }, `${bucket.reviewed}/${bucket.units}`) : ""),
+        showUsage
+          ? h("div", {}, h("div", { class: "label" }, t("xp.statSuppliedApplied")),
+            h("div", { class: "v" }, `${bu.supplied} / ${bu.applied}`),
+            bu.applied ? h("div", { class: "sub muted" }, `${t("xp.statSuccessRate")} ${pct(bu.success_rate)}`) : "")
+          : h("div", {}, h("div", { class: "label" }, t("xp.originLabel")),
+            h("div", { class: "dist" }, Object.entries(bucket.by_origin || {})
+              .sort((a, b) => b[1] - a[1])
+              .map(([k, n]) => badge(`${label("origin", k)} ${n}`, "plain"))))),
+      formBadges.length ? h("div", { class: "dist" }, formBadges) : "",
+      secondBadges.length ? h("div", { class: "dist" }, secondBadges) : "",
+    ] : [h("div", { class: "muted" }, t(emptyKey))];
+
+    return h("div", { class: `card xp-bucket ${statusKey}` },
+      h("div", { class: "xp-bucket-head" },
+        h("div", {},
+          tag("state", statusKey),
+          h("h3", {}, t(titleKey))),
+        h("button", {
+          class: "ghost small", type: "button",
+          onclick: () => openLibraryFiltered({ status: statusKey, project: currentProj }),
+        }, t("xp.viewList"))),
+      h("div", { class: "xp-bucket-total" },
+        h("span", { class: "big" }, String(bucket.units)),
+        h("span", { class: "muted" }, t("xp.shareOfTotal", { pct: pct(bucket.share) }))),
+      ...body);
+  };
+
+  const splitRow = h("div", { class: "xp-split" },
+    bucketCard("admitted", "xp.admittedTitle", "xp.admittedEmpty", d.admitted, true),
+    bucketCard("candidate", "xp.candidateTitle", "xp.candidateEmpty", d.candidate, false));
+
+  // 3. Domain & Project proportion charts
+  const proportionCard = (titleKey, hintKey, rows, labelOf) => {
+    const maxCount = Math.max(...rows.map((r) => r.total), 1);
+    return h("div", { class: "card xp-section" },
+      h("div", { class: "xp-section-head" },
+        h("h3", {}, t(titleKey)),
+        h("span", { class: "muted" }, t(hintKey))),
+      h("div", { class: "xp-bars" }, rows.map((r) => {
+        const widthPct = (r.total / maxCount) * 100;
+        const admW = r.total ? (r.admitted / r.total) * 100 : 0;
+        const candW = r.total ? (r.candidate / r.total) * 100 : 0;
+        const otherW = Math.max(0, 100 - admW - candW);
+        const subText = r.other
+          ? t("xp.bucketBreakdownOther", { admitted: r.admitted, candidate: r.candidate, other: r.other })
+          : t("xp.bucketBreakdown", { admitted: r.admitted, candidate: r.candidate });
+        return h("div", { class: "xp-bar-row" },
+          h("div", { class: "xp-bar-top" },
+            h("span", { class: "xp-bar-name" }, labelOf(r)),
+            h("span", { class: "xp-bar-val" },
+              h("strong", {}, String(r.total)),
+              h("span", { class: "muted" }, ` · ${pct(r.share)}`))),
+          h("div", { class: "xp-bar-track" },
+            h("div", { class: "xp-bar-fill", style: `width:${widthPct}%` },
+              r.admitted ? h("span", { class: "seg-admitted", style: `width:${admW}%` }) : "",
+              r.candidate ? h("span", { class: "seg-candidate", style: `width:${candW}%` }) : "",
+              r.other ? h("span", { class: "seg-other", style: `width:${otherW}%` }) : "")),
+          h("div", { class: "xp-bar-sub muted" }, `${subText} · ${t("xp.reliability")} ${fmt(r.reliability)}`));
+      })));
+  };
+
+  const chartsRow = h("div", { class: "xp-charts" },
+    proportionCard("xp.domainShare", "xp.domainShareHint", d.by_family || [],
+      (r) => r.family || t("xp.noFamily")),
+    proportionCard("xp.projectShare", "xp.projectShareHint", d.by_project || [],
+      (r) => (r.project ? (r.name || projectName(r.project)) : t("project.general"))));
+
+  // 4. Composition dimensions (Form, Type, Source & Origin)
+  const simpleDistCard = (titleKey, counts, nameOf, clsOf = () => "seg-accent", extra = null) => {
+    const entries = Object.entries(counts || {}).sort((a, b) => b[1] - a[1]);
+    const sum = entries.reduce((acc, [, n]) => acc + n, 0) || 1;
+    return h("div", { class: "card xp-section" },
+      h("h3", {}, t(titleKey)),
+      entries.length
+        ? h("div", { class: "xp-bars compact" }, entries.map(([k, n]) => h("div", { class: "xp-bar-row" },
+          h("div", { class: "xp-bar-top" },
+            h("span", { class: "xp-bar-name" }, nameOf(k)),
+            h("span", { class: "xp-bar-val" },
+              h("strong", {}, String(n)),
+              h("span", { class: "muted" }, ` · ${pct(n / sum)}`))),
+          h("div", { class: "xp-bar-track" },
+            h("div", { class: "xp-bar-fill", style: `width:${(n / sum) * 100}%` },
+              h("span", { class: clsOf(k), style: "width:100%" }))))))
+        : h("div", { class: "muted" }, t("common.none")),
+      extra || "");
+  };
+
+  const originExtra = Object.keys(o.by_origin || {}).length
+    ? h("div", { class: "xp-origin-block" },
+      h("div", { class: "label" }, t("xp.originLabel")),
+      h("div", { class: "dist" }, Object.entries(o.by_origin)
+        .sort((a, b) => b[1] - a[1])
+        .map(([k, n]) => badge(`${label("origin", k)} ${n} (${pct(n / o.total)})`, "plain"))))
+    : null;
+
+  const dimsRow = h("div", { class: "xp-dims" },
+    simpleDistCard("xp.formShare", o.by_form, (k) => label("form", k)),
+    simpleDistCard("xp.typeShare", o.by_type, (k) => label("type", k),
+      (k) => (k === "success" ? "seg-admitted" : k === "failure" ? "seg-rejected" : "seg-accent")),
+    simpleDistCard("xp.sourceShare", o.by_source_kind, (k) => t(`xp.sourceKind.${k}`),
+      () => "seg-accent", originExtra));
+
+  dash.replaceChildren(statusCard, splitRow, chartsRow, dimsRow);
 }
 
 // --- quality: three readings side by side, never combined: the model's review of each unit,
@@ -991,76 +1169,6 @@ function renderLibraryReviews() {
       h("div", {}, badge(`${fmt(u.score, 1)}/5`, reviewLevel(u.score)), tag("state", u.status), u.title),
       u.feedback ? h("div", { class: "sub muted" }, short(u.feedback, 140)) : "")));
   $("#q-reviews").replaceChildren(head, h("div", { class: "xp-reviews-body" }, summary, criteria, lowest));
-}
-
-function experienceCard(u) {
-  const g = u.guidance;
-  let body;
-  if (g.kind === "procedure") {
-    body = [
-      g.name !== u.title ? h("div", { class: "sub muted mono" }, g.name) : "",
-      g.description ? h("div", { class: "body muted" }, g.description) : "",
-      g.preconditions.length ? h("div", {}, h("div", { class: "label" }, t("xp.preconditions")),
-        h("div", { class: "chips" }, g.preconditions.map((p) => h("span", { class: "chip" }, p)))) : "",
-      g.steps.length ? h("div", {}, h("div", { class: "label" }, t("xp.steps")),
-        h("ol", {}, g.steps.map((step) => h("li", {}, step)))) : "",
-      g.termination ? h("div", { class: "sub muted" }, `${t("xp.termination")}: ${g.termination}`) : "",
-      g.code ? h("pre", { class: "block" }, g.code) : "",
-    ];
-  } else if (g.kind === "precedent") {
-    body = [h("div", { class: "body" }, g.summary),
-      h("div", { class: "sub muted" }, `${t("xp.precedentOf")}: `, h("span", { class: "mono" }, g.trajectory_id))];
-  } else {
-    body = [h("div", { class: "body" }, g.text)];
-  }
-  // Analysis and reasoning: what the problem is and how to decide, so the unit transfers.
-  // They follow the directive (a lesson's text, a procedure's name and description).
-  if (g.kind !== "precedent") {
-    const why = [["xp.analysis", g.analysis], ["xp.reasoning", g.reasoning]]
-      .filter(([, text]) => text)
-      .map(([key, text]) => h("div", {}, h("div", { class: "label" }, t(key)), h("div", { class: "body" }, text)));
-    body.splice(g.kind === "procedure" ? 2 : 1, 0, ...why);
-  }
-  // An exclusion names a situation in which the unit should not be followed.
-  const conditions = u.conditions.map((c) => h("span", { class: `chip${c.essential ? " essential" : ""}${c.excludes ? " excludes" : ""}` },
-    c.excludes ? `${t("xp.notWhen")} ` : "", c.statement, c.key ? h("code", {}, c.key) : ""));
-  const success = u.usage.applied ? ` · ${pct(u.usage.success / u.usage.applied)} ✓` : "";
-  return h("article", { class: `xp-card ${u.form}` },
-    h("div", { class: "head" },
-      badge(t(`form.${u.form}`), "accent"),
-      ...u.types.map((x) => badge(t(`type.${x}`), x === "failure" ? "bad" : x === "success" ? "good" : "")),
-      u.task_family ? badge(u.task_family, "plain") : "",
-      u.granularity !== "task" ? badge(u.granularity) : "",
-      u.status !== "admitted" ? tag("state", u.status) : "",
-      projectBadge(u),
-      isDocumentUnit(u) ? badge(`📄 ${t("reading.notObserved")}`, "flag") : "",
-      u.review ? badge(`${t("reading.reviewScore")} ${fmt(u.review.score, 1)}/5`, reviewLevel(u.review.score)) : "",
-      ...u.flags.slice(0, 3).map((f) => badge(f.startsWith("review:") ? f.replace("review:", "⚑ ").split(":")[0] : `⚑ ${f}`, "flag")),
-      unitLink(u.id)),
-    h("div", { class: "title" }, u.title),
-    h("div", {}, body),
-    h("div", {}, h("div", { class: "label" }, t("xp.when")), h("div", {}, u.when),
-      conditions.length ? h("div", { class: "chips" }, conditions) : ""),
-    h("div", { class: "metrics" },
-      h("div", {}, h("div", { class: "label" }, t("xp.reliability")),
-        h("span", { class: "v" }, fmt(u.reliability)), h("span", { class: "muted" }, ` · ${u.check_level}`),
-        h("div", { class: "bar" }, h("span", { style: `width:${Math.round(u.reliability * 100)}%` }))),
-      h("div", {}, h("div", { class: "label" }, t("xp.use")),
-        h("span", { class: "v" }, `${u.usage.supplied} / ${u.usage.applied}`), h("span", { class: "muted" }, success)),
-      h("div", {}, h("div", { class: "label" }, t("xp.gain")),
-        h("span", { class: "v" }, u.gain === null ? "–" : `${u.gain >= 0 ? "+" : ""}${fmt(u.gain)}`),
-        u.gain_stderr !== null && u.gain !== null ? h("span", { class: "muted" }, ` ± ${fmt(u.gain_stderr)}`) : "")),
-    renderReview(u.review),
-    h("details", {},
-      h("summary", {}, `${t("xp.distilledFrom")} ${u.sources.length} · ${t("xp.formedBy")} ${u.formed_by || u.origin}`,
-        u.lineage.length ? ` · ${t("xp.merged", { n: u.lineage.length })}` : ""),
-      u.sources.map((src) => h("div", { class: `source ${src.outcome || ""}` },
-        h("div", {}, src.outcome ? tag("outcome", src.outcome) : "", src.role === "contradicts" ? tag("role", "contradicts", "bad") : "",
-          src.derived ? badge(t("xp.derived")) : "",
-          src.document ? `📄 ${src.document.title}` : src.task || src.trajectory_id),
-        h("div", { class: "acts" }, src.steps.map((step) => h("div", { class: step.error ? "err" : "" },
-          `${step.index}. ${short(step.action, 110)}`)))))),
-  );
 }
 
 // Review every candidate, deferred, and admitted unit without a current review (or all, with redo).
@@ -2243,16 +2351,13 @@ function init() {
   });
   $("#cmp-run").addEventListener("click", runCompare);
   const debouncedLibrary = debounce(loadLibrary, 300);
-  const debouncedExperience = debounce(loadExperience, 300);
   for (const id of ["lib-status", "lib-form", "lib-project"]) $(`#${id}`).addEventListener("change", loadLibrary);
   for (const id of ["lib-family", "lib-q"]) {
     $(`#${id}`).addEventListener("input", debouncedLibrary);
     $(`#${id}`).addEventListener("keydown", (e) => e.key === "Enter" && loadLibrary());
   }
   $("#lib-refresh").addEventListener("click", loadLibrary);
-  for (const id of ["xp-candidates", "xp-form", "xp-sort", "xp-project"]) $(`#${id}`).addEventListener("change", loadExperience);
-  $("#xp-q").addEventListener("input", debouncedExperience);
-  $("#xp-q").addEventListener("keydown", (e) => e.key === "Enter" && loadExperience());
+  $("#xp-project").addEventListener("change", loadExperience);
   $("#xp-refresh").addEventListener("click", loadExperience);
   $("#q-review").addEventListener("click", reviewExperience);
   $("#drawer-close").addEventListener("click", closeDrawer);

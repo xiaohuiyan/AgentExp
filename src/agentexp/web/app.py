@@ -64,13 +64,12 @@ from agentexp.model import (
     Project,
     Review,
     Session,
-    Status,
     Trajectory,
     new_id,
     utcnow,
 )
 from agentexp.search import WebSearch
-from agentexp.utilization import Context, SituatedGuidance, utility_gain
+from agentexp.utilization import Context, SituatedGuidance
 from agentexp.web import seed
 from agentexp.web.agent import Answer, Lookup
 from agentexp.web.maintenance import register_maintenance_routes
@@ -948,52 +947,26 @@ def create_app(
             return respond(shown)
 
     @app.get("/api/experience")
-    def experience(
-        candidates: bool = False,
-        form: str | None = None,
-        family: str | None = None,
-        q: str | None = None,
-        sort: Literal["reliability", "review", "applied", "recent"] = "reliability",
-        project: str | None = None,
-    ) -> JSONResponse:
-        """The experience overview: admitted units (and candidates, if asked) as cards,
-        grouped by task family, with where each was distilled from and how it has been used.
-        Units in any other status are listed by /api/units."""
-        statuses: list[Status] = ["admitted", "candidate"] if candidates else ["admitted"]
+    def experience(project: str | None = None) -> JSONResponse:
+        """The experience overview: aggregate library metrics, admitted vs. candidate
+        summaries, domain (task family) and project shares, and composition breakdowns.
+        Individual units are listed by /api/units."""
         with lock:
-            found = _in_project(rt.library.units(status=statuses, form=form or None), project)
-            if family:
-                found = [u for u in found if (u.task_family or "") == family]
-            if q:
-                needle = q.lower()
-                found = [u for u in found if needle in f"{u.title}\n{u.guidance_text()}".lower()]
+            all_units = _in_project(rt.library.units(), project)
             events = rt.library.store.list_usage()
+            reviews = reviews_of(all_units)
+            project_names = {p.id: p.name for p in rt.library.projects()}
             trajectories: dict[str, Trajectory | None] = {}
-            reviews = reviews_of(found)
-            cards = [
-                _card(rt.library, u, events, trajectories, reviews.get(u.id)) for u in found
-            ]
-        key = {
-            "reliability": lambda c: -c["reliability"],
-            "review": lambda c: -(c["review"]["score"] if c["review"] else 0.0),
-            "applied": lambda c: -c["usage"]["applied"],
-            "recent": lambda c: c["updated_at"],
-        }[sort]
-        cards.sort(key=key)
-        if sort == "recent":
-            cards.reverse()
-        groups: dict[str, list[dict[str, Any]]] = {}
-        for card in cards:
-            groups.setdefault(card["task_family"] or "", []).append(card)
-        return respond(
-            {
-                "overview": _overview(cards, trajectories),
-                "groups": [
-                    {"family": family or None, "units": units}
-                    for family, units in sorted(groups.items(), key=lambda g: (-len(g[1]), g[0]))
-                ],
-            }
-        )
+            for u in all_units:
+                refs = [e.trajectory_id for e in u.evidence]
+                if u.guidance.kind == "precedent":
+                    refs.append(u.guidance.trajectory_id)
+                for tid in refs:
+                    if tid not in trajectories:
+                        trajectories[tid] = rt.library.store.get_trajectory(tid)
+            return respond(
+                _experience_overview(all_units, events, reviews, trajectories, project_names)
+            )
 
     @app.patch("/api/units/{unit_id}/project")
     def unit_project(unit_id: str, body: UnitProjectIn) -> JSONResponse:
@@ -1555,88 +1528,150 @@ def _summary(u: ExperienceUnit, review: Review | None = None) -> dict[str, Any]:
     }
 
 
-def _card(
-    library: ExperienceLibrary,
-    u: ExperienceUnit,
+def _source_kind(u: ExperienceUnit) -> str:
+    src = u.source or ""
+    if src.startswith("skill:") or src.startswith("skills:"):
+        return "skill"
+    if src.startswith("doc:"):
+        return "document"
+    if u.evidence or u.guidance.kind == "precedent":
+        return "trajectory"
+    return "other"
+
+
+def _experience_overview(
+    units: list[ExperienceUnit],
     events: list,
+    reviews: dict[str, Review],
     trajectories: dict[str, Trajectory | None],
-    review: Review | None = None,
+    project_names: dict[str, str],
 ) -> dict[str, Any]:
-    """A unit as the experience page shows it: structured guidance, conditions, reliability,
-    use, and the trajectory steps it was distilled from."""
-    usage = {"supplied": 0, "applied": 0, "success": 0}
-    for event in events:
-        if u.id in event.supplied:
-            usage["supplied"] += 1
-        if u.id in (event.applied or []):
-            usage["applied"] += 1
-            usage["success"] += event.outcome == "success"
-    gain = utility_gain(library.store, u.id, events=events)
-    sources: dict[str, dict[str, Any]] = {}
-    refs = [(e.trajectory_id, e.step_span, e.role, e.derived) for e in u.evidence]
-    if u.guidance.kind == "precedent":
-        refs.insert(0, (u.guidance.trajectory_id, u.guidance.step_span, "supports", False))
-    for trajectory_id, span, role, derived in refs:
-        if trajectory_id not in trajectories:
-            trajectories[trajectory_id] = library.store.get_trajectory(trajectory_id)
-        t = trajectories[trajectory_id]
-        source = sources.setdefault(
-            trajectory_id,
-            {
-                "trajectory_id": trajectory_id,
-                "task": t.task if t else None,
-                "outcome": t.outcome if t else None,
-                "document": document_info(t) if t else None,
-                "role": role,
-                "derived": derived,
-                "steps": [],
-            },
-        )
-        if t is None:
-            continue
-        start, end = span if span else (0, len(t.steps) - 1)
-        for index in range(max(0, start), min(end, len(t.steps) - 1) + 1):
-            step = t.steps[index]
-            entry = {"index": index, "action": step.action, "error": step.error}
-            if entry not in source["steps"]:
-                source["steps"].append(entry)
-    return {
-        **_summary(u, review),
-        "guidance": u.guidance.model_dump(mode="json"),
-        "types": list(u.types),
-        "granularity": u.granularity,
-        "lineage": u.lineage,
-        "producers": u.producers,
-        "usage": usage,
-        "gain": gain.gain,
-        "gain_stderr": gain.stderr if gain.gain is not None else None,
-        "sources": list(sources.values()),
-    }
+    total = len(units)
 
-
-def _overview(
-    cards: list[dict[str, Any]], trajectories: dict[str, Trajectory | None]
-) -> dict[str, Any]:
-    def count(key: str) -> dict[str, int]:
+    def count_attr(
+        subset: list[ExperienceUnit], key: Callable[[ExperienceUnit], Any]
+    ) -> dict[str, int]:
         counts: dict[str, int] = {}
-        for card in cards:
-            values = card[key] if isinstance(card[key], list) else [card[key]]
-            for value in values:
-                counts[str(value)] = counts.get(str(value), 0) + 1
+        for u in subset:
+            val = key(u)
+            values = val if isinstance(val, list | tuple) else [val]
+            for v in values:
+                if v is not None:
+                    counts[str(v)] = counts.get(str(v), 0) + 1
         return counts
 
-    reviewed = [c for c in cards if c["review"]]
+    def usage_of(subset: list[ExperienceUnit]) -> dict[str, Any]:
+        ids = {u.id for u in subset}
+        supplied = applied = success = 0
+        if ids:
+            for event in events:
+                supplied += sum(1 for uid in event.supplied if uid in ids)
+                app_hits = sum(1 for uid in (event.applied or []) if uid in ids)
+                applied += app_hits
+                if event.outcome == "success":
+                    success += app_hits
+        return {
+            "supplied": supplied,
+            "applied": applied,
+            "success": success,
+            "success_rate": success / applied if applied else None,
+        }
+
+    def bucket_summary(subset: list[ExperienceUnit]) -> dict[str, Any]:
+        n = len(subset)
+        rev = [reviews[u.id] for u in subset if u.id in reviews]
+        return {
+            "units": n,
+            "share": n / total if total else 0.0,
+            "reliability": sum(u.reliability.mean for u in subset) / n if n else None,
+            "reviewed": len(rev),
+            "review": sum(r.score for r in rev) / len(rev) if rev else None,
+            "by_form": count_attr(subset, lambda u: u.form),
+            "by_type": count_attr(subset, lambda u: list(u.types)),
+            "by_origin": count_attr(subset, lambda u: u.origin),
+            "by_source_kind": count_attr(subset, _source_kind),
+            "usage": usage_of(subset),
+        }
+
+    admitted_units = [u for u in units if u.status == "admitted"]
+    candidate_units = [u for u in units if u.status == "candidate"]
+    reviewable_units = [u for u in units if u.status in REVIEWABLE]
+    all_reviewed = [reviews[u.id] for u in reviewable_units if u.id in reviews]
+
+    by_status: dict[str, int] = {}
+    for status_name in ("admitted", "candidate", "deferred", "rejected", "retired"):
+        c = sum(1 for u in units if u.status == status_name)
+        if c:
+            by_status[status_name] = c
+
+    family_buckets: dict[str | None, list[ExperienceUnit]] = {}
+    project_buckets: dict[str | None, list[ExperienceUnit]] = {}
+    for u in units:
+        family_buckets.setdefault(u.task_family or None, []).append(u)
+        project_buckets.setdefault(u.project or None, []).append(u)
+
+    def group_rows(
+        buckets: dict[str | None, list[ExperienceUnit]],
+        label_fn: Callable[[str | None], dict[str, Any]],
+    ) -> list[dict[str, Any]]:
+        rows = []
+        for key, items in buckets.items():
+            adm = sum(1 for u in items if u.status == "admitted")
+            cand = sum(1 for u in items if u.status == "candidate")
+            rows.append(
+                {
+                    **label_fn(key),
+                    "total": len(items),
+                    "admitted": adm,
+                    "candidate": cand,
+                    "other": len(items) - adm - cand,
+                    "share": len(items) / total if total else 0.0,
+                    "reliability": sum(u.reliability.mean for u in items) / len(items),
+                }
+            )
+        rows.sort(key=lambda r: (-r["total"], (r.get("family") or r.get("name") or "")))
+        return rows
+
+    by_family = group_rows(family_buckets, lambda k: {"family": k})
+    by_project = group_rows(
+        project_buckets,
+        lambda k: {"project": k, "name": project_names.get(k, k) if k else None},
+    )
+
+    episode_count = sum(1 for t in trajectories.values() if t is not None and not is_reading(t))
+    document_count = sum(1 for t in trajectories.values() if t is not None and is_reading(t))
+    distinct_families = len({u.task_family for u in units if u.task_family})
+    distinct_projects = len({u.project for u in units if u.project})
+
     return {
-        "units": len(cards),
-        "by_form": count("form"),
-        "by_type": count("types"),
-        "by_origin": count("origin"),
-        "families": len({c["task_family"] for c in cards}),
-        "trajectories": sum(1 for t in trajectories.values() if t is not None),
-        "reliability": sum(c["reliability"] for c in cards) / len(cards) if cards else None,
-        "reviewed": len(reviewed),
-        "review": sum(c["review"]["score"] for c in reviewed) / len(reviewed) if reviewed else None,
-        "applied": sum(c["usage"]["applied"] for c in cards),
+        "overview": {
+            "total": total,
+            "admitted": len(admitted_units),
+            "candidate": len(candidate_units),
+            "deferred": by_status.get("deferred", 0),
+            "rejected": by_status.get("rejected", 0),
+            "retired": by_status.get("retired", 0),
+            "by_status": by_status,
+            "by_form": count_attr(units, lambda u: u.form),
+            "by_type": count_attr(units, lambda u: list(u.types)),
+            "by_origin": count_attr(units, lambda u: u.origin),
+            "by_source_kind": count_attr(units, _source_kind),
+            "families": distinct_families,
+            "projects": distinct_projects,
+            "trajectories": episode_count,
+            "documents": document_count,
+            "reliability": sum(u.reliability.mean for u in units) / total if total else None,
+            "reviewable": len(reviewable_units),
+            "reviewed": len(all_reviewed),
+            "review": (
+                sum(r.score for r in all_reviewed) / len(all_reviewed) if all_reviewed else None
+            ),
+            "usage": usage_of(units),
+        },
+        "admitted": bucket_summary(admitted_units),
+        "candidate": bucket_summary(candidate_units),
+        "by_family": by_family,
+        "by_project": by_project,
     }
 
 
