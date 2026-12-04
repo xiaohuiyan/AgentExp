@@ -3,7 +3,6 @@
 "use strict";
 
 const MAINT_TABS = ["dedup", "conflicts", "refine", "merge", "retire", "distill"];
-const MAINT_OPEN_KEY = "agentexp.maintMenuOpen";
 
 const maintState = {
   dedup: null,
@@ -43,15 +42,6 @@ function resetMaintenanceState() {
   maintState.distillPicked.clear();
   maintState.distillProposal = null;
   maintState.distillProposalIds = [];
-}
-
-function setMaintGroupOpen(open) {
-  const group = $("#nav-group-maintenance");
-  const toggle = $("#nav-maintenance");
-  if (!group || !toggle) return;
-  group.classList.toggle("open", open);
-  toggle.setAttribute("aria-expanded", open ? "true" : "false");
-  localStorage.setItem(MAINT_OPEN_KEY, open ? "1" : "0");
 }
 
 function maintUnitCol(titleLabel, u) {
@@ -855,7 +845,6 @@ function renderDistillProposal() {
 // ============================================================================================
 
 function loadMaintenanceTab(name) {
-  if (MAINT_TABS.includes(name)) setMaintGroupOpen(true);
   if (name === "dedup" && !maintState.dedup) scanDedup();
   if (name === "conflicts" && !maintState.conflicts) scanConflicts();
   if (name === "refine") loadRefineCandidates();
@@ -876,16 +865,6 @@ function renderMaintenance() {
 }
 
 function initMaintenance() {
-  const savedOpen = localStorage.getItem(MAINT_OPEN_KEY);
-  if (savedOpen !== null) setMaintGroupOpen(savedOpen === "1");
-  const toggle = $("#nav-maintenance");
-  if (toggle) {
-    toggle.addEventListener("click", () => {
-      const open = !$("#nav-group-maintenance").classList.contains("open");
-      setMaintGroupOpen(open);
-    });
-  }
-
   $("#dd-scan").addEventListener("click", scanDedup);
   $("#cf-scan").addEventListener("click", scanConflicts);
 
