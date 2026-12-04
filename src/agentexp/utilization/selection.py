@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING, Literal
 
 from pydantic import BaseModel, ConfigDict
 
-from agentexp.model import Condition, ExperienceUnit
+from agentexp.model import Condition, ExperienceUnit, RelationType
 from agentexp.store.base import GraphStore
 from agentexp.utilization.context import Context, Query
 from agentexp.utilization.retrieval import SCOPE_WEIGHTS, Candidate, Scope, scope_of, scope_weight
@@ -239,6 +239,7 @@ class Selector:
                 excluded=excluded,
                 conflicts=conflicts,
                 reason="every candidate was excluded",
+                explored=explored,
             )
         selection = Selection(
             decision="use",
@@ -253,6 +254,8 @@ class Selector:
         return self._judged(selection, query or Query(task=""), context)
 
     def _judged(self, selection: Selection, query: Query, context: Context) -> Selection:
+        if self.judge is None:
+            return selection
         pool = [s for s in selection.items if not s.source.startswith("required by ")]
         try:
             kept = self.judge.choose(pool, query, context)
@@ -333,7 +336,9 @@ class Selector:
         self.store.set_meta("selection:count", str(count))
         return count % self.explore_every == 0
 
-    def _related(self, unit_id: str, others: set[str], types: tuple[str, ...]) -> str | None:
+    def _related(
+        self, unit_id: str, others: set[str], types: tuple[RelationType, ...]
+    ) -> str | None:
         for rel in self.store.relations(unit_id, types=list(types), direction="both"):
             other = rel.dst if rel.src == unit_id else rel.src
             if other in others:

@@ -53,6 +53,9 @@ judge_selection: false   # the model decides which retrieved experience fits (`u
 search:
   provider: ''          # '' (off) or tavily
   max_results: 5
+reading:                # learning from a document or skill
+  max_units: 12         # at most this many candidates per document (1–100)
+  max_windows: 20       # at most this many model calls to read one (1–200); longer is refused
 recent: []
 ```
 
@@ -121,6 +124,15 @@ stored in the library, so they survive a reload and can be judged and learned fr
      the exact text placed in the prompt, and why each other candidate was excluded.
    - The two answers sit side by side, without and with experience, with time and tokens.
      Mark each 👍/👎 with feedback, or **auto-judge** with the model.
+   - **Staged** (composer toggle, `staged` in `/api/compare`): the model first names the
+     decisions the task turns on, experience is searched by them (`Query.points`), and the
+     answer with experience is checked against the supplied guidance and revised where it
+     misses or contradicts an item (`AnswerAgent.analyze`, `answer_checked`; two more model
+     calls, counted in that answer's cost). The decision points are shown above the prompt
+     text, with whether the check changed the answer.
+   - An answer given experience ends with an `Experience applied:` line naming the numbered
+     items it relied on; the line is cut from the answer, mapped to unit ids, and recorded as
+     the applied set when the answer is judged. Without that line every supplied unit counts.
    - With web search on (Settings), a third answer, *Experience + web search*, is given the
      same guidance plus the search results; under it, the query and the numbered pages it can
      cite as [n]. If the search fails, that column shows the error and no answer. It can be
@@ -288,7 +300,7 @@ The page uses only these JSON endpoints. Interactive docs are at `/api/docs`.
 |---|---|---|
 | GET | `/api/status` | provider, model, embedder, web search, mechanism id, counts, cost |
 | POST | `/api/seed` | load the example trajectories and admit what forms |
-| POST | `/api/compare` | answer a task without and with experience (and with experience and web search, as `web`, when search is on), as a turn of a session (`session_id`, or a new one in `project`) |
+| POST | `/api/compare` | answer a task without and with experience (and with experience and web search, as `web`, when search is on), as a turn of a session (`session_id`, or a new one in `project`); `staged` searches by decision points and checks the answer with experience |
 | POST | `/api/judge` | record a manual or model verdict for each side (`left`, `right`, `web`) |
 | POST | `/api/learn` | form (and optionally admit) candidates from a judged comparison |
 | GET / POST | `/api/projects` | list projects (with session and unit counts) / create one |

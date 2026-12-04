@@ -103,6 +103,32 @@ class FakeAnthropicClient:
         )
 
 
+def test_provider_errors_surface_as_llm_errors():
+    def down(**_):
+        raise ConnectionError("connection refused")
+
+    anthropic_client = SimpleNamespace(
+        beta=SimpleNamespace(messages=SimpleNamespace(create=down)),
+        messages=SimpleNamespace(create=down),
+    )
+    openai_client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=down)))
+    for llm in (AnthropicLLM(client=anthropic_client), OpenAICompatLLM("m", client=openai_client)):
+        with pytest.raises(LLMError, match="ConnectionError: connection refused"):
+            llm.complete("hi")
+
+
+def test_a_provider_error_in_formation_is_reported_not_raised(repair_trajectory):
+    from agentexp.formation import ReflectiveLessonFormer, form
+
+    def down(**_):
+        raise ConnectionError("connection refused")
+
+    client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=down)))
+    former = ReflectiveLessonFormer(OpenAICompatLLM("m", client=client))
+    result = form(repair_trajectory, [former])
+    assert result.units == [] and "connection refused" in result.errors[0]
+
+
 def test_anthropic_llm_sends_a_messages_request_with_fallbacks():
     client = FakeAnthropicClient()
     llm = AnthropicLLM(client=client)

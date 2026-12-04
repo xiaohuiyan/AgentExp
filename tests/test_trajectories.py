@@ -109,3 +109,20 @@ def test_only_the_first_parallel_tool_call_carries_the_thought():
     ]
     t = from_openai_messages(messages)
     assert [s.thought for s in t.steps] == ["Checking two files.", None]
+
+
+def test_non_ascii_arguments_stay_readable_and_an_empty_first_message_is_skipped():
+    messages = [
+        {"role": "user", "content": []},  # e.g. an image only
+        {"role": "user", "content": "查找北京的天气"},
+        {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [
+                {"id": "c1", "function": {"name": "search", "arguments": '{"q": "北京天气"}'}}
+            ],
+        },
+    ]
+    trajectory = from_openai_messages(messages)
+    assert trajectory.task == "查找北京的天气"
+    assert trajectory.steps[0].action == 'search({"q": "北京天气"})'

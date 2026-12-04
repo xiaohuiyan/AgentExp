@@ -32,6 +32,7 @@ hold; applying another task's practice where they do not is worse than using non
 ## Current request
 Task: {task}
 Subgoal: {subgoal}
+Decision points: {points}
 Observed symptoms: {symptoms}
 Latest observation: {observation}
 Available tools: {tools}
@@ -130,6 +131,7 @@ class Judge:
         return PROMPT.format(
             task=query.task,
             subgoal=query.subgoal or "-",
+            points="; ".join(query.points) or "-",
             symptoms="; ".join(query.symptoms) or "-",
             observation="; ".join(query.observations) or "-",
             tools=known(context.tools),

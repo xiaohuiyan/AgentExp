@@ -32,6 +32,32 @@ def test_ingest_maintain_search_show(tmp_path, repair_trajectory):
     assert stats["costs"]["formation"]["seconds"] > 0
 
 
+def test_reindex_embeds_each_admitted_unit_once(tmp_path, repair_trajectory, monkeypatch):
+    from helpers import FakeEmbedder
+
+    from agentexp import cli
+
+    db = str(tmp_path / "exp.db")
+    path = tmp_path / "traj.json"
+    path.write_text(repair_trajectory.model_dump_json(), encoding="utf-8")
+    invoke("ingest", str(path), "--db", db)
+    invoke("maintain", "--db", db)
+    calls = []
+
+    class Counting(FakeEmbedder):
+        def embed(self, texts):
+            calls.append(len(texts))
+            return super().embed(texts)
+
+    monkeypatch.setattr(cli, "_embedder", lambda spec: Counting(name=spec))
+    out = invoke("reindex", "--db", db, "--embedder", "counting")
+    admitted = int(out.split()[1])
+    assert admitted > 0 and len(calls) == admitted  # one embedding call per unit, not two
+    calls.clear()
+    out = invoke("reindex", "--db", db, "--embedder", "counting")  # same embedder: one pass
+    assert int(out.split()[1]) == admitted and len(calls) == admitted
+
+
 def test_assess_reads_queries_as_lines_or_jsonl(tmp_path, repair_trajectory):
     db = str(tmp_path / "exp.db")
     path = tmp_path / "traj.json"

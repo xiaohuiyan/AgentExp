@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from agentexp.llm.base import LLMError
+from agentexp.llm.base import LLMError, PerThreadUsage
 
 FALLBACK_BETA = "server-side-fallback-2026-07-01"
 
@@ -16,6 +16,8 @@ class AnthropicLLM:
     fallback model it chooses (server-side fallback, Claude API only); pass ``False`` when the
     client targets Bedrock, Vertex AI, or Foundry. Thinking is left at the model default.
     """
+
+    last_usage = PerThreadUsage()
 
     def __init__(
         self,
@@ -38,7 +40,7 @@ class AnthropicLLM:
         self.fallbacks = fallbacks
         self.max_tokens = max_tokens
         self.name = f"anthropic:{model}"
-        self.last_usage: tuple[int, int] | None = None
+        self.last_usage = None
 
     def complete(
         self, prompt: str, *, system: str | None = None, max_tokens: int | None = None
@@ -52,12 +54,15 @@ class AnthropicLLM:
             kwargs["system"] = system
         if self.effort:
             kwargs["output_config"] = {"effort": self.effort}
-        if self.fallbacks:
-            response = self.client.beta.messages.create(
-                betas=[FALLBACK_BETA], fallbacks="default", **kwargs
-            )
-        else:
-            response = self.client.messages.create(**kwargs)
+        try:
+            if self.fallbacks:
+                response = self.client.beta.messages.create(
+                    betas=[FALLBACK_BETA], fallbacks="default", **kwargs
+                )
+            else:
+                response = self.client.messages.create(**kwargs)
+        except Exception as exc:  # SDK errors: auth, connection, rate limits, bad requests
+            raise LLMError(f"{type(exc).__name__}: {exc}") from exc
         usage = getattr(response, "usage", None)
         if usage is not None:
             self.last_usage = (usage.input_tokens or 0, usage.output_tokens or 0)

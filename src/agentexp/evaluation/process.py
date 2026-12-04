@@ -153,8 +153,8 @@ def _selection_scores(events, relevant: Mapping[str, set[str]]) -> SelectionScor
 
 
 def _divide(cost: Cost, n: int) -> Cost:
-    return Cost(
-        **{
+    return Cost.model_validate(
+        {
             name: (value / n if isinstance(value, float) else value // n)
             for name, value in cost.model_dump().items()
         }

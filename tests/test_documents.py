@@ -94,6 +94,14 @@ def test_long_paragraphs_are_split_near_the_limit():
     assert len(passages) > 10 and all(len(p) <= 300 for _, p in passages)
 
 
+def test_long_chinese_paragraphs_are_split_at_sentence_ends():
+    text = "这是一句比较长的中文句子，用来测试分段。" * 40  # no space after the full stops
+    passages = segment(text, max_chars=290)
+    assert len(passages) > 1 and all(len(p) <= 290 for _, p in passages)
+    assert all(p.endswith("。") for _, p in passages)
+    assert "".join(p for _, p in passages) == text
+
+
 def test_reading_trajectory_has_one_step_per_passage():
     doc = read_text(ARTICLE, source="notes.md")
     assert doc.kind == "markdown" and doc.title == "Repairing Python test failures"
@@ -334,8 +342,11 @@ def test_learning_needs_a_model_and_a_bounded_document():
         ExperienceLibrary.open(":memory:").learn_from_document(read_text(ARTICLE))
     lib = ExperienceLibrary.open(":memory:", llm=reader())
     long = read_text("\n\n".join("word " * 200 for _ in range(400)), title="Huge")
-    with pytest.raises(DocumentError, match="model calls"):
+    with pytest.raises(DocumentError, match="model calls") as refused:
         lib.learn_from_document(long)
+    needed = int(str(refused.value).split("needs ")[1].split()[0])
+    assert f"at least {needed}" in str(refused.value)
+    assert lib.learn_from_document(long, max_windows=needed, review=False).source is not None
 
 
 # --- review -----------------------------------------------------------------------------------

@@ -20,7 +20,7 @@ from agentexp.cost import record_agent_run
 from agentexp.formation.checks import check_candidate
 from agentexp.llm.base import LLM, LLMError, complete_json
 from agentexp.maintenance.policy import CheckTask
-from agentexp.model import ExperienceUnit, Trajectory
+from agentexp.model import ExperienceUnit, Precedent, Trajectory
 from agentexp.store.base import GraphStore
 from agentexp.utilization.adaptation import SituatedGuidance
 
@@ -31,9 +31,8 @@ Runner = Callable[[str, SituatedGuidance | None], Trajectory]
 def support_problems(store: GraphStore, unit: ExperienceUnit) -> list[str]:
     """Formation checks against the trajectories in the store."""
     ids = {e.trajectory_id for e in unit.evidence}
-    guidance = unit.guidance
-    if hasattr(guidance, "trajectory_id"):
-        ids.add(guidance.trajectory_id)
+    if isinstance(unit.guidance, Precedent):
+        ids.add(unit.guidance.trajectory_id)
     known = {i: t for i in ids if (t := store.get_trajectory(i)) is not None}
     return check_candidate(unit.model_copy(update={"status": "candidate"}), known)
 

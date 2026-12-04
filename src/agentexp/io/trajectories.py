@@ -48,8 +48,8 @@ def from_openai_messages(
     output: str | None = None
     for msg in messages:
         role, text = msg.get("role"), _text(msg.get("content"))
-        if role == "user" and first_user is None:
-            first_user = text
+        if role == "user" and not first_user:  # skip an empty (e.g. image-only) message
+            first_user = text or None
         elif role == "assistant":
             calls = msg.get("tool_calls") or []
             for i, call in enumerate(calls):
@@ -163,7 +163,8 @@ def _action(name: str, arguments: Any) -> str:
             arguments = json.loads(arguments)
         except ValueError:
             return f"{name}({arguments})"
-    return f"{name}({json.dumps(arguments if arguments is not None else {})})"
+    # Unescaped, so non-ASCII arguments stay readable and searchable.
+    return f"{name}({json.dumps(arguments if arguments is not None else {}, ensure_ascii=False)})"
 
 
 def _text(content: Any) -> str:

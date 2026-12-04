@@ -285,11 +285,13 @@ def _split_front_matter(text: str) -> tuple[dict[str, object], str]:
     header, body = "\n".join(lines[1:end]), "\n".join(lines[end + 1 :])
     try:
         import yaml  # type: ignore[import-untyped]
-
-        meta = yaml.safe_load(header) or {}
-        return (meta if isinstance(meta, dict) else {}), body
     except ImportError:
         return _parse_simple_yaml(header), body
+    try:
+        meta = yaml.safe_load(header) or {}
+    except yaml.YAMLError:  # hand-written front matter is often not strict YAML
+        return _parse_simple_yaml(header), body
+    return (meta if isinstance(meta, dict) else {}), body
 
 
 def _parse_simple_yaml(header: str) -> dict[str, object]:

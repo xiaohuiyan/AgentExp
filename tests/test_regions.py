@@ -3,6 +3,7 @@ and rollback of a region as a whole."""
 
 import json
 
+import pytest
 from helpers import EMBEDDER, admit, env_check_lesson
 
 from agentexp import Trajectory
@@ -113,6 +114,19 @@ def test_a_checked_replacement_is_applied_and_rolled_back_as_a_whole(store, repa
     assert store.get_unit(new.id).status == "retired"
     assert {store.get_unit(u.id).status for u in units} == {"admitted"}
     assert json.loads(store.get_meta(f"region:{region_id}"))["status"] == "rolled_back"
+
+
+def test_a_region_with_a_purged_original_is_not_restored(store, repair_trajectory):
+    units = region(store, repair_trajectory)
+    m = Maintainer(store, EMBEDDER, llm=ScriptedLLM([reply(units)]))
+    plan = m.consolidate_region([u.id for u in units])
+    region_id = plan.decisions[0].patch["region"]["id"]
+    [new] = store.list_units(status="admitted")
+    m.retire(new.id, "superseded")
+    m.purge(units[0].id, "contaminated")
+    with pytest.raises(ValueError, match="purged"):
+        m.rollback_region(region_id)
+    assert {store.get_unit(u.id).status for u in units[1:]} == {"retired"}
 
 
 def rejected(store, units, llm_reply, **kw):

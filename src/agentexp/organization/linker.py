@@ -42,7 +42,11 @@ def link_similar(
     vector = _guidance_vector(store, unit.id)
     if vector is None:
         return []
-    existing = {r.dst for r in store.relations(unit.id, types=["similar_to"])}
+    # Similarity is symmetric: an edge either way already links the pair.
+    existing = {
+        r.dst if r.src == unit.id else r.src
+        for r in store.relations(unit.id, types=["similar_to"], direction="both")
+    }
     added = []
     for other_id, _ in store.search_vectors(vector.tolist(), limit=limit * 3):
         if other_id == unit.id or other_id in existing:

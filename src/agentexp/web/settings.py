@@ -61,6 +61,8 @@ SEARCH_KEYS: dict[str, str | None] = {
     "tavily": "TAVILY_API_KEY",
 }
 MAX_SEARCH_RESULTS = 10
+MAX_READ_UNITS = 100
+MAX_READ_CALLS = 200
 # Provider -> the model and base URL the Settings page fills in for it. Left empty, a field
 # still means the provider's own default.
 LLM_DEFAULTS: dict[str, dict[str, str]] = {
@@ -101,6 +103,10 @@ class UISettings(BaseModel):
     """Empty: no web search. ``tavily``: each comparison adds an answer with experience and
     web search results."""
     search_max_results: int = Field(default=5, ge=1, le=MAX_SEARCH_RESULTS)
+    reading_max_units: int = Field(default=12, ge=1, le=MAX_READ_UNITS)
+    """At most this many candidates learned from one document or skill."""
+    reading_max_windows: int = Field(default=20, ge=1, le=MAX_READ_CALLS)
+    """At most this many model calls to read one; a longer document is refused."""
     recent: list[str] = Field(default_factory=list)
     """Library files opened before, most recent first."""
 
@@ -212,6 +218,10 @@ def to_document(settings: UISettings) -> dict[str, Any]:
             "provider": settings.search_provider,
             "max_results": settings.search_max_results,
         },
+        "reading": {
+            "max_units": settings.reading_max_units,
+            "max_windows": settings.reading_max_windows,
+        },
         "recent": list(settings.recent),
     }
 
@@ -224,8 +234,9 @@ def from_document(doc: Any) -> UISettings:
     llm = doc.get("llm") or {}
     embedder = doc.get("embedder") or {}
     search = doc.get("search") or {}
-    if not all(isinstance(part, dict) for part in (llm, embedder, search)):
-        raise ValueError("llm, embedder, and search must be mappings")
+    reading = doc.get("reading") or {}
+    if not all(isinstance(part, dict) for part in (llm, embedder, search, reading)):
+        raise ValueError("llm, embedder, search, and reading must be mappings")
     pairs = {
         "db": doc.get("db"),
         "llm_provider": llm.get("provider"),
@@ -238,6 +249,8 @@ def from_document(doc: Any) -> UISettings:
         "judge_selection": doc.get("judge_selection"),
         "search_provider": search.get("provider"),
         "search_max_results": search.get("max_results"),
+        "reading_max_units": reading.get("max_units"),
+        "reading_max_windows": reading.get("max_windows"),
         "recent": doc.get("recent"),
     }
     return UISettings.model_validate({k: v for k, v in pairs.items() if v is not None})

@@ -71,7 +71,9 @@ class MechanismRecord(BaseModel):
         return [k for k in keys if self.spec.get(k) != other.spec.get(k)]
 
 
-def mechanism_spec(library: ExperienceLibrary) -> dict[str, Any]:
+def mechanism_spec(library: ExperienceLibrary | Any) -> dict[str, Any]:
+    """The configuration of ``library``: a library, or its settings with the same attribute
+    names (to compute a revision's id before building it)."""
     from agentexp.maintenance.policy import MaintenancePolicy
 
     return {

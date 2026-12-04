@@ -39,6 +39,7 @@ from agentexp.evaluation.review import (
 from agentexp.io.documents import (
     Document,
     DocumentError,
+    ReadLimitError,
     document_info,
     fetch_url,
     is_reading,
@@ -56,14 +57,17 @@ from agentexp.io.skills import (
 )
 from agentexp.io.trajectories import from_anthropic_messages, from_openai_messages
 from agentexp.library import ExperienceLibrary
-from agentexp.llm.base import LLM, complete, embedder_name
+from agentexp.llm.base import LLM, LLMError, complete, embedder_name
 from agentexp.maintenance.policy import MaintenancePlan
 from agentexp.model import (
     Cost,
     ExperienceUnit,
+    Feedback,
+    Form,
     Project,
     Review,
     Session,
+    Status,
     Trajectory,
     new_id,
     utcnow,
@@ -77,6 +81,8 @@ from agentexp.web.settings import (
     EMBEDDER_KEYS,
     LLM_DEFAULTS,
     LLM_KEYS,
+    MAX_READ_CALLS,
+    MAX_READ_UNITS,
     SEARCH_KEYS,
     Factory,
     Runtime,
@@ -118,6 +124,10 @@ class CompareIn(BaseModel):
     A session's own project overrides ``project``."""
     project: str | None = None
     """The project the request is made in; its experience ranks first."""
+    staged: bool = False
+    """Name the decisions the task turns on first and search experience by them, then check
+    the answer with experience against it and revise (``AnswerAgent.analyze`` and
+    ``answer_checked``). The answers without experience and with web search are unchanged."""
 
 
 class ProjectIn(BaseModel):
@@ -203,7 +213,9 @@ class DocumentIn(Tracked):
     focus: str = ""
     task_family: str | None = None
     project: str | None = None
-    max_units: int = Field(default=12, ge=1, le=30)
+    max_units: int | None = Field(default=None, ge=1, le=MAX_READ_UNITS)
+    max_windows: int | None = Field(default=None, ge=1, le=MAX_READ_CALLS)
+    """Not given: the reading limits of the settings."""
     review: bool = True
     maintain: bool = True
 
@@ -254,7 +266,9 @@ class SkillLearnIn(Tracked):
     focus: str = ""
     task_family: str | None = None
     project: str | None = None
-    max_units: int = Field(default=12, ge=1, le=30)
+    max_units: int | None = Field(default=None, ge=1, le=MAX_READ_UNITS)
+    max_windows: int | None = Field(default=None, ge=1, le=MAX_READ_CALLS)
+    """Not given: the reading limits of the settings."""
     review: bool = True
     maintain: bool = True
 
@@ -266,10 +280,16 @@ class SkillLearnIn(Tracked):
         return SkillBundle(self.files, self.location, self.folder)
 
 
+class ReadingLimitsIn(BaseModel):
+    max_units: int | None = Field(default=None, ge=1, le=MAX_READ_UNITS)
+    max_windows: int | None = Field(default=None, ge=1, le=MAX_READ_CALLS)
+
+
 class SettingsIn(BaseModel):
     settings: UISettings
     api_keys: dict[str, str] = Field(default_factory=dict)
-    """Entered on the page; set in this process only and never returned or saved."""
+    """Entered on the page; set in this process and saved to the ``.env`` file next to the
+    settings (never to the settings file), and never returned."""
     reindex: bool = False
 
 
@@ -463,6 +483,27 @@ def create_app(
                 }
             )
 
+    @app.post("/api/settings/reading")
+    def put_reading_limits(body: ReadingLimitsIn) -> JSONResponse:
+        """Change only the reading limits and save them; the library and model stay open."""
+        if factory is None:
+            raise HTTPException(403, "settings are read-only when the app is embedded")
+        update = {
+            f"reading_{name}": value
+            for name, value in body.model_dump().items()
+            if value is not None
+        }
+        with lock:
+            rt.settings = rt.settings.model_copy(update=update)
+            settings = rt.settings
+        note = None
+        try:
+            save_settings(settings, config_file)
+        except OSError as exc:  # applied anyway; the page says it was not saved
+            note = f"not saved: {exc}"
+        with lock:
+            return respond({**settings_view(), "note": note})
+
     @app.post("/api/settings/test")
     def test_model(body: SettingsIn) -> JSONResponse:
         """One short call to the model the settings name, to check provider, model, and key."""
@@ -473,7 +514,8 @@ def create_app(
                 try:
                     reply = complete(llm, "Reply with the single word OK.")
                 except Exception as exc:  # provider errors: auth, network, unknown model
-                    error = _scrub(f"{type(exc).__name__}: {exc}", body.api_keys)
+                    raw = str(exc) if isinstance(exc, LLMError) else f"{type(exc).__name__}: {exc}"
+                    error = _scrub(raw, body.api_keys)
                     return respond({"ok": False, "error": error[:500]})
         except SettingsError as exc:
             message = _scrub(str(exc), body.api_keys)
@@ -528,10 +570,16 @@ def create_app(
             else:
                 project = project_ref(body.project)
         context = Context(project=project)
+        points: list[str] = []
+        analysis_cost = Cost()
+        if body.staged:
+            with lock:
+                agent = rt.agent
+            points, analysis_cost = agent.analyze(body.task)
         with lock:
-            inspection = rt.library.consult_inspected(body.task, context=context)
+            inspection = rt.library.consult_inspected(body.task, context=context, points=points)
             guidance = inspection.guidance
-            event = rt.library.store.get_usage(guidance.usage_id)
+            event = rt.library.store.get_usage(guidance.usage_id) if guidance.usage_id else None
             supplied_units = [rt.library.get(i.unit_id) for i in guidance.items]
             suggested = _common_family([u for u in supplied_units if u])
             excluded = [
@@ -543,7 +591,11 @@ def create_app(
         rendered_guidance = guidance.render() or None
         with ThreadPoolExecutor(max_workers=3) as pool:
             left_fut = pool.submit(agent.answer, body.task)
-            right_fut = pool.submit(agent.answer, body.task, rendered_guidance)
+            right_fut = pool.submit(
+                agent.answer_checked if body.staged else agent.answer,
+                body.task,
+                rendered_guidance,
+            )
             web_fut = (
                 pool.submit(
                     agent.answer_with_search, searcher, body.task, rendered_guidance, max_results
@@ -554,33 +606,46 @@ def create_app(
             left = left_fut.result()
             right = right_fut.result()
             lookup, web = web_fut.result() if web_fut is not None else (None, None)
+        right.cost = right.cost + analysis_cost
+        # The units the answer says it relied on; without its say, every supplied unit counts.
+        applied = (
+            None
+            if right.applied is None
+            else [
+                guidance.items[n - 1].unit_id for n in right.applied if n <= len(guidance.items)
+            ]
+        )
         compare_id = new_id("cmp")
         data = {
             "id": compare_id,
-                "task": body.task,
-                "suggested_family": suggested,
-                "left": _answer(left),
-                "right": {
-                    **_answer(right),
-                    "guidance": _guidance(guidance),
-                    "consult_cost": event.cost.model_dump() if event and event.cost else None,
-                    "funnel": {
-                        "retrieved": len(event.retrieved) if event else 0,
-                        "selected": len(event.selected) if event else 0,
-                        "supplied": len(guidance.items),
-                        "excluded": excluded,
-                    },
+            "task": body.task,
+            "suggested_family": suggested,
+            "left": _answer(left),
+            "right": {
+                **_answer(right),
+                "guidance": _guidance(guidance),
+                "consult_cost": event.cost.model_dump() if event and event.cost else None,
+                "staged": body.staged,
+                "points": points,
+                "revised": right.revised,
+                "applied": applied,
+                "funnel": {
+                    "retrieved": len(event.retrieved) if event else 0,
+                    "selected": len(event.selected) if event else 0,
+                    "supplied": len(guidance.items),
+                    "excluded": excluded,
                 },
-                "web": (
-                    {
-                        **_answer(web),
-                        "search": _lookup(lookup, getattr(searcher, "name", None)),
-                        "supplied": len(guidance.items),
-                    }
-                    if web is not None and lookup is not None
-                    else None
-                ),
-            }
+            },
+            "web": (
+                {
+                    **_answer(web),
+                    "search": _lookup(lookup, getattr(searcher, "name", None)),
+                    "supplied": len(guidance.items),
+                }
+                if web is not None and lookup is not None
+                else None
+            ),
+        }
         answers = {"left": _answer(left), "right": _answer(right)}
         if web is not None:
             answers["web"] = _answer(web)
@@ -600,6 +665,7 @@ def create_app(
                     "answers": answers,
                     "usage_id": guidance.usage_id,
                     "supplied": guidance.unit_ids(),
+                    "applied": applied,
                     "judgements": {},
                     "verdicts": {side: {} for side in answers},
                     "learned": None,
@@ -635,10 +701,11 @@ def create_app(
             verdicts[source] = success
             s["judgements"][body.side]["conflict"] = len(set(verdicts.values())) > 1
             if body.side == "right" and s["usage_id"]:
+                applied = s.get("applied")
                 rt.library.record_outcome(
                     s["usage_id"],
                     outcome="success" if success else "failure",
-                    applied=s["supplied"],
+                    applied=s["supplied"] if applied is None else applied,
                 )
             payload = {"side": body.side, **s["judgements"][body.side], "cost": cost.model_dump()}
             save_session(sess)
@@ -666,7 +733,7 @@ def create_app(
                     "success" if judged["success"] else "failure",
                     feedback=judged["feedback"],
                     feedback_source=judged["source"],
-                    task_family=body.task_family or s.get("family"),
+                    task_family=body.task_family or None,
                     attempt_group=body.compare_id,
                     tags=[f"web:{side}"],
                     project=sess.project,
@@ -694,7 +761,7 @@ def create_app(
     def add_trajectory(body: TrajectoryIn) -> JSONResponse:
         try:
             trajectory = _parse_trajectory(body)
-        except (ValueError, TypeError) as exc:
+        except (ValueError, TypeError, AttributeError) as exc:  # malformed JSON or messages
             raise HTTPException(422, f"could not read the trajectory: {exc}") from exc
         with lock:
             project = project_ref(body.project)
@@ -728,10 +795,20 @@ def create_app(
                     project=project,
                     focus=body.focus,
                     task_family=body.task_family or None,
-                    max_units=body.max_units,
+                    max_units=body.max_units or rt.settings.reading_max_units,
+                    max_windows=body.max_windows or rt.settings.reading_max_windows,
                     review=body.review,
                     progress=report,
                 )
+            except ReadLimitError as exc:
+                detail = {
+                    "code": "read_limit",
+                    "message": str(exc),
+                    "needed": exc.needed,
+                    "limit": exc.limit,
+                    "max": MAX_READ_CALLS,
+                }
+                raise HTTPException(422, detail) from exc
             except DocumentError as exc:
                 raise HTTPException(422, str(exc)) from exc
             imported: list[ExperienceUnit] = []
@@ -899,14 +976,14 @@ def create_app(
 
     @app.get("/api/units")
     def units(
-        status: str | None = None,
-        form: str | None = None,
+        status: Status | None = None,
+        form: Form | None = None,
         family: str | None = None,
         q: str | None = None,
         project: str | None = None,
     ) -> JSONResponse:
         with lock:
-            found = rt.library.units(status=status or None, form=form or None)
+            found = rt.library.units(status=status, form=form)
         found = _in_project(found, project)
         if family:
             found = [u for u in found if u.task_family == family]
@@ -925,6 +1002,8 @@ def create_app(
             if "error" in shown:
                 raise HTTPException(404, shown["error"])
             u = rt.library.get(unit_id)
+            if u is None:  # show() found it under the same lock
+                raise HTTPException(404, f"no unit {unit_id}")
             gain = rt.library.utility_gain(unit_id)
             utility = rt.library.utility(unit_id)
             shown["history"] = [
@@ -1014,9 +1093,12 @@ def create_app(
                 raise HTTPException(404, f"no project {project_id}")
             updates: dict[str, Any] = {"updated_at": utcnow()}
             if body.name is not None:
-                if not body.name.strip():
+                name = body.name.strip()
+                if not name:
                     raise HTTPException(422, "a project needs a name")
-                updates["name"] = body.name.strip()
+                if any(p.name == name and p.id != project_id for p in rt.library.projects()):
+                    raise HTTPException(422, f"a project named {name!r} exists")
+                updates["name"] = name
             if body.description is not None:
                 updates["description"] = body.description.strip()
             if body.path is not None:
@@ -1085,7 +1167,7 @@ def create_app(
         return respond({"deleted": session_id})
 
     @app.post("/api/search")
-    def search(body: SearchIn) -> JSONResponse:
+    def search_library(body: SearchIn) -> JSONResponse:
         with lock:
             context = Context(project=project_ref(body.project))
             inspection = rt.library.inspect(body.query, context=context)
@@ -1530,7 +1612,7 @@ def _summary(u: ExperienceUnit, review: Review | None = None) -> dict[str, Any]:
 
 def _source_kind(u: ExperienceUnit) -> str:
     src = u.source or ""
-    if src.startswith("skill:") or src.startswith("skills:"):
+    if src.startswith(("skill:", "skills:")):
         return "skill"
     if src.startswith("doc:"):
         return "document"
@@ -1741,8 +1823,6 @@ def _parse_trajectory(body: TrajectoryIn) -> Trajectory:
     if body.project:
         updates["project"] = body.project
     if body.feedback.strip():
-        from agentexp.model import Feedback
-
         updates["feedback"] = [
             *trajectory.feedback,
             Feedback(source="human", text=body.feedback.strip()),

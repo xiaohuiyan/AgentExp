@@ -38,6 +38,7 @@ async function api(path, body, method) {
       : raw.trim().slice(0, 200) || response.statusText || `HTTP ${response.status}`;
     const error = new Error(message);
     error.code = detail && detail.code;
+    error.detail = detail;
     throw error;
   }
   return data;
@@ -170,17 +171,18 @@ function renderBlocks(text) {
 }
 
 function renderText(text) {
+  // Each fence adds a capture (the rest of its line), so the parts repeat in fours:
+  // prose, opening fence's language, code, closing fence's trailing text.
   const parts = String(text || "").split(/```([^\n]*)\n?/);
   const out = document.createDocumentFragment();
-  for (let i = 0; i < parts.length; i += 2) {
-    const prose = parts[i];
-    if (prose && prose.trim()) out.append(renderBlocks(prose));
+  for (let i = 0; i < parts.length; i += 4) {
+    const prose = (i > 0 ? parts[i - 1] : "") + parts[i];
+    if (prose.trim()) out.append(renderBlocks(prose));
     if (i + 2 < parts.length) {
       const code = parts[i + 2].replace(/\n$/, "");
       out.append(h("div", { class: "code-block" },
         h("button", { class: "ghost small code-copy", type: "button", onclick: () => copyText(code) }, t("common.copy")),
         h("pre", {}, code)));
-      i += 1; // skip language capture group; next loop += 2 lands on following prose
     }
   }
   return out;
@@ -292,6 +294,7 @@ async function runCompare() {
   try {
     turn.data = await api("/api/compare", {
       task, session_id: state.session.id, project: state.session.project,
+      staged: $("#cmp-staged").checked,
     });
     $("[data-learn-family]", turn.el).value = turn.data.suggested_family || "";
     if (!state.session.id) {
@@ -562,12 +565,6 @@ async function deleteProject() {
 function renderTurn(turn) {
   const el = turn.el;
   $("[data-task]", el).textContent = turn.task;
-  const refEl = $("[data-ref]", el);
-  if (refEl) {
-    const refText = (turn.reference || "").trim();
-    refEl.classList.toggle("hidden", !refText);
-    refEl.textContent = refText ? `${t("compare.reference")}: ${refText}` : "";
-  }
   const d = turn.data;
   $("[data-pending]", el).classList.toggle("hidden", Boolean(d || turn.error));
   if (turn.error) {
@@ -613,6 +610,8 @@ function renderGuidance(turn) {
   $("[data-tool-meta]", box).textContent = [
     `${t("compare.retrieved")} ${f.retrieved} → ${t("compare.selected")} ${f.selected} → ${t("compare.supplied")} ${f.supplied}`,
     right.consult_cost ? `${fmt(right.consult_cost.seconds * 1000, 0)} ms` : "",
+    right.applied ? t("compare.applied", { n: right.applied.length }) : "",
+    right.revised === true ? t("compare.revised") : right.revised === false ? t("compare.unrevised") : "",
   ].filter(Boolean).join(" · ");
   $("[data-funnel]", box).replaceChildren(
     h("span", { class: "step" }, `${t("compare.retrieved")} ${f.retrieved}`), "→",
@@ -625,7 +624,9 @@ function renderGuidance(turn) {
     h("div", { class: "text" }, item.text),
     h("div", { class: "sub" }, `${t("col.when")}: ${item.when} · ${t("col.reliability")} ${fmt(item.reliability)}`),
     item.open_checks.length ? h("div", { class: "sub" }, `⚑ ${item.open_checks.join("; ")}`) : "")));
-  $("[data-rendered]", box).textContent = g.rendered || "—";
+  $("[data-rendered]", box).textContent = right.points && right.points.length
+    ? `${t("compare.points")}:\n${right.points.map((p) => `- ${p}`).join("\n")}\n\n${g.rendered || "—"}`
+    : g.rendered || "—";
   const excluded = f.excluded || [];
   $("[data-excluded]", box).replaceChildren(excluded.length ? h("details", { class: "raw" },
     h("summary", {}, `${t("compare.excluded")} (${excluded.length})`),
@@ -1191,11 +1192,6 @@ async function reviewExperience() {
 
 // --- library -----------------------------------------------------------------------------
 
-function projectBadge(u) {
-  if (u.project) return badge(`▣ ${projectName(u.project)}`, "scope-project");
-  return state.projects.length ? badge(t("project.general"), "scope-general") : "";
-}
-
 async function loadLibrary() {
   const params = new URLSearchParams();
   for (const [key, id] of [["status", "lib-status"], ["form", "lib-form"], ["project", "lib-project"], ["family", "lib-family"], ["q", "lib-q"]]) {
@@ -1350,10 +1346,6 @@ async function rescopeUnit(id, select) {
   if (state.tab === "library") loadLibrary();
 }
 
-function isDocumentUnit(u) {
-  return (u.source || "").startsWith("doc:");
-}
-
 function renderEvidence(e) {
   const [start, end] = e.step_span || [0, e.steps.length - 1];
   if (e.document) return renderPassages(e, start, end);
@@ -1418,8 +1410,15 @@ async function learnDocument() {
     body.data_base64 = await fileAsBase64(file);
   }
   if ((kind === "text" && !body.text.trim()) || (kind === "url" && !body.url)) return toast(t("reading.needInput"), true);
+  $("#rd-limit").replaceChildren();
+  $("#rd-limit").classList.add("hidden");
+  let limit = null;
   const data = await withProgress($("#rd-progress"), (id) =>
-    busy($("#rd-run"), () => api("/api/documents", { ...body, progress_id: id }), $("#rd-note")));
+    busy($("#rd-run"), () => api("/api/documents", { ...body, progress_id: id }).catch((err) => {
+      if (err.code === "read_limit") limit = err.detail;
+      throw err;
+    }), $("#rd-note")));
+  if (limit) return offerReadLimit(limit);
   if (!data) return;
   state.reading = data;
   renderReadingResult();
@@ -1461,6 +1460,38 @@ function renderFormedUnit(u, i) {
         const [start, end] = e.step_span || [0, 0];
         return renderPassages(e, start, end);
       }))) : "");
+}
+
+// The document needs more model calls than the settings allow: say so, and offer to raise
+// the setting to what it needs and read again, or to open the settings.
+function offerReadLimit({ needed, limit, max }) {
+  $("#rd-note").textContent = "";
+  $("#rd-note").classList.remove("error");
+  const box = $("#rd-limit");
+  const fits = needed <= max;
+  const openSettings = () => {
+    showTab("settings");
+    const input = $("#st-read-calls");
+    if (fits && !input.disabled) { input.value = needed; markDirty(); }
+    input.focus();
+  };
+  const raise = async (button) => {
+    const done = await busy(button, () => api("/api/settings/reading", { max_windows: needed }));
+    if (!done) return;
+    state.settings = done;
+    $("#st-read-calls").value = needed;  // other unsaved edits on the settings page stay
+    toast(t("reading.limitRaised", { n: needed }));
+    learnDocument();
+  };
+  box.replaceChildren(
+    h("span", {}, t(fits ? "reading.overLimit" : "reading.overMax", { needed, limit, max })),
+    h("div", { class: "actions" },
+      fits && (!state.settings || state.settings.editable)
+        ? h("button", { class: "small primary", onclick: (e) => raise(e.currentTarget) },
+          t("reading.raiseAndRead", { n: needed }))
+        : "",
+      h("button", { class: "small", onclick: openSettings }, t("reading.openSettings"))));
+  box.classList.remove("hidden");
 }
 
 function renderReadingResult() {
@@ -2114,6 +2145,8 @@ function fillSettings() {
   $("#st-judge-selection").checked = s.judge_selection;
   $("#st-search-provider").value = s.search_provider || "";
   $("#st-search-results").value = s.search_max_results;
+  $("#st-read-units").value = s.reading_max_units;
+  $("#st-read-calls").value = s.reading_max_windows;
   $("#st-search-key").value = "";
   $("#st-llm-key").value = "";
   $("#st-emb-key").value = "";
@@ -2183,6 +2216,10 @@ function settingsBody(reindex = false) {
   const searchKey = data.search_providers[$("#st-search-provider").value];
   if (searchKey && $("#st-search-key").value.trim()) keys[searchKey] = $("#st-search-key").value.trim();
   const results = Math.round(Number($("#st-search-results").value));
+  const within = (el, max, fallback) => {
+    const n = Math.round(Number($(el).value));
+    return n >= 1 && n <= max ? n : fallback;
+  };
   return {
     settings: {
       ...data.settings,
@@ -2197,6 +2234,8 @@ function settingsBody(reindex = false) {
       judge_selection: $("#st-judge-selection").checked,
       search_provider: $("#st-search-provider").value,
       search_max_results: results >= 1 && results <= 10 ? results : 5,
+      reading_max_units: within("#st-read-units", 100, data.settings.reading_max_units),
+      reading_max_windows: within("#st-read-calls", 200, data.settings.reading_max_windows),
     },
     api_keys: keys,
     reindex,

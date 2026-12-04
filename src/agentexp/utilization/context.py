@@ -37,6 +37,10 @@ class Query(BaseModel):
     next_action: str | None = None
     """The action the agent is about to take, when it consults before acting: a pitfall is
     found by what the agent is about to do, not by the task it is doing."""
+    points: list[str] = Field(default_factory=list)
+    """The decisions the task turns on, when they are known before acting (for example from
+    a short analysis of a question): experience acts on a decision, not on the topic of the
+    task, so each point is searched as a focus of its own."""
 
     @classmethod
     def from_history(
@@ -61,7 +65,7 @@ class Query(BaseModel):
 
     def text(self) -> str:
         parts = [self.task, self.subgoal or "", self.next_action or "", *self.symptoms]
-        parts.append(self.help or "")
+        parts.extend([self.help or "", *self.points])
         return "\n".join(p for p in parts if p)
 
     def focus_text(self) -> str:

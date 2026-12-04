@@ -5,7 +5,7 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
-from typing import Literal
+from typing import Literal, TypeGuard
 
 from agentexp.llm.base import Embedder, embed
 from agentexp.model import ExperienceUnit, RelationType
@@ -61,7 +61,9 @@ class Retriever:
     When the query has a focus (subgoal, symptoms, a request for help), the focus decides and
     the task counts at ``context_weight``: the task is the same for every consultation of an
     episode, and at full weight it would hand every step the same units. Without a focus the
-    task counts in full."""
+    task counts in full. Each of the query's decision points (``Query.points``) is searched
+    as a focus of its own and fused with the others, so a unit that bears on one decision is
+    not outweighed by the words of the rest."""
 
     def __init__(
         self,
@@ -100,17 +102,24 @@ class Retriever:
         self.project = project
         self.scope_weights = scope_weights
 
-    def _usable(self, unit: ExperienceUnit | None) -> bool:
+    def _usable(self, unit: ExperienceUnit | None) -> TypeGuard[ExperienceUnit]:
         if unit is None or unit.id in self.exclude:
             return False
         return unit.status == "admitted" or unit.id in self.include
 
     def retrieve(self, query: Query) -> list[Candidate]:
         focus = query.focus_text()
-        texts = [(focus, 1.0), (query.task, self.context_weight)] if focus else [(query.task, 1.0)]
+        foci = [focus, *query.points] if focus else list(query.points)
+        texts = (
+            [*((text, 1.0) for text in foci), (query.task, self.context_weight)]
+            if foci
+            else [(query.task, 1.0)]
+        )
         texts = [(text, weight) for text, weight in texts if text.strip() and weight > 0]
         if texts and self.embedder is not None:
-            vectors: list[list[float] | None] = embed(self.embedder, [text for text, _ in texts])
+            vectors: list[list[float] | None] = [
+                *embed(self.embedder, [text for text, _ in texts])
+            ]
         else:
             vectors = [None] * len(texts)
         fused: dict[str, float] = {}
@@ -189,7 +198,9 @@ class Retriever:
     def _neighbors(self, unit_id: str) -> dict[str, RelationType]:
         """Related units to expand to, with the relation reaching them. ``alternative_to``
         holds both ways; the others are followed from source to target."""
-        found = {r.dst: r.type for r in self.store.relations(unit_id, types=self.expand_types)}
+        found: dict[str, RelationType] = {
+            r.dst: r.type for r in self.store.relations(unit_id, types=self.expand_types)
+        }
         if "alternative_to" in self.expand_types:
             for r in self.store.relations(unit_id, types=["alternative_to"], direction="in"):
                 found.setdefault(r.src, r.type)

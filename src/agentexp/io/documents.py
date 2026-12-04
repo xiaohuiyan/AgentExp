@@ -29,6 +29,18 @@ class DocumentError(ValueError):
     """The document could not be read."""
 
 
+class ReadLimitError(DocumentError):
+    """The document needs more model calls to read than allowed."""
+
+    def __init__(self, needed: int, limit: int) -> None:
+        super().__init__(
+            f"the document needs {needed} model calls to read (limit {limit}); "
+            f"raise the limit to at least {needed} or pass a shorter excerpt"
+        )
+        self.needed = needed
+        self.limit = limit
+
+
 @dataclass
 class Document:
     title: str
@@ -190,7 +202,8 @@ def segment(text: str, max_chars: int = 1200) -> list[tuple[str, str]]:
 def _split_long(block: str, max_chars: int) -> list[str]:
     if len(block) <= max_chars:
         return [block]
-    sentences = re.split(r"(?<=[.!?。！？])\s+", block)
+    # CJK sentence ends are not followed by a space, so they split without one.
+    sentences = [s for s in re.split(r"(?<=[.!?])\s+|(?<=[。！？])\s*", block) if s]
     pieces: list[str] = []
     current = ""
     for sentence in sentences:
@@ -200,11 +213,12 @@ def _split_long(block: str, max_chars: int) -> list[str]:
                 current = ""
             pieces.append(sentence[:max_chars])
             sentence = sentence[max_chars:]
-        if current and len(current) + 1 + len(sentence) > max_chars:
+        joiner = "" if current.endswith(("。", "！", "？")) else " "
+        if current and len(current) + len(joiner) + len(sentence) > max_chars:
             pieces.append(current)
             current = sentence
         else:
-            current = f"{current} {sentence}".strip()
+            current = f"{current}{joiner}{sentence}" if current else sentence
     if current:
         pieces.append(current)
     return pieces
