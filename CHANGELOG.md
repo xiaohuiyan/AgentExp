@@ -6,6 +6,8 @@
   `settings.yaml`, and `agentexp ui` reads the API keys in it at start-up.
 - `settings.yaml` holds one machine's setup and is no longer tracked in the repository.
 - Each package under `src/agentexp/` has a README describing its part of the design.
+- `docs/packs/agentExp-paper.jsonl` now holds 231 deduplicated units from the survey (was 40),
+  including passages the earlier readings left out.
 - The CLI and the web UI default to the `auto` embedder: a library keeps the embedder it was
   indexed with, and a new one uses Aliyun's Qwen embedding model when `DASHSCOPE_API_KEY` is
   set, else BM25. A library opened in Python still has no embedder unless given one.

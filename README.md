@@ -249,16 +249,16 @@ procedural experience ([`examples/02_import_skills.py`](examples/02_import_skill
 libraries; imported units re-enter as candidates. By default maintenance defers a pack's units
 until a paired or collection check supports them; trust a pack you know with
 `MaintenancePolicy(trust_packs=True)` (on the command line, `agentexp maintain --trust-packs`).
-For example, [`docs/packs/agentExp-paper.jsonl`](docs/packs/agentExp-paper.jsonl) holds 40
-units (in Chinese) that a model learned from reading the survey:
+For example, [`docs/packs/agentExp-paper.jsonl`](docs/packs/agentExp-paper.jsonl) holds 231
+units (in Chinese) that a model learned from reading the survey, deduplicated:
 
 ```python
 from agentexp import Context, ExperienceLibrary
 from agentexp.maintenance import MaintenancePolicy
 
 lib = ExperienceLibrary.open("exp.db", policy=MaintenancePolicy(trust_packs=True))
-lib.import_pack("docs/packs/agentExp-paper.jsonl")   # {'unit': 40, 'trajectory': 1, ...}
-lib.maintain()                                       # admits the 40 units
+lib.import_pack("docs/packs/agentExp-paper.jsonl")   # {'unit': 231, 'trajectory': 2, ...}
+lib.maintain()                                       # admits the 231 units
 guidance = lib.utilize("判断一条信息是否值得作为经验存入库中", [], Context())
 print(guidance.render() if guidance else "no matching experience")
 ```
