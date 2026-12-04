@@ -100,6 +100,8 @@ from agentexp.web.settings import (
 )
 
 STATIC = Path(__file__).parent / "static"
+# The page has no build step and no hashed file names: the browser revalidates every load.
+NO_CACHE = {"Cache-Control": "no-cache"}
 SESSION_TITLE_CHARS = 60
 MAX_JOBS = 20
 MAX_TEXT_CHARS = 2_000_000
@@ -421,7 +423,7 @@ def create_app(
 
     @app.get("/")
     def index() -> FileResponse:
-        return FileResponse(STATIC / "index.html")
+        return FileResponse(STATIC / "index.html", headers=NO_CACHE)
 
     def settings_view() -> dict[str, Any]:
         db = rt.settings.db
@@ -1417,7 +1419,15 @@ def create_app(
 
     register_maintenance_routes(app, rt, lock, tracked, respond)
 
-    app.mount("/static", StaticFiles(directory=STATIC), name="static")
+    class RevalidatedStatic(StaticFiles):
+        """Static files the browser must revalidate (a cheap 304), so an upgrade shows at once."""
+
+        def file_response(self, *args: Any, **kwargs: Any) -> Any:
+            response = super().file_response(*args, **kwargs)
+            response.headers.update(NO_CACHE)
+            return response
+
+    app.mount("/static", RevalidatedStatic(directory=STATIC), name="static")
     return app
 
 
