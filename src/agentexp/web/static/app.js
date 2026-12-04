@@ -616,6 +616,13 @@ function renderGuidance(turn) {
     h("span", { class: "step" }, `${t("compare.retrieved")} ${f.retrieved}`), "→",
     h("span", { class: "step" }, `${t("compare.selected")} ${f.selected}`), "→",
     h("span", { class: "step" }, `${t("compare.supplied")} ${f.supplied}`));
+  const traceBox = $("[data-trace]", box);
+  traceBox.classList.toggle("hidden", !right.trace);
+  $("[data-legacy]", box).classList.toggle("hidden", Boolean(right.trace));
+  if (right.trace) {
+    traceBox.replaceChildren(...renderTrace(right.trace, g));
+    return;
+  }
   $("[data-items]", box).replaceChildren(...g.items.map((item) => h("div", { class: "item" },
     h("div", {}, badge(t(`form.${item.form}`), "accent"),
       state.projects.length && item.scope ? badge(t(`scope.${item.scope}`), `scope-${item.scope}`) : "",
@@ -634,6 +641,108 @@ function renderGuidance(turn) {
       h("div", {}, badge(t("retrieval.excluded"), "excluded"), unitLink(x.unit_id)),
       h("div", { class: "sub" }, x.reason),
       h("div", { class: "text" }, short(x.text, 220))))) : "");
+}
+
+// The consultation of one turn, step by step: trigger, (staged) decision points, query,
+// retrieval, selection, adaptation, the prompt text, and what the answer made of it.
+function renderTrace(tr, g) {
+  const ms = (cost) => (cost ? `${fmt(cost.seconds * 1000, 0)} ms` : "");
+  const step = (n, title, summary, body, open = false) => h("li", { class: "trace-step" },
+    h("details", { open },
+      h("summary", {}, h("span", { class: "trace-n" }, n), h("span", { class: "trace-title" }, title),
+        h("span", { class: "trace-sum" }, summary)),
+      h("div", { class: "trace-body" }, body)));
+  const unitCell = (u) => h("div", {},
+    h("div", { class: "unit-title" }, u.title || u.unit_id),
+    h("div", { class: "sub" }, badge(t(`form.${u.form}`), "plain"),
+      u.scope ? badge(t(`scope.${u.scope}`), `scope-${u.scope}`) : "", unitLink(u.unit_id)));
+  const outcomeBadge = (o) => badge(t(`retrieval.${o}`), o === "selected" ? "selected" : o === "excluded" ? "excluded" : "plain");
+  const statusBadge = (s) => badge(t(`trace.check.${s}`), s === "supported" ? "good" : s === "contradicted" ? "bad" : "flag");
+  const steps = [];
+  let n = 0;
+
+  steps.push(step(++n, t("trace.trigger"), t(`trace.trigger.${tr.trigger}`),
+    h("p", { class: "muted" }, t("trace.triggerHint"))));
+
+  const a = tr.analysis || {};
+  if (a.staged) {
+    steps.push(step(++n, t("trace.analysis"),
+      a.points.length ? t("trace.pointsN", { n: a.points.length }) : t("trace.pointsNone"),
+      [a.points.length ? h("ol", { class: "plain-list" }, a.points.map((p) => h("li", {}, p)))
+        : h("p", { class: "muted" }, t("trace.pointsNoneHint")),
+       a.cost ? h("div", { class: "sub" }, `${tokens(a.cost)} ${t("meta.tokens")} · ${ms(a.cost)}`) : ""]));
+  }
+
+  const q = tr.query;
+  steps.push(step(++n, t("trace.query"), q.project ? t("trace.inProject") : t("trace.noProject"),
+    h("dl", { class: "kv" },
+      h("dt", {}, t("compare.task")), h("dd", {}, q.task),
+      q.points.length ? [h("dt", {}, t("compare.points")), h("dd", {}, q.points.join(" · "))] : "",
+      h("dt", {}, t("trace.scope")), h("dd", {}, q.project ? t("trace.scopeProject") : t("trace.scopeGeneral")))));
+
+  const r = tr.retrieval;
+  steps.push(step(++n, t("trace.retrieval"),
+    [t("trace.candidatesN", { n: r.count }), r.searches > 1 ? t("trace.searchedAgain") : ""].filter(Boolean).join(" · "),
+    r.candidates.length
+      ? table(["#", t("col.guidance"), t("col.source"), t("col.score"), t("trace.relevance"), t("col.outcome")],
+        r.candidates.map((c, i) => h("tr", {},
+          h("td", { class: "num" }, i + 1), h("td", {}, unitCell(c)),
+          h("td", { class: "muted" }, c.source),
+          h("td", { class: "num" }, fmt(c.score, 4)), h("td", { class: "num" }, fmt(c.relevance, 2)),
+          h("td", {}, outcomeBadge(c.outcome), c.reason ? h("div", { class: "sub" }, c.reason) : ""))))
+      : h("p", { class: "muted" }, t("retrieval.none"))));
+
+  const s = tr.selection;
+  const [wRel, wRelia, wGain] = s.weights || [];
+  steps.push(step(++n, t("trace.selection"),
+    [t("trace.selectedN", { n: s.selected.length }), t("trace.excludedN", { n: s.excluded.length }),
+     s.judge ? t("trace.judge") : "", s.explored ? t("retrieval.explored") : ""].filter(Boolean).join(" · "),
+    [h("p", { class: "sub" }, t("trace.rankHint", { rel: wRel, relia: wRelia, gain: wGain, units: s.max_units, chars: s.max_chars })),
+     s.reason ? h("p", {}, badge(label("retrieval", s.decision), s.decision === "use" ? "good" : "flag"), " ", s.reason) : "",
+     s.selected.map((x, i) => h("div", { class: "item" },
+       h("div", {}, badge(`#${i + 1}`, "accent"), " ", unitCell(x)),
+       h("div", { class: "sub" }, [
+         `${t("col.score")} ${fmt(x.score, 3)}`,
+         `${t("col.reliability")} ${fmt(x.reliability)}`,
+         `${t("trace.gain")} ${fmt(x.utility)}`,
+         `${x.chars} ${t("trace.chars")}`,
+         x.source !== "match" ? x.source : "",
+       ].filter(Boolean).join(" · "),
+       x.condensed ? h("span", { class: "badge condensed", title: t("compare.condensedHint") }, t("compare.condensed")) : "",
+       x.judged ? badge(t("trace.judged"), "accent") : ""),
+       x.checks.length ? h("ul", { class: "checks" }, x.checks.map((ch) => h("li", {},
+         statusBadge(ch.status), " ", ch.condition, ch.essential ? "" : h("span", { class: "muted" }, ` (${t("trace.optional")})`)))) : "")),
+     s.excluded.length ? h("details", { class: "raw", open: !s.selected.length },
+       h("summary", {}, `${t("compare.excluded")} (${s.excluded.length})`),
+       s.excluded.map((x) => h("div", { class: "item" },
+         h("div", {}, badge(t("retrieval.excluded"), "excluded"), " ", x.title, " ", unitLink(x.unit_id)),
+         h("div", { class: "sub" }, x.reason)))) : "",
+     s.conflicts.length ? h("div", { class: "warn" }, t("trace.conflicts"), s.conflicts.map(([x, y]) => h("div", { class: "mono" }, `${x} ⟷ ${y}`))) : ""]));
+
+  const ad = tr.adaptation;
+  steps.push(step(++n, t("trace.adaptation"),
+    `${ad.adapter} · ${t("trace.suppliedN", { n: ad.items.length })} · ${ad.chars} / ${s.max_chars} ${t("trace.chars")}`,
+    ad.items.length ? table(["#", "id", t("trace.delivered"), t("trace.chars")],
+      ad.items.map((x, i) => h("tr", {},
+        h("td", { class: "num" }, i + 1), h("td", {}, unitLink(x.unit_id)),
+        h("td", {}, x.adapted ? badge(t("trace.adapted"), "accent") : x.condensed ? badge(t("compare.condensed"), "flag") : badge(t("trace.asIs"), "plain"),
+          x.repeated ? badge(t("trace.repeated"), "plain") : ""),
+        h("td", { class: "num" }, x.chars))))
+      : h("p", { class: "muted" }, ad.reason || t("compare.noGuidance"))));
+
+  const pts = q.points.length ? `${t("compare.points")}:\n${q.points.map((p) => `- ${p}`).join("\n")}\n\n` : "";
+  steps.push(step(++n, t("trace.prompt"), `${tr.prompt.chars} ${t("trace.chars")}`,
+    h("pre", { class: "block" }, g.rendered ? `${pts}${g.rendered}` : t("trace.promptNone"))));
+
+  const ans = tr.answer || {};
+  const applied = ans.applied;
+  steps.push(step(++n, t("trace.answer"),
+    [ans.error ? t("trace.answerError") : "",
+     applied ? t("compare.applied", { n: applied.length }) : g.items.length ? t("trace.appliedAll") : "",
+     ans.revised === true ? t("compare.revised") : ans.revised === false ? t("compare.unrevised") : ""].filter(Boolean).join(" · ") || "—",
+    [applied && applied.length ? h("div", {}, applied.map((id) => [unitLink(id), " "])) : "",
+     h("p", { class: "muted" }, t("trace.answerHint"))]));
+  return steps;
 }
 
 // The web search behind the third answer: its query and the pages handed to the model,

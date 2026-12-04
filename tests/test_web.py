@@ -85,6 +85,26 @@ def test_compare_answers_with_and_without_experience(seeded, lib):
     assert data["suggested_family"] == "python-test-repair"
 
 
+def test_compare_traces_each_step_of_the_consultation(seeded, lib):
+    data = seeded.post("/api/compare", json={"task": TASK}).json()
+    right = data["right"]
+    trace = right["trace"]
+    assert trace["trigger"] == "manual" and trace["analysis"]["staged"] is False
+    assert trace["query"]["task"] == TASK
+    candidates = trace["retrieval"]["candidates"]
+    assert len(candidates) == right["funnel"]["retrieved"] == trace["retrieval"]["count"]
+    assert {c["outcome"] for c in candidates} <= {"selected", "excluded", "not_reached"}
+    selected = trace["selection"]["selected"]
+    assert [s["unit_id"] for s in selected] == [i["unit_id"] for i in right["guidance"]["items"]]
+    assert all("checks" in s and "score" in s for s in selected)
+    assert len(trace["adaptation"]["items"]) == len(right["guidance"]["items"])
+    assert trace["prompt"]["chars"] == len(right["guidance"]["rendered"])
+    assert "applied" in trace["answer"]
+    # The trace is kept with the session turn, so a reload shows it again.
+    turn = seeded.get(f"/api/sessions/{data['session_id']}").json()["turns"][-1]
+    assert turn["data"]["right"]["trace"]["query"]["task"] == TASK
+
+
 def test_disagreeing_verdicts_are_flagged_and_learning_can_skip_admission(seeded, lib):
     cid = seeded.post("/api/compare", json={"task": TASK}).json()["id"]
     human = seeded.post("/api/judge", json={"compare_id": cid, "side": "left", "success": True}).json()

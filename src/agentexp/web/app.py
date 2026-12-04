@@ -56,7 +56,7 @@ from agentexp.io.skills import (
     skills_from_path,
 )
 from agentexp.io.trajectories import from_anthropic_messages, from_openai_messages
-from agentexp.library import ExperienceLibrary
+from agentexp.library import ExperienceLibrary, Inspection
 from agentexp.llm.base import LLM, LLMError, complete, embedder_name
 from agentexp.maintenance.policy import MaintenancePlan
 from agentexp.model import (
@@ -74,6 +74,8 @@ from agentexp.model import (
 )
 from agentexp.search import WebSearch
 from agentexp.utilization import Context, SituatedGuidance
+from agentexp.utilization.retrieval import scope_of
+from agentexp.utilization.selection import Selector
 from agentexp.web import seed
 from agentexp.web.agent import Answer, Lookup
 from agentexp.web.maintenance import register_maintenance_routes
@@ -588,6 +590,14 @@ def create_app(
                 {"unit_id": uid, "reason": reason, "text": _text_of(rt.library, uid)}
                 for uid, reason in inspection.selection.excluded
             ]
+            trace = _trace(
+                rt.library,
+                inspection,
+                context,
+                staged=body.staged,
+                analysis_cost=analysis_cost,
+                consult_cost=event.cost if event else None,
+            )
             agent = rt.agent
             searcher, max_results = rt.search, rt.settings.search_max_results
         rendered_guidance = guidance.render() or None
@@ -617,6 +627,7 @@ def create_app(
                 guidance.items[n - 1].unit_id for n in right.applied if n <= len(guidance.items)
             ]
         )
+        trace["answer"] = {"applied": applied, "revised": right.revised, "error": right.error}
         compare_id = new_id("cmp")
         data = {
             "id": compare_id,
@@ -637,6 +648,7 @@ def create_app(
                     "supplied": len(guidance.items),
                     "excluded": excluded,
                 },
+                "trace": trace,
             },
             "web": (
                 {
@@ -1765,6 +1777,125 @@ def _experience_overview(
         "by_family": by_family,
         "by_project": by_project,
     }
+
+
+def _trace(
+    library: ExperienceLibrary,
+    inspection: Inspection,
+    context: Context,
+    *,
+    staged: bool,
+    analysis_cost: Cost,
+    consult_cost: Cost | None,
+) -> dict[str, Any]:
+    """One consultation step by step, for the turn's trace: the query, every retrieved
+    candidate, what selection did with each and why, and what adaptation delivered. The
+    prompt text and the answer step are added by the caller."""
+    query, selection, guidance = inspection.query, inspection.selection, inspection.guidance
+    selector = Selector(library.store, **library.selector_options)
+    chosen = {s.unit.id: s for s in selection.items}
+    excluded = dict(selection.excluded)
+    delivered = {i.unit_id: i for i in guidance.items}
+
+    def unit_row(unit: ExperienceUnit) -> dict[str, Any]:
+        return {
+            "unit_id": unit.id,
+            "title": unit.title,
+            "form": unit.form,
+            "scope": scope_of(unit, context.project),
+            "reliability": unit.reliability.mean,
+        }
+
+    candidates = []
+    for c in inspection.candidates:
+        uid = c.unit.id
+        outcome = "selected" if uid in chosen else "excluded" if uid in excluded else "not_reached"
+        candidates.append(
+            {
+                **unit_row(c.unit),
+                "score": c.score,
+                "relevance": c.relevance,
+                "source": c.source,
+                "outcome": outcome,
+                "reason": excluded.get(uid),
+            }
+        )
+    selected = []
+    for s in selection.items:
+        item = delivered.get(s.unit.id)
+        selected.append(
+            {
+                **unit_row(s.unit),
+                "score": s.score,
+                "utility": s.utility,
+                "source": s.source,
+                "checks": [
+                    {"condition": ch.condition.describe(), "status": ch.status,
+                     "essential": ch.condition.essential}
+                    for ch in s.checks
+                ],
+                "condensed": s.condensed,
+                "judged": s.adapted is not None,
+                "chars": len(item.text) if item else len(s.text or s.unit.guidance_text()),
+            }
+        )
+    return {
+        "trigger": "manual",
+        "analysis": {
+            "staged": staged,
+            "points": list(query.points),
+            "cost": analysis_cost.model_dump() if staged else None,
+        },
+        "query": {
+            "task": query.task,
+            "points": list(query.points),
+            "project": context.project,
+            "text": query.text(),
+        },
+        "retrieval": {
+            "searches": selection.searches,
+            "count": len(inspection.candidates),
+            "candidates": candidates,
+        },
+        "selection": {
+            "decision": selection.decision,
+            "reason": selection.reason,
+            "explored": selection.explored,
+            "judge": selector.judge is not None,
+            "weights": list(selector.weights),
+            "max_units": selector.max_units,
+            "max_chars": selector.max_chars,
+            "selected": selected,
+            "excluded": [
+                {"unit_id": uid, "reason": reason, "title": _title_of(library, uid)}
+                for uid, reason in selection.excluded
+            ],
+            "conflicts": [list(c) for c in selection.conflicts],
+        },
+        "adaptation": {
+            "adapter": guidance.adapter,
+            "decision": guidance.decision,
+            "reason": guidance.reason,
+            "items": [
+                {
+                    "unit_id": i.unit_id,
+                    "adapted": i.adapted,
+                    "condensed": i.condensed,
+                    "repeated": i.repeated,
+                    "chars": len(i.text),
+                }
+                for i in guidance.items
+            ],
+            "chars": sum(len(i.text) for i in guidance.items),
+        },
+        "prompt": {"chars": len(guidance.render())},
+        "cost": consult_cost.model_dump() if consult_cost else None,
+    }
+
+
+def _title_of(library: ExperienceLibrary, unit_id: str) -> str:
+    unit = library.get(unit_id)
+    return unit.title if unit else unit_id
 
 
 def _guidance(g: SituatedGuidance) -> dict[str, Any]:
