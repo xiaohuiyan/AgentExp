@@ -41,6 +41,8 @@ class GuidanceItem(BaseModel):
     """A judge already checked the conditions against this request."""
     scope: Literal["project", "general", "other"] = "general"
     """The unit's project relative to the request's (see ``scope_of``)."""
+    condensed: bool = False
+    """Supplied without its decision reasoning (see ``Selected.condensed``)."""
 
 
 class SituatedGuidance(BaseModel):
@@ -119,6 +121,7 @@ def _item(selected: Selected) -> GuidanceItem:
         adapted=selected.adapted is not None,
         judged=selected.adapted is not None,
         scope=selected.scope,
+        condensed=selected.condensed,
     )
 
 

@@ -87,10 +87,19 @@ The library separates the survey's four lifecycle functions:
 
 | Function | Package | Calls |
 |---|---|---|
-| Formation | `agentexp.formation` | `lib.form()`; precedent, corrective, procedure, reflective, contrastive, and generalizing formers; `lib.learn_from_document()` reads an article or paper |
-| Organization | `agentexp.organization` | automatic: index keys and typed relations |
-| Utilization | `agentexp.utilization` | `lib.utilize()`: triggering, selection, adaptation, application |
-| Maintenance | `agentexp.maintenance` | `lib.maintain()`: admission, consolidation, refinement, retirement |
+| Formation | [`agentexp.formation`](src/agentexp/formation/README.md) | `lib.form()`; precedent, corrective, procedure, reflective, contrastive, and generalizing formers; `lib.learn_from_document()` reads an article or paper |
+| Organization | [`agentexp.organization`](src/agentexp/organization/README.md) | automatic: index keys and typed relations |
+| Utilization | [`agentexp.utilization`](src/agentexp/utilization/README.md) | `lib.utilize()`: triggering, selection, adaptation, application |
+| Maintenance | [`agentexp.maintenance`](src/agentexp/maintenance/README.md) | `lib.maintain()`: admission, consolidation, refinement, retirement |
+
+Supporting packages: [`store`](src/agentexp/store/README.md) (the graph store),
+[`llm`](src/agentexp/llm/README.md) (models and embedders),
+[`io`](src/agentexp/io/README.md) (transcripts, documents, skills, packs),
+[`integrations`](src/agentexp/integrations/README.md) (MCP server),
+[`search`](src/agentexp/search/README.md) (web search),
+[`evaluation`](src/agentexp/evaluation/README.md) (survey §7), and
+[`web`](src/agentexp/web/README.md) (the web UI). Each package's README says what it does and
+where its spec is in [docs/design.md](docs/design.md).
 
 ### What the library guarantees
 
@@ -131,9 +140,14 @@ tail = guidance.render_reminders()        # append to the end of every later req
 Retrieval lets the subgoal and observed symptoms decide; the task, which every consultation
 of an episode shares, counts at half weight. Selection drops units below `min_relevance`,
 ranks by per-executor observed gain once enough episodes exist, and removes identically
-worded duplicates at delivery. A unit's optional `reminder` is for habits the agent must
-keep applying turn after turn, which guidance placed ahead of the work does not hold. Usage
-events record each supplied unit's version and the adapted text the agent read. Experience
+worded duplicates at delivery. Delivery stops at `max_units` and `max_chars`; only the
+top-ranked unit carries its decision reasoning ("How to decide") by default
+(`reasoning_units=1`; `None` for all), and the rest are delivered condensed, without it, so
+the budget reaches the units for the other situations a task spans. A unit that does not fit
+in full is condensed before it is skipped. A unit's optional `reminder` is for habits the
+agent must keep applying turn after turn, which guidance placed ahead of the work does not
+hold. Usage events record each supplied unit's version and the adapted or condensed text the
+agent read. Experience
 and reviews are written in Chinese by default; pass `language="en"` to `ExperienceLibrary.open()`
 for English.
 
@@ -316,7 +330,8 @@ uv run pytest
 uv run ruff check
 ```
 
-The design and its invariants are in [docs/design.md](docs/design.md).
+The design and its invariants are in [docs/design.md](docs/design.md); each package under
+`src/agentexp/` has a README with its part of it.
 
 ## Citation
 

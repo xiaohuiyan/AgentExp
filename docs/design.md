@@ -343,11 +343,18 @@ The four runtime questions of the survey are four steps:
    followed: its key names the situation, so the check is inverted (the situation holding
    contradicts it), and it is rendered as "not when ...". A procedure is delivered with its
    preconditions, parameters, and completion criterion, which are not index keys. The decision
-   reasoning is delivered with the rest of the guidance; `deliver_reasoning=False` leaves it
-   out (it stays stored). A comparison on a fictional on-call handbook
-   (`experiments/reasoning`) found it redundant where the directive states the thresholds and
-   branches, needed where only the reasoning does, and found that leaving it out saves no
-   budget: the freed room fills with further, less relevant units. Ranking combines relevance,
+   reasoning is delivered with the rest of the guidance for the first `reasoning_units`
+   supplied units in rank order (1 by default; `None` for all); the rest are delivered
+   condensed, with directive and analysis, and `deliver_reasoning=False` leaves it out of all
+   (it stays stored). A comparison on a fictional on-call handbook (`experiments/reasoning`)
+   found it redundant where the directive states the thresholds and branches, needed where
+   only the reasoning does, and found that leaving it out of every unit saves no budget: the
+   freed room fills with further, less relevant units. On tasks spanning several situations
+   (`experiments/openended`), reasoning on every unit cost the room of the next one, often the
+   unit for another situation the task needs: section recall 0.944 with it on all, 1.0 with
+   it on the first. A unit that does not fit in full is condensed before it is skipped, so a
+   shorter, lower-ranked unit never takes the room of a higher one. Condensed text is recorded
+   on the usage event as what the agent read. Ranking combines relevance,
    reliability, and observed gain (the executor's own where it rests on enough episodes,
    otherwise over all executors); the set step removes near-duplicates (linked, or identically
    worded under the same conditions) and keeps one of two `alternative_to` units, flags

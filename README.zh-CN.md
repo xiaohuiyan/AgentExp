@@ -74,10 +74,12 @@ with lib.episode(task, context, mode="closed_loop") as ep:   # 也可用 mode="f
 
 | 功能 | 模块 | 调用方式与职责 |
 |---|---|---|
-| 形成 | `agentexp.formation` | `lib.form()` 提出候选经验，支持先例、纠错、流程、反思、对比和泛化等提取方式；`lib.learn_from_document()` 从文章或论文中学习经验。 |
-| 组织 | `agentexp.organization` | 自动维护索引键和带类型的关系。 |
-| 利用 | `agentexp.utilization` | `lib.utilize()` 负责触发、筛选、适配和应用。 |
-| 维护 | `agentexp.maintenance` | `lib.maintain()` 负责纳入、合并、修订和退役。 |
+| 形成 | [`agentexp.formation`](src/agentexp/formation/README.md) | `lib.form()` 提出候选经验，支持先例、纠错、流程、反思、对比和泛化等提取方式；`lib.learn_from_document()` 从文章或论文中学习经验。 |
+| 组织 | [`agentexp.organization`](src/agentexp/organization/README.md) | 自动维护索引键和带类型的关系。 |
+| 利用 | [`agentexp.utilization`](src/agentexp/utilization/README.md) | `lib.utilize()` 负责触发、筛选、适配和应用。 |
+| 维护 | [`agentexp.maintenance`](src/agentexp/maintenance/README.md) | `lib.maintain()` 负责纳入、合并、修订和退役。 |
+
+支撑模块：[`store`](src/agentexp/store/README.md)（图存储）、[`llm`](src/agentexp/llm/README.md)（模型与向量嵌入）、[`io`](src/agentexp/io/README.md)（对话记录、文档、技能和经验包）、[`integrations`](src/agentexp/integrations/README.md)（MCP 服务）、[`search`](src/agentexp/search/README.md)（网页搜索）、[`evaluation`](src/agentexp/evaluation/README.md)（综述第 7 节的评估）和 [`web`](src/agentexp/web/README.md)（Web UI）。各模块的 README 说明其职责，并指向 [docs/design.md](docs/design.md) 中对应的章节。
 
 ### 经验库的行为约定
 
@@ -104,7 +106,7 @@ system_block = guidance.render()          # 在开始执行前放入上下文一
 tail = guidance.render_reminders()        # 附加到后续每次请求的末尾
 ```
 
-检索优先考虑当前子目标和已观察到的症状。同一任务各次查询共用的任务描述按一半权重计入。筛选会剔除低于 `min_relevance` 的结果，并在积累足够多执行记录后按各执行器的观测收益排序，交付时去除措辞完全重复的条目。经验单元可以设置 `reminder`，提醒智能体在后续各轮继续遵循某项要求。使用事件会记录提供给智能体的经验版本和适配后的文本。默认使用中文生成和评审经验；如需英文，可在 `ExperienceLibrary.open()` 中传入 `language="en"`。
+检索优先考虑当前子目标和已观察到的症状。同一任务各次查询共用的任务描述按一半权重计入。筛选会剔除低于 `min_relevance` 的结果，并在积累足够多执行记录后按各执行器的观测收益排序，交付时去除措辞完全重复的条目。交付受 `max_units` 和 `max_chars` 预算约束：默认只有排名第一的经验附带决策推理（“How to decide”，`reasoning_units=1`；设为 `None` 则全部附带），其余经验以精简形式交付，只保留指令和分析，这样预算可以覆盖任务涉及的其他情境。完整内容放不下的经验会先精简，仍放不下才跳过。经验单元可以设置 `reminder`，提醒智能体在后续各轮继续遵循某项要求。使用事件会记录提供给智能体的经验版本，以及适配或精简后智能体实际读到的文本。默认使用中文生成和评审经验；如需英文，可在 `ExperienceLibrary.open()` 中传入 `language="en"`。
 
 `lib.assess(queries=held_out)`（或 `agentexp assess --queries held_out.jsonl`）从三个角度评估经验质量，结果并列给出：结构诊断（过长的经验、与来源案例或留出查询绑定的经验、没有任何查询能检索到的经验）；模型评审（`review="missing"`：为每条经验给出 1-5 分和反馈，评审结果与经验单元分开存储）；以及对照你事先声明的参照（`reference=`）做的综述 §7.2 审计。评估不会修改任何经验单元。经验一直未被检索到时，应检查它的索引键，而不是让它退役。
 
@@ -220,7 +222,7 @@ uv run pytest
 uv run ruff check
 ```
 
-架构设计和实现约束见 [docs/design.md](docs/design.md)。
+架构设计和实现约束见 [docs/design.md](docs/design.md)；`src/agentexp/` 下每个模块都有 README，说明其负责的部分。
 
 ## 引用
 

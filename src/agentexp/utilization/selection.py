@@ -97,6 +97,9 @@ class Selected(BaseModel):
     reminder: str | None = None
     requires: list[str] = []
     """The units it depends on; they are supplied with it or it is not supplied."""
+    condensed: bool = False
+    """Delivered without its decision reasoning, past ``Selector.reasoning_units`` or because
+    in full it did not fit the delivery budget; the stored unit keeps it."""
 
 
 class Selection(BaseModel):
@@ -145,6 +148,7 @@ class Selector:
         deliver_reasoning: bool = True,
         scope_weights: tuple[float, float, float] = SCOPE_WEIGHTS,
         min_relevance: float = 0.0,
+        reasoning_units: int | None = 1,
     ) -> None:
         """``min_relevance`` is a floor on ``Candidate.relevance`` for units found by
         matching (units reached through a relation are exempt). Ranking only compares the
@@ -156,11 +160,19 @@ class Selector:
         of what the agent reads; it stays stored, for maintenance and review. On by default:
         a threshold or branch stated only there is lost without it, and leaving it out saves
         no delivery budget, which fills up with further, usually less relevant units (see
-        design.md and experiments/reasoning)."""
+        design.md and experiments/reasoning).
+
+        ``reasoning_units`` is how many supplied units, in rank order, carry their decision
+        reasoning; the rest are delivered condensed, without it (``None``: all of them). The
+        reasoning is the longest part of a unit and usually restates its directive, so in
+        full it costs the room of the next unit, which on a task spanning several situations
+        is often the one for another of them (see experiments/openended). A unit that does
+        not fit in full is condensed before it is skipped either way."""
         self.store = store
         self.checker = checker or ApplicabilityChecker()
         self.max_units = max_units
         self.max_chars = max_chars
+        self.reasoning_units = reasoning_units
         self.weights = weights
         self.add_required = add_required
         self.judge = judge
@@ -222,7 +234,16 @@ class Selector:
                 conflicts.append((item.unit.id, clash))
                 excluded.append((item.unit.id, f"conflicts with {clash}"))
                 continue
-            size = sum(len(s.text or s.unit.guidance_text()) for s in group)
+            if self.reasoning_units is not None and len(chosen) >= self.reasoning_units:
+                group = [_condensed(s) for s in group]
+            size = _size(group)
+            if chosen and chars + size > self.max_chars and len(chosen) + len(group) <= (
+                self.max_units
+            ):
+                # Rank first: a unit that does not fit in full goes in without its decision
+                # reasoning before a shorter, lower-ranked unit takes its room.
+                group = [_condensed(s) for s in group]
+                size = _size(group)
             if len(chosen) + len(group) > self.max_units or (
                 chosen and chars + size > self.max_chars
             ):
@@ -409,6 +430,22 @@ class Selector:
             group[index] = current.model_copy(update={"requires": needed})
             index += 1
         return group, None
+
+
+def _size(group: Sequence[Selected]) -> int:
+    return sum(len(s.text or s.unit.guidance_text()) for s in group)
+
+
+def _condensed(item: Selected) -> Selected:
+    """The item without its decision reasoning, as ``deliver_reasoning=False`` delivers it.
+    The directive, the analysis, and a procedure's details stay: the reasoning is the part a
+    directive usually restates (design.md section 7)."""
+    if item.adapted is not None:
+        return item
+    text = item.unit.guidance_text(reasoning=False, details=True)
+    if len(text) >= len(item.text or item.unit.guidance_text()):
+        return item
+    return item.model_copy(update={"text": text, "condensed": True})
 
 
 def _advice(unit: ExperienceUnit) -> tuple:
