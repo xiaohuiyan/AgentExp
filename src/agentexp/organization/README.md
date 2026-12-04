@@ -22,7 +22,7 @@ several ways:
 - the tasks behind its evidence;
 - the symptoms (normalized error signatures) observable before the remedy is known.
 
-Without an embedder (`"bm25"`, the default) keys carry no vectors and are matched by BM25
+Without an embedder (`"bm25"`, a library's default) keys carry no vectors and are matched by BM25
 only. `index_unit(store, embedder, unit)` computes and stores the keys.
 
 A unit learned from a document is keyed by the sections of the passages it cites, not by the

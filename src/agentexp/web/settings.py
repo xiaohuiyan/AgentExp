@@ -27,6 +27,7 @@ from agentexp.library import ExperienceLibrary
 from agentexp.llm.base import LEXICAL, LLM, embedder_name
 from agentexp.llm.deepseek import DEEPSEEK_BASE_URL, DEFAULT_DEEPSEEK_MODEL
 from agentexp.llm.glm import DEFAULT_GLM_MODEL, GLM_CODING_BASE_URL
+from agentexp.llm.specs import AUTO
 from agentexp.search import SearchError, WebSearch, search_from_spec
 from agentexp.web.agent import AnswerAgent
 
@@ -50,6 +51,7 @@ LLM_KEYS: dict[str, str | None] = {
     "openai": "OPENAI_API_KEY",
 }
 EMBEDDER_KEYS: dict[str, str | None] = {
+    "auto": None,  # resolved per library (``resolve_embedder_spec``); its pick's key is checked
     "bm25": None,
     "aliyun": "DASHSCOPE_API_KEY",
     "zhipu": "ZHIPUAI_API_KEY",
@@ -90,9 +92,10 @@ class UISettings(BaseModel):
     """Not given: the provider's model from ``LLM_DEFAULTS`` (GLM-5.4 for ``glm``)."""
     llm_base_url: str = ""
     """Not given: the provider's base URL from ``LLM_DEFAULTS`` (the Coding Plan endpoint)."""
-    embedder_provider: str = LEXICAL
-    """``bm25``: no embedder, lexical search only. Settings saved before ``hash`` was removed
-    are read as ``bm25``."""
+    embedder_provider: str = AUTO
+    """``auto``: the embedder the library was indexed with, or for a new library the first one
+    whose API key is set, else ``bm25`` (``resolve_embedder_spec``). ``bm25``: no embedder,
+    lexical search only. Settings saved before ``hash`` was removed are read as ``bm25``."""
     embedder_model: str = ""
     embedder_base_url: str = ""
     judge_support: bool = False
@@ -135,10 +138,12 @@ class UISettings(BaseModel):
 
     @property
     def embedder_spec(self) -> str:
+        if self.embedder_provider == AUTO:  # a model or URL belongs to the provider it picks
+            return AUTO
         return _spec(self.embedder_provider, self.embedder_model, self.embedder_base_url)
 
     @classmethod
-    def from_specs(cls, db: str, llm: str, embedder: str = LEXICAL, **kw: Any) -> UISettings:
+    def from_specs(cls, db: str, llm: str, embedder: str = AUTO, **kw: Any) -> UISettings:
         lp, lm, lu = _parse(llm)
         ep, em, eu = _parse(embedder)
         return cls(
@@ -475,9 +480,9 @@ def build_search(settings: UISettings) -> WebSearch | None:
 
 
 def default_factory(settings: UISettings, reindex: bool = False) -> tuple[ExperienceLibrary, LLM]:
-    from agentexp.llm.specs import embedder_from_spec
+    from agentexp.llm.specs import embedder_from_spec, resolve_embedder_spec
     from agentexp.maintenance import MaintenancePolicy
-    from agentexp.store.sqlite import SQLiteGraphStore
+    from agentexp.store.sqlite import SQLiteGraphStore, recorded_embedder
     from agentexp.utilization import Judge
 
     db = settings.db.strip()
@@ -488,13 +493,13 @@ def default_factory(settings: UISettings, reindex: bool = False) -> tuple[Experi
         if not parent.is_dir():
             raise SettingsError(f"folder does not exist: {parent}", "db")
     llm = build_llm(settings)
-    missing = missing_key(
-        EMBEDDER_KEYS, settings.embedder_provider, settings.embedder_base_url
-    )
+    spec = resolve_embedder_spec(settings.embedder_spec, recorded_embedder(db))
+    provider, _, base_url = _parse(spec)
+    missing = missing_key(EMBEDDER_KEYS, provider, base_url)
     if missing:
         raise SettingsError(f"embedder: {missing} is not set; enter the API key", "embedder_key")
     try:
-        embedder = embedder_from_spec(settings.embedder_spec)
+        embedder = embedder_from_spec(spec)
     except Exception as exc:
         raise SettingsError(f"embedder: {exc}", "embedder") from exc
     store = None

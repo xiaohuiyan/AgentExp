@@ -217,11 +217,13 @@ lib = ExperienceLibrary.open(
 `create_llm` / `create_embedder` (and built-in clients `GLMCodingPlanLLM`, `DeepSeekLLM`,
 `AnthropicLLM`, `OpenAICompatLLM`, `AliyunEmbedder`, `ZhipuEmbedder`, and
 `OpenAICompatEmbedder`) support GLM Coding Plan, DeepSeek, Anthropic, Aliyun, Zhipu, and
-any OpenAI-compatible endpoint (vLLM, Ollama, hosted gateways). By default there is no
-embedder: retrieval is BM25 over index keys, offline and deterministic. Chinese text is
-segmented into words (with `jieba` when installed, otherwise character bigrams). Pass a
-real embedding model for paraphrase matching. A library remembers its embedder; switch
-with `reindex=True`.
+any OpenAI-compatible endpoint (vLLM, Ollama, hosted gateways). A library opened in Python
+has no embedder unless given one: retrieval is BM25 over index keys, offline and
+deterministic. Chinese text is segmented into words (with `jieba` when installed, otherwise
+character bigrams). Pass a real embedding model for paraphrase matching. A library remembers
+its embedder; switch with `reindex=True`. The CLI and the web UI default to `auto`: a library
+keeps the embedder it was indexed with, and a new one uses Aliyun's Qwen embedding model
+(`aliyun`) when `DASHSCOPE_API_KEY` is set, else BM25.
 
 ## Integrations
 
@@ -307,9 +309,10 @@ agentexp stats
 ```
 
 `--llm` takes `glm[:model]` (GLM-5.4 by default), `deepseek[:model]`, `anthropic[:model]`, or
-`openai:<model>@<base_url>`; without it, formation is heuristic. `--embedder` takes `bm25` (the
-default: no vectors), `aliyun[:model]`, `zhipu[:model]`, `openai:<model>`, or
-`st:<sentence-transformers model>`.
+`openai:<model>@<base_url>`; without it, formation is heuristic. `--embedder` takes `auto` (the
+default: the library's own embedder; for a new library, `aliyun` when `DASHSCOPE_API_KEY` is
+set, else `bm25`), `bm25` (no vectors), `aliyun[:model]`, `zhipu[:model]`, `openai:<model>`,
+or `st:<sentence-transformers model>`.
 
 ## Roadmap
 

@@ -151,7 +151,7 @@ lib = ExperienceLibrary.open(
 )
 ```
 
-`create_llm` / `create_embedder`（以及内置客户端 `GLMCodingPlanLLM`、`DeepSeekLLM`、`AnthropicLLM`、`OpenAICompatLLM`、`AliyunEmbedder`、`ZhipuEmbedder` 和 `OpenAICompatEmbedder`）支持智谱 GLM Coding Plan、DeepSeek、Anthropic、阿里云、智谱以及任意 OpenAI 兼容端点（vLLM、Ollama、托管网关）。默认不使用向量模型：经验按 BM25 关键词检索，可离线使用，结果确定；中文按词切分（安装 `jieba` 后使用其分词，否则按字的二元组）。如需匹配语义相同但措辞不同的文本，可以配置嵌入模型。经验库会记录当前使用的嵌入器，切换时用 `reindex=True` 重新建立索引。
+`create_llm` / `create_embedder`（以及内置客户端 `GLMCodingPlanLLM`、`DeepSeekLLM`、`AnthropicLLM`、`OpenAICompatLLM`、`AliyunEmbedder`、`ZhipuEmbedder` 和 `OpenAICompatEmbedder`）支持智谱 GLM Coding Plan、DeepSeek、Anthropic、阿里云、智谱以及任意 OpenAI 兼容端点（vLLM、Ollama、托管网关）。在 Python 中打开经验库时，若不指定嵌入器则不使用向量模型：经验按 BM25 关键词检索，可离线使用，结果确定；中文按词切分（安装 `jieba` 后使用其分词，否则按字的二元组）。如需匹配语义相同但措辞不同的文本，可以配置嵌入模型。经验库会记录当前使用的嵌入器，切换时用 `reindex=True` 重新建立索引。命令行和 Web 界面默认为 `auto`：已有经验库沿用建库时的嵌入器；新建经验库在设置了 `DASHSCOPE_API_KEY` 时使用阿里云 Qwen 嵌入模型（`aliyun`），否则使用 BM25。
 
 ## 集成
 
@@ -202,7 +202,7 @@ agentexp export pack.jsonl && agentexp import-pack pack.jsonl --project billing-
 agentexp stats
 ```
 
-`--llm` 可选 `glm[:model]`（默认 GLM-5.4）、`deepseek[:model]`、`anthropic[:model]` 或 `openai:<model>@<base_url>`；不指定时，经验形成使用启发式规则。`--embedder` 可选 `bm25`（默认，不使用向量）、`aliyun[:model]`、`zhipu[:model]`、`openai:<model>` 或 `st:<sentence-transformers 模型>`。
+`--llm` 可选 `glm[:model]`（默认 GLM-5.4）、`deepseek[:model]`、`anthropic[:model]` 或 `openai:<model>@<base_url>`；不指定时，经验形成使用启发式规则。`--embedder` 可选 `auto`（默认：沿用经验库的嵌入器；新建经验库在设置了 `DASHSCOPE_API_KEY` 时用 `aliyun`，否则用 `bm25`）、`bm25`（不使用向量）、`aliyun[:model]`、`zhipu[:model]`、`openai:<model>` 或 `st:<sentence-transformers 模型>`。
 
 ## 路线图
 
