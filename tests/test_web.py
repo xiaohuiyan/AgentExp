@@ -946,3 +946,11 @@ def test_a_failed_analysis_searches_by_the_task_and_no_change_keeps_the_draft():
     assert points == []
     answer = agent.answer_checked(TASK, "Experience from earlier tasks.\n[1] lesson")
     assert answer.output == GOOD and answer.applied == [1] and answer.revised is False
+
+
+def test_long_decision_points_are_cut_at_a_word_not_dropped():
+    long = "whether the migration " + "runs before the new code ships " * 10
+    agent = AnswerAgent(Model([json.dumps({"points": [long, "short one", "  "]})]))
+    points, _ = agent.analyze(TASK, max_chars=60)
+    assert len(points) == 2 and len(points[0]) <= 60 and points[1] == "short one"
+    assert long.startswith(points[0]) and not points[0].endswith(" ")

@@ -329,8 +329,10 @@ The four runtime questions of the survey are four steps:
    (0.5); otherwise every step would receive the same units. A query may also carry the decisions
    the task turns on (`Query.points`, known before acting, for example from a short analysis
    of a question): experience acts on a decision, not on the topic of the task, so each
-   point is searched as a focus of its own and fused with the others, the task again at
-   `context_weight`. The points share one selection, delivery budget, judge call, and usage
+   point is searched as a focus of its own, the task again at `context_weight`. A unit
+   counts by the point it matches best, not by the sum over points: summed, a unit that
+   touches several points weakly outranks the one that answers a point, and the delivery
+   budget then drops that point's experience. The points share one selection, delivery budget, judge call, and usage
    event (`consult_inspected(points=...)`). Filtering checks each condition
    against the `Context` as supported, contradicted, or unresolved; a contradicted essential
    condition excludes the unit, and unresolved conditions travel on as open checks. An

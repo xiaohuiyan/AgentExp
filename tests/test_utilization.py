@@ -529,6 +529,23 @@ def test_each_decision_point_is_searched_as_a_focus_of_its_own(store):
     assert set(by_points[:2]) == {workspace.id, images.id}
 
 
+def test_a_unit_counts_by_the_decision_point_it_matches_best(store):
+    def lesson(text: str, when: str) -> ExperienceUnit:
+        return admit(store, ExperienceUnit(guidance=Lesson(text=text), conditions=Conditions(when=when)))
+
+    secret = lesson("Secret rotation ordering: roll the secret before the deploy.", "secret rotation")
+    rollback = lesson("Rollback threshold window: watch ten minutes.", "rollback threshold window")
+    both = lesson("Ordering the secret and the rollback window.", "deploy ordering")
+    points = ["secret rotation ordering", "rollback threshold window"]
+    pool = Retriever(store, None, pool_size=2).retrieve(
+        Query(task="Release the billing service", points=points)
+    )
+    # Summed over points, the unit touching both weakly would come first and push out one
+    # point's answer; counted by its best point, each point keeps its own.
+    assert {c.unit.id for c in pool} == {secret.id, rollback.id}
+    assert both.id not in {c.unit.id for c in pool}
+
+
 def test_decision_points_share_one_consultation(store):
     lib = ExperienceLibrary(store)
     unit = admit(

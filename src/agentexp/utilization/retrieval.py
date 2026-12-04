@@ -62,8 +62,9 @@ class Retriever:
     the task counts at ``context_weight``: the task is the same for every consultation of an
     episode, and at full weight it would hand every step the same units. Without a focus the
     task counts in full. Each of the query's decision points (``Query.points``) is searched
-    as a focus of its own and fused with the others, so a unit that bears on one decision is
-    not outweighed by the words of the rest."""
+    as a focus of its own, and a unit counts by the point it matches best rather than by the
+    sum over points: summed, a unit touching several points weakly would outrank the one
+    that answers a point, and the delivery budget would then drop that point's experience."""
 
     def __init__(
         self,
@@ -123,6 +124,7 @@ class Retriever:
         else:
             vectors = [None] * len(texts)
         fused: dict[str, float] = {}
+        best_focus: dict[str, float] = {}
         similarity: dict[str, float] = {}
         # In a project, matches ranked past the pool are still read: the project's own units
         # may rank there, behind other projects' units that scope weighting moves down.
@@ -142,9 +144,21 @@ class Retriever:
             )
             for unit_id, value in similar:
                 similarity[unit_id] = max(similarity.get(unit_id, 0.0), value)
+            this: dict[str, float] = {}
             for ranking in (lexical, similar):
                 for rank, (unit_id, _) in enumerate(ranking):
-                    fused[unit_id] = fused.get(unit_id, 0.0) + weight / (RRF_K + rank + 1)
+                    this[unit_id] = this.get(unit_id, 0.0) + weight / (RRF_K + rank + 1)
+            if query.points and text != query.task:
+                # Decision points: a unit counts by the point it matches best. Summed, a
+                # unit that touches several points weakly outranks the one that answers a
+                # point, and the delivery budget then drops that point's experience.
+                for unit_id, value in this.items():
+                    best_focus[unit_id] = max(best_focus.get(unit_id, 0.0), value)
+            else:
+                for unit_id, value in this.items():
+                    fused[unit_id] = fused.get(unit_id, 0.0) + value
+        for unit_id, value in best_focus.items():
+            fused[unit_id] = fused.get(unit_id, 0.0) + value
 
         words = [set(content_words(text)) for text, _ in texts]
         pool: list[Candidate] = []

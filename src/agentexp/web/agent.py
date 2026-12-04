@@ -45,8 +45,8 @@ WITH_SOURCES = (
 
 ANALYZE_PROMPT = """Before the task below is answered, name the decisions it turns on: the \
 {min_points} to {max_points} points where the choice of approach, step, or criterion decides \
-whether an answer is right and how good it is. State each as a short phrase in the task's own \
-terms, naming the decision and what is at stake. Do not answer the task.
+whether an answer is right and how good it is. State each in at most 20 words, in the task's \
+own terms, naming the decision and what is at stake. Do not answer the task.
 
 Task:
 {task}
@@ -90,6 +90,16 @@ def split_applied(output: str) -> tuple[str, list[int] | None]:
         body = "\n".join(lines).rstrip()
         return body, sorted({int(n) for n in re.findall(r"\d+", match["items"]) if int(n) > 0})
     return output, None
+
+
+def _clip(text: str, max_chars: int = 200) -> str:
+    """A decision point is a search query, not guidance: cutting a long one loses words to
+    search by, never a check the agent should keep, so it is cut at a word, not dropped."""
+    text = " ".join(text.split())
+    if len(text) <= max_chars:
+        return text
+    cut = text[:max_chars]
+    return cut[: cut.rfind(" ")] if " " in cut else cut
 
 
 class _Points(BaseModel):
@@ -187,8 +197,8 @@ class AnswerAgent:
                 out = complete_json(self.llm, prompt, _Points)
             except Exception:  # a refusal or a provider error: search by the task alone
                 out = None
-        points = [] if out is None else [p.strip() for p in out.points if p.strip()]
-        return [p for p in points if len(p) <= max_chars][:max_points], metered.cost
+        points = [] if out is None else [_clip(p, max_chars) for p in out.points if p.strip()]
+        return points[:max_points], metered.cost
 
     def answer_checked(self, task: str, guidance: str | None) -> Answer:
         """Answer with the guidance, then check the draft against it and revise where the
