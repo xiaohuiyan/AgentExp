@@ -5,10 +5,11 @@ from __future__ import annotations
 
 import json
 import re
+import threading
 import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
-from typing import Protocol, TypeVar
+from typing import Any, Protocol, TypeVar, cast
 
 from pydantic import BaseModel, ValidationError
 
@@ -22,8 +23,11 @@ class LLMError(RuntimeError):
 
 
 class LLM(Protocol):
-    """``complete`` returns the text. A provider that knows what a call used sets
-    ``last_usage = (input_tokens, output_tokens)`` after it, for cost accounting."""
+    """``complete`` returns the text, or raises ``LLMError`` when the call fails, whatever
+    the cause (refusal, auth, network), so callers can fall back instead of crashing. A
+    provider that knows what a call used sets ``last_usage = (input_tokens, output_tokens)``
+    after it, for cost accounting; one that several threads call at once declares
+    ``last_usage = PerThreadUsage()``."""
 
     name: str
 
@@ -38,13 +42,35 @@ class Embedder(Protocol):
     def embed(self, texts: Sequence[str]) -> list[list[float]]: ...
 
 
+class PerThreadUsage:
+    """A ``last_usage`` attribute kept per thread, for a provider instance that several
+    threads call at once (the web UI answers three ways in parallel): each thread reads the
+    usage of its own last call, not of whichever call finished last."""
+
+    def __set_name__(self, owner: type, name: str) -> None:
+        self._key = f"_{name}_per_thread"
+
+    def _local(self, instance: object) -> threading.local:
+        # dict.setdefault is atomic, so two threads never install two locals.
+        return instance.__dict__.setdefault(self._key, threading.local())
+
+    def __get__(self, instance: object, owner: type | None = None):
+        if instance is None:
+            return self
+        return getattr(self._local(instance), "value", None)
+
+    def __set__(self, instance: object, value: tuple[int, int] | None) -> None:
+        self._local(instance).value = value
+
+
 _FENCED = re.compile(r"```(?:json)?\s*(\{.*?\})\s*```", re.DOTALL)
 
 
 def complete(llm: LLM, prompt: str, *, system: str | None = None) -> str:
     """Call the model and report the call to any open cost meter, failed calls included."""
     if hasattr(llm, "last_usage"):
-        llm.last_usage = None  # a provider that fails mid-call must not report the last one
+        # A provider that fails mid-call must not report the last call's usage.
+        cast(Any, llm).last_usage = None
     started = time.perf_counter()
     try:
         return llm.complete(prompt, system=system)
@@ -98,6 +124,15 @@ def complete_json(
                 f"Previous response:\n{text[:2000]}\n\nRespond again with only the JSON object."
             )
     return None
+
+
+def judge_json(llm: LLM, prompt: str, schema: type[T]) -> T | None:
+    """``complete_json`` for a judgment among many (an audit item, a coherence group): a
+    provider error gives no verdict, like an invalid answer, instead of ending the run."""
+    try:
+        return complete_json(llm, prompt, schema)
+    except Exception:
+        return None
 
 
 def _extract_json(text: str) -> str:

@@ -60,8 +60,9 @@ closed-loop mode forms and maintains experience when the episode ends:
 
 ```python
 with lib.episode(task, context, mode="closed_loop") as ep:   # or mode="frozen"
-    g = ep.maybe_consult()                 # fires at task start, after errors, before rm -rf ...
+    g = ep.maybe_consult()                 # fires at start, after errors, on loops, before rm -rf ...
     ...                                    # run the agent; ep.record(Step(...)) each step
+    # g = ep.revise(g, "...")              # optional budgeted revision if g does not fit
     ep.mark_applied(g.unit_ids())          # what the agent actually followed
     ep.finish("success")
 ```
@@ -128,9 +129,13 @@ tail = guidance.render_reminders()        # append to the end of every later req
 ```
 
 Retrieval lets the subgoal and observed symptoms decide; the task, which every consultation
-of an episode shares, counts at half weight. A unit's optional `reminder` is for habits the
-agent must keep applying turn after turn, which guidance placed ahead of the work does not
-hold. Usage events record each supplied unit's version and the adapted text the agent read.
+of an episode shares, counts at half weight. Selection drops units below `min_relevance`,
+ranks by per-executor observed gain once enough episodes exist, and removes identically
+worded duplicates at delivery. A unit's optional `reminder` is for habits the agent must
+keep applying turn after turn, which guidance placed ahead of the work does not hold. Usage
+events record each supplied unit's version and the adapted text the agent read. Experience
+and reviews are written in Chinese by default; pass `language="en"` to `ExperienceLibrary.open()`
+for English.
 
 `lib.assess(queries=held_out)` (or `agentexp assess --queries held_out.jsonl`) reads
 experience quality three ways, side by side: structural diagnostics (over-long units, units
@@ -173,8 +178,10 @@ with how it was established (`observed`, `llm_judged`, `similarity`, `declared`)
 
 Retrieval combines lexical (FTS5) and vector search over index keys — task descriptions,
 applicability conditions, observed error signatures, guidance — and expands along
-`fixed_by`, `requires`, and `implemented_by`, so a matched failure can bring its correction.
-The default backend is a single SQLite file; `GraphStore` is a protocol for other backends.
+`fixed_by`, `requires`, `implemented_by`, and `alternative_to`, so a matched failure can
+bring its correction or alternatives. With `--relate` (`MaintenancePolicy(judge_relations=True)`),
+maintenance also asks the LLM how newly admitted units relate to existing ones. The default
+backend is a single SQLite file; `GraphStore` is a protocol for other backends.
 
 ## LLMs and embeddings
 
@@ -193,17 +200,22 @@ lib = ExperienceLibrary.open(
 )
 ```
 
-`OpenAICompatLLM` works with any OpenAI-compatible endpoint (vLLM, Ollama, hosted gateways).
-By default there is no embedder: retrieval is BM25 over index keys, offline and deterministic.
-Chinese text is segmented into words (with `jieba` when installed, otherwise character
-bigrams). Pass a real embedding model for paraphrase matching. A library remembers its
-embedder; switch with `reindex=True`.
+`create_llm` / `create_embedder` (and built-in clients `GLMCodingPlanLLM`, `DeepSeekLLM`,
+`AnthropicLLM`, `OpenAICompatLLM`, `AliyunEmbedder`, `ZhipuEmbedder`, and
+`OpenAICompatEmbedder`) support GLM Coding Plan, DeepSeek, Anthropic, Aliyun, Zhipu, and
+any OpenAI-compatible endpoint (vLLM, Ollama, hosted gateways). By default there is no
+embedder: retrieval is BM25 over index keys, offline and deterministic. Chinese text is
+segmented into words (with `jieba` when installed, otherwise character bigrams). Pass a
+real embedding model for paraphrase matching. A library remembers its embedder; switch
+with `reindex=True`.
 
 ## Integrations
 
 **MCP.** `agentexp mcp --db exp.db` serves `exp_consult`, `exp_feedback`,
-`exp_record_trajectory`, `exp_propose`, and `exp_show` to any MCP client. `exp_consult` and
-`exp_record_trajectory` take the `project` (name or id) the agent works in:
+`exp_record_trajectory`, `exp_propose`, `exp_show`, and (when `--llm` is set) `exp_revise`
+to any MCP client. `exp_consult` takes `project` (name or id), `facts`, `task_family`, and
+`episode_id`, and `exp_record_trajectory` links consultations by `episode_id`; pass
+`--judge` and `--min-relevance` to enable judged selection and relevance filtering:
 
 ```bash
 claude mcp add agentexp -- agentexp mcp --db ~/.agentexp/exp.db
@@ -218,26 +230,46 @@ procedural experience ([`examples/02_import_skills.py`](examples/02_import_skill
 `Trajectory.from_anthropic_messages(...)` turn tool-calling transcripts into trajectories.
 
 **Packs.** `lib.export_pack("pack.jsonl")` / `lib.import_pack(...)` share experience between
-libraries; imported units re-enter as candidates.
+libraries; imported units re-enter as candidates. By default maintenance defers a pack's units
+until a paired or collection check supports them; trust a pack you know with
+`MaintenancePolicy(trust_packs=True)` (on the command line, `agentexp maintain --trust-packs`).
+For example, [`docs/packs/agentExp-paper.jsonl`](docs/packs/agentExp-paper.jsonl) holds 40
+units (in Chinese) that a model learned from reading the survey:
+
+```python
+from agentexp import Context, ExperienceLibrary
+from agentexp.maintenance import MaintenancePolicy
+
+lib = ExperienceLibrary.open("exp.db", policy=MaintenancePolicy(trust_packs=True))
+lib.import_pack("docs/packs/agentExp-paper.jsonl")   # {'unit': 40, 'trajectory': 1, ...}
+lib.maintain()                                       # admits the 40 units
+guidance = lib.utilize("判断一条信息是否值得作为经验存入库中", [], Context())
+print(guidance.render() if guidance else "no matching experience")
+```
 
 ## Web UI
 
 ```bash
 pip install "agentexp[ui]"
-DEEPSEEK_API_KEY=... agentexp ui --db demo.db --llm deepseek   # http://127.0.0.1:8765
+ZHIPUAI_API_KEY=... agentexp ui --db demo.db        # http://127.0.0.1:8765 (default: glm)
+agentexp ui --llm deepseek --judge                 # or another provider / judged selection
 agentexp ui        # later: reopens the library and model last used
 ```
 
 ![AgentExp web UI: one task answered without and with experience, side by side](docs/images/web-ui.png)
 
 A local page shows a real model's answers to the same task without and with experience, side by
-side, and lets you judge them and learn from the run. Sessions are kept in the library and
-grouped by project, as in a desktop chat client. Other pages show the experience learned, every
-unit with its history, and experience quality (the model's review, structural diagnostics, and
-the §7.2 audit). You can also learn from an article or paper (pasted, uploaded, or fetched by
-URL), from stored trajectories, or from Agent Skills. The remaining pages are a retrieval
-debugger, batch evaluation, and settings for the model, embedder, and library file. The
-interface is available in Chinese and English. See [`src/agentexp/web/README.md`](src/agentexp/web/README.md).
+side, and lets you judge them and learn from the run. When web search is enabled in Settings
+(`agentexp.search` / `TavilySearch` with `TAVILY_API_KEY`), a third column answers with
+experience and cited web search results (`[n]`); search results are judged like the other
+answers but never become experience. Sessions are kept in the library and grouped by project,
+as in a desktop chat client. Other pages show the experience learned, every unit with its
+history, and experience quality (the model's review, structural diagnostics, and the §7.2
+audit). You can also learn from an article or paper (pasted, uploaded, or fetched by URL), from
+stored trajectories, or from Agent Skills. The remaining pages are a retrieval debugger, batch
+evaluation, and settings for the model, embedder, web search, API keys (saved to `.env`
+beside `settings.yaml`), and library file. The interface is available in Chinese and English.
+See [`src/agentexp/web/README.md`](src/agentexp/web/README.md).
 
 ## Command line
 
@@ -246,7 +278,9 @@ agentexp ingest run.json --format openai --outcome success   # form candidates
 agentexp read paper.pdf --llm deepseek --focus "a coding agent" --project billing-api
 agentexp projects --add billing-api --description "the billing service"
 agentexp maintain --dry-run                                   # see what maintenance would do
-agentexp maintain
+agentexp maintain --relate --llm deepseek                     # also judge relations for new units
+agentexp mcp --db exp.db --llm deepseek --judge --min-relevance 0.2
+agentexp ui --judge
 agentexp search "ModuleNotFoundError: No module named 'yaml'"
 agentexp assess --queries held_out.jsonl                     # long, case-bound, unreachable units
 agentexp assess --review missing --llm deepseek              # the model's review of each unit
@@ -254,6 +288,7 @@ agentexp show exp_1234abcd
 agentexp list --status admitted
 agentexp import-skills ./skills
 agentexp export pack.jsonl && agentexp import-pack pack.jsonl --project billing-api
+agentexp import-pack docs/packs/agentExp-paper.jsonl && agentexp maintain --trust-packs
 agentexp stats
 ```
 

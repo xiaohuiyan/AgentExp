@@ -180,7 +180,10 @@ class ExperienceTools:
     def feedback(
         self, usage_id: str, outcome: Outcome, applied: list[str] | None = None
     ) -> dict[str, Any]:
-        event = self.library.record_outcome(usage_id, outcome=outcome, applied=applied)
+        try:
+            event = self.library.record_outcome(usage_id, outcome=outcome, applied=applied)
+        except KeyError:
+            return {"error": f"no consultation {usage_id}; pass the usage_id exp_consult returned"}
         return {"usage_id": event.id, "outcome": event.outcome, "applied": event.applied}
 
     def propose(
@@ -208,11 +211,13 @@ class ExperienceTools:
             if form == "procedure"
             else Lesson(text=guidance, analysis=analysis, reasoning=reasoning)
         )
+        if step_span and len(step_span) != 2:
+            return {"error": "step_span must be [first step, last step]"}
         evidence = (
             [
                 EvidenceRef(
                     trajectory_id=trajectory_id,
-                    step_span=tuple(step_span) if step_span else None,
+                    step_span=(step_span[0], step_span[1]) if step_span else None,
                 )
             ]
             if trajectory_id

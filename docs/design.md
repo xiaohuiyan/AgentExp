@@ -304,7 +304,8 @@ document's setting. Each item cites passage spans and quotes one of them verbati
 quote is not in the passages it cites is dropped. Each candidate that passes the formation
 checks is then reviewed after it is stored (on by default, `review=False` turns it off): the
 model's review of section 12, whose calls count as evaluation cost, not formation. A document that would take more than
-`max_windows` model calls is refused rather than truncated. Reading trajectories are excluded
+`max_windows` model calls (20 by default; raised with the CLI's `--max-windows` or the UI's
+reading settings, up to 200 there) is refused rather than truncated. Reading trajectories are excluded
 from the history that trajectory formers compare against. Admission passes them on the support
 check (with `judge_support`, the judge reads the cited passages) and records that they are not
 yet observed in execution; maintenance treats a unit left without passages, after
@@ -325,7 +326,17 @@ The four runtime questions of the survey are four steps:
    shared by every consultation of an episode, so when the query has a focus (subgoal,
    symptoms, or the action the agent is about to take, `next_action`, so a pitfall is found by
    what the agent is about to do) the focus decides and the task counts at `context_weight`
-   (0.5); otherwise every step would receive the same units. Filtering checks each condition
+   (0.5); otherwise every step would receive the same units. A query may also carry the decisions
+   the task turns on (`Query.points`, known before acting, for example from a short analysis
+   of a question): experience acts on a decision, not on the topic of the task, so each
+   point is searched as a focus of its own. The task keeps its full weight beside them,
+   since the points are drawn from it at the start rather than from a later step, and an
+   analysis that misses a situation the task names must not lose what the task alone finds
+   (`context_weight` applies only against a focus of the episode's current step). A unit
+   counts by the point it matches best, not by the sum over points: summed, a unit that
+   touches several points weakly outranks the one that answers a point, and the delivery
+   budget then drops that point's experience. The points share one selection, delivery budget, judge call, and usage
+   event (`consult_inspected(points=...)`). Filtering checks each condition
    against the `Context` as supported, contradicted, or unresolved; a contradicted essential
    condition excludes the unit, and unresolved conditions travel on as open checks. An
    exclusion condition (`excludes=True`) names a situation in which the unit should not be
@@ -389,7 +400,13 @@ The four runtime questions of the survey are four steps:
    turn, so a unit may carry a one-line `reminder`; `render_reminders()` returns the supplied
    units' reminders for the end of each request, the last thing read before deciding, which
    also leaves a cached prompt prefix intact. The agent applies the guidance;
-   `record_outcome()` reports what was applied and how the episode ended.
+   `record_outcome()` reports what was applied and how the episode ended. The web UI's
+   answer agent asks the answer to close with the numbered items it relied on, strips that
+   line, and records those units as applied (all supplied units when it does not say); its
+   staged mode names the task's decision points before consulting and checks the draft
+   against the supplied guidance afterwards, since checking a draft against a pitfall is
+   easier than keeping it in mind while writing. The check may fix what an item calls for
+   and add nothing the draft and the guidance do not contain.
 
 ## 8. Maintenance
 
@@ -538,13 +555,17 @@ LLM calls with input and output tokens, embedding calls and texts, agent runs, w
 `complete_json`), every embedding through `llm.base.embed`, and every check run through
 `maintenance.checks.compare`, each reporting into all open scopes. A provider reports tokens by
 setting `last_usage = (input_tokens, output_tokens)` after a call (`AnthropicLLM` and
-`OpenAICompatLLM` do); calls whose provider does not are counted as `unmetered_calls`, so a
-token total never claims to be complete when it is not.
+`OpenAICompatLLM` do, per thread, since the web UI calls one instance from several threads);
+calls whose provider does not are counted as `unmetered_calls`, so a token total never claims
+to be complete when it is not. A provider raises `LLMError` for any failed call (refusal,
+auth, network), which is what every caller falls back on.
 
 Each consultation stores its cost on its usage event; `form()` returns it on the
-`FormationResult` and `maintain()` on the `MaintenancePlan`, agent runs for checks included.
-`ExperienceLibrary.costs()` totals consultation, formation, and maintenance spending (the last
-two kept in store metadata by the facade), and `agentexp stats` prints it.
+`FormationResult` and `maintain()` on the `MaintenancePlan`, agent runs for checks included;
+`invalidate` and `relabel` return their plan's cost too. `ExperienceLibrary.costs()` totals
+consultation, formation, and maintenance spending (the last two kept in store metadata by the
+facade, which also charges restores, rollbacks, and re-indexing to maintenance), and
+`agentexp stats` prints it.
 
 ## 12. Evaluation
 

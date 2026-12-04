@@ -187,7 +187,7 @@ def test_contrastive_former_compares_with_an_opposite_outcome(
                             "reasoning": "The failed run edited code and still failed; check the environment first.",
                             "evidence": [
                                 {"trajectory": "A", "span": [0, 3]},
-                                {"trajectory": "B", "span": [0, 2]},
+                                {"trajectory": " b", "span": [0, 2]},  # as models write it
                             ],
                         }
                     ]

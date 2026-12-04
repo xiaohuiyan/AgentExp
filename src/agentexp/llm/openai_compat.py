@@ -6,6 +6,8 @@ from __future__ import annotations
 from collections.abc import Sequence
 from typing import Any
 
+from agentexp.llm.base import LLMError, PerThreadUsage
+
 
 def _client(client: Any, base_url: str | None, api_key: str | None) -> Any:
     if client is not None:
@@ -20,6 +22,8 @@ def _client(client: Any, base_url: str | None, api_key: str | None) -> Any:
 
 
 class OpenAICompatLLM:
+    last_usage = PerThreadUsage()
+
     def __init__(
         self,
         model: str,
@@ -33,16 +37,19 @@ class OpenAICompatLLM:
         self.model = model
         self.max_tokens = max_tokens
         self.name = f"openai-compat:{model}"
-        self.last_usage: tuple[int, int] | None = None
+        self.last_usage = None
 
     def complete(
         self, prompt: str, *, system: str | None = None, max_tokens: int | None = None
     ) -> str:
         messages = [{"role": "system", "content": system}] if system else []
         messages.append({"role": "user", "content": prompt})
-        response = self.client.chat.completions.create(
-            model=self.model, messages=messages, max_tokens=max_tokens or self.max_tokens
-        )
+        try:
+            response = self.client.chat.completions.create(
+                model=self.model, messages=messages, max_tokens=max_tokens or self.max_tokens
+            )
+        except Exception as exc:  # SDK errors: auth, connection, rate limits, bad requests
+            raise LLMError(f"{type(exc).__name__}: {exc}") from exc
         usage = getattr(response, "usage", None)
         if usage is not None:
             self.last_usage = (usage.prompt_tokens or 0, usage.completion_tokens or 0)
@@ -77,7 +84,9 @@ class SentenceTransformerEmbedder:
 
     def __init__(self, model: str = "sentence-transformers/all-MiniLM-L6-v2") -> None:
         try:
-            from sentence_transformers import SentenceTransformer
+            from sentence_transformers import (  # pyright: ignore[reportMissingImports]
+                SentenceTransformer,  # optional extra
+            )
         except ImportError as exc:  # pragma: no cover - depends on the environment
             raise ImportError('Local embeddings need: pip install "agentexp[local-embed]"') from exc
         self._model = SentenceTransformer(model)

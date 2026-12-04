@@ -187,7 +187,8 @@ def write_permission(essential: bool, language: str = DEFAULT_LANGUAGE) -> Condi
 
 
 def outcome_types(trajectory: Trajectory) -> list[ExperienceType]:
-    return {"success": ["success"], "failure": ["failure"]}.get(trajectory.outcome, [])
+    by_outcome: dict[str, list[ExperienceType]] = {"success": ["success"], "failure": ["failure"]}
+    return by_outcome.get(trajectory.outcome, [])
 
 
 _QUOTED = re.compile(r"""(['"`])(?:(?!\1).)+\1""")

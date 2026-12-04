@@ -139,6 +139,8 @@ class ProcedureFormer:
         )
 
     def _from_llm(self, trajectory: Trajectory) -> ExperienceUnit | None:
+        if self.llm is None:
+            return None
         prompt = _PROMPT.format(
             trajectory=trajectory.render(),
             key_help=CONDITION_KEY_HELP,

@@ -44,6 +44,7 @@ from agentexp.model import (
     ExperienceUnit,
     Lesson,
     Relation,
+    RelationType,
     Reliability,
     utcnow,
 )
@@ -54,7 +55,7 @@ from agentexp.utilization.context import Context
 if TYPE_CHECKING:
     from agentexp.maintenance.maintainer import Maintainer
 
-REGION_TYPES = ["similar_to", "variant_of", "specializes", "part_of"]
+REGION_TYPES: list[RelationType] = ["similar_to", "variant_of", "specializes", "part_of"]
 
 
 class Region(BaseModel):
@@ -204,8 +205,9 @@ def propose(m: Maintainer, region: Region) -> tuple[RegionProposal | None, str]:
     """A checked replacement for the region, or ``None`` and why there is none."""
     if m.llm is None:
         return None, "no model to propose a replacement"
-    originals = [m.store.get_unit(i) for i in region.unit_ids]
-    if any(u is None or u.status != "admitted" for u in originals):
+    found = [m.store.get_unit(i) for i in region.unit_ids]
+    originals = [u for u in found if u is not None and u.status == "admitted"]
+    if len(originals) != len(found):
         return None, "region is no longer all admitted"
     from agentexp.formation.base import CONDITION_KEY_HELP, TITLE_HELP, language_help
 
@@ -398,7 +400,7 @@ def _trial(
     try:
         with m.store.transaction():
             for uid in region.unit_ids:
-                old = m.store.get_unit(uid)
+                old = m._unit(uid)
                 m.store.put_unit(old.model_copy(update={"status": "retired"}))
             for unit in units:
                 admitted = unit.model_copy(update={"status": "admitted"})
@@ -432,7 +434,7 @@ def apply(m: Maintainer, d: MaintenanceDecision) -> None:
         link_similar(m.store, written)
         new_ids.append(written.id)
     for uid in region.unit_ids:
-        old = m.store.get_unit(uid)
+        old = m._unit(uid)
         flag = f"consolidated_into:{region.id}"
         m._write(
             old.model_copy(update={"status": "retired", "flags": [*old.flags, flag]}),
@@ -468,6 +470,9 @@ def rollback(m: Maintainer, region_id: str, reason: str) -> None:
     if record is None or record["status"] != "applied":
         raise ValueError(f"no applied region {region_id}")
     flag = f"consolidated_into:{region_id}"
+    purged = [uid for uid in record["region"]["unit_ids"] if m.store.get_unit(uid) is None]
+    if purged:
+        raise ValueError(f"cannot restore region {region_id}: purged {', '.join(purged)}")
     with m.store.transaction():
         for uid in record["units"]:
             unit = m.store.get_unit(uid)
@@ -476,7 +481,7 @@ def rollback(m: Maintainer, region_id: str, reason: str) -> None:
                     unit.model_copy(update={"status": "retired"}), "rollback_region", "none", reason
                 )
         for uid in record["region"]["unit_ids"]:
-            unit = m.store.get_unit(uid)
+            unit = m._unit(uid)
             restored = unit.model_copy(
                 update={"status": "admitted", "flags": [f for f in unit.flags if f != flag]}
             )

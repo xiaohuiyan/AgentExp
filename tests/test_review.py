@@ -105,6 +105,22 @@ def test_an_invalid_review_stores_nothing(repair_trajectory):
     assert lib.review_of(unit.id) is None and lib.store.reviews() == []
 
 
+def test_a_provider_error_skips_one_unit_not_the_whole_run(lib):
+    calls = []
+
+    def flaky(prompt):
+        calls.append(prompt)
+        if len(calls) == 1:
+            raise ConnectionError("connection reset")
+        return json.dumps(REVIEW)
+
+    lib.llm = ScriptedLLM(flaky)
+    report = lib.assess(review="all", diagnostics=False)
+    run = report.review_run
+    assert len(run.reviewed) == len(report.units) - 1
+    assert run.errors == [f"review: ConnectionError: connection reset for {report.units[0].id}"]
+
+
 def test_units_without_evidence_are_reviewed_as_citing_none():
     llm = reviewer_llm()
     unit = ExperienceUnit(

@@ -35,7 +35,7 @@ from agentexp.evaluation.models import (
     ValidityReference,
     ValidityResult,
 )
-from agentexp.llm.base import LLM, complete_json
+from agentexp.llm.base import LLM, judge_json
 from agentexp.model import ExperienceUnit, Status
 from agentexp.store.base import GraphStore
 from agentexp.text import content_words
@@ -232,7 +232,7 @@ def _llm_match_requirement(
         f"Necessary conditions:\n{conds_block}\n\n"
         f"Stored units:\n{units_block}\n"
     )
-    res = complete_json(llm, prompt, _LLMCoverageVerdict)
+    res = judge_json(llm, prompt, _LLMCoverageVerdict)
     if res is None:
         return "unresolved", 0.0, [], False, "LLM coverage matcher returned no valid verdict"
     return res.status, res.credit, res.covering_unit_ids, res.conditions_verified, res.reason
@@ -543,7 +543,7 @@ def _llm_judge_coherence(
         f"Decision: {group.decision or 'unspecified'}\n"
         f"Units:\n{units_block}\n"
     )
-    res = complete_json(llm, prompt, _LLMCoherenceVerdict)
+    res = judge_json(llm, prompt, _LLMCoherenceVerdict)
     if res is None:
         return "unresolved", "LLM coherence judge returned no valid verdict"
     return res.status, res.reason

@@ -32,6 +32,32 @@ def test_ingest_maintain_search_show(tmp_path, repair_trajectory):
     assert stats["costs"]["formation"]["seconds"] > 0
 
 
+def test_reindex_embeds_each_admitted_unit_once(tmp_path, repair_trajectory, monkeypatch):
+    from helpers import FakeEmbedder
+
+    from agentexp import cli
+
+    db = str(tmp_path / "exp.db")
+    path = tmp_path / "traj.json"
+    path.write_text(repair_trajectory.model_dump_json(), encoding="utf-8")
+    invoke("ingest", str(path), "--db", db)
+    invoke("maintain", "--db", db)
+    calls = []
+
+    class Counting(FakeEmbedder):
+        def embed(self, texts):
+            calls.append(len(texts))
+            return super().embed(texts)
+
+    monkeypatch.setattr(cli, "_embedder", lambda spec: Counting(name=spec))
+    out = invoke("reindex", "--db", db, "--embedder", "counting")
+    admitted = int(out.split()[1])
+    assert admitted > 0 and len(calls) == admitted  # one embedding call per unit, not two
+    calls.clear()
+    out = invoke("reindex", "--db", db, "--embedder", "counting")  # same embedder: one pass
+    assert int(out.split()[1]) == admitted and len(calls) == admitted
+
+
 def test_assess_reads_queries_as_lines_or_jsonl(tmp_path, repair_trajectory):
     db = str(tmp_path / "exp.db")
     path = tmp_path / "traj.json"
@@ -90,6 +116,22 @@ def test_export_and_import_pack(tmp_path, repair_trajectory):
     assert "unit" in invoke("export", pack, "--db", db)
     out = invoke("import-pack", pack, "--db", str(tmp_path / "b.db"))
     assert '"trajectory": 1' in out
+
+
+def test_maintain_trust_packs_admits_deferred_pack_units(tmp_path, repair_trajectory):
+    db = str(tmp_path / "a.db")
+    path = tmp_path / "traj.json"
+    path.write_text(repair_trajectory.model_dump_json(), encoding="utf-8")
+    invoke("ingest", str(path), "--db", db)
+    invoke("maintain", "--db", db)
+    pack = str(tmp_path / "pack.jsonl")
+    invoke("export", pack, "--db", db)
+    other = str(tmp_path / "b.db")
+    invoke("import-pack", pack, "--db", other)
+    assert "admit" not in json.loads(invoke("maintain", "--db", other).splitlines()[-1])
+    out = invoke("maintain", "--db", other, "--trust-packs")
+    assert json.loads(out.splitlines()[-1]).get("admit")
+    assert "exp_" in invoke("list", "--db", other, "--status", "admitted")
 
 
 def test_ui_defaults_to_glm_and_needs_its_key(tmp_path, monkeypatch):

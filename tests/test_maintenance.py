@@ -1,7 +1,9 @@
 import json
 
+import pytest
 from helpers import EMBEDDER, admit, env_check_lesson
 
+from agentexp import ExperienceLibrary
 from agentexp.llm import ScriptedLLM
 from agentexp.maintenance import CheckTask, Maintainer, MaintenancePolicy
 from agentexp.model import (
@@ -245,6 +247,11 @@ def test_low_reliability_units_are_retired_and_dependents_flagged(store, repair_
     assert ("retire", weak.id) in ops(plan)
     assert store.get_unit(weak.id).status == "retired"
     assert f"review:depends_on_retired:{weak.id}" in store.get_unit(step.id).flags
+
+
+def test_retiring_an_unknown_unit_raises_key_error():
+    with pytest.raises(KeyError):
+        ExperienceLibrary.open(":memory:").retire("no-such-unit", "gone")
 
 
 def test_rollback_restores_an_earlier_version(store, repair_trajectory):

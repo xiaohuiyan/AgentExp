@@ -167,6 +167,29 @@ def test_mechanism_contrast_credits_the_mechanism_that_learns():
     assert contrast.area["original"] == pytest.approx(0.5)
 
 
+def test_protocols_close_every_copy_they_make(built, monkeypatch):
+    import sqlite3
+
+    made: list[ExperienceLibrary] = []
+    fork = ExperienceLibrary.fork
+
+    def tracked(self, *args, **kwargs):
+        copy = fork(self, *args, **kwargs)
+        made.append(copy)
+        return copy
+
+    monkeypatch.setattr(ExperienceLibrary, "fork", tracked)
+    stream, audit = [task("a"), task("b")], [task("c")]
+    compare_access(agent, built, [task("shop")])
+    stream_comparison(agent, built, stream, window=1)
+    checkpoint_audit(agent, built, stream, audit, checkpoints=[0, 2])
+    assert len(made) > 4
+    for copy in made:
+        with pytest.raises(sqlite3.ProgrammingError):  # closed
+            copy.store.get_meta("schema_version")
+    assert built.store.get_meta("schema_version")  # the original stays open
+
+
 def test_checkpoints_must_lie_within_the_stream(built):
     with pytest.raises(ValueError):
         checkpoint_audit(agent, built, [task("a")], [task("b")], checkpoints=[2])

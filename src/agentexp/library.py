@@ -29,7 +29,7 @@ from agentexp.formation import (
     default_formers,
     form,
 )
-from agentexp.io.documents import Document, DocumentError, is_reading, to_trajectory
+from agentexp.io.documents import Document, ReadLimitError, is_reading, to_trajectory
 from agentexp.io.packs import export_pack, import_pack
 from agentexp.io.skills import import_skills
 from agentexp.llm.base import LLM, Embedder, LLMError, embedder_name
@@ -155,10 +155,11 @@ class ExperienceLibrary:
     def reindex(self) -> int:
         """Rebuild the index keys of admitted units with the current embedder (none: lexical)."""
         units = self.store.list_units(status="admitted")
-        with self.store.transaction():
+        with meter() as metered, self.store.transaction():
             for unit in units:
                 index_unit(self.store, self.embedder, unit)
             self.store.set_meta("embedder", embedder_name(self.embedder))
+        self._spend("maintenance", metered.cost)
         return len(units)
 
     @classmethod
@@ -282,7 +283,10 @@ class ExperienceLibrary:
         their cost counts as evaluation, not formation.
 
         ``progress(stage, done, total)`` reports the windows read (``"read"``), then the
-        candidates reviewed (``"review"``)."""
+        candidates reviewed (``"review"``).
+
+        A document that needs more than ``max_windows`` model calls to read is refused, not
+        truncated; raise it to read a long one whole."""
         if self.llm is None:
             raise ValueError("learning from a document needs an LLM")
         trajectory = to_trajectory(document, task_family=task_family, project=project)
@@ -295,10 +299,7 @@ class ExperienceLibrary:
         )
         windows = len(former.windows(trajectory))
         if windows > max_windows:
-            raise DocumentError(
-                f"the document needs {windows} model calls to read (limit {max_windows}); "
-                "pass a shorter excerpt"
-            )
+            raise ReadLimitError(windows, max_windows)
         with meter() as metered:
             result = form(trajectory, [former], FormationContext())
         result = self._store_formation(trajectory, result, metered.cost)
@@ -307,8 +308,8 @@ class ExperienceLibrary:
             if report is not None:
                 report(0, len(result.units))
             run = review_units(
-                    self.store, self.llm, result.units, progress=report, language=self.language
-                )
+                self.store, self.llm, result.units, progress=report, language=self.language
+            )
             result.errors += run.errors
             self._spend("evaluation", run.cost)
         return result
@@ -422,6 +423,9 @@ class ExperienceLibrary:
         project = Project(name=name.strip(), description=description, path=path or None)
         if not project.name:
             raise ValueError("a project needs a name")
+        # Names are how the CLI and MCP refer to projects, so two must not share one.
+        if any(p.name == project.name for p in self.store.list_projects()):
+            raise ValueError(f"a project named {project.name!r} exists")
         self.store.put_project(project)
         return project
 
@@ -483,7 +487,9 @@ class ExperienceLibrary:
 
     def invalidate(self, trajectory_id: str, reason: str, *, dry_run: bool = False):
         """Withdraw a trajectory as evidence and repair the units built on it."""
-        return self.maintainer.invalidate(trajectory_id, reason, dry_run=dry_run)
+        plan = self.maintainer.invalidate(trajectory_id, reason, dry_run=dry_run)
+        self._spend("maintenance", plan.cost)
+        return plan
 
     def relabel(
         self,
@@ -495,15 +501,19 @@ class ExperienceLibrary:
         dry_run: bool = False,
     ) -> MaintenancePlan:
         """Correct a trajectory's outcome after the fact (a delayed or audited verdict)."""
-        return self.maintainer.relabel(
+        plan = self.maintainer.relabel(
             trajectory_id, outcome, feedback=feedback, reason=reason, dry_run=dry_run
         )
+        self._spend("maintenance", plan.cost)
+        return plan
 
     def costs(self) -> dict[str, Cost]:
         """What the library has spent so far: on consultations (from their usage events), on
-        formation, on maintenance (recorded by this facade's ``form`` and ``maintain``), and on
-        evaluation (``assess`` and the reviews of ``learn_from_document``). Set the first three
-        against the task benefit to judge whether experience pays off."""
+        formation, on maintenance (``maintain`` and every other operation of this facade that
+        changes or re-indexes units: restores, region consolidation, source corrections,
+        rollbacks, re-indexing), and on evaluation (``assess`` and the reviews of
+        ``learn_from_document``). Set the first three against the task benefit to judge
+        whether experience pays off."""
         consultation = sum(
             (e.cost for e in self.store.list_usage() if e.cost is not None), Cost()
         )
@@ -534,7 +544,10 @@ class ExperienceLibrary:
 
     def rollback(self, unit_id: str, version: int) -> ExperienceUnit:
         """Forced restore of an earlier version, without checks."""
-        return self.maintainer.rollback(unit_id, version)
+        with meter() as metered:  # an admitted version is indexed again
+            unit = self.maintainer.rollback(unit_id, version)
+        self._spend("maintenance", metered.cost)
+        return unit
 
     def restore(self, unit_id: str, reason: str) -> MaintenancePlan:
         """Bring an archived (retired) unit back through admission checks."""
@@ -552,7 +565,9 @@ class ExperienceLibrary:
         return plan
 
     def rollback_region(self, region_id: str, reason: str = "region rolled back") -> None:
-        self.maintainer.rollback_region(region_id, reason)
+        with meter() as metered:  # the restored units are indexed again
+            self.maintainer.rollback_region(region_id, reason)
+        self._spend("maintenance", metered.cost)
 
     def purge(self, unit_id: str, reason: str) -> HistoryRecord:
         """Delete a retired or rejected unit irreversibly, leaving a tombstone."""
@@ -601,12 +616,17 @@ class ExperienceLibrary:
             query, context, trigger_label, len(history), episode_id, task_family
         ).guidance
 
-    def consult_inspected(self, task: str, context: Context | None = None) -> Inspection:
+    def consult_inspected(
+        self, task: str, context: Context | None = None, *, points: Sequence[str] = ()
+    ) -> Inspection:
         """``utilize`` at the start of a task, returning also what was retrieved and excluded.
         Unlike ``inspect`` followed by ``utilize``, it selects once, so what it reports is
-        what was supplied, and a judge is asked once."""
+        what was supplied, and a judge is asked once. ``points`` are the decisions the task
+        turns on (``Query.points``), each searched as a focus of its own; they share one
+        selection, one delivery budget, and one usage event."""
         context = context or Context()
-        return self._consult(Query(task=task), context, "manual", 0, None, None)
+        query = Query(task=task, points=[p.strip() for p in points if p.strip()])
+        return self._consult(query, context, "manual", 0, None, None)
 
     def _consult(
         self,
@@ -967,6 +987,8 @@ class Episode:
         self.library.add_trajectory(self.trajectory)
         for usage_id in self.usage_ids:
             event = self.library.store.get_usage(usage_id)
+            if event is None:
+                continue
             applied = (
                 None if self._applied is None else [u for u in event.supplied if u in self._applied]
             )

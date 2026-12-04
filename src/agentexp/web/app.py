@@ -39,6 +39,7 @@ from agentexp.evaluation.review import (
 from agentexp.io.documents import (
     Document,
     DocumentError,
+    ReadLimitError,
     document_info,
     fetch_url,
     is_reading,
@@ -56,11 +57,13 @@ from agentexp.io.skills import (
 )
 from agentexp.io.trajectories import from_anthropic_messages, from_openai_messages
 from agentexp.library import ExperienceLibrary
-from agentexp.llm.base import LLM, complete, embedder_name
+from agentexp.llm.base import LLM, LLMError, complete, embedder_name
 from agentexp.maintenance.policy import MaintenancePlan
 from agentexp.model import (
     Cost,
     ExperienceUnit,
+    Feedback,
+    Form,
     Project,
     Review,
     Session,
@@ -70,7 +73,7 @@ from agentexp.model import (
     utcnow,
 )
 from agentexp.search import WebSearch
-from agentexp.utilization import Context, SituatedGuidance, utility_gain
+from agentexp.utilization import Context, SituatedGuidance
 from agentexp.web import seed
 from agentexp.web.agent import Answer, Lookup
 from agentexp.web.maintenance import register_maintenance_routes
@@ -78,6 +81,8 @@ from agentexp.web.settings import (
     EMBEDDER_KEYS,
     LLM_DEFAULTS,
     LLM_KEYS,
+    MAX_READ_CALLS,
+    MAX_READ_UNITS,
     SEARCH_KEYS,
     Factory,
     Runtime,
@@ -119,6 +124,10 @@ class CompareIn(BaseModel):
     A session's own project overrides ``project``."""
     project: str | None = None
     """The project the request is made in; its experience ranks first."""
+    staged: bool = False
+    """Name the decisions the task turns on first and search experience by them, then check
+    the answer with experience against it and revise (``AnswerAgent.analyze`` and
+    ``answer_checked``). The answers without experience and with web search are unchanged."""
 
 
 class ProjectIn(BaseModel):
@@ -204,7 +213,9 @@ class DocumentIn(Tracked):
     focus: str = ""
     task_family: str | None = None
     project: str | None = None
-    max_units: int = Field(default=12, ge=1, le=30)
+    max_units: int | None = Field(default=None, ge=1, le=MAX_READ_UNITS)
+    max_windows: int | None = Field(default=None, ge=1, le=MAX_READ_CALLS)
+    """Not given: the reading limits of the settings."""
     review: bool = True
     maintain: bool = True
 
@@ -255,7 +266,9 @@ class SkillLearnIn(Tracked):
     focus: str = ""
     task_family: str | None = None
     project: str | None = None
-    max_units: int = Field(default=12, ge=1, le=30)
+    max_units: int | None = Field(default=None, ge=1, le=MAX_READ_UNITS)
+    max_windows: int | None = Field(default=None, ge=1, le=MAX_READ_CALLS)
+    """Not given: the reading limits of the settings."""
     review: bool = True
     maintain: bool = True
 
@@ -267,10 +280,16 @@ class SkillLearnIn(Tracked):
         return SkillBundle(self.files, self.location, self.folder)
 
 
+class ReadingLimitsIn(BaseModel):
+    max_units: int | None = Field(default=None, ge=1, le=MAX_READ_UNITS)
+    max_windows: int | None = Field(default=None, ge=1, le=MAX_READ_CALLS)
+
+
 class SettingsIn(BaseModel):
     settings: UISettings
     api_keys: dict[str, str] = Field(default_factory=dict)
-    """Entered on the page; set in this process only and never returned or saved."""
+    """Entered on the page; set in this process and saved to the ``.env`` file next to the
+    settings (never to the settings file), and never returned."""
     reindex: bool = False
 
 
@@ -464,6 +483,27 @@ def create_app(
                 }
             )
 
+    @app.post("/api/settings/reading")
+    def put_reading_limits(body: ReadingLimitsIn) -> JSONResponse:
+        """Change only the reading limits and save them; the library and model stay open."""
+        if factory is None:
+            raise HTTPException(403, "settings are read-only when the app is embedded")
+        update = {
+            f"reading_{name}": value
+            for name, value in body.model_dump().items()
+            if value is not None
+        }
+        with lock:
+            rt.settings = rt.settings.model_copy(update=update)
+            settings = rt.settings
+        note = None
+        try:
+            save_settings(settings, config_file)
+        except OSError as exc:  # applied anyway; the page says it was not saved
+            note = f"not saved: {exc}"
+        with lock:
+            return respond({**settings_view(), "note": note})
+
     @app.post("/api/settings/test")
     def test_model(body: SettingsIn) -> JSONResponse:
         """One short call to the model the settings name, to check provider, model, and key."""
@@ -474,7 +514,8 @@ def create_app(
                 try:
                     reply = complete(llm, "Reply with the single word OK.")
                 except Exception as exc:  # provider errors: auth, network, unknown model
-                    error = _scrub(f"{type(exc).__name__}: {exc}", body.api_keys)
+                    raw = str(exc) if isinstance(exc, LLMError) else f"{type(exc).__name__}: {exc}"
+                    error = _scrub(raw, body.api_keys)
                     return respond({"ok": False, "error": error[:500]})
         except SettingsError as exc:
             message = _scrub(str(exc), body.api_keys)
@@ -529,10 +570,16 @@ def create_app(
             else:
                 project = project_ref(body.project)
         context = Context(project=project)
+        points: list[str] = []
+        analysis_cost = Cost()
+        if body.staged:
+            with lock:
+                agent = rt.agent
+            points, analysis_cost = agent.analyze(body.task)
         with lock:
-            inspection = rt.library.consult_inspected(body.task, context=context)
+            inspection = rt.library.consult_inspected(body.task, context=context, points=points)
             guidance = inspection.guidance
-            event = rt.library.store.get_usage(guidance.usage_id)
+            event = rt.library.store.get_usage(guidance.usage_id) if guidance.usage_id else None
             supplied_units = [rt.library.get(i.unit_id) for i in guidance.items]
             suggested = _common_family([u for u in supplied_units if u])
             excluded = [
@@ -544,7 +591,11 @@ def create_app(
         rendered_guidance = guidance.render() or None
         with ThreadPoolExecutor(max_workers=3) as pool:
             left_fut = pool.submit(agent.answer, body.task)
-            right_fut = pool.submit(agent.answer, body.task, rendered_guidance)
+            right_fut = pool.submit(
+                agent.answer_checked if body.staged else agent.answer,
+                body.task,
+                rendered_guidance,
+            )
             web_fut = (
                 pool.submit(
                     agent.answer_with_search, searcher, body.task, rendered_guidance, max_results
@@ -555,33 +606,46 @@ def create_app(
             left = left_fut.result()
             right = right_fut.result()
             lookup, web = web_fut.result() if web_fut is not None else (None, None)
+        right.cost = right.cost + analysis_cost
+        # The units the answer says it relied on; without its say, every supplied unit counts.
+        applied = (
+            None
+            if right.applied is None
+            else [
+                guidance.items[n - 1].unit_id for n in right.applied if n <= len(guidance.items)
+            ]
+        )
         compare_id = new_id("cmp")
         data = {
             "id": compare_id,
-                "task": body.task,
-                "suggested_family": suggested,
-                "left": _answer(left),
-                "right": {
-                    **_answer(right),
-                    "guidance": _guidance(guidance),
-                    "consult_cost": event.cost.model_dump() if event and event.cost else None,
-                    "funnel": {
-                        "retrieved": len(event.retrieved) if event else 0,
-                        "selected": len(event.selected) if event else 0,
-                        "supplied": len(guidance.items),
-                        "excluded": excluded,
-                    },
+            "task": body.task,
+            "suggested_family": suggested,
+            "left": _answer(left),
+            "right": {
+                **_answer(right),
+                "guidance": _guidance(guidance),
+                "consult_cost": event.cost.model_dump() if event and event.cost else None,
+                "staged": body.staged,
+                "points": points,
+                "revised": right.revised,
+                "applied": applied,
+                "funnel": {
+                    "retrieved": len(event.retrieved) if event else 0,
+                    "selected": len(event.selected) if event else 0,
+                    "supplied": len(guidance.items),
+                    "excluded": excluded,
                 },
-                "web": (
-                    {
-                        **_answer(web),
-                        "search": _lookup(lookup, getattr(searcher, "name", None)),
-                        "supplied": len(guidance.items),
-                    }
-                    if web is not None and lookup is not None
-                    else None
-                ),
-            }
+            },
+            "web": (
+                {
+                    **_answer(web),
+                    "search": _lookup(lookup, getattr(searcher, "name", None)),
+                    "supplied": len(guidance.items),
+                }
+                if web is not None and lookup is not None
+                else None
+            ),
+        }
         answers = {"left": _answer(left), "right": _answer(right)}
         if web is not None:
             answers["web"] = _answer(web)
@@ -601,6 +665,7 @@ def create_app(
                     "answers": answers,
                     "usage_id": guidance.usage_id,
                     "supplied": guidance.unit_ids(),
+                    "applied": applied,
                     "judgements": {},
                     "verdicts": {side: {} for side in answers},
                     "learned": None,
@@ -636,10 +701,11 @@ def create_app(
             verdicts[source] = success
             s["judgements"][body.side]["conflict"] = len(set(verdicts.values())) > 1
             if body.side == "right" and s["usage_id"]:
+                applied = s.get("applied")
                 rt.library.record_outcome(
                     s["usage_id"],
                     outcome="success" if success else "failure",
-                    applied=s["supplied"],
+                    applied=s["supplied"] if applied is None else applied,
                 )
             payload = {"side": body.side, **s["judgements"][body.side], "cost": cost.model_dump()}
             save_session(sess)
@@ -667,7 +733,7 @@ def create_app(
                     "success" if judged["success"] else "failure",
                     feedback=judged["feedback"],
                     feedback_source=judged["source"],
-                    task_family=body.task_family or s.get("family"),
+                    task_family=body.task_family or None,
                     attempt_group=body.compare_id,
                     tags=[f"web:{side}"],
                     project=sess.project,
@@ -695,7 +761,7 @@ def create_app(
     def add_trajectory(body: TrajectoryIn) -> JSONResponse:
         try:
             trajectory = _parse_trajectory(body)
-        except (ValueError, TypeError) as exc:
+        except (ValueError, TypeError, AttributeError) as exc:  # malformed JSON or messages
             raise HTTPException(422, f"could not read the trajectory: {exc}") from exc
         with lock:
             project = project_ref(body.project)
@@ -729,10 +795,20 @@ def create_app(
                     project=project,
                     focus=body.focus,
                     task_family=body.task_family or None,
-                    max_units=body.max_units,
+                    max_units=body.max_units or rt.settings.reading_max_units,
+                    max_windows=body.max_windows or rt.settings.reading_max_windows,
                     review=body.review,
                     progress=report,
                 )
+            except ReadLimitError as exc:
+                detail = {
+                    "code": "read_limit",
+                    "message": str(exc),
+                    "needed": exc.needed,
+                    "limit": exc.limit,
+                    "max": MAX_READ_CALLS,
+                }
+                raise HTTPException(422, detail) from exc
             except DocumentError as exc:
                 raise HTTPException(422, str(exc)) from exc
             imported: list[ExperienceUnit] = []
@@ -900,14 +976,14 @@ def create_app(
 
     @app.get("/api/units")
     def units(
-        status: str | None = None,
-        form: str | None = None,
+        status: Status | None = None,
+        form: Form | None = None,
         family: str | None = None,
         q: str | None = None,
         project: str | None = None,
     ) -> JSONResponse:
         with lock:
-            found = rt.library.units(status=status or None, form=form or None)
+            found = rt.library.units(status=status, form=form)
         found = _in_project(found, project)
         if family:
             found = [u for u in found if u.task_family == family]
@@ -926,6 +1002,8 @@ def create_app(
             if "error" in shown:
                 raise HTTPException(404, shown["error"])
             u = rt.library.get(unit_id)
+            if u is None:  # show() found it under the same lock
+                raise HTTPException(404, f"no unit {unit_id}")
             gain = rt.library.utility_gain(unit_id)
             utility = rt.library.utility(unit_id)
             shown["history"] = [
@@ -948,52 +1026,26 @@ def create_app(
             return respond(shown)
 
     @app.get("/api/experience")
-    def experience(
-        candidates: bool = False,
-        form: str | None = None,
-        family: str | None = None,
-        q: str | None = None,
-        sort: Literal["reliability", "review", "applied", "recent"] = "reliability",
-        project: str | None = None,
-    ) -> JSONResponse:
-        """The experience overview: admitted units (and candidates, if asked) as cards,
-        grouped by task family, with where each was distilled from and how it has been used.
-        Units in any other status are listed by /api/units."""
-        statuses: list[Status] = ["admitted", "candidate"] if candidates else ["admitted"]
+    def experience(project: str | None = None) -> JSONResponse:
+        """The experience overview: aggregate library metrics, admitted vs. candidate
+        summaries, domain (task family) and project shares, and composition breakdowns.
+        Individual units are listed by /api/units."""
         with lock:
-            found = _in_project(rt.library.units(status=statuses, form=form or None), project)
-            if family:
-                found = [u for u in found if (u.task_family or "") == family]
-            if q:
-                needle = q.lower()
-                found = [u for u in found if needle in f"{u.title}\n{u.guidance_text()}".lower()]
+            all_units = _in_project(rt.library.units(), project)
             events = rt.library.store.list_usage()
+            reviews = reviews_of(all_units)
+            project_names = {p.id: p.name for p in rt.library.projects()}
             trajectories: dict[str, Trajectory | None] = {}
-            reviews = reviews_of(found)
-            cards = [
-                _card(rt.library, u, events, trajectories, reviews.get(u.id)) for u in found
-            ]
-        key = {
-            "reliability": lambda c: -c["reliability"],
-            "review": lambda c: -(c["review"]["score"] if c["review"] else 0.0),
-            "applied": lambda c: -c["usage"]["applied"],
-            "recent": lambda c: c["updated_at"],
-        }[sort]
-        cards.sort(key=key)
-        if sort == "recent":
-            cards.reverse()
-        groups: dict[str, list[dict[str, Any]]] = {}
-        for card in cards:
-            groups.setdefault(card["task_family"] or "", []).append(card)
-        return respond(
-            {
-                "overview": _overview(cards, trajectories),
-                "groups": [
-                    {"family": family or None, "units": units}
-                    for family, units in sorted(groups.items(), key=lambda g: (-len(g[1]), g[0]))
-                ],
-            }
-        )
+            for u in all_units:
+                refs = [e.trajectory_id for e in u.evidence]
+                if u.guidance.kind == "precedent":
+                    refs.append(u.guidance.trajectory_id)
+                for tid in refs:
+                    if tid not in trajectories:
+                        trajectories[tid] = rt.library.store.get_trajectory(tid)
+            return respond(
+                _experience_overview(all_units, events, reviews, trajectories, project_names)
+            )
 
     @app.patch("/api/units/{unit_id}/project")
     def unit_project(unit_id: str, body: UnitProjectIn) -> JSONResponse:
@@ -1041,9 +1093,12 @@ def create_app(
                 raise HTTPException(404, f"no project {project_id}")
             updates: dict[str, Any] = {"updated_at": utcnow()}
             if body.name is not None:
-                if not body.name.strip():
+                name = body.name.strip()
+                if not name:
                     raise HTTPException(422, "a project needs a name")
-                updates["name"] = body.name.strip()
+                if any(p.name == name and p.id != project_id for p in rt.library.projects()):
+                    raise HTTPException(422, f"a project named {name!r} exists")
+                updates["name"] = name
             if body.description is not None:
                 updates["description"] = body.description.strip()
             if body.path is not None:
@@ -1112,7 +1167,7 @@ def create_app(
         return respond({"deleted": session_id})
 
     @app.post("/api/search")
-    def search(body: SearchIn) -> JSONResponse:
+    def search_library(body: SearchIn) -> JSONResponse:
         with lock:
             context = Context(project=project_ref(body.project))
             inspection = rt.library.inspect(body.query, context=context)
@@ -1555,88 +1610,150 @@ def _summary(u: ExperienceUnit, review: Review | None = None) -> dict[str, Any]:
     }
 
 
-def _card(
-    library: ExperienceLibrary,
-    u: ExperienceUnit,
+def _source_kind(u: ExperienceUnit) -> str:
+    src = u.source or ""
+    if src.startswith(("skill:", "skills:")):
+        return "skill"
+    if src.startswith("doc:"):
+        return "document"
+    if u.evidence or u.guidance.kind == "precedent":
+        return "trajectory"
+    return "other"
+
+
+def _experience_overview(
+    units: list[ExperienceUnit],
     events: list,
+    reviews: dict[str, Review],
     trajectories: dict[str, Trajectory | None],
-    review: Review | None = None,
+    project_names: dict[str, str],
 ) -> dict[str, Any]:
-    """A unit as the experience page shows it: structured guidance, conditions, reliability,
-    use, and the trajectory steps it was distilled from."""
-    usage = {"supplied": 0, "applied": 0, "success": 0}
-    for event in events:
-        if u.id in event.supplied:
-            usage["supplied"] += 1
-        if u.id in (event.applied or []):
-            usage["applied"] += 1
-            usage["success"] += event.outcome == "success"
-    gain = utility_gain(library.store, u.id, events=events)
-    sources: dict[str, dict[str, Any]] = {}
-    refs = [(e.trajectory_id, e.step_span, e.role, e.derived) for e in u.evidence]
-    if u.guidance.kind == "precedent":
-        refs.insert(0, (u.guidance.trajectory_id, u.guidance.step_span, "supports", False))
-    for trajectory_id, span, role, derived in refs:
-        if trajectory_id not in trajectories:
-            trajectories[trajectory_id] = library.store.get_trajectory(trajectory_id)
-        t = trajectories[trajectory_id]
-        source = sources.setdefault(
-            trajectory_id,
-            {
-                "trajectory_id": trajectory_id,
-                "task": t.task if t else None,
-                "outcome": t.outcome if t else None,
-                "document": document_info(t) if t else None,
-                "role": role,
-                "derived": derived,
-                "steps": [],
-            },
-        )
-        if t is None:
-            continue
-        start, end = span if span else (0, len(t.steps) - 1)
-        for index in range(max(0, start), min(end, len(t.steps) - 1) + 1):
-            step = t.steps[index]
-            entry = {"index": index, "action": step.action, "error": step.error}
-            if entry not in source["steps"]:
-                source["steps"].append(entry)
-    return {
-        **_summary(u, review),
-        "guidance": u.guidance.model_dump(mode="json"),
-        "types": list(u.types),
-        "granularity": u.granularity,
-        "lineage": u.lineage,
-        "producers": u.producers,
-        "usage": usage,
-        "gain": gain.gain,
-        "gain_stderr": gain.stderr if gain.gain is not None else None,
-        "sources": list(sources.values()),
-    }
+    total = len(units)
 
-
-def _overview(
-    cards: list[dict[str, Any]], trajectories: dict[str, Trajectory | None]
-) -> dict[str, Any]:
-    def count(key: str) -> dict[str, int]:
+    def count_attr(
+        subset: list[ExperienceUnit], key: Callable[[ExperienceUnit], Any]
+    ) -> dict[str, int]:
         counts: dict[str, int] = {}
-        for card in cards:
-            values = card[key] if isinstance(card[key], list) else [card[key]]
-            for value in values:
-                counts[str(value)] = counts.get(str(value), 0) + 1
+        for u in subset:
+            val = key(u)
+            values = val if isinstance(val, list | tuple) else [val]
+            for v in values:
+                if v is not None:
+                    counts[str(v)] = counts.get(str(v), 0) + 1
         return counts
 
-    reviewed = [c for c in cards if c["review"]]
+    def usage_of(subset: list[ExperienceUnit]) -> dict[str, Any]:
+        ids = {u.id for u in subset}
+        supplied = applied = success = 0
+        if ids:
+            for event in events:
+                supplied += sum(1 for uid in event.supplied if uid in ids)
+                app_hits = sum(1 for uid in (event.applied or []) if uid in ids)
+                applied += app_hits
+                if event.outcome == "success":
+                    success += app_hits
+        return {
+            "supplied": supplied,
+            "applied": applied,
+            "success": success,
+            "success_rate": success / applied if applied else None,
+        }
+
+    def bucket_summary(subset: list[ExperienceUnit]) -> dict[str, Any]:
+        n = len(subset)
+        rev = [reviews[u.id] for u in subset if u.id in reviews]
+        return {
+            "units": n,
+            "share": n / total if total else 0.0,
+            "reliability": sum(u.reliability.mean for u in subset) / n if n else None,
+            "reviewed": len(rev),
+            "review": sum(r.score for r in rev) / len(rev) if rev else None,
+            "by_form": count_attr(subset, lambda u: u.form),
+            "by_type": count_attr(subset, lambda u: list(u.types)),
+            "by_origin": count_attr(subset, lambda u: u.origin),
+            "by_source_kind": count_attr(subset, _source_kind),
+            "usage": usage_of(subset),
+        }
+
+    admitted_units = [u for u in units if u.status == "admitted"]
+    candidate_units = [u for u in units if u.status == "candidate"]
+    reviewable_units = [u for u in units if u.status in REVIEWABLE]
+    all_reviewed = [reviews[u.id] for u in reviewable_units if u.id in reviews]
+
+    by_status: dict[str, int] = {}
+    for status_name in ("admitted", "candidate", "deferred", "rejected", "retired"):
+        c = sum(1 for u in units if u.status == status_name)
+        if c:
+            by_status[status_name] = c
+
+    family_buckets: dict[str | None, list[ExperienceUnit]] = {}
+    project_buckets: dict[str | None, list[ExperienceUnit]] = {}
+    for u in units:
+        family_buckets.setdefault(u.task_family or None, []).append(u)
+        project_buckets.setdefault(u.project or None, []).append(u)
+
+    def group_rows(
+        buckets: dict[str | None, list[ExperienceUnit]],
+        label_fn: Callable[[str | None], dict[str, Any]],
+    ) -> list[dict[str, Any]]:
+        rows = []
+        for key, items in buckets.items():
+            adm = sum(1 for u in items if u.status == "admitted")
+            cand = sum(1 for u in items if u.status == "candidate")
+            rows.append(
+                {
+                    **label_fn(key),
+                    "total": len(items),
+                    "admitted": adm,
+                    "candidate": cand,
+                    "other": len(items) - adm - cand,
+                    "share": len(items) / total if total else 0.0,
+                    "reliability": sum(u.reliability.mean for u in items) / len(items),
+                }
+            )
+        rows.sort(key=lambda r: (-r["total"], (r.get("family") or r.get("name") or "")))
+        return rows
+
+    by_family = group_rows(family_buckets, lambda k: {"family": k})
+    by_project = group_rows(
+        project_buckets,
+        lambda k: {"project": k, "name": project_names.get(k, k) if k else None},
+    )
+
+    episode_count = sum(1 for t in trajectories.values() if t is not None and not is_reading(t))
+    document_count = sum(1 for t in trajectories.values() if t is not None and is_reading(t))
+    distinct_families = len({u.task_family for u in units if u.task_family})
+    distinct_projects = len({u.project for u in units if u.project})
+
     return {
-        "units": len(cards),
-        "by_form": count("form"),
-        "by_type": count("types"),
-        "by_origin": count("origin"),
-        "families": len({c["task_family"] for c in cards}),
-        "trajectories": sum(1 for t in trajectories.values() if t is not None),
-        "reliability": sum(c["reliability"] for c in cards) / len(cards) if cards else None,
-        "reviewed": len(reviewed),
-        "review": sum(c["review"]["score"] for c in reviewed) / len(reviewed) if reviewed else None,
-        "applied": sum(c["usage"]["applied"] for c in cards),
+        "overview": {
+            "total": total,
+            "admitted": len(admitted_units),
+            "candidate": len(candidate_units),
+            "deferred": by_status.get("deferred", 0),
+            "rejected": by_status.get("rejected", 0),
+            "retired": by_status.get("retired", 0),
+            "by_status": by_status,
+            "by_form": count_attr(units, lambda u: u.form),
+            "by_type": count_attr(units, lambda u: list(u.types)),
+            "by_origin": count_attr(units, lambda u: u.origin),
+            "by_source_kind": count_attr(units, _source_kind),
+            "families": distinct_families,
+            "projects": distinct_projects,
+            "trajectories": episode_count,
+            "documents": document_count,
+            "reliability": sum(u.reliability.mean for u in units) / total if total else None,
+            "reviewable": len(reviewable_units),
+            "reviewed": len(all_reviewed),
+            "review": (
+                sum(r.score for r in all_reviewed) / len(all_reviewed) if all_reviewed else None
+            ),
+            "usage": usage_of(units),
+        },
+        "admitted": bucket_summary(admitted_units),
+        "candidate": bucket_summary(candidate_units),
+        "by_family": by_family,
+        "by_project": by_project,
     }
 
 
@@ -1706,8 +1823,6 @@ def _parse_trajectory(body: TrajectoryIn) -> Trajectory:
     if body.project:
         updates["project"] = body.project
     if body.feedback.strip():
-        from agentexp.model import Feedback
-
         updates["feedback"] = [
             *trajectory.feedback,
             Feedback(source="human", text=body.feedback.strip()),

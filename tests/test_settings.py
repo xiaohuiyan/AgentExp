@@ -28,6 +28,8 @@ def test_settings_round_trip_through_yaml_without_secrets(tmp_path):
         judge_support=True,
         search_provider="tavily",
         search_max_results=7,
+        reading_max_units=20,
+        reading_max_windows=60,
         recent=["a.db", "b.db"],
     )
     save_settings(saved, file)
@@ -36,6 +38,7 @@ def test_settings_round_trip_through_yaml_without_secrets(tmp_path):
     assert doc["llm"] == {"provider": "anthropic", "model": "claude-x", "base_url": ""}
     assert doc["embedder"]["provider"] == "st" and doc["judge_support"] is True
     assert doc["search"] == {"provider": "tavily", "max_results": 7}
+    assert doc["reading"] == {"max_units": 20, "max_windows": 60}
     assert "sk-" not in text and "api_key:" not in text.lower()
     assert load_settings(file) == saved
 
@@ -47,6 +50,7 @@ def test_yaml_fields_left_out_keep_their_defaults(tmp_path):
     assert loaded.llm_spec == "glm:GLM-5.4@https://open.bigmodel.cn/api/coding/paas/v4"
     assert loaded.db == "agentexp.db" and loaded.embedder_provider == "bm25"
     assert loaded.search_provider == "" and loaded.search_max_results == 5
+    assert (loaded.reading_max_units, loaded.reading_max_windows) == (12, 20)
 
 
 def test_model_and_base_url_default_per_provider():

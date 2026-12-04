@@ -104,9 +104,12 @@ class MaintenancePolicy:
     does not retire it: the rate mixes the unit's contribution with how hard its tasks were."""
 
 
+Stage = Literal["admission", "consolidation", "refinement", "retirement"]
+
+
 class MaintenanceDecision(BaseModel):
     operation: Operation
-    stage: Literal["admission", "consolidation", "refinement", "retirement"] | None = None
+    stage: Stage | None = None
     unit_id: str
     check_level: CheckLevel = "none"
     reason: str = ""

@@ -186,13 +186,17 @@ class _LLMAdapter:
             "per item. Return every unit_id, unchanged if no change is needed."
             f"\n\nCurrent task: {query.task}\n"
             f"Subgoal: {query.subgoal or '-'}\n"
+            f"Decision points: {'; '.join(query.points) or '-'}\n"
             f"Observed symptoms: {'; '.join(query.symptoms) or '-'}\n"
             f"Latest observation: {'; '.join(query.observations) or '-'}\n"
             f"Available tools: {tools}\n"
             f"Permissions: {permissions}\n"
             f"{extra}\nSelected guidance:\n\n{listing}"
         )
-        out = complete_json(self.llm, prompt, _Rewrites)
+        try:
+            out = complete_json(self.llm, prompt, _Rewrites)
+        except Exception:  # a provider error must not break the agent's loop, as in the judge
+            out = None
         if out is None:
             return base.model_copy(update={"adapter": f"{self.name} (fallback: direct)"})
         rewrites = {

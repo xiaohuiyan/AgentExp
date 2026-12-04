@@ -59,6 +59,51 @@ def test_a_failed_call_is_counted_and_does_not_reuse_stale_usage():
     assert m.cost.llm_calls == 1 and m.cost.unmetered_calls == 1 and m.cost.tokens == 0
 
 
+def test_concurrent_calls_on_one_provider_each_report_their_own_usage():
+    import threading
+
+    from agentexp.llm.openai_compat import OpenAICompatLLM
+
+    first_done, second_done = threading.Event(), threading.Event()
+
+    def create(*, messages, **_):
+        prompt = messages[-1]["content"]
+        if prompt == "slow":  # finishes its call, then lets the fast one overwrite usage
+            usage = SimpleNamespace(prompt_tokens=100, completion_tokens=1)
+        else:
+            first_done.wait(5)
+            usage = SimpleNamespace(prompt_tokens=7, completion_tokens=1)
+        message = SimpleNamespace(message=SimpleNamespace(content="ok"))
+        return SimpleNamespace(choices=[message], usage=usage)
+
+    client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
+    llm = OpenAICompatLLM("m", client=client)
+    costs = {}
+
+    def slow():
+        with meter() as m:
+            llm.complete("slow")  # sets usage on this thread
+            first_done.set()
+            second_done.wait(5)  # the other thread's call completes in between
+            from agentexp.cost import record_llm_call
+
+            record_llm_call(llm, 0.0)
+        costs["slow"] = m.cost
+
+    def fast():
+        with meter() as m:
+            complete(llm, "fast")
+        second_done.set()
+        costs["fast"] = m.cost
+
+    threads = [threading.Thread(target=slow), threading.Thread(target=fast)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(10)
+    assert costs["slow"].input_tokens == 100 and costs["fast"].input_tokens == 7
+
+
 def test_costs_add_field_by_field():
     total = Cost(llm_calls=1, input_tokens=5) + Cost(llm_calls=2, agent_runs=1)
     assert (total.llm_calls, total.input_tokens, total.agent_runs) == (3, 5, 1)
@@ -106,6 +151,23 @@ def test_the_library_keeps_a_ledger_across_reopening(tmp_path, repair_trajectory
     assert costs["maintenance"].embed_calls == plan.cost.embed_calls
     assert costs["consultation"].embed_calls >= 1
     assert costs["formation"].seconds == pytest.approx(formed.cost.seconds)
+
+
+def test_source_corrections_are_charged_to_maintenance(repair_trajectory):
+    lib = ExperienceLibrary.open(":memory:", embedder=FakeEmbedder())
+    lib.form(repair_trajectory)
+    lib.maintain()
+    indexed = lib.costs()["maintenance"]
+    assert lib.reindex() > 0  # re-embeds the admitted units' keys
+    before = lib.costs()["maintenance"]
+    assert before.embed_calls > indexed.embed_calls
+    relabeled = lib.relabel(repair_trajectory.id, "failure", reason="audit")
+    invalidated = lib.invalidate(repair_trajectory.id, "poisoned")
+    assert relabeled.cost.seconds > 0 and invalidated.cost.seconds > 0
+    spent = lib.costs()["maintenance"]
+    assert spent.seconds == pytest.approx(
+        before.seconds + relabeled.cost.seconds + invalidated.cost.seconds
+    )
 
 
 def test_agent_runs_for_checks_are_part_of_the_plan_cost(store, repair_trajectory):

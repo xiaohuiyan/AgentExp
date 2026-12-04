@@ -40,6 +40,9 @@ def test_consult_then_feedback_round_trip(repair_trajectory):
     fb = tools.feedback(out["usage_id"], outcome="success", applied=out["unit_ids"][:1])
     assert fb["applied"] == out["unit_ids"][:1]
     assert lib.utility(out["unit_ids"][0]).alpha == 2
+    assert "error" in tools.feedback("usage_missing", outcome="success")
+    bad_span = tools.propose("Check X.", "when Y", trajectory_id="traj_x", step_span=[1, 2, 3])
+    assert "error" in bad_span
 
 
 def test_propose_without_evidence_is_rejected_with_a_reason():

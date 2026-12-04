@@ -41,7 +41,7 @@ from agentexp.evaluation.models import (
     SupportBreakdown,
     SupportStatus,
 )
-from agentexp.llm.base import LLM, complete_json
+from agentexp.llm.base import LLM, judge_json
 from agentexp.model import ExperienceUnit
 from agentexp.store.base import GraphStore
 from agentexp.text import content_words
@@ -228,7 +228,7 @@ def _llm_judge_claim_correctness(
         f"Unit guidance: {unit.guidance_text()}\n"
         f"Claim to audit: {claim.text}\n"
     )
-    res = complete_json(llm, prompt, _LLMCorrectnessVerdict)
+    res = judge_json(llm, prompt, _LLMCorrectnessVerdict)
     if res is None:
         return ClaimCorrectnessVerdict(
             claim_id=claim.claim_id,
@@ -394,7 +394,7 @@ def _llm_judge_support(
         f"Unit applicability: {unit.conditions.when}\n\n"
         f"Trajectory evidence:\n{rendered}\n"
     )
-    res = complete_json(llm, prompt, _LLMSupportVerdict)
+    res = judge_json(llm, prompt, _LLMSupportVerdict)
     if res is None:
         return "uncheckable", "LLM support judge returned no valid verdict"
     return res.status, res.reason
@@ -529,7 +529,7 @@ def _llm_judge_decision(
         f"Experience guidance:\n{unit.guidance_text()}\n\n"
         f"Permitted supporting sources:\n{sources_block}\n"
     )
-    res = complete_json(llm, prompt, _LLMDecisionVerdict)
+    res = judge_json(llm, prompt, _LLMDecisionVerdict)
     if res is None:
         return "unresolved", None, "LLM actionability judge returned no valid verdict"
     return res.status, res.source, res.reason
@@ -548,7 +548,7 @@ def _llm_aces_rubric(
         f"Applicability: {unit.conditions.when}\n"
         f"Guidance:\n{unit.guidance_text()}\n"
     )
-    res = complete_json(llm, prompt, _LLMAcesRubric)
+    res = judge_json(llm, prompt, _LLMAcesRubric)
     if res is None:
         return []
     return [
@@ -723,7 +723,7 @@ def _llm_judge_scope(
         f"Target context: tools={item.context.tools}, permissions={item.context.permissions}, "
         f"executor={item.context.executor}, facts={item.context.facts}\n"
     )
-    res = complete_json(llm, prompt, _LLMScopeVerdict)
+    res = judge_json(llm, prompt, _LLMScopeVerdict)
     if res is None:
         return "unresolved", "LLM scope judge returned no valid verdict"
     return res.decision, res.reason

@@ -16,6 +16,7 @@ from agentexp import ExperienceLibrary  # noqa: E402
 from agentexp.llm.base import ScriptedLLM  # noqa: E402
 from agentexp.model import Trajectory  # noqa: E402
 from agentexp.web import create_app  # noqa: E402
+from agentexp.web.agent import AnswerAgent, split_applied  # noqa: E402
 
 TASK = (
     "Make the failing tests of the inventory service pass: pytest fails with "
@@ -161,6 +162,26 @@ def test_trajectories_are_formed_from_pasted_json(client, lib):
     assert bad.status_code == 422
 
 
+def test_malformed_transcripts_are_refused_not_crashed_on(client):
+    for fmt in ("openai", "anthropic"):
+        bad = client.post("/api/trajectories", json={"format": fmt, "content": '["a", "b"]'})
+        assert bad.status_code == 422
+
+
+def test_a_provider_error_is_shown_as_the_answer_error(lib):
+    def down(prompt):
+        raise ConnectionError("connection refused")
+
+    client = TestClient(create_app(lib, ScriptedLLM(down), provider="scripted"))
+    data = client.post("/api/compare", json={"task": "Fix the failing import"}).json()
+    assert data["left"]["error"] == "ConnectionError: connection refused"
+    assert data["right"]["error"] and data["left"]["output"] == ""
+    judged = client.post(
+        "/api/judge", json={"compare_id": data["id"], "side": "left", "auto": True}
+    )
+    assert judged.status_code == 502
+
+
 def test_experience_is_formed_from_stored_trajectories(client, lib):
     steps = [{"action": "run: pip install -e .", "observation": "installed"}]
     first = lib.add_trajectory(Trajectory(task="Fix the tests", steps=steps, outcome="success"))
@@ -272,22 +293,21 @@ def test_assessment_refuses_a_malformed_reference(seeded):
     assert res.status_code == 422 and "exp_nope" in res.json()["detail"]
 
 
-def test_experience_page_groups_cards_with_their_sources(seeded, lib):
+def test_experience_overview_returns_aggregate_metrics_only(seeded, lib):
     data = seeded.get("/api/experience").json()
+    all_units = lib.units()
     admitted = lib.units(status="admitted")
-    assert data["overview"]["units"] == len(admitted) > 0
+    assert "groups" not in data
+    assert data["overview"]["total"] == len(all_units) > 0
+    assert data["overview"]["admitted"] == len(admitted) > 0
     assert data["overview"]["trajectories"] >= 2
-    cards = [c for g in data["groups"] for c in g["units"]]
-    assert {c["id"] for c in cards} == {u.id for u in admitted}
-    assert {g["family"] for g in data["groups"]} >= {"python-test-repair"}
-    procedure = next(c for c in cards if c["form"] == "procedural")
-    assert procedure["guidance"]["steps"]
-    for card in cards:
-        assert card["sources"] and all(s["task"] and s["steps"] for s in card["sources"])
-        assert set(card["usage"]) == {"supplied", "applied", "success"}
-    lessons = seeded.get("/api/experience", params={"form": "semantic", "sort": "recent"}).json()
-    assert all(c["form"] == "semantic" for g in lessons["groups"] for c in g["units"])
-    assert seeded.get("/api/experience", params={"q": "no such text"}).json()["groups"] == []
+    assert set(data["overview"]["usage"]) == {"supplied", "applied", "success", "success_rate"}
+    assert data["admitted"]["units"] == len(admitted)
+    assert data["candidate"]["units"] == len(lib.units(status="candidate"))
+    assert sum(row["total"] for row in data["by_family"]) == len(all_units)
+    assert {row["family"] for row in data["by_family"]} >= {"python-test-repair"}
+    assert sum(row["total"] for row in data["by_project"]) == len(all_units)
+    assert any(row["project"] is None for row in data["by_project"])
 
 
 # --- theory learning ------------------------------------------------------------------------
@@ -333,6 +353,46 @@ def reading_client():
     return lib, TestClient(create_app(lib, lib.llm, provider="scripted"))
 
 
+LONG_TEXT = "\n\n".join("word " * 200 for _ in range(100))  # several reading windows
+
+
+def test_reading_call_limit_is_set_per_request(reading_client):
+    _, client = reading_client
+    refused = client.post("/api/documents", json={"text": LONG_TEXT, "max_windows": 1})
+    assert refused.status_code == 422
+    detail = refused.json()["detail"]
+    assert detail["code"] == "read_limit" and detail["limit"] == 1 and detail["max"] == 200
+    assert detail["needed"] > 1 and f"at least {detail['needed']}" in detail["message"]
+    read = client.post("/api/documents",
+                       json={"text": LONG_TEXT, "max_windows": 200, "review": False})
+    assert read.status_code == 200
+    too_many = client.post("/api/documents", json={"text": LONG_TEXT, "max_windows": 201})
+    assert too_many.status_code == 422
+
+
+def test_reading_limits_are_raised_from_the_page_and_saved(tmp_path, monkeypatch):
+    c, _, _ = _settings_app(tmp_path, monkeypatch)
+    status = c.get("/api/status").json()
+    data = c.post("/api/settings/reading", json={"max_windows": 60}).json()
+    assert data["settings"]["reading_max_windows"] == 60
+    assert data["settings"]["reading_max_units"] == 12
+    saved = yaml.safe_load((tmp_path / "settings.yaml").read_text(encoding="utf-8"))
+    assert saved["reading"] == {"max_units": 12, "max_windows": 60}
+    assert c.get("/api/status").json() == status  # same library and model
+    assert c.post("/api/settings/reading", json={"max_windows": 500}).status_code == 422
+    assert c.post("/api/settings/reading", json={"max_units": 100}).status_code == 200
+    assert c.post("/api/settings/reading", json={"max_units": 101}).status_code == 422
+
+
+def test_reading_uses_the_limits_of_the_settings(reading_client):
+    lib, client = reading_client
+    longer = "\n\n".join("word " * 200 for _ in range(300))  # more windows than the default 20
+    refused = client.post("/api/documents", json={"text": longer})
+    assert refused.status_code == 422 and refused.json()["detail"]["limit"] == 20
+    # an embedded app has read-only settings
+    assert client.post("/api/settings/reading", json={"max_windows": 60}).status_code == 403
+
+
 def test_documents_are_read_from_pasted_text(reading_client):
     lib, client = reading_client
     data = client.post("/api/documents", json={"text": ARTICLE, "source": "notes",
@@ -347,8 +407,9 @@ def test_documents_are_read_from_pasted_text(reading_client):
     assert unit["review"]["score"] == 4.0 and "when not to follow" in unit["review"]["feedback"]
     assert len(unit["review"]["criteria"]) == 5
     assert lib.store.get_trajectory(data["trajectory_id"])
-    cards = client.get("/api/experience").json()["groups"][0]["units"]
-    assert cards[0]["sources"][0]["document"]["title"] == "Fixing test failures"
+    xp = client.get("/api/experience").json()
+    assert xp["overview"]["documents"] == 1
+    assert xp["admitted"]["by_source_kind"]["document"] == 1
 
 
 def test_documents_are_read_from_uploaded_files_and_urls(reading_client, monkeypatch):
@@ -362,8 +423,9 @@ def test_documents_are_read_from_uploaded_files_and_urls(reading_client, monkeyp
     data = client.post("/api/documents", json={**upload, "review": False}).json()
     assert data["formed"][0]["status"] == "candidate" and data["decisions"] == []
     assert data["formed"][0]["review"] is None
-    assert client.get("/api/experience").json()["groups"] == []
-    assert client.get("/api/experience?candidates=true").json()["overview"]["units"] == 1
+    xp = client.get("/api/experience").json()
+    assert xp["overview"]["total"] == 1
+    assert xp["admitted"]["units"] == 0 and xp["candidate"]["units"] == 1
 
     monkeypatch.setattr(web_app, "fetch_url", lambda url, title=None: web_app.read_text(
         ARTICLE, title=title, source=url))
@@ -384,9 +446,9 @@ def test_existing_experience_is_reviewed_from_the_page(reading_client):
     job = client.post("/api/assess", json={"review": "missing"}).json()
     again = _finish(client, "/api/assess", job)
     assert again["result"]["review"]["reviewed"] == 0 and again["result"]["review"]["skipped"] == 1
-    xp = client.get("/api/experience?candidates=true&sort=review").json()
+    xp = client.get("/api/experience").json()
     assert xp["overview"]["reviewed"] == 1 and xp["overview"]["review"] == 4.0
-    assert xp["groups"][0]["units"][0]["review"]["feedback"]
+    assert xp["admitted"]["review"] == 4.0
     quality = client.get("/api/quality").json()
     reviews = quality["reviews"]
     assert reviews["units"] == 1 and reviews["reviewed"] == 1 and reviews["score"] == 4.0
@@ -732,8 +794,10 @@ def test_units_are_filtered_and_rescoped_by_project(seeded, lib):
     assert summary["project"] == project["id"]
     assert [u["id"] for u in seeded.get(f"/api/units?project={project['id']}").json()] == [unit_id]
     assert unit_id not in {u["id"] for u in seeded.get("/api/units?project=general").json()}
-    cards = seeded.get(f"/api/experience?project={project['id']}").json()["groups"]
-    assert [c["id"] for g in cards for c in g["units"]] == [unit_id]
+    xp_all = seeded.get("/api/experience").json()
+    proj_row = next(r for r in xp_all["by_project"] if r["project"] == project["id"])
+    assert proj_row["name"] == "inventory" and proj_row["total"] == 1
+    assert seeded.get(f"/api/experience?project={project['id']}").json()["overview"]["total"] == 1
     assert seeded.get("/api/projects").json()[0]["units"] == 1
     history = seeded.get(f"/api/units/{unit_id}").json()["history"]
     assert history[-1]["operation"] == "rescope"
@@ -754,6 +818,21 @@ def test_deleting_a_project_keeps_its_sessions_and_experience(seeded, lib):
     assert seeded.get("/api/projects").json() == []
     assert seeded.get(f"/api/sessions/{sid}").json()["project"] is None
     assert lib.get(unit_id).project is None
+
+
+def test_unit_filters_refuse_unknown_values(client):
+    assert client.get("/api/units?status=admited").status_code == 422
+    assert client.get("/api/units?form=lesson").status_code == 422
+    assert client.get("/api/units?status=admitted&form=semantic").status_code == 200
+
+
+def test_project_names_stay_unique(client):
+    first = client.post("/api/projects", json={"name": "inventory"}).json()
+    other = client.post("/api/projects", json={"name": "billing"}).json()
+    assert client.post("/api/projects", json={"name": " inventory "}).status_code == 422
+    assert client.patch(f"/api/projects/{other['id']}", json={"name": "inventory"}).status_code == 422
+    # Keeping one's own name is not a clash.
+    assert client.patch(f"/api/projects/{first['id']}", json={"name": "inventory"}).status_code == 200
 
 
 def test_sessions_are_created_renamed_moved_and_deleted(client):
@@ -813,3 +892,65 @@ def test_reading_reports_progress_while_it_runs(reading_client, monkeypatch):
     assert {"stage": "read", "done": 1, "total": 1} in seen
     assert seen[-1]["stage"] == "review" and seen[-1]["done"] == seen[-1]["total"] > 0
     assert client.get("/api/progress/p1").json()["stage"] is None
+
+
+def test_the_applied_line_is_split_off_the_answer():
+    assert split_applied("Do X.\n\nExperience applied: 2, 1, 2") == ("Do X.", [1, 2])
+    assert split_applied("Do X.\n**Experience applied:** none") == ("Do X.", [])
+    assert split_applied("Do X.") == ("Do X.", None)
+
+
+def staged_model(prompt: str) -> str:
+    system = getattr(_local, "system", None) or ""
+    if prompt.startswith("Before the task below is answered"):
+        return json.dumps({"points": ["which dependency is missing", "how to install it"]})
+    if prompt.startswith("Check a draft answer"):
+        return GOOD + " Then rerun the tests.\nExperience applied: 1"
+    if "Experience from earlier tasks" in system:
+        return BAD + "\nExperience applied: none"
+    return BAD
+
+
+def test_staged_compare_searches_by_decision_points_and_checks_the_draft(lib):
+    llm = Model(staged_model)
+    client = TestClient(create_app(lib, llm, provider="scripted"))
+    assert client.post("/api/seed").json()["formed"] > 0
+    data = client.post("/api/compare", json={"task": TASK, "staged": True}).json()
+    right = data["right"]
+    assert right["staged"] and right["points"] == [
+        "which dependency is missing", "how to install it"
+    ]
+    assert right["revised"] is True and right["output"].startswith(GOOD)
+    assert "Experience applied" not in right["output"]
+    first = right["guidance"]["items"][0]["unit_id"]
+    assert right["applied"] == [first]
+    assert data["left"]["output"] == BAD
+    # The analysis and the check are counted in the answer's cost.
+    assert right["cost"]["llm_calls"] >= 3
+    cid = data["id"]
+    client.post("/api/judge", json={"compare_id": cid, "side": "right", "success": True})
+    event = lib.store.list_usage()[-1]
+    assert event.applied == [first] and len(event.supplied) >= 1
+
+
+def test_a_failed_analysis_searches_by_the_task_and_no_change_keeps_the_draft():
+    def reply(prompt: str) -> str:
+        if prompt.startswith("Before the task below is answered"):
+            return "not json"
+        if prompt.startswith("Check a draft answer"):
+            return "NO CHANGES"
+        return GOOD + "\nExperience applied: 1"
+
+    agent = AnswerAgent(Model(reply))
+    points, _ = agent.analyze(TASK)
+    assert points == []
+    answer = agent.answer_checked(TASK, "Experience from earlier tasks.\n[1] lesson")
+    assert answer.output == GOOD and answer.applied == [1] and answer.revised is False
+
+
+def test_long_decision_points_are_cut_at_a_word_not_dropped():
+    long = "whether the migration " + "runs before the new code ships " * 10
+    agent = AnswerAgent(Model([json.dumps({"points": [long, "short one", "  "]})]))
+    points, _ = agent.analyze(TASK, max_chars=60)
+    assert len(points) == 2 and len(points[0]) <= 60 and points[1] == "short one"
+    assert long.startswith(points[0]) and not points[0].endswith(" ")

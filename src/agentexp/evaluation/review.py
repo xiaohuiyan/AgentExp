@@ -215,10 +215,15 @@ def review_units(
 
     with meter() as metered:
         for done, unit in enumerate(todo):
-            review = reviewer.review(unit, lookup)
+            try:
+                review = reviewer.review(unit, lookup)
+            except Exception as exc:  # a provider error costs this unit's review, not the run's
+                review, failure = None, f"{type(exc).__name__}: {exc}"
+            else:
+                failure = "no valid review"
             stored = store.get_unit(unit.id)
             if review is None:
-                run.errors.append(f"{reviewer.name}: no valid review for {unit.id}")
+                run.errors.append(f"{reviewer.name}: {failure} for {unit.id}")
             elif stored is None or stored.content_hash() != review.content_hash:
                 run.errors.append(f"{reviewer.name}: {unit.id} changed; not stored")
             else:

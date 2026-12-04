@@ -54,13 +54,16 @@ def index_keys(
         for index, error in trajectory.errors():
             if start <= index <= end and error not in symptoms:
                 symptoms.append(error)
-    texts += [("task", t) for t in tasks] + [("symptom", s) for s in symptoms]
+    for t in tasks:
+        texts.append(("task", t))
+    for s in symptoms:
+        texts.append(("symptom", s))
     tags = [t for t in unit.tags if ":" not in t]
     if tags:
         texts.append(("tag", " ".join(tags)))
 
     vectors: list[list[float] | None] = (
-        embed(embedder, [text for _, text in texts])
+        [*embed(embedder, [text for _, text in texts])]
         if embedder is not None
         else [None] * len(texts)
     )

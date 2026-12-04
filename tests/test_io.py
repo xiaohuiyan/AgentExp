@@ -80,6 +80,12 @@ def test_skill_without_front_matter_uses_folder_name(tmp_path):
     assert unit.conditions.when
 
 
+def test_skill_with_loose_front_matter_is_still_read():
+    text = b"---\nname: my-skill\ndescription: Use when: tests fail: at import\n---\nBody.\n"
+    (bundle,) = skills_from_bytes(text, "SKILL.md")
+    assert bundle.name == "my-skill" and bundle.description == "Use when: tests fail: at import"
+
+
 def test_pack_round_trip_imports_units_as_candidates(tmp_path, repair_trajectory):
     src = SQLiteGraphStore(":memory:")
     lesson = ExperienceUnit(

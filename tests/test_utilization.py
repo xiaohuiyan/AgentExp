@@ -196,6 +196,15 @@ def test_selection_asks_for_renewed_search_when_everything_is_excluded(store, re
     assert Selector(store).select([], Context()).decision == "none"
 
 
+def test_an_exploration_turn_is_recorded_even_when_everything_is_excluded(
+    store, repair_trajectory
+):
+    admit(store, install_procedure(repair_trajectory.id))
+    pool = Retriever(store, EMBEDDER).retrieve(IMPORT_QUERY)
+    selection = Selector(store, explore_every=1).select(pool, Context(permissions=[]))
+    assert selection.decision == "renew_search" and selection.explored
+
+
 def test_selection_adds_required_units_and_drops_near_duplicates(store):
     main = admit(
         store,
@@ -281,6 +290,10 @@ def test_llm_adapter_rewrites_text_without_storing_new_units(store, repair_traje
         selection, IMPORT_QUERY, Context()
     )
     assert not fallback.items[0].adapted
+    failed = GuidanceSpecialization(ScriptedLLM([])).adapt(  # the provider call raises
+        selection, IMPORT_QUERY, Context()
+    )
+    assert failed.items and not failed.items[0].adapted and "fallback" in failed.adapter
 
 
 def test_llm_adapter_keeps_the_stored_text_for_an_over_long_rewrite(store, repair_trajectory):
@@ -490,6 +503,83 @@ def test_a_pitfall_is_found_by_the_action_about_to_be_taken(store):
     before_acting = retriever.retrieve(Query(task=task, next_action="rm -rf workspace"))
     assert pitfall.id not in by_task
     assert before_acting[0].unit.id == pitfall.id
+
+
+def test_each_decision_point_is_searched_as_a_focus_of_its_own(store):
+    def lesson(text: str, when: str) -> ExperienceUnit:
+        return admit(store, ExperienceUnit(guidance=Lesson(text=text), conditions=Conditions(when=when)))
+
+    workspace = lesson(
+        "Never rm the shared workspace directory: it corrupts the incremental cache.",
+        "freeing space on a shared build agent",
+    )
+    images = lesson(
+        "Prune dangling docker images only; tagged images are pinned by release jobs.",
+        "docker images on a build agent",
+    )
+    for i in range(4):
+        lesson(f"Build agent disk check {i}: free space on the build agent disk.", "build agent disk")
+    task = "Free disk space on the build agent"
+    points = ["whether to rm the workspace directory", "which docker images to prune"]
+    assert Query(task=task, points=points).focus_text() == ""
+    retriever = Retriever(store, EMBEDDER, pool_size=3)
+    by_task = [c.unit.id for c in retriever.retrieve(Query(task=task))]
+    by_points = [c.unit.id for c in retriever.retrieve(Query(task=task, points=points))]
+    assert workspace.id not in by_task and images.id not in by_task
+    assert set(by_points[:2]) == {workspace.id, images.id}
+
+
+def test_a_unit_counts_by_the_decision_point_it_matches_best(store):
+    def lesson(text: str, when: str) -> ExperienceUnit:
+        return admit(store, ExperienceUnit(guidance=Lesson(text=text), conditions=Conditions(when=when)))
+
+    secret = lesson("Secret rotation ordering: roll the secret before the deploy.", "secret rotation")
+    rollback = lesson("Rollback threshold window: watch ten minutes.", "rollback threshold window")
+    both = lesson("Ordering the secret and the rollback window.", "deploy ordering")
+    points = ["secret rotation ordering", "rollback threshold window"]
+    pool = Retriever(store, None, pool_size=2).retrieve(
+        Query(task="Release the billing service", points=points)
+    )
+    # Summed over points, the unit touching both weakly would come first and push out one
+    # point's answer; counted by its best point, each point keeps its own.
+    assert {c.unit.id for c in pool} == {secret.id, rollback.id}
+    assert both.id not in {c.unit.id for c in pool}
+
+
+def test_decision_points_that_miss_what_the_task_names_do_not_lose_it(store):
+    def lesson(text: str, when: str) -> ExperienceUnit:
+        return admit(store, ExperienceUnit(guidance=Lesson(text=text), conditions=Conditions(when=when)))
+
+    named = lesson("Database password changes restart connection pools.", "ledger database password")
+    lesson("Secret rotation overlap: keep both keys valid.", "secret rotation overlap")
+    lesson("Settlement run window: no pool restarts.", "settlement run window")
+    lesson("Secret handling and overlap.", "secret handling")
+    lesson("Run window planning.", "planning a run window")
+    pool = Retriever(store, None, pool_size=3).retrieve(
+        Query(
+            task="Change the ledger database password",
+            points=["secret rotation overlap", "settlement run window"],
+        )
+    )
+    # The analysis named neither the password nor the database; the task did.
+    assert named.id in {c.unit.id for c in pool}
+
+
+def test_decision_points_share_one_consultation(store):
+    lib = ExperienceLibrary(store)
+    unit = admit(
+        store,
+        ExperienceUnit(
+            guidance=Lesson(text="Prune dangling docker images only."),
+            conditions=Conditions(when="docker images on a build agent"),
+        ),
+    )
+    before = len(store.list_usage())
+    inspection = lib.consult_inspected(
+        "Free disk space on the build agent", points=["which docker images to prune", " "]
+    )
+    assert unit.id in inspection.guidance.unit_ids()
+    assert len(store.list_usage()) == before + 1
 
 
 # --- dependencies, alternatives, relevance, and the in-episode loop ----------------------------

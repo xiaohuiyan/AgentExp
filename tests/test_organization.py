@@ -51,6 +51,8 @@ def test_link_similar_connects_near_duplicates_only(store, repair_trajectory):
     assert [r.dst for r in link_similar(store, b)] == [a.id]
     assert link_similar(store, other) == []
     assert store.relations(b.id, types=["similar_to"])[0].check == "similarity"
+    store.put_unit(b.model_copy(update={"status": "admitted"}))
+    assert link_similar(store, a) == []  # b -> a already links the pair
 
 
 def test_decision_reasoning_and_exclusions_are_delivered_but_not_keyed(store):

@@ -118,7 +118,7 @@ def ingest(
     if format == "trajectory":
         trajectory = Trajectory.model_validate(data)
     else:
-        messages = data["messages"] if isinstance(data, dict) else data
+        messages = data["messages"] if isinstance(data, dict) and "messages" in data else data
         convert = from_openai_messages if format == "openai" else from_anthropic_messages
         trajectory = convert(messages, task=task, outcome=_outcome(outcome))
     with _open(db, llm, embedder) as lib:
@@ -148,6 +148,9 @@ def read(
     ] = "",
     family: Annotated[str | None, typer.Option(help="Task family of the units.")] = None,
     max_units: Annotated[int, typer.Option(help="At most this many units.")] = 12,
+    max_windows: Annotated[
+        int, typer.Option(help="At most this many model calls to read; longer is refused.")
+    ] = 20,
     project: ProjectRef = None,
     review: Annotated[
         bool,
@@ -173,6 +176,7 @@ def read(
                 focus=focus,
                 task_family=family,
                 max_units=max_units,
+                max_windows=max_windows,
                 review=review,
                 project=_project(lib, project),
             )
@@ -313,11 +317,23 @@ def maintain(
             "(requires, conflicts_with, alternative_to).",
         ),
     ] = False,
+    trust_packs: Annotated[
+        bool,
+        typer.Option(
+            "--trust-packs",
+            help="Admit units imported from packs without a paired or collection check "
+            "(by default they wait as deferred).",
+        ),
+    ] = False,
 ) -> None:
     """Admit, consolidate, refine, and retire experience."""
     if relate and not llm:
         raise typer.BadParameter("--relate needs --llm", param_hint="--relate")
-    policy = MaintenancePolicy(judge_relations=True) if relate else None
+    policy = (
+        MaintenancePolicy(judge_relations=relate, trust_packs=trust_packs)
+        if relate or trust_packs
+        else None
+    )
     with _open(db, llm, embedder, policy=policy) as lib:
         plan = lib.maintain(dry_run=dry_run)
     for d in plan.decisions:
@@ -432,8 +448,19 @@ def stats(db: Db = "agentexp.db") -> None:
 @app.command()
 def reindex(db: Db = "agentexp.db", embedder: EmbedderSpec = LEXICAL) -> None:
     """Re-embed index keys with another embedder."""
+    from agentexp.store.sqlite import SQLiteGraphStore
+
+    store = SQLiteGraphStore(db)
+    indexed_with = store.get_meta("embedder")
+    store.close()
     with _open(db, embedder=embedder, reindex=True) as lib:
-        typer.echo(f"reindexed {lib.reindex()} units with {embedder_name(lib.embedder)}")
+        # Opening with another embedder already re-embeds; only the same one needs a pass here.
+        count = (
+            lib.reindex()
+            if indexed_with == embedder_name(lib.embedder)
+            else len(lib.units(status="admitted"))
+        )
+    typer.echo(f"reindexed {count} units with {embedder_name(lib.embedder)}")
 
 
 @app.command()
@@ -532,6 +559,8 @@ def ui(
         judge_selection=base.judge_selection if judge is None else judge,
         search_provider=base.search_provider,
         search_max_results=base.search_max_results,
+        reading_max_units=base.reading_max_units,
+        reading_max_windows=base.reading_max_windows,
         recent=base.recent,
     ).opened()
     if host not in ("127.0.0.1", "localhost", "::1"):
@@ -603,11 +632,6 @@ def _read_queries(path: Path) -> list[str]:
             row = row.get("task") or row.get("prompt") or row.get("query") or ""
         queries.append(str(row).strip())
     return [q for q in queries if q]
-
-
-def _first_line(text: str, n: int = 90) -> str:
-    line = text.strip().splitlines()[0] if text.strip() else ""
-    return line if len(line) <= n else line[: n - 3] + "..."
 
 
 def _echo_review(review: Review | None, indent: str = "      ") -> None:

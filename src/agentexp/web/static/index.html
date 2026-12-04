@@ -96,6 +96,7 @@
           <textarea id="cmp-task" rows="1" data-i18n-placeholder="compare.taskHint"></textarea>
           <div class="composer-bar">
             <label class="chip-btn project-pick" data-i18n-title="project.pickHint"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg><select id="cmp-project" data-project-select="none"></select></label>
+            <label class="chip-btn staged-pick" data-i18n-title="compare.stagedHint"><input type="checkbox" id="cmp-staged"><span data-i18n="compare.staged"></span></label>
             <span class="composer-hint" id="cmp-busy"></span>
             <button class="send" id="cmp-run" data-i18n-title="compare.run"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 19V5M5 12l7-7 7 7"/></svg></button>
           </div>
@@ -131,6 +132,7 @@
         <span class="muted" id="rd-note" data-busy="reading.busy"></span>
         <button id="rd-run" class="primary" data-i18n="reading.run"></button>
       </div>
+      <div class="warn hidden" id="rd-limit" role="alert"></div>
       <div class="progress hidden" id="rd-progress" role="status"><div class="bar"><span></span></div><span class="muted"></span></div>
       <div id="rd-result"></div>
     </div>
@@ -186,26 +188,12 @@
   </section>
 
     <section id="tab-experience" class="view page hidden">
-    <div class="stats" id="xp-overview"></div>
-    <div class="card filters">
-      <label class="check"><input type="checkbox" id="xp-candidates"> <span data-i18n="xp.withCandidates"></span></label>
-      <select id="xp-form">
-        <option value="" data-i18n="library.allForms"></option>
-        <option value="semantic" data-i18n="form.semantic"></option>
-        <option value="procedural" data-i18n="form.procedural"></option>
-        <option value="trajectory" data-i18n="form.trajectory"></option>
-      </select>
-      <select id="xp-sort">
-        <option value="reliability" data-i18n="xp.sortReliability"></option>
-        <option value="review" data-i18n="xp.sortReview"></option>
-        <option value="applied" data-i18n="xp.sortApplied"></option>
-        <option value="recent" data-i18n="xp.sortRecent"></option>
-      </select>
+    <div class="xp-toolbar">
       <select id="xp-project" data-project-select="filter"></select>
-      <input id="xp-q" data-i18n-placeholder="library.search">
       <button id="xp-refresh" data-i18n="common.refresh"></button>
     </div>
-    <div id="xp-groups"></div>
+    <div class="stats" id="xp-overview"></div>
+    <div id="xp-dashboard"></div>
   </section>
 
     <section id="tab-library" class="view page hidden">
@@ -556,6 +544,18 @@
           </div>
         </div>
 
+        <div class="card setting-group">
+          <div class="group-head"><h3 data-i18n="settings.reading"></h3><p data-i18n="settings.readingHint"></p></div>
+          <div class="setting-row">
+            <div class="setting-label"><span data-i18n="settings.readUnits"></span><small data-i18n="settings.readUnitsHint"></small></div>
+            <div class="setting-control"><input id="st-read-units" type="number" min="1" max="100" step="1"></div>
+          </div>
+          <div class="setting-row">
+            <div class="setting-label"><span data-i18n="settings.readCalls"></span><small data-i18n="settings.readCallsHint"></small></div>
+            <div class="setting-control"><input id="st-read-calls" type="number" min="1" max="200" step="1"></div>
+          </div>
+        </div>
+
         <div class="warn hidden" id="st-reindex">
           <span data-i18n="settings.reindexAsk"></span>
           <button class="small" id="st-reindex-btn" data-i18n="settings.reindex"></button>
@@ -599,7 +599,6 @@
   <article class="turn">
     <div class="msg user">
       <div class="bubble" data-task></div>
-      <div class="msg-ref hidden" data-ref></div>
     </div>
     <div class="msg assistant">
       <div class="avatar"><svg viewBox="0 0 32 32" aria-hidden="true"><path d="M9 22l7-13 7 13M12 17h8"/></svg></div>

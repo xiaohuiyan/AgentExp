@@ -5,7 +5,7 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
-from typing import Literal
+from typing import Literal, TypeGuard
 
 from agentexp.llm.base import Embedder, embed
 from agentexp.model import ExperienceUnit, RelationType
@@ -61,7 +61,11 @@ class Retriever:
     When the query has a focus (subgoal, symptoms, a request for help), the focus decides and
     the task counts at ``context_weight``: the task is the same for every consultation of an
     episode, and at full weight it would hand every step the same units. Without a focus the
-    task counts in full."""
+    task counts in full. Each of the query's decision points (``Query.points``) is searched
+    as a focus of its own beside the task, which keeps its full weight unless the step has a
+    focus, and a unit counts by the point it matches best rather than by the
+    sum over points: summed, a unit touching several points weakly would outrank the one
+    that answers a point, and the delivery budget would then drop that point's experience."""
 
     def __init__(
         self,
@@ -100,20 +104,28 @@ class Retriever:
         self.project = project
         self.scope_weights = scope_weights
 
-    def _usable(self, unit: ExperienceUnit | None) -> bool:
+    def _usable(self, unit: ExperienceUnit | None) -> TypeGuard[ExperienceUnit]:
         if unit is None or unit.id in self.exclude:
             return False
         return unit.status == "admitted" or unit.id in self.include
 
     def retrieve(self, query: Query) -> list[Candidate]:
         focus = query.focus_text()
-        texts = [(focus, 1.0), (query.task, self.context_weight)] if focus else [(query.task, 1.0)]
+        foci = [focus, *query.points] if focus else list(query.points)
+        # The task is discounted only against a focus of the episode's current step; decision
+        # points are drawn from the task itself, and an analysis that misses a situation the
+        # task names must not lose the unit the task alone would find.
+        task_weight = self.context_weight if focus else 1.0
+        texts = [*((text, 1.0) for text in foci), (query.task, task_weight)]
         texts = [(text, weight) for text, weight in texts if text.strip() and weight > 0]
         if texts and self.embedder is not None:
-            vectors: list[list[float] | None] = embed(self.embedder, [text for text, _ in texts])
+            vectors: list[list[float] | None] = [
+                *embed(self.embedder, [text for text, _ in texts])
+            ]
         else:
             vectors = [None] * len(texts)
         fused: dict[str, float] = {}
+        best_focus: dict[str, float] = {}
         similarity: dict[str, float] = {}
         # In a project, matches ranked past the pool are still read: the project's own units
         # may rank there, behind other projects' units that scope weighting moves down.
@@ -133,9 +145,21 @@ class Retriever:
             )
             for unit_id, value in similar:
                 similarity[unit_id] = max(similarity.get(unit_id, 0.0), value)
+            this: dict[str, float] = {}
             for ranking in (lexical, similar):
                 for rank, (unit_id, _) in enumerate(ranking):
-                    fused[unit_id] = fused.get(unit_id, 0.0) + weight / (RRF_K + rank + 1)
+                    this[unit_id] = this.get(unit_id, 0.0) + weight / (RRF_K + rank + 1)
+            if query.points and text != query.task:
+                # Decision points: a unit counts by the point it matches best. Summed, a
+                # unit that touches several points weakly outranks the one that answers a
+                # point, and the delivery budget then drops that point's experience.
+                for unit_id, value in this.items():
+                    best_focus[unit_id] = max(best_focus.get(unit_id, 0.0), value)
+            else:
+                for unit_id, value in this.items():
+                    fused[unit_id] = fused.get(unit_id, 0.0) + value
+        for unit_id, value in best_focus.items():
+            fused[unit_id] = fused.get(unit_id, 0.0) + value
 
         words = [set(content_words(text)) for text, _ in texts]
         pool: list[Candidate] = []
@@ -189,7 +213,9 @@ class Retriever:
     def _neighbors(self, unit_id: str) -> dict[str, RelationType]:
         """Related units to expand to, with the relation reaching them. ``alternative_to``
         holds both ways; the others are followed from source to target."""
-        found = {r.dst: r.type for r in self.store.relations(unit_id, types=self.expand_types)}
+        found: dict[str, RelationType] = {
+            r.dst: r.type for r in self.store.relations(unit_id, types=self.expand_types)
+        }
         if "alternative_to" in self.expand_types:
             for r in self.store.relations(unit_id, types=["alternative_to"], direction="in"):
                 found.setdefault(r.src, r.type)

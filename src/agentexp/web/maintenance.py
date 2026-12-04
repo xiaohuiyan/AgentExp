@@ -683,12 +683,13 @@ def register_maintenance_routes(
                 prompt = _MANUAL_REFINE_PROMPT.format(
                     title=u.title or "-",
                     text=u.guidance_text(reasoning=False, details=True),
-                    analysis=getattr(u.guidance, "analysis", "") if isinstance(u.guidance, Lesson) else "",
-                    reasoning=getattr(u.guidance, "reasoning", "") if isinstance(u.guidance, Lesson) else "",
+                    analysis=u.guidance.analysis if isinstance(u.guidance, Lesson) else "",
+                    reasoning=u.guidance.reasoning if isinstance(u.guidance, Lesson) else "",
                     when=u.conditions.when,
                     conditions="; ".join(c.describe() for c in u.conditions.items) or "-",
                     flags=", ".join(u.flags) or "-",
-                    feedback=body.feedback.strip() or "Improve clarity, generality, and condition precision.",
+                    feedback=body.feedback.strip()
+                    or "Improve clarity, generality, and condition precision.",
                 )
                 prompt += f"\n\n{language_help(lib.language)}"
                 try:
@@ -721,8 +722,16 @@ def register_maintenance_routes(
                 guidance = guidance.model_copy(
                     update={
                         "text": new_text,
-                        "analysis": body.analysis.strip() if body.analysis is not None else guidance.analysis,
-                        "reasoning": body.reasoning.strip() if body.reasoning is not None else guidance.reasoning,
+                        "analysis": (
+                            body.analysis.strip()
+                            if body.analysis is not None
+                            else guidance.analysis
+                        ),
+                        "reasoning": (
+                            body.reasoning.strip()
+                            if body.reasoning is not None
+                            else guidance.reasoning
+                        ),
                     }
                 )
             else:
@@ -780,7 +789,9 @@ def register_maintenance_routes(
                     if body.survivor_id
                     else sorted(
                         units,
-                        key=lambda u: (u.origin != "human_authored", -u.reliability.mean, u.created_at),
+                        key=lambda u: (
+                            u.origin != "human_authored", -u.reliability.mean, u.created_at
+                        ),
                     )[0]
                 )
                 if survivor is None:
@@ -852,7 +863,9 @@ def register_maintenance_routes(
                     if body.survivor_id
                     else sorted(
                         units,
-                        key=lambda u: (u.origin != "human_authored", -u.reliability.mean, u.created_at),
+                        key=lambda u: (
+                            u.origin != "human_authored", -u.reliability.mean, u.created_at
+                        ),
                     )[0]
                 )
                 if survivor is None:

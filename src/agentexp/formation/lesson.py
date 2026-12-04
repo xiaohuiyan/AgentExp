@@ -3,6 +3,8 @@ opposite outcomes (comparison), or from a group of related trajectories (general
 
 from __future__ import annotations
 
+from collections.abc import Sequence
+
 from pydantic import BaseModel
 
 from agentexp.formation.base import (
@@ -233,15 +235,16 @@ def _multi(
     units = []
     for lesson in out.lessons[:max_lessons]:
         evidence = [
-            EvidenceRef(trajectory_id=labels[c.trajectory].id, step_span=c.span, derived=True)
+            EvidenceRef(trajectory_id=labels[label].id, step_span=c.span, derived=True)
             for c in lesson.evidence
-            if c.trajectory in labels
+            # Labels are written by the model: "a" or " T1" still name a trajectory.
+            if (label := c.trajectory.strip().upper()) in labels
         ]
         units.append(_lesson_unit(lesson, evidence, types, trajectory, formed_by))
     return FormationResult(units=units)
 
 
-def _opposite(trajectory: Trajectory, history: list[Trajectory] | tuple) -> Trajectory | None:
+def _opposite(trajectory: Trajectory, history: Sequence[Trajectory]) -> Trajectory | None:
     """The latest attempt that ended the other way: at the same goal if one is recorded
     (same ``attempt_group``), else in the same task family. Without either, nothing says two
     trajectories are comparable, and a contrast between unrelated tasks would credit the

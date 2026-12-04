@@ -235,8 +235,8 @@ class AccessReport(BaseModel):
         """Preparation spread over ``uses`` later consultations. State the number used."""
         if uses <= 0:
             raise ValueError("uses must be positive")
-        return Cost(
-            **{
+        return Cost.model_validate(
+            {
                 name: (value / uses if isinstance(value, float) else value // uses)
                 for name, value in self.preparation.model_dump().items()
             }
@@ -260,11 +260,14 @@ def compare_access(
         (c for kind, c in library.costs().items() if kind != "consultation"), Cost()
     )
     runs: list[Run] = []
-    for repeat in range(max(1, repeats)):
-        for task in tasks:
-            arms = [("with", frozen, 1), ("without", None, baseline_attempts)]
-            for name, lib, attempts in arms if repeat % 2 == 0 else arms[::-1]:
-                runs.append(_run(agent, task, lib, name, repeat, attempts)[0])
+    try:
+        for repeat in range(max(1, repeats)):
+            for task in tasks:
+                arms = [("with", frozen, 1), ("without", None, baseline_attempts)]
+                for name, lib, attempts in arms if repeat % 2 == 0 else arms[::-1]:
+                    runs.append(_run(agent, task, lib, name, repeat, attempts)[0])
+    finally:
+        frozen.close()
     with_runs = [r for r in runs if r.condition == "with"]
     without_runs = [r for r in runs if r.condition == "without"]
     key = lambda r: (r.repeat, r.task_id)  # noqa: E731
@@ -358,17 +361,21 @@ def stream_comparison(
     windows: list[Window] = []
     update_cost = Cost()
     size = max(1, window)
-    for start in range(0, len(stream), size):
-        chunk = stream[start : start + size]
-        for task in chunk:
-            learned_from: tuple[Trajectory, bool] | None = None
-            for name, lib in conditions:
-                run, trajectory = _run(agent, task, lib, name)
-                runs.append(run)
-                if name == "updating":
-                    learned_from = (trajectory, run.success)
-            update_cost = update_cost + _learn(updating, task, *learned_from, feedback)
-        windows.append(_window(len(windows), chunk, runs, conditions, updating))
+    try:
+        for start in range(0, len(stream), size):
+            chunk = stream[start : start + size]
+            for task in chunk:
+                learned_from: tuple[Trajectory, bool] | None = None
+                for name, lib in conditions:
+                    run, trajectory = _run(agent, task, lib, name)
+                    runs.append(run)
+                    if name == "updating":
+                        learned_from = (trajectory, run.success)
+                update_cost = update_cost + _learn(updating, task, *learned_from, feedback)
+            windows.append(_window(len(windows), chunk, runs, conditions, updating))
+    finally:
+        updating.close()
+        frozen.close()
     upd = [r for r in runs if r.condition == "updating"]
     frz = [r for r in runs if r.condition == "frozen"]
     return StreamReport(
@@ -484,12 +491,37 @@ def checkpoint_audit(
         raise ValueError("checkpoints must lie between 0 and the stream length")
 
     libs: dict[str, ExperienceLibrary | None] = {}
-    for c in configs:
-        if not c.experience:
-            libs[c.name] = None
-            continue
-        start = library.fork()
-        libs[c.name] = c.configure(start) if c.configure else start
+    opened: list[ExperienceLibrary] = []  # every copy made here, closed at the end
+    try:
+        for c in configs:
+            if not c.experience:
+                libs[c.name] = None
+                continue
+            start = library.fork()
+            opened.append(start)
+            configured = c.configure(start) if c.configure else start
+            libs[c.name] = configured
+            if configured.store is not start.store:  # configured onto a copy of its own
+                opened.append(configured)
+        return _checkpoints(
+            agent, library, stream, audit, marks, configs, libs, repeats, feedback
+        )
+    finally:
+        for lib in opened:
+            lib.close()
+
+
+def _checkpoints(
+    agent: EvalAgent,
+    library: ExperienceLibrary,
+    stream: Sequence[EvalTask],
+    audit: Sequence[EvalTask],
+    marks: list[int],
+    configs: Sequence[LearningConfig],
+    libs: dict[str, ExperienceLibrary | None],
+    repeats: int,
+    feedback: FeedbackAccess,
+) -> AuditReport:
 
     stream_runs: list[Run] = []
     audit_runs: list[Run] = []
@@ -501,11 +533,15 @@ def checkpoint_audit(
         for c in configs:
             lib = libs[c.name]
             snapshot = lib.fork() if lib is not None else None  # updates stay off
-            runs = [
-                _run(agent, task, snapshot, c.name, repeat)[0]
-                for repeat in range(max(1, repeats))
-                for task in audit
-            ]
+            try:
+                runs = [
+                    _run(agent, task, snapshot, c.name, repeat)[0]
+                    for repeat in range(max(1, repeats))
+                    for task in audit
+                ]
+            finally:
+                if snapshot is not None:
+                    snapshot.close()
             audit_runs.extend(runs)
             solved = _solved(runs)
             before = previous.get(c.name)
@@ -606,12 +642,14 @@ def mechanism_contrast(
     ``cost_measure`` names the ``Cost`` field the area is divided by (``seconds``,
     ``llm_calls``, ``tokens``, ...)."""
     curves = {name: report.curve(name) for name in (original, revised)}
+    ids: dict[str, str] = {}
     for name, curve in curves.items():
         if len(curve) < 2 or curve[0].after != 0:
             raise ValueError(f"{name}: needs a checkpoint at 0 and one after it")
-        if curve[0].state is None:
+        state = curve[0].state
+        if state is None or state.mechanism is None:
             raise ValueError(f"{name}: a configuration without experience has no mechanism")
-    ids = {n: c[0].state.mechanism for n, c in curves.items()}
+        ids[name] = state.mechanism
     if ids[original] == ids[revised]:
         raise ValueError(
             "both configurations run the same mechanism; their difference comes from the "
@@ -646,6 +684,8 @@ def mechanism_contrast(
 
 def _formed_along(curve: Sequence[Checkpoint]) -> dict[str, int]:
     first, last = curve[0].state, curve[-1].state
+    if first is None or last is None:  # no library, so nothing formed
+        return {}
     grown = {
         k: n - first.formed_under.get(k, 0) for k, n in last.formed_under.items()
     }

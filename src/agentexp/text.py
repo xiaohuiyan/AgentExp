@@ -97,15 +97,17 @@ _segmenter: Callable[[str], list[str]] | None = None
 def _jieba_segmenter() -> Callable[[str], list[str]]:
     """``jieba`` search-mode segmentation if it is installed, else character bigrams."""
     global _segmenter
-    if _segmenter is None:
+    segmenter = _segmenter
+    if segmenter is None:
         try:
-            import jieba
+            import jieba  # pyright: ignore[reportMissingImports]  # optional
         except ImportError:
-            _segmenter = _bigrams
+            segmenter = _bigrams
         else:
             jieba.setLogLevel(logging.WARNING)
-            _segmenter = jieba.lcut_for_search
-    return _segmenter
+            segmenter = jieba.lcut_for_search
+        _segmenter = segmenter
+    return segmenter
 
 
 def _bigrams(run: str) -> list[str]:

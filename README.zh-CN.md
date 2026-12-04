@@ -50,8 +50,9 @@ lib.record_outcome(guidance.usage_id, outcome="success", applied=guidance.unit_i
 
 ```python
 with lib.episode(task, context, mode="closed_loop") as ep:   # 也可用 mode="frozen"
-    g = ep.maybe_consult()                 # 在任务开始、出错后或执行 rm -rf 等操作前触发
+    g = ep.maybe_consult()                 # 在任务开始、出错后、陷入循环或执行 rm -rf 等操作前触发
     ...                                    # 运行智能体，每一步调用 ep.record(Step(...))
+    # g = ep.revise(g, "...")              # 如观察到指导不适用，可按预算请求修订
     ep.mark_applied(g.unit_ids())          # 标记实际采纳的经验
     ep.finish("success")
 ```
@@ -103,7 +104,7 @@ system_block = guidance.render()          # 在开始执行前放入上下文一
 tail = guidance.render_reminders()        # 附加到后续每次请求的末尾
 ```
 
-检索优先考虑当前子目标和已观察到的症状。同一任务各次查询共用的任务描述按一半权重计入。经验单元可以设置 `reminder`，提醒智能体在后续各轮继续遵循某项要求。使用事件会记录提供给智能体的经验版本和适配后的文本。
+检索优先考虑当前子目标和已观察到的症状。同一任务各次查询共用的任务描述按一半权重计入。筛选会剔除低于 `min_relevance` 的结果，并在积累足够多执行记录后按各执行器的观测收益排序，交付时去除措辞完全重复的条目。经验单元可以设置 `reminder`，提醒智能体在后续各轮继续遵循某项要求。使用事件会记录提供给智能体的经验版本和适配后的文本。默认使用中文生成和评审经验；如需英文，可在 `ExperienceLibrary.open()` 中传入 `language="en"`。
 
 `lib.assess(queries=held_out)`（或 `agentexp assess --queries held_out.jsonl`）从三个角度评估经验质量，结果并列给出：结构诊断（过长的经验、与来源案例或留出查询绑定的经验、没有任何查询能检索到的经验）；模型评审（`review="missing"`：为每条经验给出 1-5 分和反馈，评审结果与经验单元分开存储）；以及对照你事先声明的参照（`reference=`）做的综述 §7.2 审计。评估不会修改任何经验单元。经验一直未被检索到时，应检查它的索引键，而不是让它退役。
 
@@ -131,7 +132,7 @@ lib.set_project(unit_id, None)      # 把经验改为通用经验（有版本记
 - `requires`、`alternative_to`、`conflicts_with`、`followed_by`
 - `merged_into`、`supersedes`
 
-检索针对任务描述、适用条件、观测到的错误特征和指导等索引键，结合全文检索（FTS5）和向量检索，并沿 `fixed_by`、`requires`、`implemented_by` 扩展结果。这样，匹配到失败记录时也能找到相应的纠正措施。默认后端使用单个 SQLite 文件，其他后端可实现 `GraphStore` 协议。
+检索针对任务描述、适用条件、观测到的错误特征和指导等索引键，结合全文检索（FTS5）和向量检索，并沿 `fixed_by`、`requires`、`implemented_by` 和 `alternative_to` 扩展结果，使匹配到的失败记录能带出相应的纠正措施或替代方案。指定 `--relate`（`MaintenancePolicy(judge_relations=True)`）时，维护流程还会让模型判断新纳入单元与已有单元之间的关系。默认后端使用单个 SQLite 文件，其他后端可实现 `GraphStore` 协议。
 
 ## 大语言模型和向量嵌入
 
@@ -148,11 +149,11 @@ lib = ExperienceLibrary.open(
 )
 ```
 
-`OpenAICompatLLM` 支持 OpenAI 兼容端点，包括 vLLM、Ollama 和托管网关。默认不使用向量模型：经验按 BM25 关键词检索，可离线使用，结果确定；中文按词切分（安装 `jieba` 后使用其分词，否则按字的二元组）。如需匹配语义相同但措辞不同的文本，可以配置嵌入模型。经验库会记录当前使用的嵌入器，切换时用 `reindex=True` 重新建立索引。
+`create_llm` / `create_embedder`（以及内置客户端 `GLMCodingPlanLLM`、`DeepSeekLLM`、`AnthropicLLM`、`OpenAICompatLLM`、`AliyunEmbedder`、`ZhipuEmbedder` 和 `OpenAICompatEmbedder`）支持智谱 GLM Coding Plan、DeepSeek、Anthropic、阿里云、智谱以及任意 OpenAI 兼容端点（vLLM、Ollama、托管网关）。默认不使用向量模型：经验按 BM25 关键词检索，可离线使用，结果确定；中文按词切分（安装 `jieba` 后使用其分词，否则按字的二元组）。如需匹配语义相同但措辞不同的文本，可以配置嵌入模型。经验库会记录当前使用的嵌入器，切换时用 `reindex=True` 重新建立索引。
 
 ## 集成
 
-**MCP。** `agentexp mcp --db exp.db` 向 MCP 客户端提供 `exp_consult`、`exp_feedback`、`exp_record_trajectory`、`exp_propose` 和 `exp_show`。`exp_consult` 和 `exp_record_trajectory` 接受智能体所在的 `project`（名称或 id）。
+**MCP。** `agentexp mcp --db exp.db` 向 MCP 客户端提供 `exp_consult`、`exp_feedback`、`exp_record_trajectory`、`exp_propose`、`exp_show`，以及在配置 `--llm` 时提供 `exp_revise`。`exp_consult` 接受 `project`（名称或 id）、`facts`、`task_family` 和 `episode_id`，`exp_record_trajectory` 可通过 `episode_id` 关联同一次任务的查询记录；传入 `--judge` 和 `--min-relevance` 可开启模型筛选和相关性过滤。
 
 ```bash
 claude mcp add agentexp -- agentexp mcp --db ~/.agentexp/exp.db
@@ -170,11 +171,14 @@ claude mcp add agentexp -- agentexp mcp --db ~/.agentexp/exp.db
 
 ```bash
 pip install "agentexp[ui]"
-DEEPSEEK_API_KEY=... agentexp ui --db demo.db --llm deepseek   # http://127.0.0.1:8765
+ZHIPUAI_API_KEY=... agentexp ui --db demo.db        # http://127.0.0.1:8765（默认使用 glm）
+agentexp ui --llm deepseek --judge                 # 或指定其他模型与模型筛选
 agentexp ui        # 之后：直接打开上次使用的经验库和模型
 ```
 
-本地网页会把同一任务交给真实模型作答两次，一次不用经验，一次使用经验，并左右分栏对比。你可以判定结果，再让经验库从这次运行中学习。会话保存在经验库中，并像桌面聊天客户端一样按项目分组。其他页面展示学到的经验、每条经验单元及其历史，以及经验质量（模型评审、结构诊断和 §7.2 审计）。你还可以从文章或论文（粘贴、上传或通过网址获取）、已存储的轨迹或 Agent Skills 中学习经验。此外还有检索调试、批量评估，以及设置页（模型、向量模型、经验库文件）。界面支持中英文切换。详见 [`src/agentexp/web/README.md`](src/agentexp/web/README.md)。
+![AgentExp Web UI：同一任务不使用经验与使用经验的左右对比](docs/images/web-ui.png)
+
+本地网页会把同一任务交给真实模型作答，左右分栏对比不用经验与使用经验的结果，并支持判定结果、让经验库从运行中学习。在设置页开启网页搜索（`agentexp.search` / `TavilySearch`，需配置 `TAVILY_API_KEY`）后，还会增加第三栏「经验 + 网页搜索」，展示带 `[n]` 引用的回答；搜索结果仅用于当次作答和判定，不会写入经验库。会话保存在经验库中，并像桌面聊天客户端一样按项目分组。其他页面展示学到的经验、每条经验单元及其历史，以及经验质量（模型评审、结构诊断和 §7.2 审计）。你还可以从文章或论文（粘贴、上传或通过网址获取）、已存储的轨迹或 Agent Skills 中学习经验。此外还有检索调试、批量评估，以及设置页（模型、向量模型、网页搜索、API Key 与经验库文件；在页面填写的 API Key 会保存到 `settings.yaml` 同目录的 `.env` 中）。界面支持中英文切换。详见 [`src/agentexp/web/README.md`](src/agentexp/web/README.md)。
 
 ## 命令行
 
@@ -183,7 +187,9 @@ agentexp ingest run.json --format openai --outcome success   # 形成候选经�
 agentexp read paper.pdf --llm deepseek --focus "编码智能体" --project billing-api   # 从文档中学习经验
 agentexp projects --add billing-api --description "the billing service"
 agentexp maintain --dry-run                                   # 预览维护计划
-agentexp maintain
+agentexp maintain --relate --llm deepseek                     # 同时由模型判断新经验单元的关系
+agentexp mcp --db exp.db --llm deepseek --judge --min-relevance 0.2
+agentexp ui --judge
 agentexp search "ModuleNotFoundError: No module named 'yaml'"
 agentexp assess --queries held_out.jsonl                     # 检查过长、绑定案例或无法检索的经验
 agentexp assess --review missing --llm deepseek              # 让模型评审每条经验

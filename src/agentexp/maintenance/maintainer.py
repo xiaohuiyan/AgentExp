@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import json
 import re
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from typing import Any, Literal
 
 import numpy as np
@@ -31,6 +31,8 @@ from agentexp.maintenance.policy import (
     MaintenanceDecision,
     MaintenancePlan,
     MaintenancePolicy,
+    Operation,
+    Stage,
     check_tasks,
 )
 from agentexp.model import (
@@ -45,6 +47,8 @@ from agentexp.model import (
     Outcome,
     Precedent,
     Relation,
+    RelationType,
+    Status,
     default_title,
 )
 from agentexp.organization import index_unit, link_provenance, link_similar
@@ -56,7 +60,13 @@ from agentexp.utilization.retrieval import Candidate, Retriever
 from agentexp.utilization.selection import Selector
 from agentexp.utilization.usage import utility, utility_gain
 
-_DEPENDENT_TYPES = ["part_of", "specializes", "variant_of", "requires", "implemented_by"]
+_DEPENDENT_TYPES: list[RelationType] = [
+    "part_of",
+    "specializes",
+    "variant_of",
+    "requires",
+    "implemented_by",
+]
 
 
 class _Discard(Exception):
@@ -142,11 +152,11 @@ class Maintainer:
         retirement), which reads every unit and the whole usage log and, with a runner,
         reruns checks; ``sweep=False`` leaves that for a later pass."""
         if candidates is None:
-            statuses = ["candidate", "deferred"] if sweep else ["candidate"]
+            statuses: list[Status] = ["candidate", "deferred"] if sweep else ["candidate"]
             candidates = self.store.list_units(status=statuses)
         plan = MaintenancePlan(decisions=[self._admission(u) for u in candidates])
         review_regions = self.policy.nominate_regions or self.policy.consolidate_regions
-        stages = (
+        stages: tuple[tuple[Stage, bool, Callable[[MaintenancePlan], None]], ...] = (
             ("refinement", self.policy.review_failures, self._review_failures),
             ("consolidation", sweep and self.policy.consolidate, self._consolidation),
             ("consolidation", sweep and review_regions, self._regions),
@@ -243,11 +253,12 @@ class Maintainer:
         )
         if dry_run:
             return plan
-        with self.store.transaction():
+        with meter() as metered, self.store.transaction():
             if "invalidated" not in trajectory.tags:
                 tags = [*trajectory.tags, "invalidated"]
                 self.store.put_trajectory(trajectory.model_copy(update={"tags": tags}))
-            return self.apply(plan)
+            plan = self.apply(plan)
+        return plan.model_copy(update={"cost": metered.cost})
 
     def relabel(
         self,
@@ -281,7 +292,7 @@ class Maintainer:
         plan = MaintenancePlan(decisions=decisions)
         if dry_run:
             return plan
-        with self.store.transaction():
+        with meter() as metered, self.store.transaction():
             updated = trajectory.model_copy(
                 update={"outcome": outcome, "feedback": [*trajectory.feedback, *feedback]}
             )
@@ -291,7 +302,8 @@ class Maintainer:
                     self.store.put_usage(
                         event.model_copy(update={"outcome": outcome, "reviewed": False})
                     )
-            return self.apply(plan)
+            plan = self.apply(plan)
+        return plan.model_copy(update={"cost": metered.cost})
 
     def _trajectory(self, trajectory_id: str):
         trajectory = self.store.get_trajectory(trajectory_id)
@@ -355,10 +367,11 @@ class Maintainer:
         return decisions
 
     def retire(self, unit_id: str, reason: str) -> ExperienceUnit:
+        self._unit(unit_id)  # KeyError for an unknown id
         decision = MaintenanceDecision(operation="retire", unit_id=unit_id, reason=reason)
         with self.store.transaction():
             self._apply_retire(decision)
-        return self.store.get_unit(unit_id)
+        return self._unit(unit_id)
 
     def rollback(self, unit_id: str, version: int) -> ExperienceUnit:
         """Restore the unit as it was at ``version``, recorded as a new version."""
@@ -377,7 +390,7 @@ class Maintainer:
     # --- admission ------------------------------------------------------------------------
 
     def _admission(self, unit: ExperienceUnit) -> MaintenanceDecision:
-        def decide(op: str, level: CheckLevel, reason: str, target: str | None = None):
+        def decide(op: Operation, level: CheckLevel, reason: str, target: str | None = None):
             return MaintenanceDecision(
                 operation=op,
                 unit_id=unit.id,
@@ -430,10 +443,11 @@ class Maintainer:
             if not supported:
                 return decide("reject", "support", f"evidence does not support it: {why}")
             reason = f"{why} (not yet observed in execution)" if _from_document(unit) else why
-        for kind, tasks, check in (
+        comparisons: tuple[tuple[CheckLevel, Sequence[Any], Callable[..., Comparison]], ...] = (
             ("paired", self.policy.paired_tasks, self._paired),
             ("collection", self.policy.collection_tasks, self._collection),
-        ):
+        )
+        for kind, tasks, check in comparisons:
             if self.runner is None or not tasks:
                 continue
             result = check(unit)
@@ -483,6 +497,8 @@ class Maintainer:
         conditions, judge) and adapter as in use; tasks where it would not be supplied are
         skipped."""
 
+        if self.runner is None:  # nothing to run: no pairs, so the verdict is no_tasks
+            return Comparison("paired")
         return compare(
             "paired",
             self.runner,
@@ -504,6 +520,9 @@ class Maintainer:
         return self.adapter.adapt(selection, query, t.context)
 
     def _collection(self, unit: ExperienceUnit) -> Comparison:
+        runner = self.runner
+        if runner is None:
+            return Comparison("collection")
         def with_unit(t: CheckTask) -> SituatedGuidance | None:
             guidance = self._consult(t, include=[unit.id])
             return guidance if unit.id in guidance.unit_ids() else None
@@ -515,7 +534,7 @@ class Maintainer:
                 index_unit(self.store, self.embedder, unit)
                 result = compare(
                     "collection",
-                    self.runner,
+                    runner,
                     check_tasks(self.policy.collection_tasks),
                     with_unit,
                     lambda t: self._consult(t, exclude=[unit.id]),
@@ -751,7 +770,7 @@ class Maintainer:
             if self._no_gain(gain):
                 hold = self._coverage_hold(unit, symptoms) if p.protect_coverage else None
                 if hold is not None:
-                    if hold.patch["flag"] not in unit.flags:
+                    if (hold.patch or {}).get("flag") not in unit.flags:
                         plan.decisions.append(hold)
                     continue
                 decision = self._confirm_retirement(unit, f"no added benefit: {gain.describe()}")
@@ -858,7 +877,18 @@ class Maintainer:
         return self.store.update_unit(unit, operation=operation, check_level=level, reason=reason)
 
     def _current(self, decision: MaintenanceDecision) -> ExperienceUnit:
-        return self.store.get_unit(decision.unit_id) or decision.unit
+        unit = self.store.get_unit(decision.unit_id) or decision.unit
+        if unit is None:
+            raise KeyError(f"no unit {decision.unit_id}")
+        return unit
+
+    def _unit(self, unit_id: str | None) -> ExperienceUnit:
+        """A unit a decision acts on. Decisions are applied right after planning, so it
+        exists; a plan applied after its unit was purged fails here, not halfway through."""
+        unit = self.store.get_unit(unit_id) if unit_id else None
+        if unit is None:
+            raise KeyError(f"no unit {unit_id}")
+        return unit
 
     def _set_status(self, d: MaintenanceDecision, status: str, operation: str) -> ExperienceUnit:
         unit = self._current(d)
@@ -880,7 +910,7 @@ class Maintainer:
 
     def _apply_absorb(self, d: MaintenanceDecision) -> None:
         unit = self._current(d)
-        target = self.store.get_unit(d.target_id)
+        target = self._unit(d.target_id)
         self._write(
             _absorb(target, unit),
             "absorb",
@@ -893,8 +923,8 @@ class Maintainer:
         )
 
     def _apply_merge(self, d: MaintenanceDecision) -> None:
-        loser = self.store.get_unit(d.unit_id)
-        survivor = self.store.get_unit(d.target_id)
+        loser = self._unit(d.unit_id)
+        survivor = self._unit(d.target_id)
         self._write(
             _absorb(survivor, loser),
             "merge",
@@ -907,7 +937,7 @@ class Maintainer:
         )
 
     def _apply_refine(self, d: MaintenanceDecision) -> None:
-        unit = self.store.get_unit(d.unit_id)
+        unit = self._unit(d.unit_id)
         refined = self._write(_refined(unit, d.patch or {}), "refine", d.check_level, d.reason)
         self._reindex(refined)
         self._flag_dependents(unit.id, f"review:depends_on_revised:{unit.id}")
@@ -923,7 +953,7 @@ class Maintainer:
             link_similar(self.store, unit)
 
     def _apply_drop_evidence(self, d: MaintenanceDecision) -> None:
-        unit = self.store.get_unit(d.unit_id)
+        unit = self._unit(d.unit_id)
         trajectory_id = (d.patch or {})["trajectory_id"]
         kept = [
             e
@@ -948,7 +978,7 @@ class Maintainer:
         self._flag_dependents(unit.id, f"review:depends_on_revised:{unit.id}")
 
     def _apply_retire(self, d: MaintenanceDecision) -> None:
-        unit = self.store.get_unit(d.unit_id)
+        unit = self._unit(d.unit_id)
         self._write(
             unit.model_copy(update={"status": "retired"}), "retire", d.check_level, d.reason
         )
@@ -975,7 +1005,7 @@ def _touched(plan: MaintenancePlan) -> set[str]:
     ids = {d.unit_id for d in plan.decisions} | {d.target_id for d in plan.decisions if d.target_id}
     for d in plan.decisions:
         if d.operation == "consolidate_region":
-            ids |= set(d.patch["region"]["unit_ids"])
+            ids |= set((d.patch or {})["region"]["unit_ids"])
     return ids
 
 
@@ -986,23 +1016,26 @@ class _Symptoms:
         self.store = store
         self._by_symptom: dict[str, set[str]] | None = None
 
-    def sole_cover(self, unit_id: str) -> str | None:
+    def _index(self) -> dict[str, set[str]]:
         if self._by_symptom is None:
-            self._by_symptom = {}
+            by_symptom: dict[str, set[str]] = {}
             for u in self.store.list_units(status="admitted"):
                 for key in self.store.keys(u.id):
                     if key.kind == "symptom":
-                        self._by_symptom.setdefault(_normal(key.text), set()).add(u.id)
+                        by_symptom.setdefault(_normal(key.text), set()).add(u.id)
+            self._by_symptom = by_symptom
+        return self._by_symptom
+
+    def sole_cover(self, unit_id: str) -> str | None:
+        by_symptom = self._index()
         for key in self.store.keys(unit_id):
-            if key.kind == "symptom" and self._by_symptom.get(_normal(key.text)) == {unit_id}:
+            if key.kind == "symptom" and by_symptom.get(_normal(key.text)) == {unit_id}:
                 return key.text
         return None
 
     def drop(self, unit_id: str) -> None:
         """The unit is about to retire: it no longer covers anything."""
-        if self._by_symptom is None:
-            self.sole_cover(unit_id)
-        for units in self._by_symptom.values():
+        for units in self._index().values():
             units.discard(unit_id)
 
 
