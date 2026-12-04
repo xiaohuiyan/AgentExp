@@ -9,6 +9,7 @@ from agentexp.formation import (
     ReflectiveLessonFormer,
     check_candidate,
     form,
+    link_implementations,
 )
 from agentexp.llm import ScriptedLLM
 from agentexp.model import (
@@ -228,7 +229,64 @@ def test_form_runs_default_heuristic_formers_offline(repair_trajectory: Trajecto
     forms = sorted(u.form for u in result.units)
     assert forms == ["procedural", "semantic", "trajectory", "trajectory"]
     assert all(u.status == "candidate" for u in result.units)
+    assert sorted(r.type for r in result.relations) == ["fixed_by", "implemented_by"]
+
+
+def test_form_links_a_lesson_to_the_procedure_that_carried_it_out(
+    repair_trajectory: Trajectory,
+):
+    result = form(repair_trajectory)
+    by_form = {u.form: u for u in result.units}
+    [rel] = [r for r in result.relations if r.type == "implemented_by"]
+    assert (rel.src, rel.dst, rel.check) == (
+        by_form["semantic"].id,
+        by_form["procedural"].id,
+        "observed",
+    )
+    assert [e.step_span for e in rel.evidence] == [(0, 4)]
+
+
+def test_form_does_not_link_a_lesson_outside_the_procedure_span(repair_trajectory: Trajectory):
+    llm = ScriptedLLM(
+        [
+            json.dumps(
+                {
+                    "name": "install_dependencies",
+                    "description": "Install what the project declares.",
+                    "steps": ["Install declared dependencies", "Rerun the tests"],
+                    "when": "declared dependencies are missing",
+                    "conditions": [{"kind": "task", "statement": "a Python project"}],
+                    "evidence_span": [3, 4],
+                }
+            )
+        ]
+    )
+    formers = [CorrectiveFormer(), ProcedureFormer(llm=llm)]
+    result = form(repair_trajectory, formers)
+    assert len(result.units) == 3  # the repair (steps 0-4) is wider than the procedure
     assert [r.type for r in result.relations] == ["fixed_by"]
+
+
+def test_lessons_citing_other_runs_or_documents_are_not_linked(repair_trajectory: Trajectory):
+    t = repair_trajectory
+    procedure = ExperienceUnit(
+        guidance=Procedure(name="p", steps=["a", "b"]),
+        conditions=Conditions(when="w"),
+        evidence=[EvidenceRef(trajectory_id=t.id, step_span=(0, 4))],
+    )
+    here = EvidenceRef(trajectory_id=t.id, step_span=(1, 2))
+    compared = ExperienceUnit(
+        guidance=Lesson(text="x"),
+        conditions=Conditions(when="w"),
+        evidence=[here, EvidenceRef(trajectory_id="traj_other", step_span=(0, 1))],
+    )
+    read = ExperienceUnit(
+        guidance=Lesson(text="y"), conditions=Conditions(when="w"), evidence=[here],
+        origin="imported",
+    )
+    own = ExperienceUnit(guidance=Lesson(text="z"), conditions=Conditions(when="w"), evidence=[here])
+    links = link_implementations([procedure, compared, read, own], t)
+    assert [(r.src, r.dst) for r in links] == [(own.id, procedure.id)]
 
 
 def test_generalizing_former_waits_for_a_group(

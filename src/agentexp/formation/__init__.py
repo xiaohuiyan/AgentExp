@@ -21,7 +21,15 @@ from agentexp.formation.lesson import (
 from agentexp.formation.precedent import PrecedentFormer
 from agentexp.formation.procedure import ProcedureFormer, Verifier
 from agentexp.llm.base import LLM, LLMError
-from agentexp.model import ExperienceUnit, Precedent, Trajectory
+from agentexp.model import (
+    EvidenceRef,
+    ExperienceUnit,
+    Lesson,
+    Precedent,
+    Procedure,
+    Relation,
+    Trajectory,
+)
 
 
 def default_formers(
@@ -80,7 +88,54 @@ def form(
             result.units.append(_with_producers(unit, trajectory, known))
     kept = {u.id for u in result.units}
     result.relations = [r for r in raw.relations if r.src in kept and r.dst in kept]
+    result.relations += link_implementations(result.units, trajectory)
     return result
+
+
+def link_implementations(
+    units: Sequence[ExperienceUnit], trajectory: Trajectory
+) -> list[Relation]:
+    """``implemented_by`` from each lesson to each procedure formed from the same run whose
+    steps carried it out: every step the lesson cites lies within the span the procedure was
+    drawn from. The link is observed, not judged: the run did what the lesson says by following
+    the procedure. A lesson that cites another run (contrastive, generalizing) is not linked,
+    nor are units learned from a document, which name each problem once, as a lesson or as a
+    procedure, so passages they share do not make one carry out the other."""
+    last = len(trajectory.steps) - 1
+
+    def spans(unit: ExperienceUnit) -> list[tuple[int, int]] | None:
+        found = []
+        for ref in unit.evidence:
+            if ref.role != "supports":
+                continue
+            if ref.trajectory_id != trajectory.id:
+                return None
+            found.append(tuple(ref.step_span) if ref.step_span else (0, last))
+        return found or None
+
+    formed = [u for u in units if u.origin != "imported"]
+    procedures = [
+        (u, s) for u in formed if isinstance(u.guidance, Procedure) and (s := spans(u))
+    ]
+    links: list[Relation] = []
+    for lesson in formed:
+        if not isinstance(lesson.guidance, Lesson) or not (cited := spans(lesson)):
+            continue
+        for procedure, drawn in procedures:
+            if all(any(a <= start and end <= b for a, b in drawn) for start, end in cited):
+                links.append(
+                    Relation(
+                        type="implemented_by",
+                        src=lesson.id,
+                        dst=procedure.id,
+                        check="observed",
+                        evidence=[
+                            EvidenceRef(trajectory_id=trajectory.id, step_span=span)
+                            for span in cited
+                        ],
+                    )
+                )
+    return links
 
 
 def _with_producers(
@@ -114,4 +169,5 @@ __all__ = [
     "check_candidate",
     "default_formers",
     "form",
+    "link_implementations",
 ]

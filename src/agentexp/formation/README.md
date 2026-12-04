@@ -37,6 +37,14 @@ result.rejected     # (unit, problem) pairs that did not
 `default_formers(llm, language=...)` returns the first three always and the lesson formers
 when an LLM is given. Experience is written in Chinese by default (`DEFAULT_LANGUAGE`).
 
+## Relations
+
+Formers may propose relations among their own candidates (`CorrectiveFormer`: `fixed_by`).
+After the checks, `form()` adds an observed `implemented_by` from each lesson to each procedure
+formed from the same run whose span covers every step the lesson cites
+(`link_implementations`). Lessons citing other runs and units learned from a document are not
+linked. Relations are kept only between candidates that passed.
+
 ## Checks
 
 `checks.check_candidate` rejects a candidate whose evidence refs do not point to existing step
