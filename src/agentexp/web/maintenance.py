@@ -1,0 +1,1220 @@
+"""Web UI maintenance endpoints for deduplication, conflict detection, refinement,
+merging, retirement, and region distillation.
+
+All mutating operations go through versioned store writes (history + rollback support)
+and preview-before-apply flows.
+"""
+
+from __future__ import annotations
+
+import math
+from collections.abc import Callable
+from dataclasses import replace
+from difflib import SequenceMatcher
+from itertools import combinations
+from typing import Any, Literal
+
+from pydantic import BaseModel, Field
+
+from agentexp.evaluation.diagnostics import diagnose
+from agentexp.evaluation.repo_quality import candidate_groups, evaluate_coherence
+from agentexp.evaluation.review import current_reviews
+from agentexp.formation.base import ConditionOut, language_help
+from agentexp.llm.base import LLMError, complete_json, embed
+from agentexp.maintenance import regions
+from agentexp.maintenance.maintainer import (
+    Maintainer,
+    _absorb,
+    _refined,
+    _same_conditions,
+    _unit_vector,
+)
+from agentexp.maintenance.policy import MaintenanceDecision, MaintenancePlan
+from agentexp.model import (
+    Condition,
+    Conditions,
+    EvidenceRef,
+    ExperienceUnit,
+    Lesson,
+    Relation,
+    Reliability,
+    default_title,
+)
+from agentexp.organization import index_unit, link_provenance, link_similar
+from agentexp.text import content_words
+
+# --- Request schemas ------------------------------------------------------------------
+
+
+class DedupScanIn(BaseModel):
+    threshold: float = Field(default=0.85, ge=0.3, le=1.0)
+    project: str | None = None
+    include_candidates: bool = True
+    require_same_conditions: bool = False
+
+
+class DedupPairIn(BaseModel):
+    operation: Literal["absorb", "merge"]
+    unit_id: str
+    target_id: str
+
+
+class DedupApplyIn(BaseModel):
+    pairs: list[DedupPairIn] = Field(min_length=1, max_length=100)
+
+
+class ConflictScanIn(BaseModel):
+    use_llm: bool = False
+    max_groups: int = Field(default=30, ge=1, le=200)
+    project: str | None = None
+    progress_id: str | None = Field(default=None, max_length=64)
+
+
+class ConflictResolveIn(BaseModel):
+    action: Literal["mark_conflict", "mark_alternative", "dismiss", "retire_unit"]
+    unit_ids: list[str] = Field(min_length=1, max_length=2)
+    retire_id: str | None = None
+    reason: str = ""
+
+
+class RefineAutoIn(BaseModel):
+    dry_run: bool = True
+
+
+class RefineUnitIn(BaseModel):
+    unit_id: str
+    mode: Literal["propose", "apply"] = "propose"
+    feedback: str = ""
+    title: str | None = None
+    text: str | None = None
+    analysis: str | None = None
+    reasoning: str | None = None
+    when: str | None = None
+    conditions: list[dict[str, Any]] | None = None
+    reason: str = ""
+
+
+class MergePreviewIn(BaseModel):
+    unit_ids: list[str] = Field(min_length=2, max_length=20)
+    mode: Literal["absorb", "llm"] = "absorb"
+    survivor_id: str | None = None
+
+
+class MergeApplyIn(BaseModel):
+    unit_ids: list[str] = Field(min_length=2, max_length=20)
+    mode: Literal["absorb", "llm"] = "absorb"
+    survivor_id: str | None = None
+    # For mode="llm", the previewed/edited merged unit fields:
+    title: str = ""
+    text: str = ""
+    analysis: str = ""
+    reasoning: str = ""
+    when: str = ""
+    conditions: list[dict[str, Any]] = Field(default_factory=list)
+    reason: str = ""
+
+
+class RetireScanIn(BaseModel):
+    retire_below: float | None = Field(default=None, ge=0.0, le=1.0)
+    min_observations: float | None = Field(default=None, ge=0.0, le=1000.0)
+    min_applied: int | None = Field(default=None, ge=1, le=1000)
+    protect_coverage: bool | None = None
+    project: str | None = None
+
+
+class RetireApplyIn(BaseModel):
+    unit_ids: list[str] = Field(min_length=1, max_length=100)
+    reason: str = "retired via maintenance UI"
+
+
+class UnitActionIn(BaseModel):
+    unit_id: str
+    reason: str = ""
+
+
+class DistillUnitsIn(BaseModel):
+    unit_ids: list[str] = Field(min_length=2, max_length=20)
+
+
+class DistillRollbackIn(BaseModel):
+    region_id: str
+    reason: str = "rolled back via maintenance UI"
+
+
+# --- LLM structured outputs -----------------------------------------------------------
+
+
+class _ManualRefineOut(BaseModel):
+    title: str = ""
+    text: str
+    analysis: str = ""
+    reasoning: str = ""
+    when: str
+    conditions: list[ConditionOut] = Field(default_factory=list)
+    summary: str = ""
+
+
+class _LLMMergeOut(BaseModel):
+    title: str = ""
+    text: str
+    analysis: str = ""
+    reasoning: str = ""
+    when: str
+    conditions: list[ConditionOut] = Field(default_factory=list)
+    summary: str = ""
+
+
+_MANUAL_REFINE_PROMPT = """Refine the following experience unit to make it clearer, more accurate,
+more generalizable, and properly scoped with conditions.
+
+Current unit:
+Title: {title}
+Guidance: {text}
+Analysis: {analysis}
+Reasoning: {reasoning}
+Applies when: {when}
+Conditions: {conditions}
+Flags / Diagnostics: {flags}
+
+User instructions / feedback:
+{feedback}
+
+Return JSON with:
+- "title": concise title
+- "text": the refined directive (actionable, without "Why"/"How to decide" prefixes)
+- "analysis": why this works or fails (keep or improve from original)
+- "reasoning": how to decide when applying (keep or improve from original)
+- "when": clear applicability statement
+- "conditions": list of {{"kind", "statement", "essential", "key", "excludes"}}
+- "summary": brief explanation of what was refined"""
+
+
+_LLM_MERGE_PROMPT = """Merge the following related experience units into a single cohesive,
+non-redundant experience unit. Preserve every essential condition, parameter, and nuance from
+the source units without losing actionable detail.
+
+Source units:
+{units}
+
+Return JSON with:
+- "title": concise unified title
+- "text": the merged directive (actionable, concise)
+- "analysis": combined explanation of why (no repetition)
+- "reasoning": combined decision guidance (no repetition)
+- "when": unified applicability statement
+- "conditions": list of {{"kind", "statement", "essential", "key", "excludes"}}
+- "summary": brief note on how the units were combined"""
+
+
+# --- Helpers --------------------------------------------------------------------------
+
+
+def _in_project(units: list[ExperienceUnit], project: str | None) -> list[ExperienceUnit]:
+    if not project:
+        return units
+    wanted = None if project == "general" else project
+    return [u for u in units if u.project == wanted]
+
+
+def _unit_brief(u: ExperienceUnit, review=None) -> dict[str, Any]:
+    return {
+        "id": u.id,
+        "title": u.title,
+        "form": u.form,
+        "status": u.status,
+        "origin": u.origin,
+        "text": u.guidance_text(),
+        "analysis": getattr(u.guidance, "analysis", "") if isinstance(u.guidance, Lesson) else "",
+        "reasoning": getattr(u.guidance, "reasoning", "") if isinstance(u.guidance, Lesson) else "",
+        "when": u.conditions.when,
+        "conditions": [c.model_dump() for c in u.conditions.items],
+        "task_family": u.task_family,
+        "project": u.project,
+        "reliability": u.reliability.mean,
+        "observations": u.reliability.observations,
+        "check_level": u.reliability.check_level,
+        "flags": list(u.flags),
+        "version": u.version,
+        "lineage": list(u.lineage),
+        "evidence_count": len(u.evidence),
+        "review": review.model_dump(mode="json") if review else None,
+        "updated_at": u.updated_at.isoformat(),
+    }
+
+
+def _lexical_similarity(a: str, b: str) -> float:
+    """Combined token Jaccard and sequence similarity for lexical-only (BM25) libraries."""
+    wa = set(content_words(a))
+    wb = set(content_words(b))
+    jaccard = len(wa & wb) / len(wa | wb) if (wa and wb) else 0.0
+    seq = SequenceMatcher(None, a.lower().strip(), b.lower().strip()).ratio()
+    return 0.5 * jaccard + 0.5 * seq
+
+
+def _unit_similarity(
+    maintainer: Maintainer,
+    a: ExperienceUnit,
+    b: ExperienceUnit,
+    vec_cache: dict[str, Any],
+) -> tuple[float, Literal["vector", "lexical"]]:
+    if maintainer.embedder is not None:
+        va = vec_cache.get(a.id)
+        vb = vec_cache.get(b.id)
+        if va is None:
+            va = maintainer._guidance_vector(a.id)
+            if va is None:
+                va = _unit_vector(embed(maintainer.embedder, [a.guidance_text()])[0])
+            vec_cache[a.id] = va
+        if vb is None:
+            vb = maintainer._guidance_vector(b.id)
+            if vb is None:
+                vb = _unit_vector(embed(maintainer.embedder, [b.guidance_text()])[0])
+            vec_cache[b.id] = vb
+        sim = float(va @ vb)
+        if math.isfinite(sim):
+            return max(0.0, min(1.0, sim)), "vector"
+    return _lexical_similarity(a.guidance_text(), b.guidance_text()), "lexical"
+
+
+def _pick_survivor(a: ExperienceUnit, b: ExperienceUnit) -> tuple[ExperienceUnit, ExperienceUnit]:
+    survivor, loser = sorted(
+        (a, b),
+        key=lambda u: (u.origin != "human_authored", -u.reliability.mean, u.created_at),
+    )
+    return survivor, loser
+
+
+def _parse_conditions(raw: list[dict[str, Any]]) -> list[Condition]:
+    out: list[Condition] = []
+    for item in raw:
+        stmt = str(item.get("statement") or "").strip()
+        if not stmt:
+            continue
+        out.append(
+            Condition(
+                kind=item.get("kind") or "environment",
+                statement=stmt,
+                essential=bool(item.get("essential", False)),
+                key=(item.get("key") or None),
+                excludes=bool(item.get("excludes", False)),
+            )
+        )
+    return out
+
+
+# --- Route registration ---------------------------------------------------------------
+
+
+def register_maintenance_routes(
+    app,
+    rt,
+    lock,
+    tracked: Callable[[str | None], Any],
+    respond: Callable[[Any], Any],
+) -> None:
+    from fastapi import HTTPException
+
+    # ==================================================================================
+    # 1. Deduplication (经验去重)
+    # ==================================================================================
+
+    @app.post("/api/maintenance/dedup/scan")
+    def dedup_scan(body: DedupScanIn):
+        with lock:
+            lib = rt.library
+            m = lib.maintainer
+            admitted = _in_project(lib.units(status="admitted"), body.project)
+            candidates = (
+                _in_project(lib.units(status=["candidate", "deferred"]), body.project)
+                if body.include_candidates
+                else []
+            )
+            mode: Literal["vector", "lexical"] = "vector" if m.embedder is not None else "lexical"
+            vec_cache: dict[str, Any] = {}
+            pairs: list[dict[str, Any]] = []
+
+            # (a) Candidate / deferred vs admitted -> absorb
+            for cand in candidates:
+                best_target = None
+                best_sim = -1.0
+                for adm in admitted:
+                    if adm.form != cand.form:
+                        continue
+                    if body.require_same_conditions and not _same_conditions(cand, adm):
+                        continue
+                    sim, used_mode = _unit_similarity(m, cand, adm, vec_cache)
+                    mode = used_mode
+                    if sim >= body.threshold and sim > best_sim:
+                        best_sim = sim
+                        best_target = adm
+                if best_target is not None:
+                    pairs.append(
+                        {
+                            "operation": "absorb",
+                            "similarity": round(best_sim, 4),
+                            "same_conditions": _same_conditions(cand, best_target),
+                            "loser": _unit_brief(cand),
+                            "survivor": _unit_brief(best_target),
+                        }
+                    )
+
+            # (b) Admitted vs admitted -> merge
+            for a, b in combinations(admitted, 2):
+                if a.form != b.form:
+                    continue
+                if body.require_same_conditions and not _same_conditions(a, b):
+                    continue
+                sim, used_mode = _unit_similarity(m, a, b, vec_cache)
+                mode = used_mode
+                if sim >= body.threshold:
+                    survivor, loser = _pick_survivor(a, b)
+                    pairs.append(
+                        {
+                            "operation": "merge",
+                            "similarity": round(sim, 4),
+                            "same_conditions": _same_conditions(a, b),
+                            "loser": _unit_brief(loser),
+                            "survivor": _unit_brief(survivor),
+                        }
+                    )
+
+            pairs.sort(key=lambda p: -p["similarity"])
+            return respond(
+                {
+                    "mode": mode,
+                    "threshold": body.threshold,
+                    "scanned_admitted": len(admitted),
+                    "scanned_candidates": len(candidates),
+                    "pairs": pairs,
+                }
+            )
+
+    @app.post("/api/maintenance/dedup/apply")
+    def dedup_apply(body: DedupApplyIn):
+        with lock:
+            lib = rt.library
+            m = lib.maintainer
+            decisions: list[MaintenanceDecision] = []
+            skipped: list[str] = []
+            touched: set[str] = set()
+            for item in body.pairs:
+                if item.unit_id == item.target_id:
+                    continue
+                if item.unit_id in touched or item.target_id in touched:
+                    skipped.append(f"{item.unit_id}->{item.target_id}: already touched in batch")
+                    continue
+                loser = lib.get(item.unit_id)
+                survivor = lib.get(item.target_id)
+                if loser is None or survivor is None:
+                    skipped.append(f"{item.unit_id}->{item.target_id}: unit not found")
+                    continue
+                if survivor.status != "admitted":
+                    skipped.append(f"{item.target_id}: survivor is not admitted")
+                    continue
+                if item.operation == "absorb" and loser.status not in ("candidate", "deferred"):
+                    skipped.append(f"{item.unit_id}: not a candidate/deferred unit")
+                    continue
+                if item.operation == "merge" and loser.status != "admitted":
+                    skipped.append(f"{item.unit_id}: not an admitted unit")
+                    continue
+                decisions.append(
+                    MaintenanceDecision(
+                        operation=item.operation,
+                        stage="consolidation" if item.operation == "merge" else "admission",
+                        unit_id=loser.id,
+                        target_id=survivor.id,
+                        check_level="support",
+                        reason=f"deduplicated into {survivor.id} via web UI",
+                        unit=loser,
+                    )
+                )
+                touched.add(loser.id)
+            plan = MaintenancePlan(decisions=decisions)
+            if decisions:
+                plan = m.apply(plan)
+            return respond(
+                {
+                    "applied": plan.applied,
+                    "summary": plan.summary(),
+                    "count": len(decisions),
+                    "skipped": skipped,
+                }
+            )
+
+    # ==================================================================================
+    # 2. Conflict Detection (冲突检测)
+    # ==================================================================================
+
+    @app.post("/api/maintenance/conflicts/scan")
+    def conflicts_scan(body: ConflictScanIn):
+        with tracked(body.progress_id) as report, lock:
+            lib = rt.library
+            llm = lib.llm or rt.llm
+            if body.use_llm and llm is None:
+                raise HTTPException(422, "LLM conflict detection needs a configured model")
+            groups = candidate_groups(lib.store)
+            if body.project:
+                allowed = {u.id for u in _in_project(lib.units(status="admitted"), body.project)}
+                groups = [g for g in groups if any(uid in allowed for uid in g.unit_ids)]
+            total_candidates = len(groups)
+            if body.use_llm and len(groups) > body.max_groups:
+                groups = groups[: body.max_groups]
+
+            done = 0
+
+            def tick():
+                nonlocal done
+                done += 1
+                report("conflicts", done, len(groups))
+
+            report("conflicts", 0, len(groups))
+            result = evaluate_coherence(
+                lib.store,
+                groups=groups,
+                llm=llm if body.use_llm else None,
+                progress=tick,
+            )
+
+            items: list[dict[str, Any]] = []
+            for v in result.verdicts:
+                units = [u for uid in v.unit_ids if (u := lib.get(uid)) is not None]
+                if len(units) < 2:
+                    continue
+                # Find any existing conflict/alternative relation between them
+                rel_types: list[str] = []
+                for rel in lib.store.relations(
+                    units[0].id,
+                    types=("conflicts_with", "contradicts", "alternative_to"),
+                    direction="both",
+                ):
+                    other = rel.dst if rel.src == units[0].id else rel.src
+                    if other == units[1].id:
+                        rel_types.append(rel.type)
+                items.append(
+                    {
+                        "group_id": v.group_id,
+                        "status": v.status,
+                        "decision": v.decision,
+                        "reason": v.reason,
+                        "relations": sorted(set(rel_types)),
+                        "units": [_unit_brief(u) for u in units],
+                    }
+                )
+            # Show conflicts first, then unresolved, then compatible
+            order = {"conflict": 0, "unresolved": 1, "compatible": 2}
+            items.sort(key=lambda x: (order.get(x["status"], 3), x["group_id"]))
+            return respond(
+                {
+                    "scorer": result.scorer,
+                    "total_candidates": total_candidates,
+                    "checked": len(groups),
+                    "conflicting": result.conflicting,
+                    "compatible": result.compatible,
+                    "unresolved": result.unresolved,
+                    "items": items,
+                }
+            )
+
+    @app.post("/api/maintenance/conflicts/resolve")
+    def conflicts_resolve(body: ConflictResolveIn):
+        with lock:
+            lib = rt.library
+            if body.action == "retire_unit":
+                target = body.retire_id or body.unit_ids[0]
+                if lib.get(target) is None:
+                    raise HTTPException(404, f"no unit {target}")
+                unit = lib.retire(target, body.reason.strip() or "retired due to conflict")
+                return respond({"action": body.action, "unit": _unit_brief(unit)})
+
+            if len(body.unit_ids) < 2:
+                raise HTTPException(422, "two unit_ids are required for relation actions")
+            a, b = body.unit_ids[0], body.unit_ids[1]
+            if lib.get(a) is None or lib.get(b) is None:
+                raise HTTPException(404, "one or both units not found")
+
+            def remove_between(types: tuple[str, ...]) -> int:
+                removed = 0
+                for rel in lib.store.relations(a, types=types, direction="both"):
+                    other = rel.dst if rel.src == a else rel.src
+                    if other == b:
+                        lib.store.remove_relation(rel.id)
+                        removed += 1
+                return removed
+
+            if body.action == "mark_conflict":
+                remove_between(("alternative_to",))
+                lib.relate(
+                    a,
+                    b,
+                    "conflicts_with",
+                    check="declared",
+                    note=body.reason.strip() or "marked as conflict in web UI",
+                )
+                return respond({"action": body.action, "unit_ids": [a, b]})
+
+            if body.action == "mark_alternative":
+                remove_between(("conflicts_with", "contradicts"))
+                lib.relate(
+                    a,
+                    b,
+                    "alternative_to",
+                    check="declared",
+                    note=body.reason.strip() or "marked as alternative in web UI",
+                )
+                return respond({"action": body.action, "unit_ids": [a, b]})
+
+            if body.action == "dismiss":
+                removed = remove_between(("conflicts_with", "contradicts"))
+                return respond({"action": body.action, "removed": removed, "unit_ids": [a, b]})
+
+            raise HTTPException(422, f"unsupported action {body.action}")
+
+    # ==================================================================================
+    # 3. Refinement (经验精炼)
+    # ==================================================================================
+
+    @app.get("/api/maintenance/refine/candidates")
+    def refine_candidates(project: str | None = None):
+        with lock:
+            lib = rt.library
+            admitted = _in_project(lib.units(status="admitted"), project)
+            reviews = current_reviews(lib.store, admitted)
+            findings = diagnose(
+                lib.store, lib.embedder, retriever_options=lib.retriever_options
+            )
+            diag_by_unit: dict[str, list[dict[str, str]]] = {}
+            for f in findings:
+                diag_by_unit.setdefault(f.unit_id, []).append(
+                    {"kind": f.kind, "detail": f.detail}
+                )
+
+            # Unreviewed failure usage events
+            failed_usage: dict[str, list[dict[str, Any]]] = {}
+            for ev in lib.store.list_usage():
+                if not ev.reviewed and ev.outcome == "failure" and ev.applied:
+                    for uid in ev.applied:
+                        failed_usage.setdefault(uid, []).append(
+                            {
+                                "usage_id": ev.id,
+                                "task": ev.task,
+                                "trajectory_id": ev.trajectory_id,
+                            }
+                        )
+
+            items = []
+            for u in admitted:
+                rev = reviews.get(u.id)
+                u_diags = diag_by_unit.get(u.id, [])
+                u_fails = failed_usage.get(u.id, [])
+                priority = 0
+                if u_fails:
+                    priority += 3
+                if any(f.startswith("review:") for f in u.flags):
+                    priority += 2
+                if u_diags:
+                    priority += 1
+                if rev and rev.score < 3.5:
+                    priority += 1
+                items.append(
+                    {
+                        **_unit_brief(u, rev),
+                        "priority": priority,
+                        "diagnostics": u_diags,
+                        "unreviewed_failures": u_fails,
+                    }
+                )
+            items.sort(key=lambda x: (-x["priority"], x["reliability"], x["id"]))
+            return respond(
+                {
+                    "unreviewed_failure_count": sum(len(v) for v in failed_usage.values()),
+                    "units": items,
+                }
+            )
+
+    @app.post("/api/maintenance/refine/auto")
+    def refine_auto(body: RefineAutoIn):
+        with lock:
+            lib = rt.library
+            m = lib.maintainer
+            plan = MaintenancePlan()
+            m._review_failures(plan)
+            for d in plan.decisions:
+                d.stage = "refinement"
+
+            previews = []
+            for d in plan.decisions:
+                orig = lib.get(d.unit_id)
+                entry: dict[str, Any] = {
+                    "operation": d.operation,
+                    "unit_id": d.unit_id,
+                    "check_level": d.check_level,
+                    "reason": d.reason,
+                    "before": _unit_brief(orig) if orig else None,
+                    "after": None,
+                }
+                if d.operation == "refine" and orig is not None and d.patch:
+                    entry["after"] = _unit_brief(_refined(orig, d.patch))
+                previews.append(entry)
+
+            if not body.dry_run and (plan.decisions or plan.reviewed_usage):
+                plan = m.apply(plan)
+
+            return respond(
+                {
+                    "applied": plan.applied,
+                    "reviewed_usage": len(plan.reviewed_usage),
+                    "summary": plan.summary(),
+                    "decisions": previews,
+                }
+            )
+
+    @app.post("/api/maintenance/refine/unit")
+    def refine_unit(body: RefineUnitIn):
+        with lock:
+            lib = rt.library
+            u = lib.get(body.unit_id)
+            if u is None:
+                raise HTTPException(404, f"no unit {body.unit_id}")
+
+            if body.mode == "propose":
+                llm = lib.llm or rt.llm
+                if llm is None:
+                    raise HTTPException(422, "LLM refinement needs a configured model")
+                prompt = _MANUAL_REFINE_PROMPT.format(
+                    title=u.title or "-",
+                    text=u.guidance_text(reasoning=False, details=True),
+                    analysis=getattr(u.guidance, "analysis", "") if isinstance(u.guidance, Lesson) else "",
+                    reasoning=getattr(u.guidance, "reasoning", "") if isinstance(u.guidance, Lesson) else "",
+                    when=u.conditions.when,
+                    conditions="; ".join(c.describe() for c in u.conditions.items) or "-",
+                    flags=", ".join(u.flags) or "-",
+                    feedback=body.feedback.strip() or "Improve clarity, generality, and condition precision.",
+                )
+                prompt += f"\n\n{language_help(lib.language)}"
+                try:
+                    out = complete_json(llm, prompt, _ManualRefineOut)
+                except LLMError as exc:
+                    raise HTTPException(502, f"LLM call failed: {exc}") from exc
+                if out is None or not out.text.strip():
+                    raise HTTPException(502, "the model gave no usable refinement")
+                return respond(
+                    {
+                        "before": _unit_brief(u),
+                        "proposal": {
+                            "title": out.title.strip() or u.title,
+                            "text": out.text.strip(),
+                            "analysis": out.analysis.strip(),
+                            "reasoning": out.reasoning.strip(),
+                            "when": out.when.strip() or u.conditions.when,
+                            "conditions": [c.to_condition().model_dump() for c in out.conditions],
+                            "summary": out.summary.strip(),
+                        },
+                    }
+                )
+
+            # mode == "apply"
+            new_text = (body.text or "").strip()
+            if not new_text:
+                raise HTTPException(422, "refined guidance text cannot be empty")
+            guidance = u.guidance
+            if isinstance(guidance, Lesson):
+                guidance = guidance.model_copy(
+                    update={
+                        "text": new_text,
+                        "analysis": body.analysis.strip() if body.analysis is not None else guidance.analysis,
+                        "reasoning": body.reasoning.strip() if body.reasoning is not None else guidance.reasoning,
+                    }
+                )
+            else:
+                guidance = Lesson(
+                    text=new_text,
+                    analysis=(body.analysis or "").strip(),
+                    reasoning=(body.reasoning or "").strip(),
+                )
+            title = (body.title or "").strip() or default_title(guidance)
+            when = (body.when or "").strip() or u.conditions.when
+            cond_items = (
+                _parse_conditions(body.conditions)
+                if body.conditions is not None
+                else list(u.conditions.items)
+            )
+            # Clear review flags after explicit refinement
+            kept_flags = [f for f in u.flags if not f.startswith("review:")]
+            updated = u.model_copy(
+                update={
+                    "title": title,
+                    "guidance": guidance,
+                    "conditions": Conditions(when=when, items=cond_items),
+                    "flags": kept_flags,
+                }
+            )
+            reason = body.reason.strip() or "refined via web UI"
+            with lib.store.transaction():
+                written = lib.store.update_unit(
+                    updated, operation="refine", check_level="none", reason=reason
+                )
+                lib.maintainer._reindex(written)
+                lib.maintainer._flag_dependents(u.id, f"review:depends_on_revised:{u.id}")
+            return respond({"unit": _unit_brief(written)})
+
+    # ==================================================================================
+    # 4. Merge (经验合并)
+    # ==================================================================================
+
+    @app.post("/api/maintenance/merge/preview")
+    def merge_preview(body: MergePreviewIn):
+        with lock:
+            lib = rt.library
+            unique_ids = list(dict.fromkeys(body.unit_ids))
+            if len(unique_ids) < 2:
+                raise HTTPException(422, "select at least two distinct units")
+            units = [lib.get(uid) for uid in unique_ids]
+            if any(u is None for u in units):
+                raise HTTPException(404, "one or more selected units not found")
+            if any(u.status != "admitted" for u in units):
+                raise HTTPException(422, "only admitted units can be merged")
+
+            if body.mode == "absorb":
+                survivor = (
+                    next((u for u in units if u.id == body.survivor_id), None)
+                    if body.survivor_id
+                    else sorted(
+                        units,
+                        key=lambda u: (u.origin != "human_authored", -u.reliability.mean, u.created_at),
+                    )[0]
+                )
+                if survivor is None:
+                    raise HTTPException(422, "survivor_id must be among unit_ids")
+                losers = [u for u in units if u.id != survivor.id]
+                merged = survivor
+                for loser in losers:
+                    merged = _absorb(merged, loser)
+                return respond(
+                    {
+                        "mode": "absorb",
+                        "survivor": _unit_brief(survivor),
+                        "losers": [_unit_brief(u) for u in losers],
+                        "result": _unit_brief(merged),
+                    }
+                )
+
+            # mode == "llm"
+            llm = lib.llm or rt.llm
+            if llm is None:
+                raise HTTPException(422, "LLM merge needs a configured model")
+            rendered = "\n\n".join(
+                f"[{u.id}] Title: {u.title or '-'}\n"
+                f"When: {u.conditions.when}\n"
+                f"Conditions: {'; '.join(c.describe() for c in u.conditions.items) or '-'}\n"
+                f"Guidance: {u.guidance_text(reasoning=True, details=True)}"
+                for u in units
+            )
+            prompt = _LLM_MERGE_PROMPT.format(units=rendered) + f"\n\n{language_help(lib.language)}"
+            try:
+                out = complete_json(llm, prompt, _LLMMergeOut)
+            except LLMError as exc:
+                raise HTTPException(502, f"LLM call failed: {exc}") from exc
+            if out is None or not out.text.strip():
+                raise HTTPException(502, "the model gave no usable merged unit")
+            return respond(
+                {
+                    "mode": "llm",
+                    "sources": [_unit_brief(u) for u in units],
+                    "proposal": {
+                        "title": out.title.strip(),
+                        "text": out.text.strip(),
+                        "analysis": out.analysis.strip(),
+                        "reasoning": out.reasoning.strip(),
+                        "when": out.when.strip() or units[0].conditions.when,
+                        "conditions": [c.to_condition().model_dump() for c in out.conditions],
+                        "summary": out.summary.strip(),
+                    },
+                }
+            )
+
+    @app.post("/api/maintenance/merge/apply")
+    def merge_apply(body: MergeApplyIn):
+        with lock:
+            lib = rt.library
+            m = lib.maintainer
+            unique_ids = list(dict.fromkeys(body.unit_ids))
+            if len(unique_ids) < 2:
+                raise HTTPException(422, "select at least two distinct units")
+            units = [lib.get(uid) for uid in unique_ids]
+            if any(u is None for u in units):
+                raise HTTPException(404, "one or more selected units not found")
+            if any(u.status != "admitted" for u in units):
+                raise HTTPException(422, "only admitted units can be merged")
+
+            if body.mode == "absorb":
+                survivor = (
+                    next((u for u in units if u.id == body.survivor_id), None)
+                    if body.survivor_id
+                    else sorted(
+                        units,
+                        key=lambda u: (u.origin != "human_authored", -u.reliability.mean, u.created_at),
+                    )[0]
+                )
+                if survivor is None:
+                    raise HTTPException(422, "survivor_id must be among unit_ids")
+                losers = [u for u in units if u.id != survivor.id]
+                decisions = [
+                    MaintenanceDecision(
+                        operation="merge",
+                        stage="consolidation",
+                        unit_id=loser.id,
+                        target_id=survivor.id,
+                        check_level="support",
+                        reason=body.reason.strip() or f"merged into {survivor.id} via web UI",
+                    )
+                    for loser in losers
+                ]
+                plan = m.apply(MaintenancePlan(decisions=decisions))
+                updated_survivor = lib.get(survivor.id)
+                return respond(
+                    {
+                        "mode": "absorb",
+                        "applied": plan.applied,
+                        "survivor": _unit_brief(updated_survivor),
+                        "retired": [u.id for u in losers],
+                    }
+                )
+
+            # mode == "llm"
+            if not body.text.strip():
+                raise HTTPException(422, "merged guidance text cannot be empty")
+            evidence: list[EvidenceRef] = []
+            seen_ev: set[tuple[str, Any, str]] = set()
+            for u in units:
+                for e in u.evidence:
+                    key = (e.trajectory_id, e.step_span, e.role)
+                    if key not in seen_ev:
+                        seen_ev.add(key)
+                        evidence.append(e.model_copy(update={"derived": True}))
+            trajectories = {e.trajectory_id for e in evidence if e.role == "supports"}
+            lineage = list(dict.fromkeys(i for u in units for i in (u.id, *u.lineage)))
+            projects = {u.project for u in units}
+            common_project = projects.pop() if len(projects) == 1 else None
+            families = {u.task_family for u in units if u.task_family}
+            common_family = families.pop() if len(families) == 1 else None
+            guidance = Lesson(
+                text=body.text.strip(),
+                analysis=body.analysis.strip(),
+                reasoning=body.reasoning.strip(),
+            )
+            new_unit = ExperienceUnit(
+                title=body.title.strip() or default_title(guidance),
+                guidance=guidance,
+                conditions=Conditions(
+                    when=body.when.strip() or units[0].conditions.when,
+                    items=_parse_conditions(body.conditions),
+                ),
+                evidence=evidence,
+                reliability=Reliability(alpha=1.0 + len(trajectories), check_level="support"),
+                status="admitted",
+                formed_by="llm_merge",
+                task_family=common_family,
+                project=common_project,
+                lineage=lineage,
+                producers=sorted({p for u in units for p in u.producers}),
+                mechanism_id=lib.store.mechanism_id,
+            )
+            reason = body.reason.strip() or f"merged from {', '.join(unique_ids)} via web UI"
+            with lib.store.transaction():
+                written = m._write(new_unit, "merge", "support", reason)
+                index_unit(lib.store, lib.embedder, written)
+                link_provenance(lib.store, written)
+                link_similar(lib.store, written)
+                for old in units:
+                    m._write(
+                        old.model_copy(update={"status": "retired"}),
+                        "merge",
+                        "support",
+                        f"merged into {written.id}",
+                    )
+                    lib.store.add_relation(
+                        Relation(type="merged_into", src=old.id, dst=written.id, check="declared")
+                    )
+            return respond(
+                {
+                    "mode": "llm",
+                    "applied": True,
+                    "survivor": _unit_brief(written),
+                    "retired": unique_ids,
+                }
+            )
+
+    # ==================================================================================
+    # 5. Retirement & Archive (经验淘汰)
+    # ==================================================================================
+
+    @app.post("/api/maintenance/retire/scan")
+    def retire_scan(body: RetireScanIn):
+        with lock:
+            lib = rt.library
+            base_policy = lib.maintainer.policy
+            overrides: dict[str, Any] = {}
+            if body.retire_below is not None:
+                overrides["retire_below"] = body.retire_below
+            if body.min_observations is not None:
+                overrides["min_observations"] = body.min_observations
+            if body.min_applied is not None:
+                overrides["min_applied"] = body.min_applied
+            if body.protect_coverage is not None:
+                overrides["protect_coverage"] = body.protect_coverage
+            policy = replace(base_policy, **overrides) if overrides else base_policy
+            temp_m = Maintainer(
+                lib.store,
+                lib.embedder,
+                llm=lib.llm,
+                policy=policy,
+                runner=lib.maintainer.runner,
+                adapter=lib.maintainer.adapter,
+                retriever_options=lib.retriever_options,
+                selector_options=lib.selector_options,
+                language=lib.language,
+            )
+            plan = MaintenancePlan()
+            temp_m._retirement(plan)
+
+            allowed_ids = (
+                {u.id for u in _in_project(lib.units(status="admitted"), body.project)}
+                if body.project
+                else None
+            )
+            recommended = []
+            held = []
+            for d in plan.decisions:
+                if allowed_ids is not None and d.unit_id not in allowed_ids:
+                    continue
+                u = lib.get(d.unit_id)
+                if u is None:
+                    continue
+                item = {
+                    "operation": d.operation,
+                    "reason": d.reason,
+                    "flag": (d.patch or {}).get("flag"),
+                    "gain": plan.gains.get(u.id),
+                    "unit": _unit_brief(u),
+                }
+                if d.operation == "retire":
+                    recommended.append(item)
+                else:
+                    held.append(item)
+
+            active = _in_project(lib.units(status="admitted"), body.project)
+            active.sort(key=lambda u: (u.reliability.mean, -u.reliability.observations))
+            archived = _in_project(lib.units(status=["retired", "rejected"]), body.project)
+            archived.sort(key=lambda u: u.updated_at, reverse=True)
+
+            return respond(
+                {
+                    "policy": {
+                        "retire_below": policy.retire_below,
+                        "min_observations": policy.min_observations,
+                        "min_applied": policy.min_applied,
+                        "protect_coverage": policy.protect_coverage,
+                    },
+                    "recommended": recommended,
+                    "held": held,
+                    "active": [_unit_brief(u) for u in active],
+                    "archived": [_unit_brief(u) for u in archived],
+                }
+            )
+
+    @app.post("/api/maintenance/retire/apply")
+    def retire_apply(body: RetireApplyIn):
+        with lock:
+            lib = rt.library
+            retired = []
+            reason = body.reason.strip() or "retired via maintenance UI"
+            for uid in dict.fromkeys(body.unit_ids):
+                u = lib.get(uid)
+                if u is None or u.status != "admitted":
+                    continue
+                done = lib.retire(uid, reason)
+                retired.append(_unit_brief(done))
+            return respond({"retired": retired, "count": len(retired)})
+
+    @app.post("/api/maintenance/retire/restore")
+    def retire_restore(body: UnitActionIn):
+        with lock:
+            lib = rt.library
+            try:
+                plan = lib.restore(body.unit_id, body.reason.strip() or "restored via web UI")
+            except ValueError as exc:
+                raise HTTPException(422, str(exc)) from exc
+            unit = lib.get(body.unit_id)
+            return respond(
+                {
+                    "unit": _unit_brief(unit) if unit else None,
+                    "decisions": [
+                        {"operation": d.operation, "unit_id": d.unit_id, "reason": d.reason}
+                        for d in plan.decisions
+                    ],
+                }
+            )
+
+    @app.post("/api/maintenance/retire/purge")
+    def retire_purge(body: UnitActionIn):
+        with lock:
+            lib = rt.library
+            try:
+                record = lib.purge(body.unit_id, body.reason.strip() or "purged via web UI")
+            except KeyError as exc:
+                raise HTTPException(404, str(exc)) from exc
+            except ValueError as exc:
+                raise HTTPException(422, str(exc)) from exc
+            return respond({"purged": body.unit_id, "version": record.version})
+
+    # ==================================================================================
+    # 6. Distillation / Region Consolidation (经验提炼)
+    # ==================================================================================
+
+    @app.get("/api/maintenance/distill/regions")
+    def distill_regions(project: str | None = None):
+        with lock:
+            lib = rt.library
+            m = lib.maintainer
+            found = regions.find_regions(m, set(), m._near_duplicates)
+            allowed = (
+                {u.id for u in _in_project(lib.units(status="admitted"), project)}
+                if project
+                else None
+            )
+            candidates = []
+            for reg in found:
+                if allowed is not None and not any(uid in allowed for uid in reg.unit_ids):
+                    continue
+                units = [u for uid in reg.unit_ids if (u := lib.get(uid)) is not None]
+                candidates.append(
+                    {
+                        "id": reg.id,
+                        "task_family": reg.task_family,
+                        "reason": reg.reason,
+                        "unit_ids": reg.unit_ids,
+                        "units": [_unit_brief(u) for u in units],
+                    }
+                )
+
+            # Discover applied/rolled-back region records via unit flags
+            region_ids: set[str] = set()
+            for u in lib.units():
+                for flag in u.flags:
+                    if flag.startswith("consolidated_into:"):
+                        region_ids.add(flag.split(":", 1)[1])
+            history = []
+            for rid in sorted(region_ids):
+                rec = regions.get_record(m, rid)
+                if rec:
+                    history.append(
+                        {
+                            "region_id": rid,
+                            "status": rec.get("status"),
+                            "at": rec.get("at"),
+                            "rolled_back_at": rec.get("rolled_back_at"),
+                            "check": rec.get("check"),
+                            "task_family": (rec.get("region") or {}).get("task_family"),
+                            "original_ids": (rec.get("region") or {}).get("unit_ids", []),
+                            "new_ids": rec.get("units", []),
+                        }
+                    )
+            history.sort(key=lambda r: r.get("at") or "", reverse=True)
+
+            admitted = _in_project(lib.units(status="admitted"), project)
+            admitted.sort(key=lambda u: (u.task_family or "", u.id))
+            return respond(
+                {
+                    "candidates": candidates,
+                    "history": history,
+                    "admitted": [_unit_brief(u) for u in admitted],
+                }
+            )
+
+    def _distill_maintainer(lib):
+        llm = lib.llm or rt.llm
+        if llm is None:
+            raise HTTPException(422, "distillation needs a configured model")
+        if lib.maintainer.llm is llm:
+            return lib.maintainer
+        return Maintainer(
+            lib.store,
+            lib.embedder,
+            llm=llm,
+            policy=lib.maintainer.policy,
+            runner=lib.maintainer.runner,
+            adapter=lib.maintainer.adapter,
+            retriever_options=lib.retriever_options,
+            selector_options=lib.selector_options,
+            language=lib.language,
+        )
+
+    @app.post("/api/maintenance/distill/propose")
+    def distill_propose(body: DistillUnitsIn):
+        with lock:
+            lib = rt.library
+            m = _distill_maintainer(lib)
+            unique_ids = list(dict.fromkeys(body.unit_ids))
+            if len(unique_ids) < 2:
+                raise HTTPException(422, "select at least two distinct units")
+            plan = m.consolidate_region(unique_ids, dry_run=True)
+            lib._spend("maintenance", plan.cost)
+            proposal = None
+            if plan.decisions and plan.decisions[0].patch:
+                patch = plan.decisions[0].patch
+                proposal = {
+                    "region": patch.get("region"),
+                    "units": [
+                        {
+                            "title": u.get("title", ""),
+                            "text": (u.get("guidance") or {}).get("text", ""),
+                            "analysis": (u.get("guidance") or {}).get("analysis", ""),
+                            "reasoning": (u.get("guidance") or {}).get("reasoning", ""),
+                            "when": (u.get("conditions") or {}).get("when", ""),
+                            "conditions": (u.get("conditions") or {}).get("items", []),
+                        }
+                        for u in patch.get("units", [])
+                    ],
+                    "conditions": patch.get("conditions", []),
+                    "sources": patch.get("sources", {}),
+                    "covered": patch.get("covered", []),
+                    "check_level": patch.get("check_level"),
+                    "check": patch.get("check"),
+                }
+            return respond(
+                {
+                    "ok": proposal is not None,
+                    "proposal": proposal,
+                    "notes": plan.notes,
+                    "cost": plan.cost.model_dump(),
+                }
+            )
+
+    @app.post("/api/maintenance/distill/apply")
+    def distill_apply(body: DistillUnitsIn):
+        with lock:
+            lib = rt.library
+            m = _distill_maintainer(lib)
+            unique_ids = list(dict.fromkeys(body.unit_ids))
+            if len(unique_ids) < 2:
+                raise HTTPException(422, "select at least two distinct units")
+            plan = m.consolidate_region(unique_ids, dry_run=False)
+            lib._spend("maintenance", plan.cost)
+            return respond(
+                {
+                    "applied": plan.applied,
+                    "summary": plan.summary(),
+                    "notes": plan.notes,
+                    "cost": plan.cost.model_dump(),
+                }
+            )
+
+    @app.post("/api/maintenance/distill/rollback")
+    def distill_rollback(body: DistillRollbackIn):
+        with lock:
+            lib = rt.library
+            try:
+                lib.rollback_region(body.region_id, body.reason.strip() or "rolled back via web UI")
+            except ValueError as exc:
+                raise HTTPException(422, str(exc)) from exc
+            return respond({"rolled_back": body.region_id})

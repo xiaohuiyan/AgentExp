@@ -73,6 +73,7 @@ from agentexp.search import WebSearch
 from agentexp.utilization import Context, SituatedGuidance, utility_gain
 from agentexp.web import seed
 from agentexp.web.agent import Answer, Lookup
+from agentexp.web.maintenance import register_maintenance_routes
 from agentexp.web.settings import (
     EMBEDDER_KEYS,
     LLM_DEFAULTS,
@@ -1358,6 +1359,8 @@ def create_app(
             if job is None or not job_id.startswith("assess"):
                 raise HTTPException(404, f"no assessment {job_id}")
             return respond(dict(job))
+
+    register_maintenance_routes(app, rt, lock, tracked, respond)
 
     app.mount("/static", StaticFiles(directory=STATIC), name="static")
     return app
