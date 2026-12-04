@@ -317,11 +317,23 @@ def maintain(
             "(requires, conflicts_with, alternative_to).",
         ),
     ] = False,
+    trust_packs: Annotated[
+        bool,
+        typer.Option(
+            "--trust-packs",
+            help="Admit units imported from packs without a paired or collection check "
+            "(by default they wait as deferred).",
+        ),
+    ] = False,
 ) -> None:
     """Admit, consolidate, refine, and retire experience."""
     if relate and not llm:
         raise typer.BadParameter("--relate needs --llm", param_hint="--relate")
-    policy = MaintenancePolicy(judge_relations=True) if relate else None
+    policy = (
+        MaintenancePolicy(judge_relations=relate, trust_packs=trust_packs)
+        if relate or trust_packs
+        else None
+    )
     with _open(db, llm, embedder, policy=policy) as lib:
         plan = lib.maintain(dry_run=dry_run)
     for d in plan.decisions:

@@ -118,6 +118,22 @@ def test_export_and_import_pack(tmp_path, repair_trajectory):
     assert '"trajectory": 1' in out
 
 
+def test_maintain_trust_packs_admits_deferred_pack_units(tmp_path, repair_trajectory):
+    db = str(tmp_path / "a.db")
+    path = tmp_path / "traj.json"
+    path.write_text(repair_trajectory.model_dump_json(), encoding="utf-8")
+    invoke("ingest", str(path), "--db", db)
+    invoke("maintain", "--db", db)
+    pack = str(tmp_path / "pack.jsonl")
+    invoke("export", pack, "--db", db)
+    other = str(tmp_path / "b.db")
+    invoke("import-pack", pack, "--db", other)
+    assert "admit" not in json.loads(invoke("maintain", "--db", other).splitlines()[-1])
+    out = invoke("maintain", "--db", other, "--trust-packs")
+    assert json.loads(out.splitlines()[-1]).get("admit")
+    assert "exp_" in invoke("list", "--db", other, "--status", "admitted")
+
+
 def test_ui_defaults_to_glm_and_needs_its_key(tmp_path, monkeypatch):
     for name in ("ZHIPUAI_API_KEY", "GLM_API_KEY", "ZAI_API_KEY"):
         monkeypatch.delenv(name, raising=False)

@@ -232,9 +232,9 @@ procedural experience ([`examples/02_import_skills.py`](examples/02_import_skill
 **Packs.** `lib.export_pack("pack.jsonl")` / `lib.import_pack(...)` share experience between
 libraries; imported units re-enter as candidates. By default maintenance defers a pack's units
 until a paired or collection check supports them; trust a pack you know with
-`MaintenancePolicy(trust_packs=True)`. For example,
-[`docs/packs/agentExp-paper.jsonl`](docs/packs/agentExp-paper.jsonl) holds 40 units (in
-Chinese) that a model learned from reading the survey:
+`MaintenancePolicy(trust_packs=True)` (on the command line, `agentexp maintain --trust-packs`).
+For example, [`docs/packs/agentExp-paper.jsonl`](docs/packs/agentExp-paper.jsonl) holds 40
+units (in Chinese) that a model learned from reading the survey:
 
 ```python
 from agentexp import Context, ExperienceLibrary
@@ -288,6 +288,7 @@ agentexp show exp_1234abcd
 agentexp list --status admitted
 agentexp import-skills ./skills
 agentexp export pack.jsonl && agentexp import-pack pack.jsonl --project billing-api
+agentexp import-pack docs/packs/agentExp-paper.jsonl && agentexp maintain --trust-packs
 agentexp stats
 ```
 
