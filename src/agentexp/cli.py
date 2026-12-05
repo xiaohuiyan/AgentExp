@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import sys
 from pathlib import Path
 from typing import Annotated, Literal
 
@@ -510,6 +511,13 @@ def mcp(
             min=0.0, max=1.0, help="Do not supply matches less relevant than this (0 to 1)."
         ),
     ] = 0.0,
+    background: Annotated[
+        bool,
+        typer.Option(
+            "--background",
+            help="Form and maintain asynchronously so exp_record_trajectory returns immediately.",
+        ),
+    ] = False,
 ) -> None:
     """Serve the library to MCP clients over stdio."""
     from agentexp.integrations.mcp_server import create_server
@@ -525,7 +533,111 @@ def mcp(
     lib = ExperienceLibrary.open(
         db, llm=model, embedder=_resolved(db, embedder), selector_options=selection
     )
-    create_server(lib, auto_maintain=not no_auto_maintain).run("stdio")
+    create_server(lib, auto_maintain=not no_auto_maintain, background=background).run("stdio")
+
+
+@app.command()
+def hook(
+    db: Db = "agentexp.db",
+    llm: LlmSpec = None,
+    embedder: EmbedderSpec = AUTO,
+    project: ProjectRef = None,
+    background: Annotated[
+        bool,
+        typer.Option(
+            "--background",
+            help="On Stop, run formation and maintenance in a detached background process.",
+        ),
+    ] = False,
+    no_auto_maintain: Annotated[
+        bool, typer.Option("--no-auto-maintain", help="Leave candidates for `agentexp maintain`.")
+    ] = False,
+    input_file: Annotated[
+        Path | None,
+        typer.Option("--input-file", hidden=True, help="Read hook event JSON from a file."),
+    ] = None,
+) -> None:
+    """Handle one Claude Code lifecycle hook event (JSON on stdin, JSON on stdout)."""
+    from agentexp.integrations.claude_hooks import ClaudeHookHandler
+
+    raw = (
+        input_file.read_text(encoding="utf-8")
+        if input_file is not None
+        else sys.stdin.read()
+    )
+    if not raw.strip():
+        typer.echo("{}")
+        return
+    try:
+        payload = json.loads(raw)
+    except ValueError as exc:
+        raise typer.BadParameter(f"invalid hook JSON: {exc}") from exc
+    if not isinstance(payload, dict):
+        raise typer.BadParameter("hook payload must be a JSON object")
+
+    event_name = str(payload.get("hook_event_name") or payload.get("event") or "")
+    # Only Stop without --background forms/maintains in-process and registers a mechanism.
+    mutates_lifecycle = event_name == "Stop" and not background
+    with _open(
+        db,
+        llm if mutates_lifecycle else None,
+        embedder,
+        register_mechanism=mutates_lifecycle,
+    ) as lib:
+        handler = ClaudeHookHandler(
+            lib,
+            project=project,
+            auto_maintain=not no_auto_maintain,
+            spawn_background=background,
+            db_path=str(Path(db).resolve()) if db != ":memory:" else db,
+            llm_spec=llm,
+            embedder_spec=embedder,
+        )
+        out = handler.handle(payload)
+    typer.echo(json.dumps(out, ensure_ascii=False))
+
+
+@app.command("hooks-config")
+def hooks_config(
+    db: Db = "agentexp.db",
+    llm: LlmSpec = None,
+    embedder: EmbedderSpec = AUTO,
+    project: ProjectRef = None,
+    no_background: Annotated[
+        bool, typer.Option("--no-background", help="Run Stop hook learning inline.")
+    ] = False,
+) -> None:
+    """Print Claude Code ``.claude/settings.json`` hooks configuration for this library."""
+    from agentexp.integrations.claude_hooks import claude_hooks_settings
+
+    _echo_json(
+        claude_hooks_settings(
+            str(Path(db).expanduser()),
+            llm=llm,
+            embedder=embedder,
+            project=project,
+            background=not no_background,
+        )
+    )
+
+
+@app.command("_learn-trajectory", hidden=True)
+def learn_trajectory_internal(
+    trajectory_id: str,
+    db: Db = "agentexp.db",
+    llm: LlmSpec = None,
+    embedder: EmbedderSpec = AUTO,
+    no_auto_maintain: Annotated[bool, typer.Option("--no-auto-maintain")] = False,
+) -> None:
+    """Internal worker invoked by ``agentexp hook --background`` on Stop."""
+    with _open(db, llm, embedder) as lib:
+        traj = lib.store.get_trajectory(trajectory_id)
+        if traj is None:
+            return
+        formed = lib.form(traj)
+        if not no_auto_maintain:
+            sweep = lib._sweep_due()
+            lib.maintain(None if sweep else formed.units, sweep=sweep)
 
 
 @app.command()
