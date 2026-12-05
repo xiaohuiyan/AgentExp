@@ -11,6 +11,7 @@ from pydantic import BaseModel
 from agentexp.llm.base import LLM, complete_json
 from agentexp.model import ExperienceUnit, Relation
 from agentexp.store.base import GraphStore
+from agentexp.text import lexical_similarity
 
 
 def link_provenance(store: GraphStore, unit: ExperienceUnit) -> list[Relation]:
@@ -38,26 +39,34 @@ def link_provenance(store: GraphStore, unit: ExperienceUnit) -> list[Relation]:
 def link_similar(
     store: GraphStore, unit: ExperienceUnit, threshold: float = 0.9, limit: int = 10
 ) -> list[Relation]:
-    """``similar_to`` links to admitted units of the same form whose guidance nearly matches."""
+    """``similar_to`` links to admitted units of the same form whose guidance nearly matches,
+    using guidance vectors when available and content-word sequence similarity otherwise."""
     vector = _guidance_vector(store, unit.id)
-    if vector is None:
-        return []
+    text = unit.guidance_text(reasoning=False)
     # Similarity is symmetric: an edge either way already links the pair.
     existing = {
         r.dst if r.src == unit.id else r.src
         for r in store.relations(unit.id, types=["similar_to"], direction="both")
     }
+    candidates = (
+        store.search_vectors(vector.tolist(), limit=limit * 3)
+        if vector is not None
+        else store.search_lexical(text, limit=limit * 3)
+    )
     added = []
-    for other_id, _ in store.search_vectors(vector.tolist(), limit=limit * 3):
+    for other_id, _ in candidates:
         if other_id == unit.id or other_id in existing:
             continue
         other = store.get_unit(other_id)
         if other is None or other.status != "admitted" or other.form != unit.form:
             continue
-        other_vector = _guidance_vector(store, other_id)
-        if other_vector is None:
-            continue
-        similarity = float(np.dot(vector, other_vector))
+        if vector is not None:
+            other_vector = _guidance_vector(store, other_id)
+            if other_vector is None:
+                continue
+            similarity = float(np.dot(vector, other_vector))
+        else:
+            similarity = lexical_similarity(text, other.guidance_text(reasoning=False))
         if similarity >= threshold:
             rel = Relation(
                 type="similar_to",

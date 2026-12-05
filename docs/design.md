@@ -40,10 +40,13 @@ stated conditions and is stored on the unit. Utility asks whether using it pays 
 executor and task; it depends on context and is stored separately, as usage statistics keyed by
 `(unit, executor, task_family)`. Two estimates come from those statistics, one record per
 episode however often it consulted: `utility()`, the success rate of episodes that applied the
-unit, ranks candidates; `utility_gain()` compares those episodes with episodes of the same task
-family that did not apply it, and is what retirement uses. A success rate alone cannot tell a
-unneeded unit from one whose tasks are hard. Both are observational, since the agent chose what
-to apply; a paired check is the stronger evidence.
+unit, ranks candidates; `utility_gain()` compares those episodes with comparable baseline
+episodes (stratified by `(task_family, error_triggered)`, and when `task_family` is unset only
+against counterfactual episodes where the unit was at least retrieved/considered), and is what
+retirement uses. A success rate alone cannot tell an unneeded unit from one whose tasks are
+hard, and comparing error-triggered recoveries against smooth error-free runs would penalize
+units used only after failures. Both are observational, since the agent chose what to apply; a
+paired check is the stronger evidence.
 
 Where guidance comes from is recorded as `origin`: `agent_formed`, `human_authored`, or
 `imported`. Skills that people write from their own practice are experience grounded in human
@@ -234,7 +237,10 @@ answers) did not help on either. Key text is tokenized by `agentexp.text.content
 it reaches FTS5 (function words dropped; CJK runs segmented into words by `jieba` when it is
 installed, otherwise into character bigrams). A version-1 library is re-tokenized on open.
 Schema 4 adds `projects` and `sessions` tables; units and trajectories stored before it have
-no project, so they are general.
+no project, so they are general. Schema 5 indexes `usage.episode_id`, removes stale index keys
+from retired or rejected units, guards `SQLiteGraphStore` with a reentrant lock, `BEGIN
+IMMEDIATE`, and `busy_timeout`, and invalidates the in-memory vector cache across processes via
+`PRAGMA data_version`.
 
 Other backends (Neo4j, Kuzu, a vector database for large libraries) implement the same
 protocol.
@@ -253,7 +259,16 @@ protocol.
 | `CorrectiveFormer` | semantic | corrective | link an error to the change that resolved it; proposes `fixed_by` |
 
 LLM-backed formers ask for structured output and validate it; malformed output yields no
-candidates rather than a guess. `agentexp.formation.checks` enforces invariants 4 and 5.
+candidates rather than a guess (and `ProcedureFormer` with an LLM never falls back to raw
+heuristic step copying). `default_formers(llm)` includes `PrecedentFormer` in offline mode
+(`llm=None`) and omits it by default when an LLM is configured. `ExperienceLibrary.form()`
+supplies relevant retained experience (`FormationContext.existing`, $R_k$) so LLM formers
+extract delta knowledge rather than restating existing units, and scopes default `history`
+strictly to matching `attempt_group` or `task_family` (within compatible project scope).
+`CorrectiveFormer` matches flag-normalized reruns and attributes repairs to environment-modifying
+steps rather than inspection steps right before a rerun. `Trajectory.render()` includes
+`step.error` alongside `action` and `observation`. `agentexp.formation.checks` enforces
+invariants 4 and 5.
 
 After the checks, `form()` links each lesson to each procedure formed from the same run whose
 steps carried it out (`link_implementations`): an observed `implemented_by` when every step
@@ -387,17 +402,23 @@ The four runtime questions of the survey are four steps:
    `Context.project` names the project the request is made in. Scope weighs the ranking
    score (`scope_weights`, default 1.0 / 0.85 / 0.6): the project's own units first, then
    general units, then other projects' units; outside any project, general units count as the
-   request's own. The retriever applies the same weights before it cuts the pool, and in a
+   request's own. The retriever applies the same weights before it cuts the pool while keeping
+   each candidate's unscoped match score so selection applies `scope_weights` once rather than
+   compounding it, and in a
    project it reads matches past the pool for the project's own units, so they are not crowded
    out by better-matching units of other projects. **Scope ranks; it never excludes**: a
    highly relevant unit of another project can still be supplied, marked as such
-   (`GuidanceItem.scope`). Usage events record the project.
+   (`GuidanceItem.scope`). Usage events record the project. When a `Precedent` is selected,
+   delivery expands key steps of its cited `step_span` (condensing back to `summary` if tight
+   on budget).
 
    Matching says what a request is about, not whether a unit holds for it, and most
    conditions are prose that `Context` cannot settle. An optional `Judge` therefore reads the
-   pool (sized by `max_units`) against the request in one model call: it keeps only the
+   pool (sized by `max_units`, with full decision reasoning preserved until after the judge
+   chooses) against the request in one model call: it keeps only the
    units whose conditions hold, possibly none, up to its own `limit`, keeps the chosen set
-   free of contradictions, and restates each kept unit for the request (see adaptation). A
+   free of contradictions, and restates each kept unit for the request (up to `max_chars`, 800
+   by default; see adaptation). A
    kept unit brings its `requires` dependencies as stored. **A failed judge supplies
    nothing**: unjudged guidance is the copy-paste reuse the judge exists to prevent.
 3. **Adaptation** — `Adapter.adapt(selection, context) -> SituatedGuidance`. Built-ins:
@@ -461,9 +482,14 @@ deferred, as it does when no task applies.
 A refinement is kept only if the revised unit still passes the support check (and the support
 judge, when enabled) and, with a runner, does not do confidently worse than the original on the
 failed task and the paired tasks; otherwise the unit is flagged `review:revision_rejected` and
-left unchanged. The counterexample is cited with a step span that exists. A revision or
-rollback re-indexes the unit and redraws its `similar_to` edges, and consolidation re-measures
-guidance similarity before merging, since a merge keeps only the survivor's text.
+left unchanged. The counterexample is cited with a step span that exists, and refinement can revise a
+procedure's steps as well as a lesson's directive. A revision or
+rollback re-indexes the unit and redraws its `similar_to` edges (using vectors when an embedder
+is configured and content-word sequence similarity otherwise), retiring or merging a unit
+removes its active index keys, and consolidation re-measures
+guidance similarity and negation-aware condition compatibility before merging, since a merge
+keeps only the survivor's text. Region consolidation preserves procedures as procedures rather
+than flattening them into lessons.
 
 Consolidation is not bounded by project. Merging units of one project keeps the project; a
 merge or absorption across projects, or a region replaced jointly whose units come from several
@@ -670,7 +696,9 @@ identifiable.
   of the same model are one mechanism. Any code or prompt edit in the lifecycle packages makes
   a new mechanism.
 - **Registry.** Opening a library registers its mechanism in the store (metadata
-  `mechanism:<id>`) with its parent, the mechanism active before it, and makes it active;
+  `mechanism:<id>`) with its parent, the mechanism active before it, and makes it active
+  (inspection and import/export commands open with `register_mechanism=False` so they leave the
+  active mechanism untouched);
   `mechanisms()` lists activations in order. A mechanism seen before keeps its first record.
 - **Provenance.** `revise_mechanism(Provenance(...), **overrides)` switches the store to a
   revised configuration and records who produced it (`human`, `optimizer`, or `agent`), from

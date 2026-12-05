@@ -10,6 +10,7 @@ from __future__ import annotations
 import logging
 import re
 from collections.abc import Callable
+from difflib import SequenceMatcher
 
 _CJK = r"\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff"
 _CJK_RUN = re.compile(f"[{_CJK}]+")
@@ -123,3 +124,51 @@ def content_words(text: str) -> list[str]:
     for token in _TOKEN.findall(text.lower()):
         words.extend(segment(token) if _CJK_RUN.fullmatch(token) else [token])
     return [w.strip() for w in words if w.strip() and w.strip() not in STOPWORDS]
+
+
+_NEGATION_WORDS = frozenset(
+    [
+        "not",
+        "no",
+        "never",
+        "without",
+        "avoid",
+        "don",
+        "dont",
+        "cannot",
+        "不",
+        "不要",
+        "切勿",
+        "禁止",
+        "避免",
+        "无",
+        "未",
+        "非",
+    ]
+)
+
+
+def _negations(text: str) -> frozenset[str]:
+    segment = _jieba_segmenter()
+    found: set[str] = set()
+    for token in _TOKEN.findall(text.lower()):
+        parts = segment(token) if _CJK_RUN.fullmatch(token) else [token]
+        for w in parts:
+            if w in _NEGATION_WORDS:
+                found.add(w)
+    return frozenset(found)
+
+
+def lexical_similarity(a: str, b: str) -> float:
+    """Order-sensitive content-word similarity in ``[0, 1]`` for BM25/offline deduplication and
+    applicability condition matching. Returns ``0.0`` when only one side carries negation."""
+    if a.strip() == b.strip():
+        return 1.0 if a.strip() else 1.0
+    if bool(_negations(a)) != bool(_negations(b)):
+        return 0.0
+    words_a, words_b = content_words(a), content_words(b)
+    if not words_a and not words_b:
+        return 1.0 if a.strip().lower() == b.strip().lower() else 0.0
+    if not words_a or not words_b:
+        return 0.0
+    return SequenceMatcher(None, words_a, words_b, autojunk=False).ratio()

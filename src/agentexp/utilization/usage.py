@@ -73,17 +73,27 @@ class UtilityGain:
         )
 
 
-def _episodes(
+@dataclass
+class _EpisodeRecord:
+    family: str | None
+    outcome: str
+    applied: set[str] = field(default_factory=set)
+    considered: set[str] = field(default_factory=set)
+    error_triggered: bool = False
+
+
+def _episode_records(
     events: Iterable[UsageEvent],
     executor: str | None,
     task_family: str | None = None,
-) -> dict[str, tuple[str | None, str, set[str]]]:
-    """One record per episode: (task family, outcome, units applied in any consultation).
+) -> dict[str, _EpisodeRecord]:
+    """One record per episode: task family, outcome, applied units, units considered (retrieved,
+    selected, supplied, or applied), and whether any consultation fired on an error trigger.
 
     Several consultations of one episode share its outcome; counting each would weigh a
     long episode as many. Events without an episode id stand for themselves. Only success
     and failure count."""
-    episodes: dict[str, tuple[str | None, str, set[str]]] = {}
+    episodes: dict[str, _EpisodeRecord] = {}
     for event in events:
         if event.outcome not in ("success", "failure"):
             continue
@@ -92,9 +102,18 @@ def _episodes(
         if task_family is not None and event.task_family != task_family:
             continue
         key = event.episode_id or event.id
-        family, outcome, applied = episodes.get(key, (event.task_family, event.outcome, set()))
-        applied |= set(event.applied or [])
-        episodes[key] = (family or event.task_family, outcome, applied)
+        rec = episodes.get(key)
+        if rec is None:
+            rec = _EpisodeRecord(family=event.task_family, outcome=event.outcome)
+            episodes[key] = rec
+        elif rec.family is None and event.task_family is not None:
+            rec.family = event.task_family
+        rec.outcome = event.outcome
+        applied = set(event.applied or [])
+        rec.applied |= applied
+        rec.considered |= set(event.retrieved) | set(event.selected) | set(event.supplied) | applied
+        if "error" in (event.trigger or "").lower():
+            rec.error_triggered = True
     return episodes
 
 
@@ -107,11 +126,11 @@ def utility(
 ) -> UtilityEstimate:
     """Only applied units with a known outcome count: retrieval or supply alone is not use."""
     successes = failures = 0
-    episodes = _episodes(store.usage_for(unit_id), executor, task_family)
-    for _, outcome, applied in episodes.values():
-        if unit_id not in applied:
+    episodes = _episode_records(store.usage_for(unit_id), executor, task_family)
+    for rec in episodes.values():
+        if unit_id not in rec.applied:
             continue
-        if outcome == "success":
+        if rec.outcome == "success":
             successes += 1
         else:
             failures += 1
@@ -125,22 +144,33 @@ def utility_gain(
     executor: str | None = None,
     events: Iterable[UsageEvent] | None = None,
 ) -> UtilityGain:
-    """Compare episodes that applied the unit with episodes of the same task family that did
-    not. Stratifying by family keeps a unit that is used only on hard tasks from looking
-    harmful, and one used only on easy tasks from looking useful. ``executor`` restricts
-    both sides to one executor. Pass ``events`` to reuse one read of the usage log
-    across units."""
-    counts: dict[str | None, list[int]] = {}  # family -> [n_with, s_with, n_without, s_without]
+    """Compare episodes that applied the unit with comparable baseline episodes that did not.
+
+    Stratifying by ``(task_family, error_triggered)`` keeps error-recovery units (consulted
+    only after an error) from being compared against smooth error-free runs, and when
+    ``task_family`` is unset (``None``), only counterfactual episodes in which ``unit_id`` was
+    at least retrieved/considered enter the baseline rather than unrelated tasks across the
+    whole repository."""
+    counts: dict[tuple[str | None, bool], list[int]] = {}
     events = store.list_usage() if events is None else events
-    for family, outcome, applied in _episodes(events, executor).values():
-        c = counts.setdefault(family, [0, 0, 0, 0])
-        offset = 0 if unit_id in applied else 2
+    for rec in _episode_records(events, executor).values():
+        if rec.family is None and unit_id not in rec.considered:
+            continue
+        key = (rec.family, rec.error_triggered)
+        c = counts.setdefault(key, [0, 0, 0, 0])
+        offset = 0 if unit_id in rec.applied else 2
         c[offset] += 1
-        c[offset + 1] += outcome == "success"
+        c[offset + 1] += rec.outcome == "success"
 
     strata = [
-        StratumGain(family, n_w, s_w, n_o, s_o)
-        for family, (n_w, s_w, n_o, s_o) in counts.items()
+        StratumGain(
+            f"{family or '(retrieved)'}:error" if err else family,
+            n_w,
+            s_w,
+            n_o,
+            s_o,
+        )
+        for (family, err), (n_w, s_w, n_o, s_o) in counts.items()
         if n_w and n_o
     ]
     if not strata:

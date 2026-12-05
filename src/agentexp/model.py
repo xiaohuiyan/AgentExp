@@ -163,6 +163,8 @@ class Trajectory(_Record):
                 lines.append(f"[{i}] thought: {_clip(step.thought, max_chars)}")
             lines.append(f"[{i}] action: {_clip(step.action, max_chars)}")
             lines.append(f"[{i}] observation: {_clip(step.observation, max_chars)}")
+            if step.error:
+                lines.append(f"[{i}] error: {_clip(step.error, max_chars)}")
             lines.extend(
                 f"[{i}] feedback ({f.source}): {_clip(f.text, max_chars)}"
                 for f in self.feedback

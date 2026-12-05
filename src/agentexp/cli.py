@@ -262,7 +262,7 @@ def assess(
         except (OSError, ValidationError) as exc:
             raise typer.BadParameter(str(exc), param_hint="--reference") from exc
     try:
-        with _open(db, llm, embedder) as lib:
+        with _open(db, llm, embedder, register_mechanism=False) as lib:
             report = lib.assess(
                 unit or None,
                 status=[_status(s) for s in status] if status else None,
@@ -343,7 +343,7 @@ def maintain(
         if relate or trust_packs
         else None
     )
-    with _open(db, llm, embedder, policy=policy) as lib:
+    with _open(db, llm, embedder, policy=policy, register_mechanism=not dry_run) as lib:
         plan = lib.maintain(dry_run=dry_run)
     for d in plan.decisions:
         target = f" -> {d.target_id}" if d.target_id else ""
@@ -361,7 +361,7 @@ def search(
     embedder: EmbedderSpec = AUTO,
 ) -> None:
     """Show what retrieval finds for a request (records no usage)."""
-    with _open(db, embedder=embedder) as lib:
+    with _open(db, embedder=embedder, register_mechanism=False) as lib:
         hits = lib.search(query, limit=limit)
     for c in hits:
         typer.echo(
@@ -377,7 +377,9 @@ def show(unit_id: str, db: Db = "agentexp.db") -> None:
     """Print a unit with its history, relations, and usage counts."""
     from agentexp.integrations.mcp_server import ExperienceTools
 
-    with ExperienceLibrary.open(db, embedder=_stored_embedder(db)) as lib:
+    with ExperienceLibrary.open(
+        db, embedder=_stored_embedder(db), register_mechanism=False
+    ) as lib:
         _echo_json(ExperienceTools(lib).show(unit_id))
 
 
@@ -389,7 +391,9 @@ def list_units(
     """List units."""
     from agentexp.evaluation import current_reviews
 
-    with ExperienceLibrary.open(db, embedder=_stored_embedder(db)) as lib:
+    with ExperienceLibrary.open(
+        db, embedder=_stored_embedder(db), register_mechanism=False
+    ) as lib:
         units = lib.units(status=_status(status) if status else None)
         reviews = current_reviews(lib.store, units)
     for u in units:
@@ -404,7 +408,9 @@ def import_skills_command(
     path: Path, db: Db = "agentexp.db", project: ProjectRef = None
 ) -> None:
     """Import Agent Skills folders (SKILL.md) as authored candidates."""
-    with ExperienceLibrary.open(db, embedder=_stored_embedder(db)) as lib:
+    with ExperienceLibrary.open(
+        db, embedder=_stored_embedder(db), register_mechanism=False
+    ) as lib:
         units = lib.import_skills(path, project=_project(lib, project))
     typer.echo(f"imported {len(units)} authored skills as candidates; run `agentexp maintain`")
 
@@ -412,7 +418,9 @@ def import_skills_command(
 @app.command()
 def export(path: Path, db: Db = "agentexp.db", status: str = "admitted") -> None:
     """Export units, cited trajectories, relations, and reviews as a JSONL pack."""
-    with ExperienceLibrary.open(db, embedder=_stored_embedder(db)) as lib:
+    with ExperienceLibrary.open(
+        db, embedder=_stored_embedder(db), register_mechanism=False
+    ) as lib:
         _echo_json(lib.export_pack(path, status=_status(status)))
 
 
@@ -422,7 +430,9 @@ def import_pack_command(
 ) -> None:
     """Import a JSONL pack; its units re-enter as candidates. ``--project`` scopes the units
     that carry no project of their own."""
-    with ExperienceLibrary.open(db, embedder=_stored_embedder(db)) as lib:
+    with ExperienceLibrary.open(
+        db, embedder=_stored_embedder(db), register_mechanism=False
+    ) as lib:
         typer.echo(json.dumps(lib.import_pack(path, project=_project(lib, project))))
 
 
@@ -433,7 +443,9 @@ def projects(
     description: Annotated[str, typer.Option(help="Description of the new project.")] = "",
 ) -> None:
     """List projects, or create one with --add."""
-    with ExperienceLibrary.open(db, embedder=_stored_embedder(db)) as lib:
+    with ExperienceLibrary.open(
+        db, embedder=_stored_embedder(db), register_mechanism=False
+    ) as lib:
         if add:
             if lib.project(add) is not None:
                 raise typer.BadParameter(f"project {add!r} exists", param_hint="--add")
@@ -449,7 +461,9 @@ def projects(
 @app.command()
 def stats(db: Db = "agentexp.db") -> None:
     """Counts by status and form, and what consultation, formation, and maintenance spent."""
-    with ExperienceLibrary.open(db, embedder=_stored_embedder(db)) as lib:
+    with ExperienceLibrary.open(
+        db, embedder=_stored_embedder(db), register_mechanism=False
+    ) as lib:
         costs = {kind: cost.model_dump() for kind, cost in lib.costs().items()}
         _echo_json({**lib.stats(), "costs": costs})
 
@@ -611,11 +625,9 @@ def ui(
 
 def _stored_embedder(db: str) -> Embedder | None:
     """Commands that do not search reuse whatever embedder name the library recorded."""
-    from agentexp.store.sqlite import SQLiteGraphStore
+    from agentexp.store.sqlite import recorded_embedder
 
-    store = SQLiteGraphStore(db)
-    name = store.get_meta("embedder")
-    store.close()
+    name = recorded_embedder(db)
     if name in (None, LEXICAL):
         return None
     return _NamedEmbedder(name)

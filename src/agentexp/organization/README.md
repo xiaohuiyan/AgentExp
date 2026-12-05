@@ -36,7 +36,7 @@ Each relation records how it was established:
 | Function | Relations | How |
 |---|---|---|
 | `link_provenance` | `derived_from` (unit → trajectory) | observed: the trajectories its evidence cites |
-| `link_similar` | `similar_to` | admitted units of the same form whose guidance nearly matches |
+| `link_similar` | `similar_to` | admitted units of the same form whose guidance nearly matches (by vector cosine with an embedder, or content-word sequence similarity without one) |
 | `link_judged` | `requires`, `conflicts_with`, `alternative_to` | one model call per newly admitted unit against its nearest neighbours (`MaintenancePolicy.judge_relations`, `agentexp maintain --relate`) |
 
 Selection acts on these: a unit is supplied with what it `requires` or not at all, one of two

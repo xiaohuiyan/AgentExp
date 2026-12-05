@@ -46,6 +46,7 @@ from agentexp.model import (
     Lesson,
     Outcome,
     Precedent,
+    Procedure,
     Relation,
     RelationType,
     Status,
@@ -54,6 +55,7 @@ from agentexp.model import (
 from agentexp.organization import index_unit, link_provenance, link_similar
 from agentexp.organization.linker import link_judged
 from agentexp.store.base import GraphStore
+from agentexp.text import lexical_similarity
 from agentexp.utilization.adaptation import Adapter, DirectUse, SituatedGuidance
 from agentexp.utilization.context import Query
 from agentexp.utilization.retrieval import Candidate, Retriever
@@ -79,6 +81,7 @@ class _RefineOut(BaseModel):
     when: str | None = None
     add_conditions: list[ConditionOut] = []
     revised_text: str | None = None
+    revised_steps: list[str] | None = None
     revised_title: str | None = None
     revised_analysis: str | None = None
     revised_reasoning: str | None = None
@@ -98,9 +101,10 @@ Does the failure contradict the guidance under its stated conditions? Answer "co
 if the episode shows the guidance was wrong or applied outside a condition it should have
 stated; "unrelated" if the failure had another cause; "unclear" otherwise. If it contradicts,
 prefer narrowing the conditions (a new "when" and added conditions) over rewriting the guidance;
-give revised_text only if the guidance itself was wrong: the directive alone, without its "Why"
-or "How to decide" lines, plus revised_analysis and revised_reasoning where those no longer
-hold, and revised_title if the title no longer names what the unit says.
+give revised_text (or revised_steps for a procedure whose steps were wrong) only if the guidance
+itself was wrong: the directive or description alone, without its "Why" or "How to decide" lines,
+plus revised_analysis and revised_reasoning where those no longer hold, and revised_title if the
+title no longer names what the unit says.
 Give span: the [start, end] step numbers of the failed episode that show it."""
 
 
@@ -385,6 +389,8 @@ class Maintainer:
             )
             if unit.status == "admitted":
                 self._reindex(unit)
+            else:
+                self.store.delete_keys(unit.id)
         return unit
 
     # --- admission ------------------------------------------------------------------------
@@ -464,19 +470,25 @@ class Maintainer:
         return decide("admit", level, reason)
 
     def _duplicate_of(self, unit: ExperienceUnit) -> ExperienceUnit | None:
-        if self.embedder is None:  # duplicates are found by guidance vectors only
-            return None
-        vector = _unit_vector(embed(self.embedder, [unit.guidance_text()])[0])
-        for other_id, _ in self.store.search_vectors(vector.tolist(), limit=10):
+        text = unit.guidance_text(reasoning=False)
+        if self.embedder is not None:
+            vector = _unit_vector(embed(self.embedder, [unit.guidance_text()])[0])
+            candidates = self.store.search_vectors(vector.tolist(), limit=10)
+        else:
+            vector = None
+            candidates = self.store.search_lexical(text, limit=10)
+        for other_id, _ in candidates:
             other = self.store.get_unit(other_id)
             if other is None or other.id == unit.id or other.status != "admitted":
                 continue
             if other.form != unit.form or not _same_conditions(unit, other):
                 continue
-            other_vector = self._guidance_vector(other_id)
-            if other_vector is not None and float(vector @ other_vector) >= (
-                self.policy.duplicate_threshold
-            ):
+            if vector is not None:
+                other_vector = self._guidance_vector(other_id)
+                sim = float(vector @ other_vector) if other_vector is not None else 0.0
+            else:
+                sim = lexical_similarity(text, other.guidance_text(reasoning=False))
+            if sim >= self.policy.duplicate_threshold:
                 return other
         return None
 
@@ -488,9 +500,15 @@ class Maintainer:
 
     def _near_duplicates(self, a: str, b: str) -> bool:
         va, vb = self._guidance_vector(a), self._guidance_vector(b)
-        if va is None or vb is None:
+        if va is not None and vb is not None:
+            return float(va @ vb) >= self.policy.duplicate_threshold
+        ua, ub = self.store.get_unit(a), self.store.get_unit(b)
+        if ua is None or ub is None or ua.form != ub.form:
             return False
-        return float(va @ vb) >= self.policy.duplicate_threshold
+        sim = lexical_similarity(
+            ua.guidance_text(reasoning=False), ub.guidance_text(reasoning=False)
+        )
+        return sim >= self.policy.duplicate_threshold
 
     def _paired(self, unit: ExperienceUnit) -> Comparison:
         """The unit alone against no guidance, supplied through the same selection (keyed
@@ -605,6 +623,7 @@ class Maintainer:
             "when": out.when,
             "add_conditions": [c.model_dump() for c in out.add_conditions],
             "revised_text": out.revised_text,
+            "revised_steps": out.revised_steps,
             "revised_title": out.revised_title,
             "revised_analysis": out.revised_analysis,
             "revised_reasoning": out.revised_reasoning,
@@ -911,13 +930,17 @@ class Maintainer:
     def _apply_absorb(self, d: MaintenanceDecision) -> None:
         unit = self._current(d)
         target = self._unit(d.target_id)
-        self._write(
+        updated = self._write(
             _absorb(target, unit),
             "absorb",
             d.check_level,
             f"absorbed {unit.id}{_promoted(target, unit)}",
         )
+        if updated.status == "admitted" and len(updated.evidence) != len(target.evidence):
+            index_unit(self.store, self.embedder, updated)
+            link_provenance(self.store, updated)
         self._set_status(d, "rejected", "reject")
+        self.store.delete_keys(unit.id)
         self.store.add_relation(
             Relation(type="merged_into", src=unit.id, dst=target.id, check="similarity")
         )
@@ -925,13 +948,17 @@ class Maintainer:
     def _apply_merge(self, d: MaintenanceDecision) -> None:
         loser = self._unit(d.unit_id)
         survivor = self._unit(d.target_id)
-        self._write(
+        updated = self._write(
             _absorb(survivor, loser),
             "merge",
             d.check_level,
             f"merged {loser.id}{_promoted(survivor, loser)}",
         )
+        if updated.status == "admitted" and len(updated.evidence) != len(survivor.evidence):
+            index_unit(self.store, self.embedder, updated)
+            link_provenance(self.store, updated)
         self._set_status(d, "retired", "merge")
+        self.store.delete_keys(loser.id)
         self.store.add_relation(
             Relation(type="merged_into", src=loser.id, dst=survivor.id, check="similarity")
         )
@@ -982,6 +1009,7 @@ class Maintainer:
         self._write(
             unit.model_copy(update={"status": "retired"}), "retire", d.check_level, d.reason
         )
+        self.store.delete_keys(unit.id)
         self._flag_dependents(unit.id, f"review:depends_on_retired:{unit.id}")
 
     def _apply_flag(self, d: MaintenanceDecision) -> None:
@@ -1090,6 +1118,17 @@ def _refined(unit: ExperienceUnit, patch: dict[str, Any]) -> ExperienceUnit:
                 "reasoning": patch.get("revised_reasoning") or guidance.reasoning,
             }
         )
+    elif isinstance(guidance, Procedure) and (
+        patch.get("revised_steps") or patch.get("revised_text")
+    ):
+        guidance = guidance.model_copy(
+            update={
+                "steps": patch.get("revised_steps") or guidance.steps,
+                "description": patch.get("revised_text") or guidance.description,
+                "analysis": patch.get("revised_analysis") or guidance.analysis,
+                "reasoning": patch.get("revised_reasoning") or guidance.reasoning,
+            }
+        )
     title = unit.title
     if guidance is not unit.guidance:
         title = " ".join((patch.get("revised_title") or "").split()) or (
@@ -1114,11 +1153,18 @@ def _normalize(text: str) -> str:
     return " ".join(_PUNCT.sub(" ", text.lower()).split())
 
 
-def _same_conditions(a: ExperienceUnit, b: ExperienceUnit) -> bool:
-    def items(u: ExperienceUnit) -> set[tuple[str, str]]:
-        return {(c.kind, c.key or _normalize(c.statement)) for c in u.conditions.items}
+def _same_conditions(a: ExperienceUnit, b: ExperienceUnit, threshold: float = 0.85) -> bool:
+    def items(u: ExperienceUnit) -> set[tuple[str, str, bool]]:
+        return {
+            (c.kind, c.key or _normalize(c.statement), c.excludes)
+            for c in u.conditions.items
+        }
 
-    return _normalize(a.conditions.when) == _normalize(b.conditions.when) and items(a) == items(b)
+    if items(a) != items(b):
+        return False
+    if _normalize(a.conditions.when) == _normalize(b.conditions.when):
+        return True
+    return lexical_similarity(a.conditions.when, b.conditions.when) >= threshold
 
 
 def _unit_vector(values) -> np.ndarray:

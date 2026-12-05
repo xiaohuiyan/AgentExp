@@ -178,6 +178,8 @@ class _LLMAdapter:
     ) -> SituatedGuidance:
         if base.is_empty():
             return base.model_copy(update={"adapter": self.name})
+        if not extra and all(i.judged and i.adapted for i in base.items):
+            return base
         listing = "\n\n".join(
             f"unit_id: {i.unit_id}\nform: {i.form}\napplies when: {i.when}\nguidance:\n{i.text}"
             for i in base.items

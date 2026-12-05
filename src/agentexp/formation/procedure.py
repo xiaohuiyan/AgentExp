@@ -12,6 +12,7 @@ from agentexp.formation.base import (
     FormationContext,
     FormationResult,
     ReasonedOut,
+    existing_help,
     language_help,
     modifies_environment,
     write_permission,
@@ -33,15 +34,15 @@ Verifier = Callable[[ExperienceUnit], Trajectory]
 
 
 class _ProcedureOut(ReasonedOut):
-    name: str
-    description: str
-    steps: list[str]
+    name: str = ""
+    description: str = ""
+    steps: list[str] = []
     params: dict[str, str] = {}
     preconditions: list[str] = []
     termination: str | None = None
-    when: str
+    when: str = ""
     conditions: list[ConditionOut] = []
-    evidence_span: StepSpan
+    evidence_span: StepSpan | None = None
 
 
 _PROMPT = """Turn this successful trajectory into a reusable procedure for comparable tasks.
@@ -51,9 +52,11 @@ _PROMPT = """Turn this successful trajectory into a reusable procedure for compa
 Keep only the steps that the outcome depended on. Replace task-specific values with named
 parameters written as {{param}} and describe each parameter. State preconditions, when to stop,
 and the conditions under which the procedure applies. evidence_span is the [start, end] step
-range (0-based, inclusive) that the procedure is drawn from.
+range (0-based, inclusive) that the procedure is drawn from. If the trajectory contains no
+reusable multi-step workflow (or existing experience already covers it), return {{"name": "",
+"steps": []}}.
 
-{analysis_help} For a procedure, the analysis says what the workflow is for and what goes
+{existing}{analysis_help} For a procedure, the analysis says what the workflow is for and what goes
 wrong without it.
 
 {key_help}"""
@@ -80,8 +83,12 @@ class ProcedureFormer:
     def form(self, trajectory: Trajectory, context: FormationContext) -> FormationResult:
         if trajectory.outcome != "success" or not trajectory.steps:
             return FormationResult()
-        unit = self._from_llm(trajectory) if self.llm else None
-        unit = unit or self._heuristic(trajectory)
+        if self.llm is not None:
+            unit, error = self._from_llm(trajectory, context)
+            if error:
+                return FormationResult(errors=[error])
+        else:
+            unit = self._heuristic(trajectory)
         if unit is None:
             return FormationResult()
         result = FormationResult(units=[unit])
@@ -138,36 +145,48 @@ class ProcedureFormer:
             task_family=trajectory.task_family,
         )
 
-    def _from_llm(self, trajectory: Trajectory) -> ExperienceUnit | None:
+    def _from_llm(
+        self, trajectory: Trajectory, context: FormationContext
+    ) -> tuple[ExperienceUnit | None, str | None]:
         if self.llm is None:
-            return None
+            return None, None
         prompt = _PROMPT.format(
             trajectory=trajectory.render(),
+            existing=existing_help(context.existing),
             key_help=CONDITION_KEY_HELP,
             analysis_help=ANALYSIS_HELP,
         )
         prompt += f"\n\n{language_help(self.language)}"
         out = complete_json(self.llm, prompt, _ProcedureOut)
         if out is None:
-            return None
-        return ExperienceUnit(
-            title=out.title,
-            guidance=Procedure(
-                name=out.name,
-                description=out.description,
-                steps=out.steps,
-                params=out.params,
-                preconditions=out.preconditions,
-                termination=out.termination,
-                analysis=out.analysis,  # one run: decision reasoning is not asked for
+            return None, f"{self.name}: no valid procedure returned"
+        if not out.steps or not out.name.strip() or out.evidence_span is None:
+            return None, None
+        return (
+            ExperienceUnit(
+                title=out.title,
+                guidance=Procedure(
+                    name=out.name,
+                    description=out.description,
+                    steps=out.steps,
+                    params=out.params,
+                    preconditions=out.preconditions,
+                    termination=out.termination,
+                    analysis=out.analysis,  # one run: decision reasoning is not asked for
+                ),
+                conditions=Conditions(
+                    when=out.when, items=[c.to_condition() for c in out.conditions]
+                ),
+                evidence=[
+                    EvidenceRef(
+                        trajectory_id=trajectory.id, step_span=out.evidence_span, derived=True
+                    )
+                ],
+                reliability=Reliability(label_source=trajectory.label_source()),
+                types=["success"],
+                application="procedure_reuse",
+                formed_by=self.name,
+                task_family=trajectory.task_family,
             ),
-            conditions=Conditions(when=out.when, items=[c.to_condition() for c in out.conditions]),
-            evidence=[
-                EvidenceRef(trajectory_id=trajectory.id, step_span=out.evidence_span, derived=True)
-            ],
-            reliability=Reliability(label_source=trajectory.label_source()),
-            types=["success"],
-            application="procedure_reuse",
-            formed_by=self.name,
-            task_family=trajectory.task_family,
+            None,
         )

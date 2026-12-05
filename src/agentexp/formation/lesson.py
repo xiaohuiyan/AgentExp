@@ -17,6 +17,7 @@ from agentexp.formation.base import (
     FormationResult,
     ReasonedOut,
     Spans,
+    existing_help,
     language_help,
     outcome_types,
 )
@@ -126,6 +127,7 @@ class ReflectiveLessonFormer:
         prompt = (
             "Form reusable experience for an LLM agent from this task trajectory.\n\n"
             f"{trajectory.render()}\n\n"
+            + existing_help(context.existing)
             + _rules(self.max_lessons, self.language, single=True)
         )
         out = complete_json(self.llm, prompt, _LessonsOut)
@@ -172,7 +174,8 @@ class ContrastiveLessonFormer:
             '"span": [start, end]}.\n\n'
             f"Attempt A ({trajectory.outcome}):\n{trajectory.render()}\n\n"
             f"Attempt B ({other.outcome}):\n{other.render()}\n\n"
-            "Make sure the difference you name is not explained by a different environment or "
+            + existing_help(context.existing)
+            + "Make sure the difference you name is not explained by a different environment or "
             "task difficulty.\n" + _rules(self.max_lessons, self.language)
         )
         return _multi(
@@ -215,7 +218,9 @@ class GeneralizingLessonFormer:
             "These trajectories come from related tasks. State lessons that several of them "
             'support. Cite evidence as {"trajectory": "T1", "span": [start, end]}, citing '
             "every trajectory that supports a lesson.\n\n"
-            f"{body}\n\n" + _rules(self.max_lessons, self.language)
+            f"{body}\n\n"
+            + existing_help(context.existing)
+            + _rules(self.max_lessons, self.language)
         )
         return _multi(self.llm, prompt, labels, trajectory, self.name, [], self.max_lessons)
 

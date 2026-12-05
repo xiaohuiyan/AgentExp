@@ -43,6 +43,7 @@ from agentexp.model import (
     EvidenceRef,
     ExperienceUnit,
     Lesson,
+    Procedure,
     Relation,
     RelationType,
     Reliability,
@@ -82,8 +83,14 @@ class ConditionFate(BaseModel):
 
 
 class _NewUnit(BaseModel):
+    form: Literal["lesson", "procedure"] = "lesson"
     title: str = ""
-    text: str
+    name: str = ""
+    text: str = ""
+    steps: list[str] = []
+    params: dict[str, str] = {}
+    preconditions: list[str] = []
+    termination: str | None = None
     analysis: str = ""
     reasoning: str = ""
     when: str
@@ -121,8 +128,11 @@ Units:
 {title_help}
 
 Return JSON with:
-- "units": the new units, each {{"title", "text", "analysis", "reasoning", "when", "conditions":
-  [{{"kind", "statement", "essential", "key", "excludes"}}]}};
+- "units": the new units, each {{"form": "lesson" | "procedure", "title", "text" (directive for a
+  lesson, or description for a procedure), "name", "steps", "params", "preconditions",
+  "termination", "analysis", "reasoning", "when", "conditions":
+  [{{"kind", "statement", "essential", "key", "excludes"}}]}}; keep procedures as procedures
+  (with steps, params, preconditions, and termination) rather than flattening them into lessons;
 - "conditions": for EVERY condition of EVERY original unit, {{"source": unit id, "statement":
   the original statement, "fate": "preserved" | "changed" | "omitted", "into": index of the
   new unit or null, "note": why, required unless preserved}};
@@ -350,10 +360,23 @@ def _build(
                 evidence.append(e.model_copy(update={"derived": True}))
         trajectories = {e.trajectory_id for e in evidence}
         lineage = [i for u in sources for i in (u.id, *u.lineage)]
+        if new.form == "procedure" or new.steps:
+            carrier: Lesson | Procedure = Procedure(
+                name=new.name or new.title or "consolidated_procedure",
+                description=new.text,
+                steps=new.steps,
+                params=new.params,
+                preconditions=new.preconditions,
+                termination=new.termination,
+                analysis=new.analysis,
+                reasoning=new.reasoning,
+            )
+        else:
+            carrier = Lesson(text=new.text, analysis=new.analysis, reasoning=new.reasoning)
         units.append(
             ExperienceUnit(
                 title=new.title,
-                guidance=Lesson(text=new.text, analysis=new.analysis, reasoning=new.reasoning),
+                guidance=carrier,
                 conditions=Conditions(
                     when=new.when, items=[c.to_condition() for c in new.conditions]
                 ),
@@ -402,6 +425,7 @@ def _trial(
             for uid in region.unit_ids:
                 old = m._unit(uid)
                 m.store.put_unit(old.model_copy(update={"status": "retired"}))
+                m.store.delete_keys(uid)
             for unit in units:
                 admitted = unit.model_copy(update={"status": "admitted"})
                 m.store.put_unit(admitted)
@@ -442,6 +466,7 @@ def apply(m: Maintainer, d: MaintenanceDecision) -> None:
             proposal.check_level,
             reason,
         )
+        m.store.delete_keys(uid)
         for index in proposal.sources.get(uid, []):
             m.store.add_relation(
                 Relation(type="specializes", src=uid, dst=new_ids[index], check="declared")
@@ -480,6 +505,7 @@ def rollback(m: Maintainer, region_id: str, reason: str) -> None:
                 m._write(
                     unit.model_copy(update={"status": "retired"}), "rollback_region", "none", reason
                 )
+                m.store.delete_keys(uid)
         for uid in record["region"]["unit_ids"]:
             unit = m._unit(uid)
             restored = unit.model_copy(

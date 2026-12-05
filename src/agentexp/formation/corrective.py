@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import json
+import re
+import shlex
 from dataclasses import dataclass
 
 from agentexp.formation.base import (
@@ -12,6 +15,7 @@ from agentexp.formation.base import (
     FormationContext,
     FormationResult,
     ReasonedOut,
+    existing_help,
     language_help,
     modifies_environment,
     normalize_error,
@@ -66,7 +70,9 @@ class CorrectiveFormer:
             if signature in seen:
                 continue
             seen.add(signature)
-            failure, fix = self._units(trajectory, repair, signature)
+            failure, fix = self._units(trajectory, repair, signature, context)
+            if fix is None:
+                continue
             result.units += [failure, fix]
             result.relations.append(
                 Relation(
@@ -85,12 +91,23 @@ class CorrectiveFormer:
         return result
 
     def _units(
-        self, trajectory: Trajectory, repair: _Repair, signature: str
-    ) -> tuple[ExperienceUnit, ExperienceUnit]:
+        self,
+        trajectory: Trajectory,
+        repair: _Repair,
+        signature: str,
+        context: FormationContext | None = None,
+    ) -> tuple[ExperienceUnit, ExperienceUnit | None]:
+        context = context or FormationContext()
         steps = trajectory.steps
         failed = steps[repair.error_step].action
         fixing = steps[repair.fix_step].action
-        diagnosis = [s.action for s in steps[repair.error_step + 1 : repair.fix_step]]
+        diagnosis = [
+            s.action
+            for idx, s in enumerate(
+                steps[repair.error_step + 1 : repair.confirm_step], repair.error_step + 1
+            )
+            if idx != repair.fix_step
+        ]
         reliability = Reliability(label_source=trajectory.label_source())
         zh = self.language == "zh"
         failure = ExperienceUnit(
@@ -149,17 +166,21 @@ class CorrectiveFormer:
             prompt = (
                 "An agent hit an error and later resolved it. Generalize the repair into one "
                 "lesson for comparable situations, scoped as narrowly as this single case "
-                "supports.\n\n"
+                "supports. If existing experience already covers this repair, return "
+                '{"text": "", "when": ""}.\n\n'
                 f"{trajectory.render((repair.error_step, repair.confirm_step))}\n\n"
                 f"Error (step {repair.error_step}): {repair.error}\n"
                 f"Change that resolved it (step {repair.fix_step}): {fixing}\n"
                 f"Confirmation (step {repair.confirm_step}): {confirm}\n\n"
-                f"{ANALYSIS_HELP} Here the analysis explains why the error occurred and why "
+                + existing_help(context.existing)
+                + f"{ANALYSIS_HELP} Here the analysis explains why the error occurred and why "
                 "the change resolved it.\n\n"
                 f"{CONDITION_KEY_HELP}\n\n{language_help(self.language)}"
             )
             out = complete_json(self.llm, prompt, _CorrectionOut)
             if out is not None:
+                if not out.text.strip():
+                    return failure, None
                 title, text, when = out.title, out.text, out.when
                 analysis = out.analysis  # one run: decision reasoning is not asked for
                 conditions = [c.to_condition() for c in out.conditions]
@@ -185,16 +206,65 @@ class CorrectiveFormer:
         return failure, fix
 
 
+_TOOL_CALL = re.compile(r"^\s*([A-Za-z_]\w*)\((.*)\)\s*$", re.DOTALL)
+_RUN_PREFIX = re.compile(r"^\s*run\s*:\s*", re.IGNORECASE)
+
+
+def _command_signature(action: str) -> tuple[str, ...] | None:
+    """Normalized command tokens (without CLI option flags) for shell/test actions so a rerun
+    like ``pytest -q`` matches an earlier failed ``pytest``."""
+    raw = action.strip()
+    if not raw:
+        return None
+    tool = ""
+    match = _TOOL_CALL.match(raw)
+    if match:
+        tool, payload = match.group(1), match.group(2).strip()
+        try:
+            args = json.loads(payload)
+        except ValueError:
+            return None
+        if not isinstance(args, dict):
+            return None
+        cmd = args.get("cmd") or args.get("command")
+        if not isinstance(cmd, str) or not cmd.strip():
+            return None
+        raw = cmd.strip()
+    else:
+        raw = _RUN_PREFIX.sub("", raw)
+    try:
+        tokens = shlex.split(raw)
+    except ValueError:
+        tokens = raw.split()
+    core = [t for t in tokens if not t.startswith("-")]
+    if not core:
+        return None
+    return (tool, *core) if tool else tuple(core)
+
+
+def _same_action(first: str, later: str) -> bool:
+    if first.strip() == later.strip() and first.strip():
+        return True
+    sig_a, sig_b = _command_signature(first), _command_signature(later)
+    return sig_a is not None and sig_a == sig_b
+
+
 def _find_repairs(trajectory: Trajectory) -> list[_Repair]:
     steps = trajectory.steps
     repairs = []
     for i, error in trajectory.errors():
         rerun = next(
-            (j for j in range(i + 1, len(steps)) if steps[j].action == steps[i].action),
+            (j for j in range(i + 1, len(steps)) if _same_action(steps[i].action, steps[j].action)),
             None,
         )
         # A rerun that still fails is not a confirmed fix; an immediate rerun has no fix step.
         if rerun is None or steps[rerun].error or rerun == i + 1:
             continue
-        repairs.append(_Repair(error_step=i, fix_step=rerun - 1, confirm_step=rerun, error=error))
+        between = range(i + 1, rerun)
+        modifying = [
+            k for k in between if not steps[k].error and modifies_environment(steps[k].action)
+        ]
+        clean = [k for k in between if not steps[k].error]
+        fix_step = modifying[-1] if modifying else (clean[-1] if clean else rerun - 1)
+        repairs.append(_Repair(error_step=i, fix_step=fix_step, confirm_step=rerun, error=error))
     return repairs

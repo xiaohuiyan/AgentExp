@@ -34,8 +34,12 @@ result.rejected     # (unit, problem) pairs that did not
 | `GeneralizingLessonFormer` | `lesson.py` | lesson shared by `min_group` trajectories of a task family | yes |
 | `DocumentFormer` | `document.py` | lessons and procedures from a reading trajectory (article, paper, skill) | yes |
 
-`default_formers(llm, language=...)` returns the first three always and the lesson formers
-when an LLM is given. Experience is written in Chinese by default (`DEFAULT_LANGUAGE`).
+`default_formers(llm, language=...)` returns `PrecedentFormer`, `CorrectiveFormer`, and
+`ProcedureFormer` in offline mode (`llm=None`), and replaces `PrecedentFormer` with the three
+lesson formers when an LLM is given (`ProcedureFormer` with an LLM never falls back to raw
+heuristic step copying). `ExperienceLibrary.form()` populates `FormationContext.existing` with
+relevant retained units so LLM formers propose delta knowledge rather than duplicates.
+Experience is written in Chinese by default (`DEFAULT_LANGUAGE`).
 
 ## Relations
 
