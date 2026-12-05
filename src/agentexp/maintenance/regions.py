@@ -49,7 +49,7 @@ from agentexp.model import (
     Reliability,
     utcnow,
 )
-from agentexp.organization import index_unit, link_provenance, link_similar
+from agentexp.organization import index_unit, link_provenance, link_similar, link_variants
 from agentexp.utilization.adaptation import SituatedGuidance
 from agentexp.utilization.context import Context
 
@@ -456,6 +456,7 @@ def apply(m: Maintainer, d: MaintenanceDecision) -> None:
         index_unit(m.store, m.embedder, written)
         link_provenance(m.store, written)
         link_similar(m.store, written)
+        link_variants(m.store, written)
         new_ids.append(written.id)
     for uid in region.unit_ids:
         old = m._unit(uid)
@@ -470,6 +471,9 @@ def apply(m: Maintainer, d: MaintenanceDecision) -> None:
         for index in proposal.sources.get(uid, []):
             m.store.add_relation(
                 Relation(type="specializes", src=uid, dst=new_ids[index], check="declared")
+            )
+            m.store.add_relation(
+                Relation(type="supersedes", src=new_ids[index], dst=uid, check="declared")
             )
     record = {
         "region": region.model_dump(),

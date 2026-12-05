@@ -55,8 +55,8 @@ A check passes when the lower bound of the gain (`confidence_z` standard errors)
 - **refinement**: `review_failures`, `protect_authored`.
 - **consolidation**: `consolidate`, `nominate_regions`, `consolidate_regions`,
   `region_min_units`, `region_refinements`, `region_max_tasks`.
-- **organization**: `judge_relations` (model-judged `requires` / `conflicts_with` /
-  `alternative_to` for newly admitted units).
+- **organization**: `judge_relations` (model-judged `requires` / `required_by` / `conflicts_with` /
+  `alternative_to` / `specializes` / `variant_of` over hybrid lexical+vector neighbours for newly admitted units; deterministic `variant_of` links run on admission via `link_variants`).
 - **retirement**: `retire_below` (reliability), `min_applied`, `min_baseline`,
   `max_retire_gain` (observed gain), `protect_coverage`, `nominate_below`.
 

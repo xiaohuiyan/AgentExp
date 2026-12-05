@@ -3,17 +3,46 @@ selection decides what, if anything, is supplied."""
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Literal, TypeGuard
 
 from agentexp.llm.base import Embedder, embed
 from agentexp.model import ExperienceUnit, RelationType
-from agentexp.store.base import GraphStore
+from agentexp.store.base import GraphStore, KeyKind
 from agentexp.text import content_words
 from agentexp.utilization.context import Query
 
 RRF_K = 60
+
+TASK_KEY_WEIGHTS: dict[KeyKind, float] = {
+    "guidance": 1.15,
+    "condition": 1.15,
+    "symptom": 0.95,
+    "tag": 0.85,
+    "task": 0.6,
+}
+"""Field weights for task and decision-point queries: guidance and applicability conditions
+lead, while raw source-task keys are discounted so surface prompt wording does not crowd out
+substantive matches."""
+
+SYMPTOM_KEY_WEIGHTS: dict[KeyKind, float] = {
+    "symptom": 1.5,
+    "condition": 1.1,
+    "guidance": 1.0,
+    "tag": 0.85,
+    "task": 0.5,
+}
+"""Field weights when observed error symptoms are queried: recorded error signatures lead."""
+
+FOCUS_KEY_WEIGHTS: dict[KeyKind, float] = {
+    "guidance": 1.2,
+    "condition": 1.2,
+    "symptom": 1.0,
+    "tag": 0.85,
+    "task": 0.55,
+}
+"""Field weights for step subgoals, ``next_action``, and explicit help requests."""
 
 Scope = Literal["project", "general", "other"]
 SCOPE_WEIGHTS: tuple[float, float, float] = (1.0, 0.85, 0.6)
@@ -91,10 +120,13 @@ class Retriever:
         exclude: Iterable[str] = (),
         project: str | None = None,
         scope_weights: tuple[float, float, float] = SCOPE_WEIGHTS,
+        field_routing: bool = True,
     ) -> None:
         """``project`` is the project the request is made in: matches are weighed by scope
         (see ``scope_weight``) before the pool is cut, so the project's own units are not
-        crowded out by better-matching units of other projects."""
+        crowded out by better-matching units of other projects. ``field_routing`` weights
+        index keys by ``KeyKind`` according to whether the query part carries observed
+        symptoms, a step focus, or the task/decision points."""
         self.store = store
         self.embedder = embedder
         self.pool_size = pool_size
@@ -107,27 +139,55 @@ class Retriever:
         self.exclude = set(exclude)
         self.project = project
         self.scope_weights = scope_weights
+        self.field_routing = field_routing
 
     def _usable(self, unit: ExperienceUnit | None) -> TypeGuard[ExperienceUnit]:
         if unit is None or unit.id in self.exclude:
             return False
         return unit.status == "admitted" or unit.id in self.include
 
+    def _query_parts(
+        self, query: Query
+    ) -> list[tuple[str, float, Mapping[KeyKind, float] | None, bool]]:
+        """Build ``(text, rrf_weight, kind_weights, best_of_group)`` parts for ``query``.
+
+        Observed symptoms route strongly to ``symptom`` keys; step subgoals / ``next_action``
+        route to ``guidance`` and ``condition`` keys; decision points and the task route to
+        ``TASK_KEY_WEIGHTS``."""
+        has_focus = bool(query.focus_text().strip())
+        task_weight = self.context_weight if has_focus else 1.0
+        parts: list[tuple[str, float, Mapping[KeyKind, float] | None, bool]] = []
+        symptom_text = "\n".join(s for s in query.symptoms if s.strip())
+        step_text = "\n".join(
+            p for p in (query.subgoal or "", query.next_action or "", query.help or "") if p.strip()
+        )
+        # When both symptoms and a step subgoal/action are present on the same step, group them
+        # with ``best_of_group=True`` when ``query.points`` is empty so a step with both does
+        # not double-count against the task, while still routing each to its own KeyKind weights.
+        both_step_facets = bool(symptom_text and step_text)
+        if symptom_text:
+            kw = SYMPTOM_KEY_WEIGHTS if self.field_routing else None
+            parts.append((symptom_text, 1.0, kw, bool(query.points) or both_step_facets))
+        if step_text:
+            kw = FOCUS_KEY_WEIGHTS if self.field_routing else None
+            parts.append((step_text, 1.0, kw, bool(query.points) or both_step_facets))
+        for point in query.points:
+            if point.strip():
+                kw = TASK_KEY_WEIGHTS if self.field_routing else None
+                parts.append((point, 1.0, kw, True))
+        if query.task.strip() and task_weight > 0:
+            kw = TASK_KEY_WEIGHTS if self.field_routing else None
+            parts.append((query.task, task_weight, kw, False))
+        return parts
+
     def retrieve(self, query: Query) -> list[Candidate]:
-        focus = query.focus_text()
-        foci = [focus, *query.points] if focus else list(query.points)
-        # The task is discounted only against a focus of the episode's current step; decision
-        # points are drawn from the task itself, and an analysis that misses a situation the
-        # task names must not lose the unit the task alone would find.
-        task_weight = self.context_weight if focus else 1.0
-        texts = [*((text, 1.0) for text in foci), (query.task, task_weight)]
-        texts = [(text, weight) for text, weight in texts if text.strip() and weight > 0]
-        if texts and self.embedder is not None:
+        parts = self._query_parts(query)
+        if parts and self.embedder is not None:
             vectors: list[list[float] | None] = [
-                *embed(self.embedder, [text for text, _ in texts])
+                *embed(self.embedder, [text for text, _, _, _ in parts])
             ]
         else:
-            vectors = [None] * len(texts)
+            vectors = [None] * len(parts)
         fused: dict[str, float] = {}
         best_focus: dict[str, float] = {}
         similarity: dict[str, float] = {}
@@ -136,27 +196,33 @@ class Retriever:
         limit = self.pool_size * 2 if self.project is None else max(
             self.pool_size * 2, self.search_budget
         )
-        for (text, weight), vector in zip(texts, vectors, strict=True):
-            lexical = self.store.search_lexical(text, limit=limit)
-            similar = (
-                []
-                if vector is None
-                else [
-                    hit
-                    for hit in self.store.search_vectors(vector, limit=limit)
-                    if hit[1] >= self.min_similarity
-                ]
-            )
-            for unit_id, value in similar:
-                similarity[unit_id] = max(similarity.get(unit_id, 0.0), value)
+        for (text, weight, kind_weights, take_best), vector in zip(parts, vectors, strict=True):
+            lexical = _search_lexical(self.store, text, limit=limit, kind_weights=kind_weights)
+            similar = []
+            if vector is not None:
+                raw_vec_hits = (
+                    dict(self.store.search_vectors(vector, limit=limit))
+                    if kind_weights is not None
+                    else None
+                )
+                for unit_id, weighted_sim in _search_vectors(
+                    self.store, vector, limit=limit, kind_weights=kind_weights
+                ):
+                    raw_sim = (
+                        raw_vec_hits.get(unit_id, min(1.0, weighted_sim))
+                        if raw_vec_hits is not None
+                        else weighted_sim
+                    )
+                    if raw_sim >= self.min_similarity:
+                        similar.append((unit_id, weighted_sim))
+                        similarity[unit_id] = max(similarity.get(unit_id, 0.0), min(1.0, raw_sim))
             this: dict[str, float] = {}
             for ranking in (lexical, similar):
                 for rank, (unit_id, _) in enumerate(ranking):
                     this[unit_id] = this.get(unit_id, 0.0) + weight / (RRF_K + rank + 1)
-            if query.points and text != query.task:
-                # Decision points: a unit counts by the point it matches best. Summed, a
-                # unit that touches several points weakly outranks the one that answers a
-                # point, and the delivery budget then drops that point's experience.
+            if take_best:
+                # Decision points (or multi-facet step focus): a unit counts by the focus facet
+                # it matches best rather than summing weak touches across facets.
                 for unit_id, value in this.items():
                     best_focus[unit_id] = max(best_focus.get(unit_id, 0.0), value)
             else:
@@ -165,7 +231,7 @@ class Retriever:
         for unit_id, value in best_focus.items():
             fused[unit_id] = fused.get(unit_id, 0.0) + value
 
-        words = [set(content_words(text)) for text, _ in texts]
+        words = [set(content_words(text)) for text, _, _, _ in parts]
         pool: list[Candidate] = []
         inspected = 0
         for unit_id, score in sorted(fused.items(), key=lambda kv: kv[1], reverse=True):
@@ -239,3 +305,33 @@ class Retriever:
             for r in self.store.relations(unit_id, types=["alternative_to"], direction="in"):
                 found.setdefault(r.src, r.type)
         return found
+
+
+def _search_lexical(
+    store: GraphStore,
+    text: str,
+    *,
+    limit: int,
+    kind_weights: Mapping[KeyKind, float] | None,
+) -> list[tuple[str, float]]:
+    if kind_weights is None:
+        return store.search_lexical(text, limit=limit)
+    try:
+        return store.search_lexical(text, limit=limit, kind_weights=kind_weights)
+    except TypeError:  # custom GraphStore implementing the pre-Phase-2 signature
+        return store.search_lexical(text, limit=limit)
+
+
+def _search_vectors(
+    store: GraphStore,
+    vector: Sequence[float],
+    *,
+    limit: int,
+    kind_weights: Mapping[KeyKind, float] | None,
+) -> list[tuple[str, float]]:
+    if kind_weights is None:
+        return store.search_vectors(vector, limit=limit)
+    try:
+        return store.search_vectors(vector, limit=limit, kind_weights=kind_weights)
+    except TypeError:  # custom GraphStore implementing the pre-Phase-2 signature
+        return store.search_vectors(vector, limit=limit)

@@ -201,7 +201,9 @@ cites, not by the reading trajectory's task (`Read: <title>`): that task is shar
 everything learned from the document and would file every unit under any mention of its title.
 Two parts of a unit are delivered but not keyed: its decision reasoning, whose general words
 (alternatives, trade-off) would match unrelated requests, and its exclusion conditions, which
-name exactly the requests the unit should not reach.
+name exactly the requests the unit should not reach. Source task prompts longer than 240
+characters (or containing fenced code blocks) are compacted to their opening paragraph for the
+`task` key (`compact_task_key`), so multi-page issue descriptions do not drown substantive keys.
 
 | Group | Relation types | Use |
 |---|---|---|
@@ -240,7 +242,8 @@ Schema 4 adds `projects` and `sessions` tables; units and trajectories stored be
 no project, so they are general. Schema 5 indexes `usage.episode_id`, removes stale index keys
 from retired or rejected units, guards `SQLiteGraphStore` with a reentrant lock, `BEGIN
 IMMEDIATE`, and `busy_timeout`, and invalidates the in-memory vector cache across processes via
-`PRAGMA data_version`.
+`PRAGMA data_version`. Schema 6 stores `kind` in `keys_fts` so lexical and vector search both
+support per-`KeyKind` weighting (`kind_weights`).
 
 Other backends (Neo4j, Kuzu, a vector database for large libraries) implement the same
 protocol.
@@ -351,8 +354,10 @@ The four runtime questions of the survey are four steps:
    `BeforeIrreversibleTrigger`, `ManualTrigger`, combinable with `AnyTrigger`. Other silent
    failures, internal-state signals, and learned triggers are not built in.
 2. **Selection** — retrieval builds a candidate pool from a `Query` (task, subgoal, observed
-   symptoms, available tools and permissions, executor) by hybrid lexical and vector search
-   over index keys, then expands along typed relations under a *search* budget. The task is
+   symptoms, available tools and permissions, executor) by field-routed hybrid lexical and
+   vector search over index keys (`SYMPTOM_KEY_WEIGHTS` boosting `symptom` keys on observed
+   errors, `FOCUS_KEY_WEIGHTS` and `TASK_KEY_WEIGHTS` prioritizing `guidance` and `condition`
+   over raw `task` keys), then expands along typed relations under a *search* budget. The task is
    shared by every consultation of an episode, so when the query has a focus (subgoal,
    symptoms, or the action the agent is about to take, `next_action`, so a pitfall is found by
    what the agent is about to do) the focus decides and the task counts at `context_weight`
@@ -454,9 +459,12 @@ The four runtime questions of the survey are four steps:
 ## 8. Maintenance
 
 With `judge_relations` (off by default; `agentexp maintain --relate`), a model is asked how
-each newly admitted unit relates to its nearest admitted units, and `requires`,
-`conflicts_with`, and `alternative_to` links are added as `llm_judged`. A malformed answer
-links nothing.
+each newly admitted unit relates to its nearest admitted units (found by hybrid lexical and
+vector RRF when an embedder is configured), and `requires` (in either direction via
+`required_by`), `conflicts_with`, `alternative_to`, `specializes`, and `variant_of` links are
+added as `llm_judged`. Without a model, admission also links complementary branches sharing the
+same symptom or trigger `when` under distinct conditions as `variant_of` (`link_variants`). A
+malformed answer links nothing.
 
 | Operation | Trigger | Effect |
 |---|---|---|
@@ -565,7 +573,8 @@ new units that carry each original's guidance, and is kept only if:
   those requests (collection level).
 
 Applying it admits the new units, retires the originals (flag `consolidated_into:<id>`, a
-`specializes` edge to the unit that absorbed each), and stores a region record;
+`specializes` edge from each original to the unit that absorbed it, and a `supersedes` edge
+from the new unit back to the original), and stores a region record;
 `rollback_region(id)` undoes it as a whole. Whether consolidation pays off across successive
 sweeps is an evaluation question: compare the original and consolidated repositories under the
 same reuse budget with `compare_access`, and watch for a rise-then-decline with

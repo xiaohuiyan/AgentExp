@@ -3,7 +3,7 @@ relations among them; index keys are the access points that retrieval matches ag
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from contextlib import AbstractContextManager
 from typing import Literal, Protocol
 
@@ -103,10 +103,20 @@ class GraphStore(Protocol):
 
     def keys(self, unit_id: str) -> list[IndexKey]: ...
 
-    def search_lexical(self, text: str, *, limit: int = 20) -> list[tuple[str, float]]: ...
+    def search_lexical(
+        self,
+        text: str,
+        *,
+        limit: int = 20,
+        kind_weights: Mapping[KeyKind, float] | None = None,
+    ) -> list[tuple[str, float]]: ...
 
     def search_vectors(
-        self, vector: Sequence[float], *, limit: int = 20
+        self,
+        vector: Sequence[float],
+        *,
+        limit: int = 20,
+        kind_weights: Mapping[KeyKind, float] | None = None,
     ) -> list[tuple[str, float]]: ...
 
     # usage

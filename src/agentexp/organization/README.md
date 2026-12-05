@@ -19,7 +19,7 @@ several ways:
 
 - its guidance text;
 - its applicability conditions;
-- the tasks behind its evidence;
+- the tasks behind its evidence (compacted via `compact_task_key` when a source prompt exceeds 240 characters or contains code fences);
 - the symptoms (normalized error signatures) observable before the remedy is known.
 
 Without an embedder (`"bm25"`, a library's default) keys carry no vectors and are matched by BM25
@@ -37,7 +37,8 @@ Each relation records how it was established:
 |---|---|---|
 | `link_provenance` | `derived_from` (unit → trajectory) | observed: the trajectories its evidence cites |
 | `link_similar` | `similar_to` | admitted units of the same form whose guidance nearly matches (by vector cosine with an embedder, or content-word sequence similarity without one) |
-| `link_judged` | `requires`, `conflicts_with`, `alternative_to` | one model call per newly admitted unit against its nearest neighbours (`MaintenancePolicy.judge_relations`, `agentexp maintain --relate`) |
+| `link_variants` | `variant_of` | admitted units of the same form sharing an observed symptom or trigger `when` under distinct sub-conditions (enabling automatic region discovery) |
+| `link_judged` | `requires` (`required_by`), `conflicts_with`, `alternative_to`, `specializes`, `variant_of` | one model call per newly admitted unit against its nearest hybrid lexical+vector neighbours (`MaintenancePolicy.judge_relations`, `agentexp maintain --relate`) |
 
 Selection acts on these: a unit is supplied with what it `requires` or not at all, one of two
 `alternative_to` units is kept, and `conflicts_with` is flagged. `CorrectiveFormer` adds the observed

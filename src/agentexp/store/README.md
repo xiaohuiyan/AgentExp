@@ -28,8 +28,8 @@ The default, embedded backend; needs no external service.
 
 - one SQLite file (`SQLiteGraphStore("exp.db")`), or `":memory:"` in tests;
 - records stored as JSON payloads of the pydantic models in `agentexp.model`;
-- FTS5 for lexical (BM25) search over index keys, with CJK text segmented by `agentexp.text`;
-- exact cosine search over key vectors with numpy (invalidated across processes via `PRAGMA data_version`);
+- FTS5 for lexical (BM25) search over index keys (with `kind` stored for `kind_weights` field routing), with CJK text segmented by `agentexp.text`;
+- exact cosine search over key vectors with numpy (supporting `kind_weights` and invalidated across processes via `PRAGMA data_version`);
 - thread-safe via a reentrant lock, with `BEGIN IMMEDIATE` and `busy_timeout` for multi-process WAL access, and nestable `transaction()` savepoints so maintenance applies a whole plan atomically;
 - `clone()` copies the store, which `ExperienceLibrary.fork()` uses for evaluation.
 

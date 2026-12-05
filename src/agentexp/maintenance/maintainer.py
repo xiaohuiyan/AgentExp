@@ -52,7 +52,7 @@ from agentexp.model import (
     Status,
     default_title,
 )
-from agentexp.organization import index_unit, link_provenance, link_similar
+from agentexp.organization import index_unit, link_provenance, link_similar, link_variants
 from agentexp.organization.linker import link_judged
 from agentexp.store.base import GraphStore
 from agentexp.text import lexical_similarity
@@ -190,7 +190,7 @@ class Maintainer:
                     continue
                 unit = self.store.get_unit(decision.unit_id)
                 if unit is not None and unit.status == "admitted":
-                    link_judged(self.store, self.llm, unit)
+                    link_judged(self.store, self.llm, unit, embedder=self.embedder)
         return plan.model_copy(update={"applied": True})
 
     # --- archive tiers --------------------------------------------------------------------
@@ -920,6 +920,7 @@ class Maintainer:
         index_unit(self.store, self.embedder, unit)
         link_provenance(self.store, unit)
         link_similar(self.store, unit)
+        link_variants(self.store, unit)
 
     def _apply_defer(self, d: MaintenanceDecision) -> None:
         self._set_status(d, "deferred", "defer")
@@ -973,11 +974,14 @@ class Maintainer:
         """New keys, and similarity edges recomputed from them: an edge measured against the
         old text no longer says the two units are alike, and consolidation merges along it."""
         index_unit(self.store, self.embedder, unit)
-        for rel in self.store.relations(unit.id, types=["similar_to"], direction="both"):
+        for rel in self.store.relations(
+            unit.id, types=["similar_to", "variant_of"], direction="both"
+        ):
             if rel.check == "similarity":
                 self.store.remove_relation(rel.id)
         if unit.status == "admitted":
             link_similar(self.store, unit)
+            link_variants(self.store, unit)
 
     def _apply_drop_evidence(self, d: MaintenanceDecision) -> None:
         unit = self._unit(d.unit_id)
