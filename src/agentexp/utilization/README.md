@@ -15,7 +15,7 @@ maintenance.
 | Retrieval | `retrieval.py` | `Retriever` builds a candidate pool: BM25 (FTS5) over index keys, plus vector matching when an embedder is set, fused by reciprocal rank, then expanded along `fixed_by`, `requires`, `implemented_by`, `alternative_to`. A high rank reflects only the matcher. |
 | Selection | `selection.py` | `Selector` checks applicability against `Context`, ranks, builds the set, and stops at the delivery budget. Optional `Judge` (`judge.py`) decides fit in one model call. |
 | Adaptation | `adaptation.py` | `Adapter`s turn the selected set into `SituatedGuidance`: `DirectUse` (default), `ContextualGrounding`, `GuidanceSpecialization`, `ProceduralReconfiguration`, `FeedbackRevision`. |
-| Usage | `usage.py` | Utility from usage events: `utility()` (success rate when applied) and `utility_gain()` (against episodes of the same task family without the unit). |
+| Usage | `usage.py` | Utility from usage events: `utility()` (success rate when applied) and `utility_gain()` (stratified by `(task_family, error_triggered)`, and restricted to retrieved/considered counterfactuals when `task_family` is unset). |
 
 `context.py` holds `Context` (facts conditions are checked against; `None` means unknown, so
 the condition stays open) and `Query` (the retrieval request; observed symptoms stay observed).
@@ -40,7 +40,9 @@ the condition stays open) and `Query` (the retrieval request; observed symptoms 
   open checks for the agent.
 - **Ranking.** `weights=(0.6, 0.2, 0.2)` over relevance, reliability, and observed gain (the
   executor's own once it rests on enough episodes). `scope_weights` ranks the request's
-  project first, then general units, then other projects'; scope never excludes.
+  project first, then general units, then other projects' (applied once, without compounding
+  retrieval's pool ordering); scope never excludes. When a `Precedent` is selected, key steps
+  from its cited `step_span` are expanded (condensing back to `summary` when tight on budget).
   `min_relevance` drops weak matches (off by default). Every `explore_every`-th consultation
   ranks without the gain term, so disuse caused by downweighting is not taken as evidence.
 - **Set construction.** Drops near-duplicates and one of two `alternative_to` units, flags
@@ -66,7 +68,8 @@ lib = ExperienceLibrary.open(
 
 ## Judge
 
-`Judge(llm, limit=...)` reads the pooled candidates against the request, keeps those whose
+`Judge(llm, limit=..., max_chars=800)` reads the pooled candidates (with full decision
+reasoning preserved until after the judge chooses) against the request, keeps those whose
 conditions hold (possibly none), keeps the set free of contradictions, and restates each one.
 A rewrite may only remove, bind to entities the request names, and reorder; an over-long
 rewrite is discarded, not truncated. A failed or malformed call supplies nothing.

@@ -68,7 +68,9 @@ replaced by a restatement that must pass checks independent of the model's own a
 every original condition has a stated fate, every original unit's evidence is cited by a new
 unit, the new units pass the candidate checks and are no longer than the originals together,
 every recorded request an original was supplied for still gets a new unit, and (with a
-runner) the replacement does not do confidently worse. A replacement rolls back as a whole.
+runner) the replacement does not do confidently worse. Procedures in a region are preserved as
+procedures rather than flattened into lessons, and retiring or merging any unit removes its
+active index keys. A replacement rolls back as a whole.
 
 ## Tests
 

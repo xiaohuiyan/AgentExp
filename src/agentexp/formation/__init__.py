@@ -35,21 +35,23 @@ from agentexp.model import (
 def default_formers(
     llm: LLM | None = None, *, language: str = DEFAULT_LANGUAGE
 ) -> list[Former]:
-    """Heuristic formers work offline; an LLM adds reflection, comparison, generalization, and
-    parameterized procedures. ``language`` is what they write experience in (see
-    ``DEFAULT_LANGUAGE``)."""
-    formers: list[Former] = [
-        PrecedentFormer(language),
+    """Without an LLM, heuristic formers keep a trajectory precedent, observed repairs, and
+    action steps. With an LLM, reflection, comparison, generalization, and parameterized
+    procedures replace raw case-bound precedents (pass ``PrecedentFormer`` explicitly in
+    ``formers`` when precedents are wanted alongside an LLM)."""
+    if llm is None:
+        return [
+            PrecedentFormer(language),
+            CorrectiveFormer(None, language=language),
+            ProcedureFormer(None, language=language),
+        ]
+    return [
         CorrectiveFormer(llm, language=language),
         ProcedureFormer(llm, language=language),
+        ReflectiveLessonFormer(llm, language=language),
+        ContrastiveLessonFormer(llm, language=language),
+        GeneralizingLessonFormer(llm, language=language),
     ]
-    if llm is not None:
-        formers += [
-            ReflectiveLessonFormer(llm, language=language),
-            ContrastiveLessonFormer(llm, language=language),
-            GeneralizingLessonFormer(llm, language=language),
-        ]
-    return formers
 
 
 def form(

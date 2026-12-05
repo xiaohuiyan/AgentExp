@@ -97,6 +97,7 @@ class ExperienceLibrary:
         sweep_every: int = 10,
         provenance: Provenance | None = None,
         language: str = DEFAULT_LANGUAGE,
+        register_mechanism: bool = True,
     ) -> None:
         """``language`` is what experience is written in (see ``DEFAULT_LANGUAGE``); formers
         passed in ``formers`` keep their own.
@@ -138,7 +139,8 @@ class ExperienceLibrary:
         )
         indexed_with = store.get_meta("embedder")
         if indexed_with is None:
-            store.set_meta("embedder", embedder_name(self.embedder))
+            if register_mechanism:
+                store.set_meta("embedder", embedder_name(self.embedder))
         elif indexed_with != embedder_name(self.embedder):
             if not reindex:
                 raise ValueError(
@@ -147,9 +149,14 @@ class ExperienceLibrary:
                     f"{embedder_name(self.embedder)!r}"
                 )
             self.reindex()
-        self.mechanism = mechanism.register(
-            store, mechanism.mechanism_spec(self), provenance
-        )
+        spec = mechanism.mechanism_spec(self)
+        if register_mechanism:
+            self.mechanism = mechanism.register(store, spec, provenance)
+        else:
+            active = mechanism.get(store, store.get_meta("mechanism:active"))
+            self.mechanism = active or mechanism.MechanismRecord(
+                id=mechanism.mechanism_id(spec), spec=spec
+            )
         store.mechanism_id = self.mechanism.id
 
     def reindex(self) -> int:
@@ -232,35 +239,74 @@ class ExperienceLibrary:
         trajectory: Trajectory,
         *,
         history: Sequence[Trajectory] | None = None,
+        existing: Sequence[ExperienceUnit] | None = None,
         progress: Callable[[int, int], None] | None = None,
     ) -> FormationResult:
         """Store the trajectory and the candidates formed from it. Nothing is admitted here.
 
-        Without ``history``, the formers compare against earlier related episodes; for a
-        trajectory already stored, only those stored before it. ``progress(done, total)``
-        counts the formers run."""
+        Without ``history``, the formers compare against earlier related episodes (same
+        ``attempt_group``, or same ``task_family`` within compatible scope); for a trajectory
+        already stored, only those stored before it. Without ``existing``, relevant retained
+        experience ``R_k`` is supplied to LLM formers so they extract delta knowledge rather
+        than restating what is already stored. ``progress(done, total)`` counts the formers
+        run."""
         if history is None:
-            stored = self.store.list_trajectories()
-            position = next((i for i, t in enumerate(stored) if t.id == trajectory.id), None)
-            history = [
-                t
-                for t in stored[:position]
-                if "invalidated" not in t.tags
-                and not is_reading(t)
-                and (
-                    trajectory.task_family is None
-                    or t.task_family == trajectory.task_family
-                    or (
-                        trajectory.attempt_group is not None
-                        and t.attempt_group == trajectory.attempt_group
-                    )
-                )
-            ][-20:]
+            history = self._comparable_history(trajectory)
         with meter() as metered:
+            if existing is None:
+                existing = self._existing_for_formation(trajectory)
             result = form(
-                trajectory, self.formers, FormationContext(history=history), progress=progress
+                trajectory,
+                self.formers,
+                FormationContext(history=history, existing=existing),
+                progress=progress,
             )
         return self._store_formation(trajectory, result, metered.cost)
+
+    def _comparable_history(self, trajectory: Trajectory, limit: int = 20) -> list[Trajectory]:
+        if trajectory.task_family is None and trajectory.attempt_group is None:
+            return []
+
+        def matches(t: Trajectory) -> bool:
+            if t.id == trajectory.id or "invalidated" in t.tags or is_reading(t):
+                return False
+            if trajectory.attempt_group is not None and t.attempt_group == trajectory.attempt_group:
+                return True
+            if trajectory.task_family is None or t.task_family != trajectory.task_family:
+                return False
+            return trajectory.project is None or t.project in (trajectory.project, None)
+
+        recent = getattr(self.store, "recent_trajectories", None)
+        if callable(recent):
+            return recent(limit=limit, before_id=trajectory.id, predicate=matches)
+        stored = self.store.list_trajectories()
+        position = next((i for i, t in enumerate(stored) if t.id == trajectory.id), None)
+        return [t for t in stored[:position] if matches(t)][-limit:]
+
+    def _existing_for_formation(
+        self, trajectory: Trajectory, limit: int = 8
+    ) -> list[ExperienceUnit]:
+        """Retained experience ``R_k`` relevant to ``trajectory``: units supplied in its
+        episode consultations first, followed by top retrieved admitted units."""
+        if self.llm is None or not self.store.list_units(status="admitted"):
+            return []
+        found: dict[str, ExperienceUnit] = {}
+        for event in self.store.list_usage():
+            if event.trajectory_id != trajectory.id:
+                continue
+            for uid in [*(event.applied or []), *event.supplied]:
+                unit = self.store.get_unit(uid)
+                if unit is not None and unit.status == "admitted" and uid not in found:
+                    found[uid] = unit
+        if len(found) < limit:
+            symptoms = list(dict.fromkeys(err for _, err in trajectory.errors()))
+            query = Query(task=trajectory.task, symptoms=symptoms)
+            for cand in self._retriever(trajectory.project).retrieve(query):
+                if cand.unit.id not in found:
+                    found[cand.unit.id] = cand.unit
+                if len(found) >= limit:
+                    break
+        return list(found.values())[:limit]
 
     def learn_from_document(
         self,
@@ -530,14 +576,18 @@ class ExperienceLibrary:
 
     def _spend(self, kind: str, cost: Cost | None) -> None:
         if cost is not None:
-            self.store.set_meta(f"cost:{kind}", (self._spent(kind) + cost).model_dump_json())
+            with self.store.transaction():
+                self.store.set_meta(
+                    f"cost:{kind}", (self._spent(kind) + cost).model_dump_json()
+                )
 
     def _sweep_due(self) -> bool:
         """Count closed-loop episodes in the store, so the schedule survives reopening."""
-        count = int(self.store.get_meta("episodes_since_sweep") or 0) + 1
-        due = count >= self.sweep_every
-        self.store.set_meta("episodes_since_sweep", "0" if due else str(count))
-        return due
+        with self.store.transaction():
+            count = int(self.store.get_meta("episodes_since_sweep") or 0) + 1
+            due = count >= self.sweep_every
+            self.store.set_meta("episodes_since_sweep", "0" if due else str(count))
+            return due
 
     def retire(self, unit_id: str, reason: str) -> ExperienceUnit:
         return self.maintainer.retire(unit_id, reason)

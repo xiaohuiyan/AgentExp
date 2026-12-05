@@ -49,6 +49,10 @@ class Candidate:
     """How well the unit matches on its own, unlike ``score``, which only orders the pool:
     the larger of its best vector similarity and the share of the request's words (of its
     focus or of its task, whichever is higher) that its index keys contain."""
+    raw_score: float | None = None
+    """Unscoped retrieval score before ``scope_weight``, so selection applies scope weighting
+    once rather than compounding it."""
+    _retriever_score: float | None = None
 
 
 class Retriever:
@@ -176,7 +180,15 @@ class Retriever:
                 continue  # past a full pool, only the project's own units can still enter
             weighted = score * scope_weight(unit, self.project, self.scope_weights)
             relevance = max(similarity.get(unit_id, 0.0), self._coverage(unit_id, words))
-            pool.append(Candidate(unit=unit, score=weighted, relevance=relevance))
+            pool.append(
+                Candidate(
+                    unit=unit,
+                    score=weighted,
+                    relevance=relevance,
+                    raw_score=score,
+                    _retriever_score=weighted,
+                )
+            )
         pool.sort(key=lambda c: c.score, reverse=True)
         return self._expand(pool[: self.pool_size], inspected)
 
@@ -200,10 +212,17 @@ class Retriever:
                     seen.add(dst)
                     unit = self.store.get_unit(dst)
                     if self._usable(unit):
+                        parent_raw = (
+                            parent.raw_score if parent.raw_score is not None else parent.score
+                        )
+                        raw = parent_raw * 0.8
+                        weighted = raw * scope_weight(unit, self.project, self.scope_weights)
                         child = Candidate(
                             unit=unit,
-                            score=parent.score * 0.8,
+                            score=weighted,
                             source=f"via {types[dst]} from {parent.unit.id}",
+                            raw_score=raw,
+                            _retriever_score=weighted,
                         )
                         pool.append(child)
                         next_frontier.append(child)

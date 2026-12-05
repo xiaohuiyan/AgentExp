@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING, Literal
 
 from pydantic import BaseModel, ConfigDict
 
-from agentexp.model import Condition, ExperienceUnit, RelationType
+from agentexp.model import Condition, ExperienceUnit, Precedent, RelationType, Trajectory
 from agentexp.store.base import GraphStore
 from agentexp.utilization.context import Context, Query
 from agentexp.utilization.retrieval import SCOPE_WEIGHTS, Candidate, Scope, scope_of, scope_weight
@@ -193,7 +193,7 @@ class Selector:
             return Selection(decision="none", reason="no candidates retrieved")
         excluded: list[tuple[str, str]] = []
         viable: list[Selected] = []
-        top = max(c.score for c in candidates) or 1.0
+        top = max(_match_score(c) for c in candidates) or 1.0
         w_rel, w_reliability, w_utility = self.weights
         explored = self._explore_turn()
         for c in candidates:
@@ -215,6 +215,7 @@ class Selector:
         conflicts: list[tuple[str, str]] = []
         chars = 0
         by_id = {s.unit.id: s for s in viable}
+        judging = self.judge is not None
         for item in viable:
             if len(chosen) >= self.max_units:
                 break
@@ -234,24 +235,30 @@ class Selector:
                 conflicts.append((item.unit.id, clash))
                 excluded.append((item.unit.id, f"conflicts with {clash}"))
                 continue
-            if self.reasoning_units is not None and len(chosen) >= self.reasoning_units:
-                group = [_condensed(s) for s in group]
-            size = _size(group)
-            if chosen and chars + size > self.max_chars and len(chosen) + len(group) <= (
-                self.max_units
-            ):
-                # Rank first: a unit that does not fit in full goes in without its decision
-                # reasoning before a shorter, lower-ranked unit takes its room.
-                group = [_condensed(s) for s in group]
+            if not judging:
+                if self.reasoning_units is not None and len(chosen) >= self.reasoning_units:
+                    group = [_condensed(s) for s in group]
                 size = _size(group)
-            if len(chosen) + len(group) > self.max_units or (
-                chosen and chars + size > self.max_chars
-            ):
+                if chosen and chars + size > self.max_chars and len(chosen) + len(group) <= (
+                    self.max_units
+                ):
+                    # Rank first: a unit that does not fit in full goes in without its decision
+                    # reasoning (or expanded precedent steps) before a shorter, lower-ranked
+                    # unit takes its room.
+                    group = [_condensed(s, drop_precedent_steps=True) for s in group]
+                    size = _size(group)
+                if len(chosen) + len(group) > self.max_units or (
+                    chosen and chars + size > self.max_chars
+                ):
+                    needs = " with what it requires" if len(group) > 1 else ""
+                    excluded.append((item.unit.id, f"over the delivery budget{needs}"))
+                    continue
+                chars += size
+            elif len(chosen) + len(group) > self.max_units:
                 needs = " with what it requires" if len(group) > 1 else ""
                 excluded.append((item.unit.id, f"over the delivery budget{needs}"))
                 continue
             chosen.extend(group)
-            chars += size
 
         if not chosen:
             return Selection(
@@ -311,12 +318,29 @@ class Selector:
             for s in selection.items
             if s.unit.id not in placed
         ]
+        # Apply post-judge reasoning condensation in the judge's final rank order for unadapted
+        # items, so an item promoted to #1 after an earlier candidate was rejected keeps its
+        # decision reasoning.
+        final_items: list[Selected] = []
+        chars = 0
+        for idx, item in enumerate(items):
+            if self.reasoning_units is not None and idx >= self.reasoning_units:
+                item = _condensed(item)
+            size = len(item.adapted or item.text or item.unit.guidance_text())
+            if final_items and chars + size > self.max_chars and item.adapted is None:
+                item = _condensed(item, drop_precedent_steps=True)
+                size = len(item.text or item.unit.guidance_text())
+            if final_items and chars + size > self.max_chars:
+                dropped.append((item.unit.id, "over the delivery budget"))
+                continue
+            final_items.append(item)
+            chars += size
         return selection.model_copy(
             update={
-                "decision": "use" if items else "none",
-                "items": items,
+                "decision": "use" if final_items else "none",
+                "items": final_items,
                 "excluded": selection.excluded + dropped,
-                "reason": "" if items else "the judge found no candidate that fits",
+                "reason": "" if final_items else "the judge found no candidate that fits",
             }
         )
 
@@ -336,7 +360,8 @@ class Selector:
         open_checks = [ch.condition.describe() for ch in checks if ch.status == "unresolved"]
         unmet = [ch.condition.describe() for ch in checks if ch.status == "contradicted"]
         u = gain_weight(self.store, c.unit.id, context.executor)
-        score = w_rel * (c.score / top) + w_reliability * c.unit.reliability.mean + w_utility * u
+        raw = _match_score(c)
+        score = w_rel * (raw / top) + w_reliability * c.unit.reliability.mean + w_utility * u
         score *= scope_weight(c.unit, context.project, self.scope_weights)
         return Selected(
             unit=c.unit,
@@ -347,14 +372,20 @@ class Selector:
             unmet=unmet,
             utility=u,
             scope=scope_of(c.unit, context.project),
-            text=c.unit.guidance_text(reasoning=self.deliver_reasoning, details=True),
+            text=self._delivered_text(c.unit),
         )
+
+    def _delivered_text(self, unit: ExperienceUnit) -> str:
+        if isinstance(unit.guidance, Precedent):
+            return _precedent_text(self.store, unit.guidance)
+        return unit.guidance_text(reasoning=self.deliver_reasoning, details=True)
 
     def _explore_turn(self) -> bool:
         if self.explore_every <= 0:
             return False
-        count = int(self.store.get_meta("selection:count") or 0) + 1
-        self.store.set_meta("selection:count", str(count))
+        with self.store.transaction():
+            count = int(self.store.get_meta("selection:count") or 0) + 1
+            self.store.set_meta("selection:count", str(count))
         return count % self.explore_every == 0
 
     def _related(
@@ -432,15 +463,64 @@ class Selector:
         return group, None
 
 
+def _match_score(c: Candidate) -> float:
+    if c.raw_score is not None and c.score == c._retriever_score:
+        return c.raw_score
+    return c.score
+
+
 def _size(group: Sequence[Selected]) -> int:
     return sum(len(s.text or s.unit.guidance_text()) for s in group)
 
 
-def _condensed(item: Selected) -> Selected:
+def _precedent_text(store: GraphStore, precedent: Precedent, max_steps: int = 6) -> str:
+    """Summary plus key observed steps from the cited trajectory segment so a precedent carries
+    concrete actions, errors, and observations rather than an action-name list alone."""
+    trajectory: Trajectory | None = store.get_trajectory(precedent.trajectory_id)
+    if trajectory is None or not trajectory.steps:
+        return precedent.summary
+    start, end = precedent.step_span if precedent.step_span else (0, len(trajectory.steps) - 1)
+    start = max(0, start)
+    end = min(len(trajectory.steps) - 1, end)
+    if start > end:
+        return precedent.summary
+    indices = list(range(start, end + 1))
+    if len(indices) > max_steps:
+        # Keep the first step, any error/recovery steps, and the final confirmation steps.
+        important = {indices[0], indices[-1]}
+        for idx in indices:
+            if trajectory.steps[idx].error:
+                important.add(idx)
+                if idx + 1 <= end:
+                    important.add(idx + 1)
+        picked = sorted(important)[:max_steps]
+        for idx in reversed(indices):
+            if len(picked) >= max_steps:
+                break
+            if idx not in picked:
+                picked.append(idx)
+        indices = sorted(picked)
+    lines = [precedent.summary, "Observed segment:"]
+    for i in indices:
+        step = trajectory.steps[i]
+        act = step.action if len(step.action) <= 160 else step.action[:157] + "..."
+        detail = step.error or step.observation
+        obs = detail if len(detail) <= 200 else detail[:197] + "..."
+        line = f"  [{i}] {act}"
+        if obs:
+            line += f" -> {obs}"
+        lines.append(line)
+    return "\n".join(lines)
+
+
+def _condensed(item: Selected, *, drop_precedent_steps: bool = False) -> Selected:
     """The item without its decision reasoning, as ``deliver_reasoning=False`` delivers it.
     The directive, the analysis, and a procedure's details stay: the reasoning is the part a
-    directive usually restates (design.md section 7)."""
+    directive usually restates (design.md section 7). Precedents hold no decision reasoning and
+    condense to their summary only when ``drop_precedent_steps`` is set for budget fitting."""
     if item.adapted is not None:
+        return item
+    if isinstance(item.unit.guidance, Precedent) and not drop_precedent_steps:
         return item
     text = item.unit.guidance_text(reasoning=False, details=True)
     if len(text) >= len(item.text or item.unit.guidance_text()):

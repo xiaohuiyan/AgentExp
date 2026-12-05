@@ -84,7 +84,7 @@ class Judge:
         *,
         limit: int = 3,
         adapt: bool = True,
-        max_chars: int = 400,
+        max_chars: int = 800,
         max_reminder_chars: int = 120,
     ) -> None:
         self.llm = llm

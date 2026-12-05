@@ -63,7 +63,8 @@ class PerThreadUsage:
         self._local(instance).value = value
 
 
-_FENCED = re.compile(r"```(?:json)?\s*(\{.*?\})\s*```", re.DOTALL)
+_FENCE_START = re.compile(r"```(?:json)?\s*\{", re.IGNORECASE)
+_DECODER = json.JSONDecoder()
 
 
 def complete(llm: LLM, prompt: str, *, system: str | None = None) -> str:
@@ -136,9 +137,23 @@ def judge_json(llm: LLM, prompt: str, schema: type[T]) -> T | None:
 
 
 def _extract_json(text: str) -> str:
-    match = _FENCED.search(text)
-    if match:
-        return match.group(1)
+    """Extract the first valid JSON object, preferring fenced blocks so braces in surrounding
+    prose are skipped, while using a real JSON lexer so nested code fences inside JSON strings
+    never truncate the object."""
+    for match in _FENCE_START.finditer(text):
+        brace = match.end() - 1
+        try:
+            _, end = _DECODER.raw_decode(text, brace)
+            return text[brace:end]
+        except ValueError:
+            continue
+    pos = text.find("{")
+    while pos != -1:
+        try:
+            _, end = _DECODER.raw_decode(text, pos)
+            return text[pos:end]
+        except ValueError:
+            pos = text.find("{", pos + 1)
     start, end = text.find("{"), text.rfind("}")
     if start == -1 or end <= start:
         raise ValueError("no JSON object found in the response")

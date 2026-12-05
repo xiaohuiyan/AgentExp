@@ -161,12 +161,31 @@ class ConditionOut(BaseModel):
         return Condition(**self.model_dump())
 
 
+def existing_help(existing: Sequence[ExperienceUnit]) -> str:
+    """Render retained experience ``R_k`` so LLM formers extract only delta knowledge rather
+    than restating lessons or workflows the library already holds."""
+    if not existing:
+        return ""
+    lines = ["Existing experience already retained in the library:"]
+    for i, unit in enumerate(existing[:8], 1):
+        first = unit.guidance_text(reasoning=False).splitlines()[0]
+        lines.append(f"- [R{i}] ({unit.form}) when {unit.conditions.when}: {clip(first, 200)}")
+    lines.append(
+        "Do not restate or paraphrase experience already listed above. Only propose an item if "
+        "this trajectory reveals a genuinely new problem, workflow, or an applicability caveat "
+        "the existing items miss; if everything reusable is already covered, return empty."
+    )
+    return "\n".join(lines) + "\n\n"
+
+
 _MODIFYING = re.compile(
     r"\b(?:pip3?|uv|poetry|conda|npm|yarn|pnpm|apt(?:-get)?|brew|cargo|gem)\s+"
-    r"(?:install|add|remove|uninstall|update|upgrade)\b"
+    r"(?:install|add|remove|uninstall|update|upgrade|sync)\b"
     r"|^\s*(?:edit|write|create|delete|patch)\s*:"
+    r"|^\s*(?:edit|edit_file|write|write_file|create_file|delete_file|patch|apply_patch)\s*\("
     r"|\b(?:rm|mv|chmod|chown)\s"
-    r"|\bgit\s+(?:commit|push|reset|checkout|rebase|merge)\b",
+    r"|\bsed\s+-i\b"
+    r"|\bgit\s+(?:commit|push|reset|checkout|rebase|merge|apply|cherry-pick)\b",
     re.IGNORECASE,
 )
 
