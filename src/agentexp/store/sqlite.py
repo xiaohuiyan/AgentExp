@@ -6,7 +6,7 @@ from __future__ import annotations
 import json
 import sqlite3
 import threading
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -29,10 +29,10 @@ from agentexp.model import (
     UsageEvent,
     utcnow,
 )
-from agentexp.store.base import Direction, IndexKey
+from agentexp.store.base import Direction, IndexKey, KeyKind
 from agentexp.text import content_words
 
-SCHEMA_VERSION = "5"
+SCHEMA_VERSION = "6"
 
 def recorded_embedder(path: str | Path) -> str | None:
     """The embedder a library file was indexed with (its ``embedder`` meta), read without
@@ -78,7 +78,7 @@ CREATE TABLE IF NOT EXISTS keys (
     seq INTEGER PRIMARY KEY AUTOINCREMENT, unit_id TEXT, kind TEXT, text TEXT, vector BLOB
 );
 CREATE INDEX IF NOT EXISTS keys_unit ON keys (unit_id);
-CREATE VIRTUAL TABLE IF NOT EXISTS keys_fts USING fts5 (text, unit_id UNINDEXED);
+CREATE VIRTUAL TABLE IF NOT EXISTS keys_fts USING fts5 (text, unit_id UNINDEXED, kind UNINDEXED);
 CREATE TABLE IF NOT EXISTS usage (id TEXT PRIMARY KEY, episode_id TEXT, data TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS usage_units (
     usage_id TEXT, unit_id TEXT, PRIMARY KEY (usage_id, unit_id)
@@ -107,7 +107,7 @@ class SQLiteGraphStore:
             self._conn.execute("PRAGMA journal_mode = WAL")
         self._depth = 0
         self.mechanism_id: str | None = None
-        self._vector_cache: tuple[list[str], np.ndarray] | None = None
+        self._vector_cache: tuple[list[str], list[str], np.ndarray] | None = None
         self._vector_data_version: int | None = None
         self._conn.executescript(_SCHEMA)
         self._ensure_usage_episode_index()
@@ -135,17 +135,10 @@ class SQLiteGraphStore:
         as their own records; a review stored inside a unit moves to the ``reviews`` table.
         Version 4 adds projects and sessions; their tables are created with the schema, and
         units and trajectories stored before it have no project (general). Version 5 indexes
-        ``usage.episode_id`` and removes stale index keys left on retired or rejected units."""
+        ``usage.episode_id`` and removes stale index keys left on retired or rejected units.
+        Version 6 adds ``kind`` to ``keys_fts`` for field-weighted lexical search."""
         before = int(version) if version and version.isdigit() else 1
         with self.transaction():
-            if before < 2:
-                self._conn.execute("DELETE FROM keys_fts")
-                rows = self._conn.execute("SELECT unit_id, text FROM keys").fetchall()
-                for unit_id, text in rows:
-                    self._conn.execute(
-                        "INSERT INTO keys_fts (text, unit_id) VALUES (?, ?)",
-                        (" ".join(content_words(text)), unit_id),
-                    )
             if before < 3:
                 self._move_inline_reviews()
             if before < 5:
@@ -153,12 +146,22 @@ class SQLiteGraphStore:
                     "DELETE FROM keys WHERE unit_id IN "
                     "(SELECT id FROM units WHERE status IN ('retired', 'rejected'))"
                 )
-                self._conn.execute(
-                    "DELETE FROM keys_fts WHERE unit_id IN "
-                    "(SELECT id FROM units WHERE status IN ('retired', 'rejected'))"
-                )
                 self._vector_cache = None
+            if before < 6:
+                self._rebuild_fts()
             self.set_meta("schema_version", SCHEMA_VERSION)
+
+    def _rebuild_fts(self) -> None:
+        self._conn.execute("DROP TABLE IF EXISTS keys_fts")
+        self._conn.execute(
+            "CREATE VIRTUAL TABLE keys_fts USING fts5 (text, unit_id UNINDEXED, kind UNINDEXED)"
+        )
+        rows = self._conn.execute("SELECT unit_id, kind, text FROM keys ORDER BY seq").fetchall()
+        for unit_id, kind, text in rows:
+            self._conn.execute(
+                "INSERT INTO keys_fts (text, unit_id, kind) VALUES (?, ?, ?)",
+                (" ".join(content_words(text)), unit_id, kind),
+            )
 
     def _move_inline_reviews(self) -> None:
         for (raw,) in self._conn.execute("SELECT data FROM units").fetchall():
@@ -494,8 +497,8 @@ class SQLiteGraphStore:
                     (unit_id, key.kind, key.text, blob),
                 )
                 self._conn.execute(
-                    "INSERT INTO keys_fts (text, unit_id) VALUES (?, ?)",
-                    (" ".join(content_words(key.text)), unit_id),
+                    "INSERT INTO keys_fts (text, unit_id, kind) VALUES (?, ?, ?)",
+                    (" ".join(content_words(key.text)), unit_id, key.kind),
                 )
             self._vector_cache = None
             self._vector_data_version = None
@@ -521,27 +524,41 @@ class SQLiteGraphStore:
             for kind, text, blob in rows
         ]
 
-    def search_lexical(self, text: str, *, limit: int = 20) -> list[tuple[str, float]]:
+    def search_lexical(
+        self,
+        text: str,
+        *,
+        limit: int = 20,
+        kind_weights: Mapping[KeyKind, float] | None = None,
+    ) -> list[tuple[str, float]]:
         tokens = list(dict.fromkeys(content_words(text)))
         if not tokens:
             return []
         query = " OR ".join('"' + t.replace('"', '""') + '"' for t in tokens)
         with self._lock:
             rows = self._conn.execute(
-                """SELECT unit_id, bm25(keys_fts) FROM keys_fts WHERE keys_fts MATCH ?
+                """SELECT unit_id, kind, bm25(keys_fts) FROM keys_fts WHERE keys_fts MATCH ?
                    ORDER BY bm25(keys_fts) LIMIT ?""",
-                (query, limit * 5),
+                (query, limit * 8),
             ).fetchall()
         best: dict[str, float] = {}
-        for unit_id, score in rows:
-            best[unit_id] = max(best.get(unit_id, float("-inf")), -score)
+        for unit_id, kind, score in rows:
+            weight = 1.0 if kind_weights is None else float(kind_weights.get(kind, 1.0))
+            if weight <= 0:
+                continue
+            weighted = (-score) * weight
+            best[unit_id] = max(best.get(unit_id, float("-inf")), weighted)
         return sorted(best.items(), key=lambda kv: kv[1], reverse=True)[:limit]
 
     def search_vectors(
-        self, vector: Sequence[float], *, limit: int = 20
+        self,
+        vector: Sequence[float],
+        *,
+        limit: int = 20,
+        kind_weights: Mapping[KeyKind, float] | None = None,
     ) -> list[tuple[str, float]]:
         with self._lock:
-            ids, matrix = self._vectors()
+            ids, kinds, matrix = self._vectors()
         query = np.asarray(vector, dtype=np.float32)
         if not ids or matrix.shape[1] != query.shape[0]:
             return []
@@ -550,30 +567,37 @@ class SQLiteGraphStore:
             return []
         scores = matrix @ (query / norm)
         best: dict[str, float] = {}
-        for unit_id, score in zip(ids, scores.tolist(), strict=True):
-            best[unit_id] = max(best.get(unit_id, float("-inf")), score)
+        for unit_id, kind, score in zip(ids, kinds, scores.tolist(), strict=True):
+            weight = 1.0 if kind_weights is None else float(kind_weights.get(kind, 1.0))
+            if weight <= 0:
+                continue
+            weighted = score * weight if score > 0 else score
+            best[unit_id] = max(best.get(unit_id, float("-inf")), weighted)
         return sorted(best.items(), key=lambda kv: kv[1], reverse=True)[:limit]
 
-    def _vectors(self) -> tuple[list[str], np.ndarray]:
+    def _vectors(self) -> tuple[list[str], list[str], np.ndarray]:
         data_version = self._conn.execute("PRAGMA data_version").fetchone()[0]
         if self._vector_cache is None or self._vector_data_version != data_version:
             rows = self._conn.execute(
-                "SELECT unit_id, vector FROM keys WHERE vector IS NOT NULL ORDER BY seq"
+                "SELECT unit_id, kind, vector FROM keys WHERE vector IS NOT NULL ORDER BY seq"
             ).fetchall()
             ids = [r[0] for r in rows]
-            vecs = [np.frombuffer(r[1], dtype=np.float32) for r in rows]
+            kinds = [r[1] for r in rows]
+            vecs = [np.frombuffer(r[2], dtype=np.float32) for r in rows]
             dims = {v.shape[0] for v in vecs}
             if len(dims) > 1:  # mixed embedders: keep the most recent dimension only
                 dim = vecs[-1].shape[0]
                 keep = [i for i, v in enumerate(vecs) if v.shape[0] == dim]
-                ids, vecs = [ids[i] for i in keep], [vecs[i] for i in keep]
+                ids = [ids[i] for i in keep]
+                kinds = [kinds[i] for i in keep]
+                vecs = [vecs[i] for i in keep]
             if vecs:
                 matrix = np.vstack(vecs)
                 norms = np.linalg.norm(matrix, axis=1, keepdims=True)
                 matrix = matrix / np.where(norms == 0, 1, norms)
             else:
                 matrix = np.zeros((0, 0), dtype=np.float32)
-            self._vector_cache = (ids, matrix)
+            self._vector_cache = (ids, kinds, matrix)
             self._vector_data_version = data_version
         return self._vector_cache
 

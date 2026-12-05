@@ -400,7 +400,9 @@ class Selector:
     def _repeats(self, item: Selected, chosen: Sequence[Selected]) -> str | None:
         """Why the item adds nothing to the chosen set, if it does not."""
         chosen_ids = {s.unit.id for s in chosen}
-        near = self._related(item.unit.id, chosen_ids, ("similar_to", "merged_into"))
+        near = self._related(
+            item.unit.id, chosen_ids, ("similar_to", "merged_into", "supersedes")
+        )
         if near is None:
             # Similarity links need an embedder; identical wording needs none.
             same = _advice(item.unit)
@@ -454,7 +456,9 @@ class Selector:
                             excluded.append((unit.id, assessed))
                         return [], f"requires {unit.id}, which is excluded ({assessed})"
                     dep = assessed
-                if self._related(dep.unit.id, seen, ("similar_to", "merged_into")):
+                if self._related(
+                    dep.unit.id, seen, ("similar_to", "merged_into", "supersedes")
+                ):
                     continue  # a near-duplicate already in the set covers it
                 seen.add(dep.unit.id)
                 group.append(dep.model_copy(update={"source": f"required by {current.unit.id}"}))

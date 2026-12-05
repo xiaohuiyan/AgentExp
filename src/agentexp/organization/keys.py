@@ -8,10 +8,31 @@ by its applicability conditions, by the tasks behind its evidence, and by the sy
 
 from __future__ import annotations
 
+import re
+
 from agentexp.io.documents import is_reading, passage_section
 from agentexp.llm.base import Embedder, embed
 from agentexp.model import ExperienceUnit, Precedent, StepSpan
 from agentexp.store.base import GraphStore, IndexKey, KeyKind
+
+MAX_TASK_KEY_CHARS = 240
+_CODE_FENCE = re.compile(r"```.*?```", re.DOTALL)
+
+
+def compact_task_key(task: str, max_chars: int = MAX_TASK_KEY_CHARS) -> str:
+    """Keep concise tasks intact while trimming multi-paragraph prompts and embedded code fences
+    so boilerplate in long issue descriptions does not pollute lexical/vector index keys."""
+    raw = task.strip()
+    if len(raw) <= max_chars and "```" not in raw:
+        return raw
+    cleaned = _CODE_FENCE.sub(" ", raw)
+    paragraphs = [p.strip() for p in re.split(r"\n\s*\n", cleaned) if p.strip()]
+    head = " ".join((paragraphs[0] if paragraphs else raw).split())
+    if len(head) <= max_chars:
+        return head
+    cut = head[:max_chars]
+    space = cut.rfind(" ")
+    return (cut[:space] if space > max_chars // 2 else cut).rstrip(" ,:;，、：；")
 
 
 def index_keys(
@@ -49,8 +70,9 @@ def index_keys(
                 if section and section not in tasks:
                     tasks.append(section)
             continue
-        if trajectory.task not in tasks:
-            tasks.append(trajectory.task)
+        compact = compact_task_key(trajectory.task)
+        if compact and compact not in tasks:
+            tasks.append(compact)
         for index, error in trajectory.errors():
             if start <= index <= end and error not in symptoms:
                 symptoms.append(error)

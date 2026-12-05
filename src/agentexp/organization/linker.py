@@ -8,10 +8,12 @@ from typing import Literal
 import numpy as np
 from pydantic import BaseModel
 
-from agentexp.llm.base import LLM, complete_json
-from agentexp.model import ExperienceUnit, Relation
+from agentexp.llm.base import LLM, Embedder, complete_json, embed
+from agentexp.model import ExperienceUnit, Relation, RelationType
 from agentexp.store.base import GraphStore
 from agentexp.text import lexical_similarity
+
+RRF_K = 60
 
 
 def link_provenance(store: GraphStore, unit: ExperienceUnit) -> list[Relation]:
@@ -84,7 +86,14 @@ def link_similar(
 
 class _Judged(BaseModel):
     ref: str
-    type: Literal["requires", "conflicts_with", "alternative_to"]
+    type: Literal[
+        "requires",
+        "required_by",
+        "conflicts_with",
+        "alternative_to",
+        "specializes",
+        "variant_of",
+    ]
     why: str = ""
 
 
@@ -96,8 +105,11 @@ _RELATE_PROMPT = """Decide how a new piece of stored experience relates to other
 library. Report only relations that follow from the text; most pairs have none.
 
 - requires: the new item cannot be followed correctly unless the other is followed too.
+- required_by: the other item cannot be followed correctly unless the new item is followed too.
 - conflicts_with: following both in the same situation is contradictory.
 - alternative_to: either one handles the same situation, so one of them is enough.
+- specializes: the new item handles a narrower sub-case or exception of the other item.
+- variant_of: both items address different branches or environments of the same underlying problem.
 
 ## New item
 {new}
@@ -113,20 +125,95 @@ def _described(unit: ExperienceUnit) -> str:
     return f"Applies when: {unit.conditions.when}\n{text}"
 
 
-def link_judged(
-    store: GraphStore, llm: LLM, unit: ExperienceUnit, limit: int = 5
+def link_variants(
+    store: GraphStore,
+    unit: ExperienceUnit,
+    *,
+    when_threshold: float = 0.85,
+    duplicate_threshold: float = 0.9,
+    limit: int = 10,
 ) -> list[Relation]:
-    """``requires``, ``conflicts_with``, and ``alternative_to`` links between an admitted unit
-    and the admitted units nearest to it by wording, as a model judges them in one call.
-    Selection acts on these relations, and nothing else proposes them. A failed or
-    malformed answer links nothing."""
+    """``variant_of`` links to admitted units of the same form that address the same trigger
+    situation (shared error symptom or matching ``when``) under different sub-conditions or
+    non-duplicate guidance, enabling automatic region discovery across complementary branches."""
+    existing = {
+        r.dst if r.src == unit.id else r.src
+        for r in store.relations(
+            unit.id,
+            types=[
+                "similar_to",
+                "variant_of",
+                "specializes",
+                "merged_into",
+                "alternative_to",
+                "conflicts_with",
+            ],
+            direction="both",
+        )
+    }
+    own_symptoms = _symptom_norms(store, unit.id)
+    own_cond_sig = _condition_items_sig(unit)
+    own_text = unit.guidance_text(reasoning=False)
+    search_text = "\n".join([unit.conditions.when, *own_symptoms])
+    added: list[Relation] = []
+    for other_id, _ in store.search_lexical(search_text, limit=limit * 3):
+        if other_id == unit.id or other_id in existing:
+            continue
+        other = store.get_unit(other_id)
+        if other is None or other.status != "admitted" or other.form != unit.form:
+            continue
+        if (
+            unit.task_family is not None
+            and other.task_family is not None
+            and unit.task_family != other.task_family
+        ):
+            continue
+        other_cond_sig = _condition_items_sig(other)
+        g_sim = lexical_similarity(own_text, other.guidance_text(reasoning=False))
+        # Near-duplicates with identical conditions belong to ``similar_to``, not ``variant_of``.
+        if g_sim >= duplicate_threshold and own_cond_sig == other_cond_sig:
+            continue
+        shared_symptom = bool(own_symptoms & _symptom_norms(store, other_id))
+        when_sim = lexical_similarity(unit.conditions.when, other.conditions.when)
+        same_trigger = shared_symptom or (
+            when_sim >= when_threshold and own_cond_sig != other_cond_sig
+        )
+        if not same_trigger:
+            continue
+        rel = Relation(
+            type="variant_of",
+            src=unit.id,
+            dst=other_id,
+            weight=max(when_sim, 0.85 if shared_symptom else 0.0),
+            check="similarity",
+        )
+        store.add_relation(rel)
+        existing.add(other_id)
+        added.append(rel)
+        if len(added) >= limit:
+            break
+    return added
+
+
+def link_judged(
+    store: GraphStore,
+    llm: LLM,
+    unit: ExperienceUnit,
+    limit: int = 5,
+    *,
+    embedder: Embedder | None = None,
+) -> list[Relation]:
+    """Structural and skill-graph links between an admitted unit and its nearest admitted
+    neighbours (found by hybrid lexical + vector RRF when an embedder is configured), judged
+    in one model call. A failed or malformed answer links nothing."""
     related = {
         r.dst if r.src == unit.id else r.src
         for r in store.relations(unit.id, direction="both")
     }
     query = f"{unit.conditions.when}\n{unit.guidance_text(reasoning=False)}"
+    ranked = _nearest_candidates(store, embedder, query, limit=limit * 4)
     others: dict[str, ExperienceUnit] = {}
-    for other_id, _ in store.search_lexical(query, limit=limit * 4):
+    for other_id in ranked:
         other = store.get_unit(other_id)
         if other is None or other.id == unit.id or other.id in related:
             continue
@@ -149,12 +236,51 @@ def link_judged(
         other = others.pop(judged.ref.strip().upper(), None)
         if other is None:
             continue
+        if judged.type == "required_by":
+            rel_type: RelationType = "requires"
+            src, dst = other.id, unit.id
+        else:
+            rel_type = judged.type
+            src, dst = unit.id, other.id
         rel = Relation(
-            type=judged.type, src=unit.id, dst=other.id, check="llm_judged", note=judged.why
+            type=rel_type, src=src, dst=dst, check="llm_judged", note=judged.why
         )
         store.add_relation(rel)
         added.append(rel)
     return added
+
+
+def _nearest_candidates(
+    store: GraphStore, embedder: Embedder | None, query: str, *, limit: int
+) -> list[str]:
+    lexical = store.search_lexical(query, limit=limit)
+    if embedder is None:
+        return [uid for uid, _ in lexical]
+    try:
+        vector = embed(embedder, [query])[0]
+    except Exception:
+        return [uid for uid, _ in lexical]
+    similar = store.search_vectors(vector, limit=limit)
+    scores: dict[str, float] = {}
+    for ranking in (lexical, similar):
+        for rank, (uid, _) in enumerate(ranking):
+            scores[uid] = scores.get(uid, 0.0) + 1.0 / (RRF_K + rank + 1)
+    return [uid for uid, _ in sorted(scores.items(), key=lambda kv: kv[1], reverse=True)]
+
+
+def _symptom_norms(store: GraphStore, unit_id: str) -> set[str]:
+    return {
+        " ".join(k.text.lower().split())
+        for k in store.keys(unit_id)
+        if k.kind == "symptom" and k.text.strip()
+    }
+
+
+def _condition_items_sig(unit: ExperienceUnit) -> frozenset[tuple[str, str, bool]]:
+    return frozenset(
+        (c.kind, c.key or " ".join(c.statement.lower().split()), c.excludes)
+        for c in unit.conditions.items
+    )
 
 
 def _guidance_vector(store: GraphStore, unit_id: str) -> np.ndarray | None:
