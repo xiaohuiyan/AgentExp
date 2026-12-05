@@ -184,7 +184,8 @@ Session(id, project?, title, turns: [...], created_at, updated_at)
 ```
 
 A project groups the work done in one place (a repository, a service) and the experience
-learned there. `path` is a note of where the work lives; nothing reads it. A trajectory made in
+learned there. `path` records where the work lives (lifecycle hooks match `cwd` against it to
+scope episodes automatically; core retrieval and maintenance do not read it). A trajectory made in
 a project carries its id, and the units formed from it are scoped to that project; a unit
 without a project is *general*. Scope is not content: it does not enter `content_hash`, so a
 rescoped unit keeps its reviews. A `Session` is a conversation of the web UI, inside a project
@@ -582,16 +583,28 @@ same reuse budget with `compare_access`, and watch for a rise-then-decline with
 
 ## 9. Integrations
 
-- **Python facade** — `ExperienceLibrary` (see README).
+- **Python facade & harness** — `ExperienceLibrary` (see README), plus `ExperienceHarness`
+  (`HarnessSession`) and `ReActAgent` (`agentexp.integrations.harness`), which wrap multi-step
+  tool execution with automatic `TaskStartTrigger`, `BeforeIrreversibleTrigger`, and
+  `ErrorTrigger` / `LoopTrigger` consultations, KV-cache-friendly reminder tails, objective
+  verifier hooks, and behavioral attribution (`infer_applied_units`) when explicit `applied`
+  reports are omitted.
 - **MCP server** — `agentexp mcp --db exp.db` exposes `exp_consult`, `exp_record_trajectory`,
   `exp_feedback`, `exp_propose`, and `exp_show` to any MCP client, and `exp_revise` when a
-  model is configured. Consultations share an `episode_id`, which `exp_record_trajectory`
-  takes to give them the episode's outcome and trajectory; `--judge` and `--min-relevance`
-  tighten selection.
+  model is configured. Consultations share an `episode_id` and return `item_map` (`"1"` ->
+  `unit_id`), which `exp_feedback` accepts alongside raw unit ids; `exp_record_trajectory`
+  follows `sweep_every`, infers applied units if `exp_feedback` was skipped, and with
+  `--background` runs formation and maintenance asynchronously so tool calls return immediately.
+  `--judge` and `--min-relevance` tighten selection.
+- **Claude Code lifecycle hooks** — `agentexp hook` and `agentexp hooks-config`
+  (`agentexp.integrations.claude_hooks`) handle `UserPromptSubmit`, `PreToolUse`, `PostToolUse`,
+  `PostToolUseFailure`, and `Stop` across short-lived hook subprocesses (persisted under
+  `hook_session:<session_id>`), matching `cwd` to `Project.path` / `Project.name`, capturing
+  ground-truth tool steps and test-runner verdicts, and spawning detached background learning
+  on `Stop`.
 - **Out of scope** — experience internalization into model parameters (survey section 5.5).
 - **Evaluation** — `agentexp.evaluation` (section 12).
-- **Planned (v0.2)** — Claude Agent SDK hooks, OpenAI Agents SDK, LangGraph, export of
-  procedures as Agent Skills.
+- **Planned (v0.2)** — OpenAI Agents SDK, LangGraph, export of procedures as Agent Skills.
 
 ## 10. LLM, embedding, and search providers
 

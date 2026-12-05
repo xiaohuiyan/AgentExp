@@ -10,32 +10,45 @@ access to a library. The tools mirror the lifecycle:
 
 | Tool | Lifecycle step |
 |---|---|
-| `exp_consult` | utilization: situated guidance for the current decision, plus a `usage_id` and an `episode_id` |
+| `exp_consult` | utilization: situated guidance for the current decision, `item_map` (`{"1": "exp_..."}`), a `usage_id`, and an `episode_id` |
 | `exp_revise` | adaptation after feedback (only when a model is configured with `--llm`) |
-| `exp_feedback` | usage: which units were applied and how the episode ended |
-| `exp_record_trajectory` | formation: the finished episode becomes candidates; links the episode's consultations by `episode_id` |
+| `exp_feedback` | usage: which units were applied (unit ids or 1-based item numbers) and how the episode ended |
+| `exp_record_trajectory` | formation + scheduled maintenance (`sweep_every`): links episode consultations, infers applied units if `exp_feedback` was skipped, and supports `--background` async learning |
 | `exp_propose` | one candidate written by the agent; it still goes through admission |
 | `exp_show` | inspect a unit |
 
-`exp_consult` takes `task`, `recent_steps`, `subgoal`, `tools_available`, `permissions`,
-`facts`, `task_family`, `executor`, `next_action` (pass an action that is hard to undo before
-taking it), `project` (name or id), and `episode_id`. `--judge` and `--min-relevance` tighten
-selection.
-
-`ExperienceTools` holds the tool logic independent of the transport, so it is tested without
-an MCP client; `create_server` wraps it with the `mcp` extra (`pip install "agentexp[mcp]"`).
-
 ```bash
-claude mcp add agentexp -- agentexp mcp --db ~/.agentexp/exp.db
+claude mcp add agentexp -- agentexp mcp --db ~/.agentexp/exp.db --background
 ```
 
 See [`examples/03_mcp_claude_code.md`](../../../examples/03_mcp_claude_code.md).
 
-## Planned
+## Claude Code lifecycle hooks (`claude_hooks.py`)
 
-Claude Agent SDK hooks, OpenAI Agents SDK, LangGraph, and export of procedures as Agent
-Skills (design.md §9).
+`ClaudeHookHandler` and CLI commands `agentexp hook` / `agentexp hooks-config` attach AgentExp
+to Claude Code's lifecycle events (`UserPromptSubmit`, `PreToolUse`, `PostToolUse`,
+`PostToolUseFailure`, `Stop`) without requiring voluntary tool calls from the model:
+
+- persists episode state across short-lived hook subprocesses in SQLite metadata
+  (`hook_session:<session_id>`);
+- scopes requests automatically by matching `cwd` against registered `Project.path` / `Project.name`;
+- consults at task start, ahead of destructive `Bash` commands (`BeforeIrreversibleTrigger`), and
+  after tool errors or loops (`ErrorTrigger`, `LoopTrigger`);
+- captures ground-truth tool steps and objective test-runner verdicts (`pytest`, `cargo test`,
+  `npm test`, `ruff check`, ...), and spawns detached background learning on `Stop` with
+  `--background`.
+
+## Python agent harness & ReAct loop (`harness.py`, `attribution.py`)
+
+`ExperienceHarness` (`HarnessSession`) wraps any Python tool map around an `ExperienceLibrary`
+(or `None` for a no-experience baseline), automating `TaskStartTrigger`,
+`BeforeIrreversibleTrigger`, `ErrorTrigger` / `LoopTrigger`, reminder rendering, objective
+`verify` feedback, and `infer_applied_units()` behavioral attribution. `ReActAgent` provides a
+reference multi-step tool-calling loop with `.as_eval_agent()` for direct use in
+`evaluation.downstream` protocols (`compare_access`, `stream_comparison`, `checkpoint_audit`).
+
+See [`examples/06_react_harness_closed_loop.py`](../../../examples/06_react_harness_closed_loop.py).
 
 ## Tests
 
-`tests/test_mcp.py`.
+`tests/test_mcp.py`, `tests/test_phase3_harness.py`.

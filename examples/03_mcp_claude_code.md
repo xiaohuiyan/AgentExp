@@ -56,7 +56,11 @@ The server sends these instructions to the client; you can repeat them in `CLAUD
   `episode_id`.
 
 With `agentexp mcp --llm <spec>`, `exp_revise` re-adapts supplied guidance after feedback;
-add `--judge` to let the model decide which retrieved experience fits.
+add `--judge` to let the model decide which retrieved experience fits, and `--background` so
+`exp_record_trajectory` queues formation and maintenance asynchronously instead of blocking
+the tool response. `exp_consult` also returns `item_map` (`{"1": "exp_...", ...}`), and
+`exp_feedback` accepts either unit ids or 1-based item numbers (`["1"]`); when `exp_feedback`
+was omitted, `exp_record_trajectory` infers applied units from the recorded actions.
 
 If one library serves several repositories, also tell the agent to pass the `project` (name or
 id) it works in to `exp_consult` and `exp_record_trajectory`: that project's experience ranks
@@ -67,6 +71,24 @@ Outcomes the agent reports about itself are recorded as self-assessed
 (`feedback_source="self"`). Pass `feedback_source="verifier"` when a test run or another
 independent check decided the outcome; maintenance can weigh the two differently
 (`MaintenancePolicy(defer_self_labeled=True)`).
+
+## Zero-friction alternative: Claude Code lifecycle hooks
+
+Instead of relying on the agent to remember `exp_consult` and `exp_record_trajectory`, wire
+AgentExp directly into Claude Code's lifecycle hooks (`UserPromptSubmit`, `PreToolUse`,
+`PostToolUse`, `PostToolUseFailure`, `Stop`). Hooks consult automatically at task start,
+before destructive `Bash` commands, and after tool errors, capture ground-truth tool steps and
+test-runner (`pytest`, `cargo test`, `npm test`, ...) verdicts, and learn in a detached
+background process on `Stop`:
+
+```bash
+agentexp hooks-config --db ~/.agentexp/exp.db --llm glm
+```
+
+Merge the printed `"hooks"` object into `~/.claude/settings.json` (or `.claude/settings.json`
+in a repository). When you register projects with paths (`agentexp projects --add shop-api`),
+hooks automatically scope consultations and learned units by matching Claude Code's working
+directory (`cwd`).
 
 ## Inspect the library
 

@@ -9,10 +9,13 @@ episode ended, ``exp_record_trajectory`` turns a finished episode into candidate
 
 from __future__ import annotations
 
+import atexit
+from concurrent.futures import Future, ThreadPoolExecutor
 from typing import Any, Literal
 
 from pydantic import BaseModel
 
+from agentexp.integrations.attribution import infer_applied_units, resolve_applied_refs
 from agentexp.library import ExperienceLibrary
 from agentexp.model import (
     Condition,
@@ -55,10 +58,35 @@ _REMEMBERED = 200
 class ExperienceTools:
     """The tool logic, independent of the MCP transport."""
 
-    def __init__(self, library: ExperienceLibrary, *, auto_maintain: bool = True) -> None:
+    def __init__(
+        self,
+        library: ExperienceLibrary,
+        *,
+        auto_maintain: bool = True,
+        background: bool = False,
+    ) -> None:
         self.library = library
         self.auto_maintain = auto_maintain
+        self.background = background
         self._supplied: dict[str, tuple[SituatedGuidance, str, Context]] = {}
+        self._executor: ThreadPoolExecutor | None = (
+            ThreadPoolExecutor(max_workers=1, thread_name_prefix="agentexp-mcp")
+            if background
+            else None
+        )
+        self._futures: list[Future[Any]] = []
+        self.background_errors: list[str] = []
+
+    def wait(self, timeout: float | None = None) -> None:
+        """Wait for queued background formation/maintenance tasks to finish."""
+        for fut in list(self._futures):
+            fut.result(timeout=timeout)
+        self._futures = [f for f in self._futures if not f.done()]
+
+    def close(self) -> None:
+        if self._executor is not None:
+            self._executor.shutdown(wait=True)
+            self._executor = None
 
     def consult(
         self,
@@ -93,11 +121,13 @@ class ExperienceTools:
             episode_id=episode_id,
         )
         self._remember(g, task, context)
+        unit_ids = g.unit_ids()
         return {
             "decision": g.decision,
             "usage_id": g.usage_id,
             "episode_id": episode_id,
-            "unit_ids": g.unit_ids(),
+            "unit_ids": unit_ids,
+            "item_map": {str(n): uid for n, uid in enumerate(unit_ids, 1)},
             "repeated_unit_ids": [i.unit_id for i in g.items if i.repeated],
             "guidance": g.render() or "No applicable experience.",
             "reminders": g.render_reminders(),
@@ -116,10 +146,12 @@ class ExperienceTools:
         revised = self.library.revise(guidance, feedback, task, history, context)
         if not revised.is_empty():
             self._remember(revised, task, context)
+        unit_ids = revised.unit_ids()
         return {
             "decision": revised.decision,
             "usage_id": usage_id,
-            "unit_ids": revised.unit_ids(),
+            "unit_ids": unit_ids,
+            "item_map": {str(n): uid for n, uid in enumerate(unit_ids, 1)},
             "guidance": revised.render() or "No applicable experience.",
             "reminders": revised.render_reminders(),
             "reason": revised.reason,
@@ -158,19 +190,57 @@ class ExperienceTools:
             task_family=task_family,
             project=scope,
         )
+        self.library.add_trajectory(trajectory)
         for event in events:
             # An outcome already reported stands if this record does not know it.
-            known = event.outcome if outcome == "unknown" else None
-            self.library.record_outcome(event.id, outcome=known, trajectory=trajectory)
-        result = self.library.form(trajectory)
-        plan = self.library.maintain() if self.auto_maintain else None
+            known = event.outcome if outcome == "unknown" else outcome
+            inferred = (
+                infer_applied_units(
+                    self.library.store,
+                    event.supplied,
+                    trajectory,
+                    after_step=event.step or 0,
+                )
+                if event.applied is None
+                else None
+            )
+            self.library.record_outcome(
+                event.id, outcome=known, applied=inferred, trajectory=trajectory
+            )
+        if self._executor is not None:
+            self._futures = [f for f in self._futures if not f.done()]
+            self._futures.append(self._executor.submit(self._run_learning, trajectory))
+            return {
+                "status": "queued",
+                "trajectory_id": trajectory.id,
+                "linked_consultations": [e.id for e in events],
+                "candidates": [],
+                "rejected": [],
+                "maintenance": None,
+            }
+        result, plan = self._learn(trajectory)
         return {
+            "status": "completed",
             "trajectory_id": trajectory.id,
             "linked_consultations": [e.id for e in events],
             "candidates": [u.id for u in result.units],
             "rejected": [reason for _, reason in result.rejected],
             "maintenance": plan.summary() if plan else None,
         }
+
+    def _learn(self, trajectory: Trajectory):
+        result = self.library.form(trajectory)
+        plan = None
+        if self.auto_maintain:
+            sweep = self.library._sweep_due()
+            plan = self.library.maintain(None if sweep else result.units, sweep=sweep)
+        return result, plan
+
+    def _run_learning(self, trajectory: Trajectory) -> None:
+        try:
+            self._learn(trajectory)
+        except Exception as exc:  # pragma: no cover - defensive background guard
+            self.background_errors.append(f"{trajectory.id}: {exc}")
 
     def _project(self, ref: str | None) -> str | None:
         """A project by id or name; an unknown one is ignored (general scope)."""
@@ -180,10 +250,11 @@ class ExperienceTools:
     def feedback(
         self, usage_id: str, outcome: Outcome, applied: list[str] | None = None
     ) -> dict[str, Any]:
-        try:
-            event = self.library.record_outcome(usage_id, outcome=outcome, applied=applied)
-        except KeyError:
+        existing = self.library.store.get_usage(usage_id)
+        if existing is None:
             return {"error": f"no consultation {usage_id}; pass the usage_id exp_consult returned"}
+        resolved = resolve_applied_refs(existing.supplied, applied)
+        event = self.library.record_outcome(usage_id, outcome=outcome, applied=resolved)
         return {"usage_id": event.id, "outcome": event.outcome, "applied": event.applied}
 
     def propose(
@@ -270,13 +341,20 @@ class ExperienceTools:
         }
 
 
-def create_server(library: ExperienceLibrary, *, auto_maintain: bool = True):
+def create_server(
+    library: ExperienceLibrary,
+    *,
+    auto_maintain: bool = True,
+    background: bool = False,
+):
     try:
         from mcp.server.mcpserver import MCPServer
     except ImportError as exc:  # pragma: no cover - depends on the environment
         raise ImportError('The MCP server needs: pip install "agentexp[mcp]"') from exc
 
-    tools = ExperienceTools(library, auto_maintain=auto_maintain)
+    tools = ExperienceTools(library, auto_maintain=auto_maintain, background=background)
+    if background:
+        atexit.register(tools.close)
     server = MCPServer("agentexp", instructions=INSTRUCTIONS)
 
     @server.tool(
