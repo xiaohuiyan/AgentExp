@@ -435,6 +435,11 @@ def test_adapter_from_name_resolves_and_validates():
         adapter_from_name("nonexistent", llm)
 
 
+def test_library_defaults_to_strategy_synthesis_when_llm_is_set(store):
+    assert ExperienceLibrary(store).adapter.name == "direct"
+    assert ExperienceLibrary(store, llm=ScriptedLLM([])).adapter.name == "strategy_synthesis"
+
+
 # --- judged selection -------------------------------------------------------------------------
 
 
@@ -906,7 +911,7 @@ def test_an_episode_marks_repeats_and_revises_within_a_budget(store):
             {"items": [{"unit_id": prompt.split("unit_id: ")[1].split()[0], "text": "Check it."}]}
         )
     )
-    lib = ExperienceLibrary(store, llm=llm)
+    lib = ExperienceLibrary(store, llm=llm, adapter=DirectUse())
     episode = lib.episode("Fix the ModuleNotFoundError after the merge", mode="frozen")
     first = episode.consult()
     again = episode.consult()

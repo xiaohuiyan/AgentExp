@@ -70,6 +70,7 @@ from agentexp.utilization import (
     Selection,
     Selector,
     SituatedGuidance,
+    StrategySynthesis,
     Trigger,
     TriggerState,
     UtilityEstimate,
@@ -122,7 +123,7 @@ class ExperienceLibrary:
         self.formers = (
             list(formers) if formers is not None else default_formers(llm, language=language)
         )
-        self.adapter = adapter or DirectUse()
+        self.adapter = adapter or (StrategySynthesis(llm) if llm is not None else DirectUse())
         self.retriever_options = retriever_options or {}
         self.selector_options = selector_options or {}
         self.sweep_every = max(1, sweep_every)
@@ -941,7 +942,9 @@ class _Configured:
             if formers is not None
             else default_formers(settings["llm"], language=self.language)
         )
-        self.adapter = settings["adapter"] or DirectUse()
+        self.adapter = settings["adapter"] or (
+            StrategySynthesis(self.llm) if self.llm is not None else DirectUse()
+        )
         self.policy = settings["policy"]
         self.retriever_options = settings["retriever_options"] or {}
         self.selector_options = settings["selector_options"] or {}

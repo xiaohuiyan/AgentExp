@@ -2338,7 +2338,7 @@ function fillSettings() {
   $("#st-db").value = s.db;
   $("#st-judge").checked = s.judge_support;
   $("#st-judge-selection").checked = s.judge_selection;
-  $("#st-adapter").value = s.adapter || "direct";
+  $("#st-adapter").value = s.adapter || "strategy_synthesis";
   $("#st-search-provider").value = s.search_provider || "tavily";
   $("#st-search-results").value = s.search_max_results;
   $("#st-read-units").value = s.reading_max_units;
@@ -2363,7 +2363,7 @@ function renderSettings() {
   const adapterEl = $("#st-adapter");
   if (adapterEl) {
     const adapterNames = [...(data.adapters || ["direct", "strategy_synthesis"])];
-    const current = adapterEl.options.length ? adapterEl.value : (data.settings.adapter || "direct");
+    const current = adapterEl.options.length ? adapterEl.value : (data.settings.adapter || "strategy_synthesis");
     if (current && !adapterNames.includes(current)) adapterNames.push(current);
     adapterEl.replaceChildren(...adapterNames.map((n) => h("option", { value: n }, t(`adapter.${n}`) === `adapter.${n}` ? n : t(`adapter.${n}`))));
     adapterEl.value = current || adapterNames[0];
@@ -2434,7 +2434,7 @@ function settingsBody(reindex = false) {
       embedder_base_url: $("#st-emb-url").value.trim(),
       judge_support: $("#st-judge").checked,
       judge_selection: $("#st-judge-selection").checked,
-      adapter: $("#st-adapter").value || "direct",
+      adapter: $("#st-adapter").value || "strategy_synthesis",
       search_provider: $("#st-search-provider").value,
       search_max_results: results >= 1 && results <= 10 ? results : 5,
       reading_max_units: within("#st-read-units", 100, data.settings.reading_max_units),

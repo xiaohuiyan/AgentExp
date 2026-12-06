@@ -102,9 +102,9 @@ class UISettings(BaseModel):
     """Admission asks the model whether the cited segments support each candidate."""
     judge_selection: bool = False
     """The model decides which retrieved experience fits a request, and restates it."""
-    adapter: str = "direct"
-    """How selected experience is adapted for the current decision (``direct``,
-    ``strategy_synthesis``, ``contextual_grounding``, ``guidance_specialization``, or
+    adapter: str = "strategy_synthesis"
+    """How selected experience is adapted for the current decision (``strategy_synthesis`` by
+    default, or ``direct``, ``contextual_grounding``, ``guidance_specialization``,
     ``procedural_reconfiguration``)."""
     search_provider: str = "tavily"
     """Web search provider used on every session comparison (default: ``tavily``)."""
@@ -125,7 +125,7 @@ class UISettings(BaseModel):
     @field_validator("adapter", mode="before")
     @classmethod
     def _valid_adapter(cls, value: str | None) -> str:
-        name = ("" if value is None else str(value)).strip().lower() or "direct"
+        name = ("" if value is None else str(value)).strip().lower() or "strategy_synthesis"
         if name not in ADAPTER_NAMES:
             raise ValueError(
                 f"unknown adapter {name!r}; expected one of {', '.join(ADAPTER_NAMES)}"
