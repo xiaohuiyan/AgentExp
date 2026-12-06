@@ -720,15 +720,36 @@ function renderTrace(tr, g) {
      s.conflicts.length ? h("div", { class: "warn" }, t("trace.conflicts"), s.conflicts.map(([x, y]) => h("div", { class: "mono" }, `${x} ⟷ ${y}`))) : ""]));
 
   const ad = tr.adaptation;
+  const strategyBlock = ad.strategy ? h("div", { class: "item" },
+    h("div", {}, badge(t("trace.strategy"), "accent")),
+    ad.strategy.assessment ? h("div", { class: "text" }, ad.strategy.assessment) : "",
+    ad.strategy.steps && ad.strategy.steps.length ? [
+      h("div", { class: "sub" }, t("trace.strategyPlan")),
+      h("ol", { class: "plain-list" }, ad.strategy.steps.map((st) => h("li", {},
+        st.action,
+        st.basis && st.basis.length ? [" ", ...st.basis.map((b) => [badge(b, b === "context" ? "plain" : "accent"), " "])] : "",
+        st.check ? h("div", { class: "sub" }, `${t("trace.strategyCheck")}: ${st.check}`) : ""))),
+    ] : "",
+    ad.strategy.contingencies && ad.strategy.contingencies.length ? [
+      h("div", { class: "sub" }, t("trace.strategyContingencies")),
+      h("ul", { class: "plain-list" }, ad.strategy.contingencies.map((br) => h("li", {},
+        `${br.when} → ${br.action}`,
+        br.basis && br.basis.length ? [" ", ...br.basis.map((b) => [badge(b, b === "context" ? "plain" : "accent"), " "])] : ""))),
+    ] : "",
+    ad.strategy.constraints && ad.strategy.constraints.length ? [
+      h("div", { class: "sub" }, t("trace.strategyConstraints")),
+      h("ul", { class: "plain-list" }, ad.strategy.constraints.map((c) => h("li", {}, c))),
+    ] : "") : "";
   steps.push(step(++n, t("trace.adaptation"),
-    `${ad.adapter} · ${t("trace.suppliedN", { n: ad.items.length })} · ${ad.chars} / ${s.max_chars} ${t("trace.chars")}`,
-    ad.items.length ? table(["#", "id", t("trace.delivered"), t("trace.chars")],
+    [ad.adapter, ad.strategy ? t("trace.strategy") : "", t("trace.suppliedN", { n: ad.items.length }), `${ad.chars} / ${s.max_chars} ${t("trace.chars")}`].filter(Boolean).join(" · "),
+    [strategyBlock,
+     ad.items.length ? table(["#", "id", t("trace.delivered"), t("trace.chars")],
       ad.items.map((x, i) => h("tr", {},
         h("td", { class: "num" }, i + 1), h("td", {}, unitLink(x.unit_id)),
         h("td", {}, x.adapted ? badge(t("trace.adapted"), "accent") : x.condensed ? badge(t("compare.condensed"), "flag") : badge(t("trace.asIs"), "plain"),
           x.repeated ? badge(t("trace.repeated"), "plain") : ""),
         h("td", { class: "num" }, x.chars))))
-      : h("p", { class: "muted" }, ad.reason || t("compare.noGuidance"))));
+      : h("p", { class: "muted" }, ad.reason || t("compare.noGuidance"))], Boolean(ad.strategy)));
 
   const pts = q.points.length ? `${t("compare.points")}:\n${q.points.map((p) => `- ${p}`).join("\n")}\n\n` : "";
   steps.push(step(++n, t("trace.prompt"), `${tr.prompt.chars} ${t("trace.chars")}`,
@@ -2257,6 +2278,7 @@ function fillSettings() {
   $("#st-db").value = s.db;
   $("#st-judge").checked = s.judge_support;
   $("#st-judge-selection").checked = s.judge_selection;
+  $("#st-adapter").value = s.adapter || "direct";
   $("#st-search-provider").value = s.search_provider || "tavily";
   $("#st-search-results").value = s.search_max_results;
   $("#st-read-units").value = s.reading_max_units;
@@ -2278,6 +2300,14 @@ function renderSettings() {
   fillOptions($("#st-emb-provider"), data.embedder_providers, $("#st-emb-provider").value || data.settings.embedder_provider);
   const search = $("#st-search-provider");
   fillOptions(search, data.search_providers, search.options.length ? search.value : data.settings.search_provider || "tavily");
+  const adapterEl = $("#st-adapter");
+  if (adapterEl) {
+    const adapterNames = [...(data.adapters || ["direct", "strategy_synthesis"])];
+    const current = adapterEl.options.length ? adapterEl.value : (data.settings.adapter || "direct");
+    if (current && !adapterNames.includes(current)) adapterNames.push(current);
+    adapterEl.replaceChildren(...adapterNames.map((n) => h("option", { value: n }, t(`adapter.${n}`) === `adapter.${n}` ? n : t(`adapter.${n}`))));
+    adapterEl.value = current || adapterNames[0];
+  }
   const editable = data.editable;
   $("#st-readonly").classList.toggle("hidden", editable);
   document.querySelectorAll("#tab-settings input, #tab-settings select, #st-save, #st-reset, #st-reindex-btn")
@@ -2344,6 +2374,7 @@ function settingsBody(reindex = false) {
       embedder_base_url: $("#st-emb-url").value.trim(),
       judge_support: $("#st-judge").checked,
       judge_selection: $("#st-judge-selection").checked,
+      adapter: $("#st-adapter").value || "direct",
       search_provider: $("#st-search-provider").value,
       search_max_results: results >= 1 && results <= 10 ? results : 5,
       reading_max_units: within("#st-read-units", 100, data.settings.reading_max_units),

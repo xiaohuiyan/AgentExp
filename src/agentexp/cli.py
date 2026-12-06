@@ -505,6 +505,14 @@ def mcp(
             help="Let the --llm model decide which retrieved experience fits (one call each).",
         ),
     ] = False,
+    adapter: Annotated[
+        str,
+        typer.Option(
+            "--adapter",
+            help="Adaptation mode: direct, strategy_synthesis, contextual_grounding, "
+            "guidance_specialization, or procedural_reconfiguration.",
+        ),
+    ] = "direct",
     min_relevance: Annotated[
         float,
         typer.Option(
@@ -521,6 +529,7 @@ def mcp(
 ) -> None:
     """Serve the library to MCP clients over stdio."""
     from agentexp.integrations.mcp_server import create_server
+    from agentexp.utilization import adapter_from_name
 
     model = _llm(llm)
     selection: dict[str, object] = {}
@@ -528,10 +537,18 @@ def mcp(
         if model is None:
             raise typer.BadParameter("--judge needs --llm", param_hint="--judge")
         selection.update(judge=Judge(model, limit=3), max_units=8)
+    try:
+        chosen_adapter = adapter_from_name(adapter, model)
+    except ValueError as exc:
+        raise typer.BadParameter(str(exc), param_hint="--adapter") from exc
     if min_relevance:
         selection["min_relevance"] = min_relevance
     lib = ExperienceLibrary.open(
-        db, llm=model, embedder=_resolved(db, embedder), selector_options=selection
+        db,
+        llm=model,
+        embedder=_resolved(db, embedder),
+        adapter=chosen_adapter,
+        selector_options=selection,
     )
     create_server(lib, auto_maintain=not no_auto_maintain, background=background).run("stdio")
 
@@ -664,6 +681,14 @@ def ui(
             help="Let the model decide which retrieved experience fits (default: as saved).",
         ),
     ] = None,
+    adapter: Annotated[
+        str | None,
+        typer.Option(
+            "--adapter",
+            help="Adaptation mode: direct, strategy_synthesis, contextual_grounding, "
+            "guidance_specialization, or procedural_reconfiguration (default: as saved).",
+        ),
+    ] = None,
     host: Annotated[str, typer.Option(help="Interface to bind; keep it local.")] = "127.0.0.1",
     port: Annotated[int, typer.Option(help="Port to serve on.")] = 8765,
 ) -> None:
@@ -695,6 +720,7 @@ def ui(
         embedder or base.embedder_spec,
         judge_support=base.judge_support,
         judge_selection=base.judge_selection if judge is None else judge,
+        adapter=base.adapter if adapter is None else adapter,
         search_provider=base.search_provider,
         search_max_results=base.search_max_results,
         reading_max_units=base.reading_max_units,

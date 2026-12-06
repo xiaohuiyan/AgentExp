@@ -649,6 +649,7 @@ class ExperienceLibrary:
         next_action: str | None = None,
         episode_id: str | None = None,
         task_family: str | None = None,
+        adapter: Adapter | None = None,
     ) -> SituatedGuidance:
         """Supply situated guidance for the current decision, or none. Without a ``trigger``
         the call itself is the (manual) decision to consult."""
@@ -663,7 +664,13 @@ class ExperienceLibrary:
             trigger_label = f"{trigger.name}: {decision.reason}"
         query = Query.from_history(task, history, subgoal=subgoal, next_action=next_action)
         return self._consult(
-            query, context, trigger_label, len(history), episode_id, task_family
+            query,
+            context,
+            trigger_label,
+            len(history),
+            episode_id,
+            task_family,
+            adapter=adapter,
         ).guidance
 
     def consult_inspected(
@@ -686,10 +693,13 @@ class ExperienceLibrary:
         step: int,
         episode_id: str | None,
         task_family: str | None,
+        *,
+        adapter: Adapter | None = None,
     ) -> Inspection:
+        active_adapter = adapter or self.adapter
         with meter() as metered:
             candidates, selection = self._select(query, context, self.selector_options)
-            guidance = self.adapter.adapt(selection, query, context)
+            guidance = active_adapter.adapt(selection, query, context)
         if episode_id is not None:
             guidance = self._mark_repeated(guidance, episode_id)
         # A revised unit keeps its id and an adapted one reads differently in every task, so

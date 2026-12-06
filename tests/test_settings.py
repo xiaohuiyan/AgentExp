@@ -26,6 +26,7 @@ def test_settings_round_trip_through_yaml_without_secrets(tmp_path):
         embedder_provider="st",
         embedder_model="m",
         judge_support=True,
+        adapter="strategy_synthesis",
         search_provider="tavily",
         search_max_results=7,
         reading_max_units=20,
@@ -37,6 +38,7 @@ def test_settings_round_trip_through_yaml_without_secrets(tmp_path):
     doc = yaml.safe_load(text)
     assert doc["llm"] == {"provider": "anthropic", "model": "claude-x", "base_url": ""}
     assert doc["embedder"]["provider"] == "st" and doc["judge_support"] is True
+    assert doc["adapter"] == "strategy_synthesis"
     assert doc["search"] == {"provider": "tavily", "max_results": 7}
     assert doc["reading"] == {"max_units": 20, "max_windows": 60}
     assert "sk-" not in text and "api_key:" not in text.lower()
@@ -49,6 +51,7 @@ def test_yaml_fields_left_out_keep_their_defaults(tmp_path):
     loaded = load_settings(file)
     assert loaded.llm_spec == "glm:GLM-5.4@https://open.bigmodel.cn/api/coding/paas/v4"
     assert loaded.db == "agentexp.db" and loaded.embedder_provider == "auto"
+    assert loaded.adapter == "direct"
     assert loaded.search_provider == "tavily" and loaded.search_max_results == 5
     assert (loaded.reading_max_units, loaded.reading_max_windows) == (12, 20)
     # Legacy empty or 'none' search_provider migrates to tavily.

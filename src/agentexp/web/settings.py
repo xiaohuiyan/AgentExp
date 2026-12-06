@@ -29,6 +29,7 @@ from agentexp.llm.deepseek import DEEPSEEK_BASE_URL, DEFAULT_DEEPSEEK_MODEL
 from agentexp.llm.glm import DEFAULT_GLM_MODEL, GLM_CODING_BASE_URL
 from agentexp.llm.specs import AUTO
 from agentexp.search import SearchError, WebSearch, search_from_spec
+from agentexp.utilization import ADAPTER_NAMES, adapter_from_name
 from agentexp.web.agent import AnswerAgent
 
 CONFIG_ENV = "AGENTEXP_SETTINGS"
@@ -101,6 +102,10 @@ class UISettings(BaseModel):
     """Admission asks the model whether the cited segments support each candidate."""
     judge_selection: bool = False
     """The model decides which retrieved experience fits a request, and restates it."""
+    adapter: str = "direct"
+    """How selected experience is adapted for the current decision (``direct``,
+    ``strategy_synthesis``, ``contextual_grounding``, ``guidance_specialization``, or
+    ``procedural_reconfiguration``)."""
     search_provider: str = "tavily"
     """Web search provider used on every session comparison (default: ``tavily``)."""
     search_max_results: int = Field(default=5, ge=1, le=MAX_SEARCH_RESULTS)
@@ -116,6 +121,16 @@ class UISettings(BaseModel):
     def _default_search(cls, value: str | None) -> str:
         text = ("" if value is None else str(value)).strip()
         return "tavily" if not text or text.lower() == "none" else text
+
+    @field_validator("adapter", mode="before")
+    @classmethod
+    def _valid_adapter(cls, value: str | None) -> str:
+        name = ("" if value is None else str(value)).strip().lower() or "direct"
+        if name not in ADAPTER_NAMES:
+            raise ValueError(
+                f"unknown adapter {name!r}; expected one of {', '.join(ADAPTER_NAMES)}"
+            )
+        return name
 
     @field_validator("embedder_provider", mode="before")
     @classmethod
@@ -168,6 +183,11 @@ class UISettings(BaseModel):
             embedder_provider=embedder_name(library.embedder).split(":", 1)[0],
             judge_support=bool(getattr(policy, "judge_support", False)),
             judge_selection=library.selector_options.get("judge") is not None,
+            adapter=(
+                getattr(library.adapter, "name", "direct")
+                if getattr(library.adapter, "name", "direct") in ADAPTER_NAMES
+                else "direct"
+            ),
         )
 
     def opened(self) -> UISettings:
@@ -218,6 +238,7 @@ def to_document(settings: UISettings) -> dict[str, Any]:
         },
         "judge_support": settings.judge_support,
         "judge_selection": settings.judge_selection,
+        "adapter": settings.adapter,
         "search": {
             "provider": settings.search_provider,
             "max_results": settings.search_max_results,
@@ -251,6 +272,7 @@ def from_document(doc: Any) -> UISettings:
         "embedder_base_url": embedder.get("base_url"),
         "judge_support": doc.get("judge_support"),
         "judge_selection": doc.get("judge_selection"),
+        "adapter": doc.get("adapter"),
         "search_provider": search.get("provider"),
         "search_max_results": search.get("max_results"),
         "reading_max_units": reading.get("max_units"),
@@ -510,6 +532,7 @@ def default_factory(settings: UISettings, reindex: bool = False) -> tuple[Experi
             llm=llm,
             embedder=embedder,
             policy=MaintenancePolicy(judge_support=settings.judge_support),
+            adapter=adapter_from_name(settings.adapter, llm),
             selector_options=(
                 {"judge": Judge(llm, limit=3), "max_units": 8} if settings.judge_selection else {}
             ),
