@@ -34,7 +34,9 @@ APPLIED_NOTE = (
 )
 WITH_EXPERIENCE = (
     SYSTEM + "\n\n{guidance}\n\nApply that experience only where its conditions hold for this "
-    "task. " + APPLIED_NOTE
+    "task. Treat it as constraints and key points to integrate into a full, thorough answer—"
+    "do not omit concrete details, coverage, or relevant web search findings just to stay "
+    "within the experience items. " + APPLIED_NOTE
 )
 WITH_SOURCES = (
     "{sources}\n\nUse these results only where they bear on the task: they may be outdated or "

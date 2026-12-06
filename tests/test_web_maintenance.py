@@ -363,3 +363,63 @@ def test_distill_regions_propose_apply_and_rollback(client, lib):
     rb = client.post("/api/maintenance/distill/rollback", json={"region_id": region_id}).json()
     assert rb["rolled_back"] == region_id
     assert all(lib.get(uid).status == "admitted" for uid in reg_ids)
+
+
+def test_batch_admit_candidates(client, lib):
+    p1 = lib.create_project("Alpha")
+    p2 = lib.create_project("Beta")
+    traj = Trajectory(
+        task="Run tests in CI",
+        steps=[Step(action="pytest", observation="ok")],
+        outcome="success",
+    )
+    c1 = _add_unit(
+        lib,
+        text="Check pyproject.toml before installing missing packages.",
+        status="candidate",
+        trajectory=traj,
+    )
+    c2 = _add_unit(
+        lib,
+        text="Pin Ruff version in CI to avoid unexpected lint failures.",
+        status="candidate",
+        trajectory=traj,
+    )
+    c3 = _add_unit(
+        lib,
+        text="Use SQLite WAL mode when multiple readers access the store.",
+        status="candidate",
+        trajectory=traj,
+    )
+    lib.store.put_unit(c1.model_copy(update={"project": p1.id}))
+    lib.store.put_unit(c2.model_copy(update={"project": p1.id}))
+    lib.store.put_unit(c3.model_copy(update={"project": p2.id}))
+
+    # Admit only project Alpha in batches of 1
+    r1 = client.post(
+        "/api/maintenance/admit",
+        json={"project": p1.id, "batch_size": 1},
+    ).json()
+    assert r1["error"] is None
+    assert r1["total"] == 2
+    assert r1["processed"] == 2
+    assert r1["remaining"] == 0
+    assert r1["summary"].get("admit") == 2
+    assert lib.get(c1.id).status == "admitted"
+    assert lib.get(c2.id).status == "admitted"
+    assert lib.get(c3.id).status == "candidate"
+
+    # Admit remaining candidates across all projects
+    r2 = client.post("/api/maintenance/admit", json={"batch_size": 50}).json()
+    assert r2["error"] is None
+    assert r2["total"] == 1
+    assert r2["processed"] == 1
+    assert r2["remaining"] == 0
+    assert r2["summary"].get("admit") == 1
+    assert lib.get(c3.id).status == "admitted"
+
+    # Nothing left to admit
+    r3 = client.post("/api/maintenance/admit", json={}).json()
+    assert r3["total"] == 0
+    assert r3["processed"] == 0
+    assert r3["remaining"] == 0

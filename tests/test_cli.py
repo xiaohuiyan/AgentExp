@@ -234,3 +234,30 @@ def test_projects_scope_imported_skills(tmp_path):
         app, ["import-skills", str(tmp_path / "skills"), "--db", db, "--project", "nope"]
     )
     assert missing.exit_code != 0
+
+
+def test_cli_loads_dotenv_without_overriding_env(tmp_path, monkeypatch):
+    import os
+
+    db = tmp_path / "from_env.db"
+    (tmp_path / ".env").write_text(
+        f"AGENTEXP_DB='{db}'\n"
+        'export TEST_CLI_KEY="from-dotenv"  # inline comment\n'
+        "TEST_CLI_KEEP=from-dotenv\n",
+        encoding="utf-8",
+    )
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("AGENTEXP_NO_DOTENV", raising=False)
+    monkeypatch.delenv("AGENTEXP_DB", raising=False)
+    monkeypatch.delenv("TEST_CLI_KEY", raising=False)
+    monkeypatch.setenv("TEST_CLI_KEEP", "from-shell")
+
+    try:
+        out = invoke("init")
+        assert db.exists()
+        assert str(db.resolve()) in out
+        assert os.environ.get("TEST_CLI_KEY") == "from-dotenv"
+        assert os.environ.get("TEST_CLI_KEEP") == "from-shell"
+    finally:
+        os.environ.pop("AGENTEXP_DB", None)
+        os.environ.pop("TEST_CLI_KEY", None)
