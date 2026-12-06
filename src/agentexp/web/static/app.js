@@ -243,6 +243,7 @@ async function refreshStatus() {
         units.candidate ? badge(`${t("status.candidate")} ${units.candidate}`, "candidate") : "",
         units.deferred ? badge(`${t("status.deferred")} ${units.deferred}`, "deferred") : "")));
     $("#empty-banner").classList.toggle("hidden", (units.admitted || 0) > 0);
+    updateLibraryAdmitButton();
   } catch (err) {
     toast(err.message, true);
   }
@@ -1343,6 +1344,7 @@ function renderLibrary() {
   const rows = state.library || [];
   const countEl = $("#lib-count");
   if (countEl) countEl.textContent = state.library ? t("common.count", { n: rows.length }) : "";
+  updateLibraryAdmitButton();
   const el = $("#lib-table");
   if (!rows.length) return el.replaceChildren(h("tr", {}, h("td", { class: "muted" }, t("library.empty"))));
   const cols = ["status", "form", "guidance", "when", "reliability", "project"];
@@ -1363,6 +1365,64 @@ function renderLibrary() {
       h("td", { class: "num" }, fmt(u.reliability)),
       h("td", {}, u.project ? projectName(u.project) : h("span", { class: "muted" }, t("project.general")))))),
   );
+}
+
+function _pendingCandidateCount() {
+  const units = (state.status && state.status.stats && state.status.stats.units) || {};
+  const includeDeferred = $("#lib-status")?.value === "deferred";
+  const cands = units.candidate || 0;
+  const defs = includeDeferred ? (units.deferred || 0) : 0;
+  return cands + defs;
+}
+
+function updateLibraryAdmitButton() {
+  const btn = $("#lib-admit");
+  if (!btn) return;
+  const n = _pendingCandidateCount();
+  btn.classList.toggle("hidden", n <= 0);
+  btn.textContent = n > 0 ? t("library.admitCount", { n }) : t("library.admit");
+}
+
+async function admitCandidatesBatch() {
+  const btn = $("#lib-admit");
+  const n = _pendingCandidateCount();
+  if (n <= 0) return toast(t("library.admitEmpty"));
+  if (!window.confirm(t("library.admitConfirm", { n }))) return;
+  const project = $("#lib-project")?.value || null;
+  const include_deferred = $("#lib-status")?.value === "deferred";
+  btn.disabled = true;
+  try {
+    const res = await withProgress($("#lib-admit-progress"), (progress_id) =>
+      api("/api/maintenance/admit", {
+        project,
+        include_deferred,
+        batch_size: 50,
+        progress_id,
+      })
+    );
+    const s = res.summary || {};
+    const args = {
+      processed: res.processed,
+      total: res.total,
+      remaining: res.remaining,
+      admitted: s.admit || 0,
+      absorbed: s.absorb || 0,
+      deferred: s.defer || 0,
+      rejected: s.reject || 0,
+      error: res.error || "",
+    };
+    if (res.error) toast(t("library.admitPartial", args), true);
+    else if (res.total === 0) toast(t("library.admitEmpty"));
+    else toast(t("library.admitDone", args));
+    state.experience = null;
+    await refreshStatus();
+    await loadLibrary();
+  } catch (err) {
+    toast(`${t("error.generic")}: ${err.message}`, true);
+  } finally {
+    btn.disabled = false;
+    updateLibraryAdmitButton();
+  }
 }
 
 let lastDrawerTrigger = null;
@@ -2613,6 +2673,7 @@ function init() {
     $(`#${id}`).addEventListener("keydown", (e) => e.key === "Enter" && loadLibrary());
   }
   $("#lib-refresh").addEventListener("click", loadLibrary);
+  $("#lib-admit").addEventListener("click", admitCandidatesBatch);
   $("#xp-project").addEventListener("change", loadExperience);
   $("#xp-refresh").addEventListener("click", loadExperience);
   $("#q-review").addEventListener("click", reviewExperience);

@@ -19,6 +19,7 @@ def _no_embedding_keys(monkeypatch):
     for _, keys in AUTO_EMBEDDERS:
         for key in keys:
             monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("AGENTEXP_NO_DOTENV", "1")
 
 
 @pytest.fixture

@@ -141,6 +141,14 @@ class DistillRollbackIn(BaseModel):
     reason: str = "rolled back via maintenance UI"
 
 
+class AdmitBatchIn(BaseModel):
+    project: str | None = None
+    include_deferred: bool = False
+    batch_size: int = Field(default=50, ge=1, le=200)
+    limit: int | None = Field(default=None, ge=1)
+    progress_id: str | None = Field(default=None, max_length=64)
+
+
 # --- LLM structured outputs -----------------------------------------------------------
 
 
@@ -313,6 +321,59 @@ def register_maintenance_routes(
     respond: Callable[[Any], Any],
 ) -> None:
     from fastapi import HTTPException
+
+    # ==================================================================================
+    # 0. Batch Candidate Admission (候选经验批量入库)
+    # ==================================================================================
+
+    @app.post("/api/maintenance/admit")
+    def admit_candidates(body: AdmitBatchIn):
+        with tracked(body.progress_id) as report:
+            statuses = ["candidate", "deferred"] if body.include_deferred else ["candidate"]
+            with lock:
+                lib = rt.library
+                targets = _in_project(lib.units(status=statuses), body.project)
+                if body.limit is not None:
+                    targets = targets[: body.limit]
+                target_ids = [u.id for u in targets]
+
+            total = len(target_ids)
+            summary: dict[str, int] = {}
+            processed = 0
+            error: str | None = None
+            report("admit_batch", 0, total)
+
+            for i in range(0, total, body.batch_size):
+                chunk_ids = target_ids[i : i + body.batch_size]
+                try:
+                    with lock:
+                        lib = rt.library
+                        batch = [
+                            u
+                            for uid in chunk_ids
+                            if (u := lib.get(uid)) is not None and u.status in statuses
+                        ]
+                        if batch:
+                            plan = lib.maintain(batch, sweep=False)
+                            for op, count in plan.summary().items():
+                                summary[op] = summary.get(op, 0) + count
+                except Exception as exc:  # provider/network errors: keep committed batches
+                    error = str(exc)
+                    break
+                processed += len(chunk_ids)
+                report("admit_batch", processed, total)
+
+            with lock:
+                remaining = len(_in_project(rt.library.units(status=statuses), body.project))
+            return respond(
+                {
+                    "total": total,
+                    "processed": processed,
+                    "remaining": remaining,
+                    "summary": summary,
+                    "error": error,
+                }
+            )
 
     # ==================================================================================
     # 1. Deduplication (经验去重)

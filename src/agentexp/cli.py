@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import json
+import os
+import re
 import sys
 from pathlib import Path
 from typing import Annotated, Literal
 
 import typer
+from typer.core import TyperGroup
 
 from agentexp.io.trajectories import from_anthropic_messages, from_openai_messages
 from agentexp.library import ExperienceLibrary
@@ -17,9 +20,48 @@ from agentexp.maintenance import MaintenancePolicy
 from agentexp.model import Outcome, Review, Status, Trajectory
 from agentexp.utilization import Judge
 
+_ENV_ASSIGNMENT = re.compile(r"^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)$")
+
+
+def _unquote_env(text: str) -> str:
+    text = text.strip()
+    if text[:1] == "'":
+        return text[1:].partition("'")[0]
+    if text[:1] == '"':
+        quoted = re.match(r'"((?:\\.|[^"\\])*)"', text)
+        return re.sub(r"\\(.)", r"\1", quoted.group(1)) if quoted else text[1:]
+    return re.split(r"\s+#", text)[0].strip()
+
+
+def _load_dotenv(path: str | Path = ".env") -> list[str]:
+    """Load variables from a ``.env`` file into ``os.environ`` without overwriting variables
+    already set in the environment. Skipped when ``AGENTEXP_NO_DOTENV`` is set."""
+    if os.environ.get("AGENTEXP_NO_DOTENV"):
+        return []
+    try:
+        lines = Path(path).read_text(encoding="utf-8-sig").splitlines()
+    except (OSError, UnicodeDecodeError):
+        return []
+    found: dict[str, str] = {}
+    for line in lines:
+        match = _ENV_ASSIGNMENT.match(line)
+        if match:
+            found[match.group(1)] = _unquote_env(match.group(2))
+    loaded = [name for name, value in found.items() if value and not os.environ.get(name)]
+    os.environ.update({name: found[name] for name in loaded})
+    return loaded
+
+
+class _DotenvGroup(TyperGroup):
+    def make_context(self, info_name, args, parent=None, **extra):
+        _load_dotenv()
+        return super().make_context(info_name, args, parent=parent, **extra)
+
+
 app = typer.Typer(
     help="AgentExp: form, organize, utilize, and maintain experience for LLM agents.",
     no_args_is_help=True,
+    cls=_DotenvGroup,
 )
 
 Db = Annotated[str, typer.Option("--db", envvar="AGENTEXP_DB", help="Library file.")]
