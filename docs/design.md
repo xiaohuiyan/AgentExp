@@ -428,10 +428,10 @@ The four runtime questions of the survey are four steps:
    kept unit brings its `requires` dependencies as stored. **A failed judge supplies
    nothing**: unjudged guidance is the copy-paste reuse the judge exists to prevent.
 3. **Adaptation** — `Adapter.adapt(selection, query, context) -> SituatedGuidance`. Built-ins:
-   `DirectUse` (default; no rewriting, but it passes on a judge's restatement),
-   `ContextualGrounding`, `GuidanceSpecialization`, `ProceduralReconfiguration`,
-   `FeedbackRevision` for in-episode re-adaptation, and `StrategySynthesis` for situated
-   strategy generation. Every item-level rewrite, by the judge or an `_LLMAdapter`, is held to
+   `StrategySynthesis` (default when an LLM is configured) for situated strategy generation,
+   `DirectUse` (default without an LLM; no rewriting, passes on a judge's restatement),
+   `ContextualGrounding`, `GuidanceSpecialization`, `ProceduralReconfiguration`, and
+   `FeedbackRevision` for in-episode re-adaptation. Every item-level rewrite, by the judge or an `_LLMAdapter`, is held to
    three operations: remove what does not bear on the request, bind abstract references to
    entities the request already names, and reorder. It may not add sources, tools, commands,
    steps, parameters, entities, numbers, or conclusions, must keep the unit's checks and limits,
