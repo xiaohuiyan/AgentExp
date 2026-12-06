@@ -1,4 +1,7 @@
 import asyncio
+import json
+
+from helpers import EMBEDDER, admit, env_check_lesson
 
 from agentexp import ExperienceLibrary
 from agentexp.integrations.mcp_server import ExperienceTools, create_server
@@ -176,3 +179,28 @@ def test_revise_is_offered_only_with_a_model():
     names = {t.name for t in asyncio.run(create_server(lib).list_tools())}
     assert "exp_revise" in names
     assert "error" in ExperienceTools(lib).revise("use_missing", "wrong")
+
+
+def test_consult_supports_strategy_synthesis_adapter(store, repair_trajectory):
+    admit(store, env_check_lesson(repair_trajectory.id))
+    reply = json.dumps(
+        {
+            "assessment": "Missing yaml in current venv.",
+            "steps": [{"action": "Check pyproject.toml before installing.", "basis": ["E1"]}],
+            "contingencies": [
+                {"when": "offline", "action": "Use cached wheels.", "basis": ["context"]}
+            ],
+            "constraints": ["Do not modify unrelated dependencies."],
+        }
+    )
+    lib = ExperienceLibrary(store, llm=ScriptedLLM([reply]), embedder=EMBEDDER)
+    out = ExperienceTools(lib).consult(
+        "Make the inventory tests pass",
+        recent_steps=[{"action": "pytest", "error": "ModuleNotFoundError: No module named 'yaml'"}],
+        permissions=["read_env"],
+        adapter="strategy_synthesis",
+    )
+    assert out["adapter"] == "strategy_synthesis"
+    assert out["strategy"] is not None
+    assert out["strategy"]["steps"][0]["basis"] == ["[1]"]
+    assert "Synthesized strategy for the current situation" in out["guidance"]

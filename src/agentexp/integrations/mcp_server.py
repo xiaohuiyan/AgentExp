@@ -32,7 +32,7 @@ from agentexp.model import (
     Trajectory,
     new_id,
 )
-from agentexp.utilization import Context, SituatedGuidance, usage_counts
+from agentexp.utilization import Context, SituatedGuidance, adapter_from_name, usage_counts
 
 INSTRUCTIONS = """Experience library for this agent.
 - Call exp_consult at the start of a task, after an unexpected error, and before an action that
@@ -101,6 +101,7 @@ class ExperienceTools:
         facts: dict[str, bool | str] | None = None,
         task_family: str | None = None,
         episode_id: str | None = None,
+        adapter: str | None = None,
     ) -> dict[str, Any]:
         history = [Step(**s) for s in recent_steps or []]
         context = Context(
@@ -111,6 +112,7 @@ class ExperienceTools:
             task_family=task_family,
             project=self._project(project),
         )
+        override = adapter_from_name(adapter, self.library.llm) if adapter else None
         episode_id = episode_id or new_id("ep")
         g = self.library.utilize(
             task,
@@ -119,16 +121,19 @@ class ExperienceTools:
             subgoal=subgoal,
             next_action=next_action,
             episode_id=episode_id,
+            adapter=override,
         )
         self._remember(g, task, context)
         unit_ids = g.unit_ids()
         return {
             "decision": g.decision,
+            "adapter": g.adapter,
             "usage_id": g.usage_id,
             "episode_id": episode_id,
             "unit_ids": unit_ids,
             "item_map": {str(n): uid for n, uid in enumerate(unit_ids, 1)},
             "repeated_unit_ids": [i.unit_id for i in g.items if i.repeated],
+            "strategy": g.strategy.model_dump(mode="json") if g.strategy else None,
             "guidance": g.render() or "No applicable experience.",
             "reminders": g.render_reminders(),
             "reason": g.reason,
@@ -379,6 +384,7 @@ def create_server(
         facts: dict[str, bool | str] | None = None,
         task_family: str | None = None,
         episode_id: str | None = None,
+        adapter: str | None = None,
     ) -> dict[str, Any]:
         steps = [s.model_dump() for s in recent_steps or []]
         return tools.consult(
@@ -393,6 +399,7 @@ def create_server(
             facts,
             task_family,
             episode_id,
+            adapter,
         )
 
     @server.tool(

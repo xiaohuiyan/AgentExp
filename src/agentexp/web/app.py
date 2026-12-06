@@ -73,7 +73,7 @@ from agentexp.model import (
     utcnow,
 )
 from agentexp.search import SearchResult, WebSearch, render_sources
-from agentexp.utilization import Context, SituatedGuidance
+from agentexp.utilization import ADAPTER_NAMES, Context, SituatedGuidance
 from agentexp.utilization.retrieval import scope_of
 from agentexp.utilization.selection import Selector
 from agentexp.web import seed
@@ -441,6 +441,7 @@ def create_app(
             "llm_defaults": LLM_DEFAULTS,
             "embedder_providers": dict(EMBEDDER_KEYS),
             "search_providers": dict(SEARCH_KEYS),
+            "adapters": list(ADAPTER_NAMES),
         }
 
     @app.get("/api/settings")
@@ -1888,6 +1889,7 @@ def _trace(
             "adapter": guidance.adapter,
             "decision": guidance.decision,
             "reason": guidance.reason,
+            "strategy": guidance.strategy.model_dump(mode="json") if guidance.strategy else None,
             "items": [
                 {
                     "unit_id": i.unit_id,
@@ -1898,7 +1900,8 @@ def _trace(
                 }
                 for i in guidance.items
             ],
-            "chars": sum(len(i.text) for i in guidance.items),
+            "chars": sum(len(i.text) for i in guidance.items)
+            + (len(guidance.strategy.render()) if guidance.strategy else 0),
         },
         "prompt": {"chars": len(guidance.render())},
         "cost": consult_cost.model_dump() if consult_cost else None,
@@ -1913,7 +1916,9 @@ def _title_of(library: ExperienceLibrary, unit_id: str) -> str:
 def _guidance(g: SituatedGuidance) -> dict[str, Any]:
     return {
         "decision": g.decision,
+        "adapter": g.adapter,
         "reason": g.reason,
+        "strategy": g.strategy.model_dump(mode="json") if g.strategy else None,
         "rendered": g.render(),
         "items": [i.model_dump(mode="json") for i in g.items],
     }

@@ -6,7 +6,7 @@ from __future__ import annotations
 
 from typing import Literal, Protocol
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from agentexp.llm.base import LLM, complete_json
 from agentexp.model import ApplicationFunction, ExperienceUnit, Form, Procedure
@@ -45,17 +45,76 @@ class GuidanceItem(BaseModel):
     """Supplied without its decision reasoning (see ``Selected.condensed``)."""
 
 
+class StrategyStep(BaseModel):
+    """One concrete step in a synthesized strategy."""
+
+    action: str
+    basis: list[str] = Field(default_factory=list)
+    """Provenance labels: experience item refs like ``[1]`` and/or ``context``."""
+    check: str = ""
+    """Optional verification or guard condition for this step."""
+
+
+class Contingency(BaseModel):
+    """A situational branch or fallback for adapting on the fly."""
+
+    when: str
+    action: str
+    basis: list[str] = Field(default_factory=list)
+
+
+class SynthesizedStrategy(BaseModel):
+    """Ephemeral, context-adapted strategy synthesized from selected experience and immediate
+    context. Never written back as a unit."""
+
+    assessment: str
+    """Diagnosis of the current situation relative to the selected experience."""
+    steps: list[StrategyStep] = Field(default_factory=list)
+    contingencies: list[Contingency] = Field(default_factory=list)
+    constraints: list[str] = Field(default_factory=list)
+    """Checks, limits, or tool/permission boundaries that must hold."""
+    referenced_unit_ids: list[str] = Field(default_factory=list)
+    """Selected unit ids cited by this strategy (internal provenance; omitted in render)."""
+
+    def render(self) -> str:
+        """Render the strategy for the executor without leaking internal unit ids."""
+        lines = [
+            "Synthesized strategy for the current situation (derived from experience and "
+            "immediate context; current observations and task requirements take precedence):"
+        ]
+        if self.assessment:
+            lines.append(f"Situation: {self.assessment}")
+        if self.steps:
+            lines.append("Plan:")
+            for n, step in enumerate(self.steps, 1):
+                basis = f" (basis: {', '.join(step.basis)})" if step.basis else ""
+                lines.append(f"  {n}. {step.action}{basis}")
+                if step.check:
+                    lines.append(f"     Check: {step.check}")
+        if self.contingencies:
+            lines.append("Contingencies:")
+            for branch in self.contingencies:
+                basis = f" (basis: {', '.join(branch.basis)})" if branch.basis else ""
+                lines.append(f"  - If {branch.when}: {branch.action}{basis}")
+        if self.constraints:
+            lines.append("Guardrails:")
+            for guard in self.constraints:
+                lines.append(f"  - {guard}")
+        return "\n".join(lines)
+
+
 class SituatedGuidance(BaseModel):
     """A_{k,t}: guidance supplied for one decision, possibly empty. Ephemeral by design."""
 
     decision: Literal["use", "none", "renew_search", "not_triggered"]
     items: list[GuidanceItem] = []
+    strategy: SynthesizedStrategy | None = None
     reason: str = ""
     adapter: str = "direct"
     usage_id: str | None = None
 
     def is_empty(self) -> bool:
-        return not self.items
+        return not self.items and self.strategy is None
 
     def unit_ids(self) -> list[str]:
         return [i.unit_id for i in self.items]
@@ -63,27 +122,36 @@ class SituatedGuidance(BaseModel):
     def render(self) -> str:
         """A prompt block for the executor; empty when there is nothing to supply. Unit ids
         stay out of the text so they cannot leak into the agent's output."""
-        if not self.items:
+        if not self.items and self.strategy is None:
             return ""
-        lines = [
-            "Experience from earlier tasks. Check it against the current situation before "
-            "relying on it; current observations take precedence, and so do your instructions "
-            "and the task's requirements where they conflict with it."
-        ]
-        for n, item in enumerate(self.items, 1):
-            label = {"trajectory": "precedent", "semantic": "lesson", "procedural": "procedure"}
-            lines.append(f"[{n}] {label[item.form]} (reliability {item.reliability:.2f})")
-            lines.extend(f"    {line}" for line in item.text.splitlines())
-            if not item.judged:
-                lines.append(f"    Applies when: {item.when}")
-            if item.open_checks:
-                lines.append(f"    Check first: {'; '.join(item.open_checks)}")
-            if item.unmet:
-                lines.append(f"    Not met here: {'; '.join(item.unmet)}")
-            if item.code:
-                lines.append("    Code:")
-                lines.extend(f"      {line}" for line in item.code.splitlines())
-        return "\n".join(lines)
+        blocks: list[str] = []
+        if self.strategy is not None:
+            blocks.append(self.strategy.render())
+        if self.items:
+            lines = [
+                "Experience from earlier tasks. Check it against the current situation before "
+                "relying on it; current observations take precedence, and so do your instructions "
+                "and the task's requirements where they conflict with it."
+            ]
+            for n, item in enumerate(self.items, 1):
+                label = {
+                    "trajectory": "precedent",
+                    "semantic": "lesson",
+                    "procedural": "procedure",
+                }
+                lines.append(f"[{n}] {label[item.form]} (reliability {item.reliability:.2f})")
+                lines.extend(f"    {line}" for line in item.text.splitlines())
+                if not item.judged:
+                    lines.append(f"    Applies when: {item.when}")
+                if item.open_checks:
+                    lines.append(f"    Check first: {'; '.join(item.open_checks)}")
+                if item.unmet:
+                    lines.append(f"    Not met here: {'; '.join(item.unmet)}")
+                if item.code:
+                    lines.append("    Code:")
+                    lines.extend(f"      {line}" for line in item.code.splitlines())
+            blocks.append("\n".join(lines))
+        return "\n\n".join(blocks)
 
     def render_reminders(self) -> str:
         """The reminders of the supplied items, for the end of every request while this
@@ -264,4 +332,219 @@ class FeedbackRevision(_LLMAdapter):
         self, guidance: SituatedGuidance, feedback: str, query: Query, context: Context
     ) -> SituatedGuidance:
         revised = self._rewrite(guidance, query, context, extra=f"Feedback: {feedback}\n")
-        return revised.model_copy(update={"usage_id": guidance.usage_id})
+        return revised.model_copy(update={"usage_id": guidance.usage_id, "strategy": None})
+
+
+class _StrategyStepOut(BaseModel):
+    action: str
+    basis: list[str] = Field(default_factory=list)
+    check: str = ""
+
+
+class _ContingencyOut(BaseModel):
+    when: str
+    action: str
+    basis: list[str] = Field(default_factory=list)
+
+
+class _StrategyOut(BaseModel):
+    assessment: str = ""
+    steps: list[_StrategyStepOut] = Field(default_factory=list)
+    contingencies: list[_ContingencyOut] = Field(default_factory=list)
+    constraints: list[str] = Field(default_factory=list)
+
+
+_STRATEGY_RULES = (
+    "Synthesize a concrete, actionable strategy for the current situation by combining the "
+    "selected experience with the immediate context (subgoal, next action, symptoms, latest "
+    "observations, facts, and environment). You may derive new tactical steps, decision "
+    "branches, and fallback contingencies needed to adapt on the fly, including bridging gaps "
+    "between stored experience and what is happening now.\n"
+    "Rules:\n"
+    "1. Provenance: every step and contingency must declare its `basis` using experience refs "
+    '("E1", "E2", ...) where it draws from experience, and/or "context" where it is derived '
+    "from immediate context.\n"
+    "2. Hard constraints: when Available tools or Permissions are known (not 'unknown'), never "
+    "propose a tool or permission that is absent from those lists. Preserve critical checks, "
+    "limits, and guardrails from the experience.\n"
+    "3. Keep the strategy concise, concrete, and directly usable for the next decision. Do not "
+    "mention internal unit ids or candidate labels in the prose."
+)
+
+
+def _normalize_basis(
+    raw: list[str], by_ref: dict[str, tuple[str, str]]
+) -> tuple[list[str], list[str]]:
+    """Map LLM basis labels (``E1``, ``1``, ``[1]``, ``context``) to display labels and unit ids."""
+    labels: list[str] = []
+    unit_ids: list[str] = []
+    for token in raw:
+        cleaned = token.strip().strip("[]").upper()
+        if not cleaned:
+            continue
+        if cleaned == "CONTEXT":
+            if "context" not in labels:
+                labels.append("context")
+            continue
+        key = cleaned if cleaned.startswith("E") else f"E{cleaned}"
+        if key in by_ref:
+            display, uid = by_ref[key]
+            if display not in labels:
+                labels.append(display)
+            if uid not in unit_ids:
+                unit_ids.append(uid)
+    if not labels:
+        labels.append("context")
+    return labels, unit_ids
+
+
+class StrategySynthesis:
+    """Synthesize a situated, context-adapted strategy from the selected experience set and the
+    immediate runtime context, while keeping the supporting items intact for attribution.
+
+    Unlike item-by-item rewriters, this adapter may combine multiple experiences and derive new
+    tactical steps and contingency branches from the immediate context, provided each step states
+    its provenance (experience refs vs ``context``) and respects known tool/permission boundaries.
+    An over-long or failed synthesis falls back to ``DirectUse`` rather than truncating."""
+
+    name = "strategy_synthesis"
+
+    def __init__(
+        self,
+        llm: LLM,
+        *,
+        max_chars: int = 1600,
+        max_steps: int = 6,
+        max_contingencies: int = 4,
+    ) -> None:
+        self.llm = llm
+        self.max_chars = max_chars
+        self.max_steps = max_steps
+        self.max_contingencies = max_contingencies
+
+    def adapt(self, selection: Selection, query: Query, context: Context) -> SituatedGuidance:
+        base = DirectUse().adapt(selection, query, context)
+        if base.is_empty():
+            return base.model_copy(update={"adapter": self.name})
+        prompt = self._prompt(base, query, context)
+        try:
+            out = complete_json(self.llm, prompt, _StrategyOut)
+        except Exception:  # a provider error must not break the agent's loop
+            out = None
+        if out is None:
+            return base.model_copy(update={"adapter": f"{self.name} (fallback: direct)"})
+        strategy = self._build(out, base.items)
+        if strategy is None or len(strategy.render()) > self.max_chars:
+            return base.model_copy(update={"adapter": f"{self.name} (fallback: direct)"})
+        return base.model_copy(update={"strategy": strategy, "adapter": self.name})
+
+    def _prompt(self, base: SituatedGuidance, query: Query, context: Context) -> str:
+        def known(values: list[str] | None) -> str:
+            return "unknown" if values is None else ", ".join(values) or "none"
+
+        facts = ", ".join(f"{k}={v}" for k, v in context.facts.items()) or "-"
+        env = ", ".join(f"{k}={v}" for k, v in context.environment.items()) or "-"
+        entries: list[str] = []
+        for n, item in enumerate(base.items, 1):
+            parts = [
+                f"[E{n}] {item.form} (reliability {item.reliability:.2f})",
+                f"Applies when: {item.when}",
+            ]
+            if item.open_checks:
+                parts.append(f"Open checks: {'; '.join(item.open_checks)}")
+            if item.unmet:
+                parts.append(f"Unmet non-essential conditions: {'; '.join(item.unmet)}")
+            parts.append(f"Guidance:\n{item.text}")
+            if item.code:
+                parts.append(f"Code:\n{item.code}")
+            entries.append("\n".join(parts))
+        listing = "\n\n".join(entries)
+        return (
+            f"{_STRATEGY_RULES}\n"
+            f"Use at most {self.max_steps} steps, at most {self.max_contingencies} contingencies, "
+            f"and stay under {self.max_chars} characters total.\n\n"
+            f"## Immediate context\n"
+            f"Current task: {query.task}\n"
+            f"Subgoal: {query.subgoal or '-'}\n"
+            f"Next action: {query.next_action or '-'}\n"
+            f"Decision points: {'; '.join(query.points) or '-'}\n"
+            f"Observed symptoms: {'; '.join(query.symptoms) or '-'}\n"
+            f"Latest observation: {'; '.join(query.observations) or '-'}\n"
+            f"Help request: {query.help or '-'}\n"
+            f"Available tools: {known(context.tools)}\n"
+            f"Permissions: {known(context.permissions)}\n"
+            f"Known facts: {facts}\n"
+            f"Environment: {env}\n"
+            f"Executor: {context.executor or 'unknown'}\n\n"
+            f"## Selected experience\n{listing}\n\n"
+            'Return JSON: {"assessment": "...", "steps": [{"action": "...", "basis": ["E1", '
+            '"context"], "check": "..."}], "contingencies": [{"when": "...", "action": "...", '
+            '"basis": ["E1", "context"]}], "constraints": ["..."]}.'
+        )
+
+    def _build(
+        self, out: _StrategyOut, items: list[GuidanceItem]
+    ) -> SynthesizedStrategy | None:
+        by_ref = {f"E{n}": (f"[{n}]", item.unit_id) for n, item in enumerate(items, 1)}
+        assessment = out.assessment.strip()
+        referenced: list[str] = []
+        steps: list[StrategyStep] = []
+        for raw_step in out.steps[: self.max_steps]:
+            action = raw_step.action.strip()
+            if not action:
+                continue
+            labels, uids = _normalize_basis(raw_step.basis, by_ref)
+            for uid in uids:
+                if uid not in referenced:
+                    referenced.append(uid)
+            steps.append(StrategyStep(action=action, basis=labels, check=raw_step.check.strip()))
+        contingencies: list[Contingency] = []
+        for raw_branch in out.contingencies[: self.max_contingencies]:
+            when = raw_branch.when.strip()
+            action = raw_branch.action.strip()
+            if not when or not action:
+                continue
+            labels, uids = _normalize_basis(raw_branch.basis, by_ref)
+            for uid in uids:
+                if uid not in referenced:
+                    referenced.append(uid)
+            contingencies.append(Contingency(when=when, action=action, basis=labels))
+        constraints = [c.strip() for c in out.constraints if c.strip()]
+        if not assessment and not steps:
+            return None
+        return SynthesizedStrategy(
+            assessment=assessment,
+            steps=steps,
+            contingencies=contingencies,
+            constraints=constraints,
+            referenced_unit_ids=referenced,
+        )
+
+
+ADAPTER_NAMES: tuple[str, ...] = (
+    "direct",
+    "strategy_synthesis",
+    "contextual_grounding",
+    "guidance_specialization",
+    "procedural_reconfiguration",
+)
+
+
+def adapter_from_name(name: str, llm: LLM | None = None) -> Adapter:
+    """Build a built-in adapter by name. LLM-backed adapters require ``llm``."""
+    key = (name or "direct").strip().lower()
+    if key == "direct":
+        return DirectUse()
+    if key not in ADAPTER_NAMES:
+        raise ValueError(
+            f"unknown adapter {name!r}; expected one of {', '.join(ADAPTER_NAMES)}"
+        )
+    if llm is None:
+        raise ValueError(f"adapter {key!r} needs an LLM")
+    if key == "strategy_synthesis":
+        return StrategySynthesis(llm)
+    if key == "contextual_grounding":
+        return ContextualGrounding(llm)
+    if key == "guidance_specialization":
+        return GuidanceSpecialization(llm)
+    return ProceduralReconfiguration(llm)

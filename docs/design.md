@@ -427,20 +427,25 @@ The four runtime questions of the survey are four steps:
    by default; see adaptation). A
    kept unit brings its `requires` dependencies as stored. **A failed judge supplies
    nothing**: unjudged guidance is the copy-paste reuse the judge exists to prevent.
-3. **Adaptation** — `Adapter.adapt(selection, context) -> SituatedGuidance`. Built-ins:
+3. **Adaptation** — `Adapter.adapt(selection, query, context) -> SituatedGuidance`. Built-ins:
    `DirectUse` (default; no rewriting, but it passes on a judge's restatement),
-   `ContextualGrounding`, `GuidanceSpecialization`, `ProceduralReconfiguration`, and
-   `FeedbackRevision` for in-episode re-adaptation. Every rewrite, by the judge or an adapter,
-   is held to three operations: remove what does not bear on the request, bind abstract
-   references to entities the request already names, and reorder. It may not add sources,
-   tools, commands, steps, parameters, entities, numbers, or conclusions, must keep the unit's
-   checks and limits, and does not copy conditions into the text; unconstrained rewrites were
-   observed to add sources and steps of their own. A rewrite over its length limit is
-   discarded, not cut, because a cut can lose a check. This leaves out the survey's step
-   insertion, assembly of a procedure from several, and merging of several experiences into
-   one. Only a rewrite's length is checked mechanically. `revise()` re-adapts after feedback,
-   records what the agent then read and what it cost on the usage event, and after
-   `max_revisions` supplies nothing.
+   `ContextualGrounding`, `GuidanceSpecialization`, `ProceduralReconfiguration`,
+   `FeedbackRevision` for in-episode re-adaptation, and `StrategySynthesis` for situated
+   strategy generation. Every item-level rewrite, by the judge or an `_LLMAdapter`, is held to
+   three operations: remove what does not bear on the request, bind abstract references to
+   entities the request already names, and reorder. It may not add sources, tools, commands,
+   steps, parameters, entities, numbers, or conclusions, must keep the unit's checks and limits,
+   and does not copy conditions into the text; unconstrained rewrites were observed to add
+   sources and steps of their own. A rewrite over its length limit is discarded, not cut,
+   because a cut can lose a check. `StrategySynthesis` instead combines the selected set with
+   the immediate runtime context (`Query` and `Context`) into an ephemeral `SynthesizedStrategy`
+   (situation assessment, concrete steps, contingency branches, and guardrails) while keeping
+   the supporting `items` intact for attribution: it may derive new tactical steps and fallback
+   branches from the immediate context, provided every step and branch states its provenance
+   (experience item refs vs `context`) and respects known tool and permission constraints in
+   `Context`; over-long or failed synthesis falls back to `DirectUse` rather than truncating.
+   `revise()` re-adapts after feedback, clears any stale strategy, records what the agent then
+   read and what it cost on the usage event, and after `max_revisions` supplies nothing.
 4. **Application** — `SituatedGuidance` records the intended application function
    (interpretation, generation, decision, procedure reuse, evaluation), renders a prompt block
    (without unit ids, which would leak into the agent's output), lists open checks, and

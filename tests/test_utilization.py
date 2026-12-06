@@ -1,5 +1,6 @@
 import json
 
+import pytest
 from helpers import EMBEDDER, admit, env_check_lesson, install_procedure
 
 from agentexp import ExperienceLibrary
@@ -25,6 +26,7 @@ from agentexp.utilization import (
     Context,
     DirectUse,
     ErrorTrigger,
+    FeedbackRevision,
     GuidanceSpecialization,
     Judge,
     LoopTrigger,
@@ -32,8 +34,10 @@ from agentexp.utilization import (
     Query,
     Retriever,
     Selector,
+    StrategySynthesis,
     TaskStartTrigger,
     TriggerState,
+    adapter_from_name,
     utility,
 )
 from agentexp.utilization.selection import gain_weight
@@ -304,6 +308,131 @@ def test_llm_adapter_keeps_the_stored_text_for_an_over_long_rewrite(store, repai
     guidance = GuidanceSpecialization(llm, max_chars=50).adapt(selection, IMPORT_QUERY, Context())
     assert not guidance.items[0].adapted
     assert "Do not add sources, tools, commands" in llm.calls[0].prompt
+
+
+def test_strategy_synthesis_combines_experience_with_immediate_context(store, repair_trajectory):
+    check = admit(store, env_check_lesson(repair_trajectory.id))
+    proc = admit(store, install_procedure(repair_trajectory.id))
+    query = Query(
+        task="Make the failing tests of the inventory service pass",
+        subgoal="Resolve yaml import error without touching prod lockfile",
+        next_action="run pytest tests/test_inventory.py",
+        symptoms=["ModuleNotFoundError: No module named 'yaml'"],
+        observations=["virtualenv is .venv and network is offline"],
+    )
+    context = Context(
+        tools=["pytest", "uv"],
+        permissions=["read_env", "write_env"],
+        facts={"offline": True},
+        environment={"venv": ".venv"},
+    )
+    pool = Retriever(store, EMBEDDER).retrieve(query)
+    selection = Selector(store).select(pool, context)
+    reply = json.dumps(
+        {
+            "assessment": "Offline venv is missing pyyaml; verify declaration before installing.",
+            "steps": [
+                {
+                    "action": "Inspect pyproject.toml and .venv with uv pip list.",
+                    "basis": ["E1", "context"],
+                    "check": "Confirm pyyaml is declared in pyproject.toml.",
+                },
+                {
+                    "action": "Install pyyaml from the local cache using uv without network.",
+                    "basis": ["E2", "context"],
+                    "check": "Re-run pytest tests/test_inventory.py.",
+                },
+            ],
+            "contingencies": [
+                {
+                    "when": "local wheel cache lacks pyyaml",
+                    "action": "Stop and report offline dependency blocker instead of editing code.",
+                    "basis": ["context"],
+                }
+            ],
+            "constraints": ["Use only pytest and uv; do not assume pip or network access."],
+        }
+    )
+    before = len(store.list_units())
+    llm = ScriptedLLM([reply])
+    guidance = StrategySynthesis(llm).adapt(selection, query, context)
+
+    assert guidance.adapter == "strategy_synthesis"
+    assert guidance.strategy is not None
+    assert len(store.list_units()) == before  # invariant 3: ephemeral
+    assert set(guidance.unit_ids()) == {check.id, proc.id}
+    assert guidance.strategy.steps[0].basis == ["[1]", "context"]
+    assert guidance.strategy.contingencies[0].basis == ["context"]
+    assert len(guidance.strategy.referenced_unit_ids) == 2
+
+    prompt = llm.calls[0].prompt
+    assert "Resolve yaml import error without touching prod lockfile" in prompt
+    assert "run pytest tests/test_inventory.py" in prompt
+    assert "offline=True" in prompt
+    assert "pytest, uv" in prompt
+
+    rendered = guidance.render()
+    assert "Synthesized strategy for the current situation" in rendered
+    assert "Plan:" in rendered
+    assert "Contingencies:" in rendered
+    assert "Guardrails:" in rendered
+    assert check.id not in rendered and proc.id not in rendered
+
+
+def test_strategy_synthesis_falls_back_on_error_or_overflow(store, repair_trajectory):
+    admit(store, env_check_lesson(repair_trajectory.id))
+    pool = Retriever(store, EMBEDDER).retrieve(IMPORT_QUERY)
+    selection = Selector(store).select(pool, Context(permissions=["read_env"]))
+
+    failed = StrategySynthesis(ScriptedLLM([])).adapt(selection, IMPORT_QUERY, Context())
+    assert failed.strategy is None and "fallback: direct" in failed.adapter and failed.items
+
+    oversized_reply = json.dumps(
+        {
+            "assessment": "A" * 200,
+            "steps": [{"action": "B" * 200, "basis": ["E1"]}],
+        }
+    )
+    oversized = StrategySynthesis(ScriptedLLM([oversized_reply]), max_chars=100).adapt(
+        selection, IMPORT_QUERY, Context()
+    )
+    assert oversized.strategy is None and "fallback: direct" in oversized.adapter
+
+
+def test_feedback_revision_clears_stale_strategy(store, repair_trajectory):
+    check = admit(store, env_check_lesson(repair_trajectory.id))
+    pool = Retriever(store, EMBEDDER).retrieve(IMPORT_QUERY)
+    selection = Selector(store).select(pool, Context(permissions=["read_env"]))
+    synth_reply = json.dumps(
+        {
+            "assessment": "Initial plan.",
+            "steps": [{"action": "Check pyproject.toml.", "basis": ["E1"]}],
+        }
+    )
+    guidance = StrategySynthesis(ScriptedLLM([synth_reply])).adapt(
+        selection, IMPORT_QUERY, Context()
+    )
+    assert guidance.strategy is not None
+
+    rev_reply = json.dumps(
+        {"items": [{"unit_id": check.id, "text": "Check requirements.txt instead."}]}
+    )
+    revised = FeedbackRevision(ScriptedLLM([rev_reply])).revise(
+        guidance, "This repo uses requirements.txt, not pyproject.toml.", IMPORT_QUERY, Context()
+    )
+    assert revised.strategy is None
+    assert revised.items[0].text == "Check requirements.txt instead."
+
+
+def test_adapter_from_name_resolves_and_validates():
+    llm = ScriptedLLM([])
+    assert adapter_from_name("direct").name == "direct"
+    assert adapter_from_name("strategy_synthesis", llm).name == "strategy_synthesis"
+    assert adapter_from_name("contextual_grounding", llm).name == "contextual_grounding"
+    with pytest.raises(ValueError, match="needs an LLM"):
+        adapter_from_name("strategy_synthesis")
+    with pytest.raises(ValueError, match="unknown adapter"):
+        adapter_from_name("nonexistent", llm)
 
 
 # --- judged selection -------------------------------------------------------------------------

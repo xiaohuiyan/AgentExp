@@ -2,14 +2,20 @@
 selection (retrieval, then filtering and set construction), adaptation, and application."""
 
 from agentexp.utilization.adaptation import (
+    ADAPTER_NAMES,
     Adapter,
     ContextualGrounding,
+    Contingency,
     DirectUse,
     FeedbackRevision,
     GuidanceItem,
     GuidanceSpecialization,
     ProceduralReconfiguration,
     SituatedGuidance,
+    StrategyStep,
+    StrategySynthesis,
+    SynthesizedStrategy,
+    adapter_from_name,
 )
 from agentexp.utilization.context import Context, Query
 from agentexp.utilization.judge import Judge
@@ -52,6 +58,7 @@ from agentexp.utilization.usage import (
 )
 
 __all__ = [
+    "ADAPTER_NAMES",
     "SCOPE_WEIGHTS",
     "Scope",
     "scope_of",
@@ -64,6 +71,7 @@ __all__ = [
     "ConditionCheck",
     "Context",
     "ContextualGrounding",
+    "Contingency",
     "DirectUse",
     "ErrorTrigger",
     "EveryStepTrigger",
@@ -81,6 +89,9 @@ __all__ = [
     "Selection",
     "Selector",
     "SituatedGuidance",
+    "StrategyStep",
+    "StrategySynthesis",
+    "SynthesizedStrategy",
     "TaskStartTrigger",
     "Trigger",
     "TriggerDecision",
@@ -88,6 +99,7 @@ __all__ = [
     "StratumGain",
     "UtilityEstimate",
     "UtilityGain",
+    "adapter_from_name",
     "default_trigger",
     "usage_counts",
     "utility",
