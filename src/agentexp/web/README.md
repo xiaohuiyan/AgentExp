@@ -1,11 +1,10 @@
 # AgentExp Web UI
 
 A local web interface for watching the experience lifecycle work: formation, storage, indexing,
-retrieval, and utilization. Its main page puts one task side by side, answered by a real model
-**without** experience (left) and **with** situated guidance from the library (right). With web
-search turned on, a third answer uses the guidance **and** web search results (Tavily), so you
-can see what each source adds. You can then judge the answers and let the library learn from
-the run.
+retrieval, and utilization. Its main page runs one shared web search (Tavily) and puts the task
+side by side, answered by a real model with **web search only** (left) and with **situated
+guidance from the library + web search** (right). You can then judge the answers and let the
+library learn from the run.
 
 The backend is FastAPI. The frontend is a static single page shipped inside the package (no Node
 build, no CDN), so it works offline apart from the model calls. The interface is available in
@@ -17,6 +16,7 @@ Chinese and English.
 pip install "agentexp[ui]"            # fastapi + uvicorn; or: uv sync --extra all
 
 export ZHIPUAI_API_KEY=...             # Zhipu GLM Coding Plan key
+export TAVILY_API_KEY=...              # Tavily web search key (or enter on the Settings page)
 agentexp ui --db demo.db               # model defaults to glm (GLM-5.4)
 # AgentExp UI on http://127.0.0.1:8765  (library demo.db, model glm:GLM-5.4)
 ```
@@ -51,7 +51,7 @@ embedder:
 judge_support: false
 judge_selection: false   # the model decides which retrieved experience fits (`ui --judge`)
 search:
-  provider: ''          # '' (off) or tavily
+  provider: tavily      # required for session comparisons
   max_results: 5
 reading:                # learning from a document or skill
   max_units: 12         # at most this many candidates per document (1–100)
@@ -126,9 +126,11 @@ stored in the library, so they survive a reload and can be judged and learned fr
 1. **Compare** (the main page) is a conversation thread with a composer at the bottom.
    - Type a task and press Enter (Shift+Enter for a new line). Example tasks are offered on an
      empty thread.
-   - Each turn shows the task, then a collapsible *Consulted the library* step with the funnel
-     *retrieved → selected → supplied* and the consultation's trace, one numbered step each
-     (`right.trace` in `/api/compare`, kept with the session turn):
+   - Each turn runs one shared web search (`search` in `/api/compare`), shown in a collapsible
+     *Web search* step with the query and numbered reference pages `[1]..[n]`, followed by a
+     collapsible *Consulted the library* step with the funnel *retrieved → selected → supplied*
+     and the consultation's trace, one numbered step each (`right.trace` in `/api/compare`,
+     kept with the session turn):
      1. *Trigger*: why the library was consulted (a single-turn answer: manually, at task start).
      2. *Decision points* (staged only): the points the model named, with their cost.
      3. *Query*: the task, the points, and the project scope it ranks by.
@@ -145,24 +147,22 @@ stored in the library, so they survive a reload and can be judged and learned fr
 
      Turns stored before the trace existed show the earlier view: supplied units, prompt text,
      and excluded candidates.
-   - The two answers sit side by side, without and with experience, with time and tokens.
-     Mark each 👍/👎 with feedback, or **auto-judge** with the model.
+   - The two answers sit side by side (**Web search only** vs. **Experience + web search**),
+     both citing the same `[n]` search results, with time and tokens. Mark each 👍/👎 with
+     feedback, or **auto-judge** with the model. If `TAVILY_API_KEY` is missing or the search
+     fails, the comparison stops with an error rather than falling back to unsearched answers.
    - **Staged** (composer toggle, `staged` in `/api/compare`): the model first names the
-     decisions the task turns on, experience is searched by them (`Query.points`), and the
-     answer with experience is checked against the supplied guidance and revised where it
-     misses or contradicts an item (`AnswerAgent.analyze`, `answer_checked`; two more model
-     calls, counted in that answer's cost). The decision points are shown above the prompt
-     text, with whether the check changed the answer.
+     decisions the task turns on (in parallel with the web search), experience is searched by
+     them (`Query.points`), and the answer with experience + web search is checked against the
+     supplied guidance and revised where it misses or contradicts an item (`AnswerAgent.analyze`,
+     `answer_checked`; two more model calls, counted in that answer's cost). The decision points
+     are shown above the prompt text, with whether the check changed the answer.
    - An answer given experience ends with an `Experience applied:` line naming the numbered
      items it relied on; the line is cut from the answer, mapped to unit ids, and recorded as
      the applied set when the answer is judged. Without that line every supplied unit counts.
-   - With web search on (Settings), a third answer, *Experience + web search*, is given the
-     same guidance plus the search results; under it, the query and the numbered pages it can
-     cite as [n]. If the search fails, that column shows the error and no answer. It can be
-     judged like the others but is not learned from (see below).
-   - **Learn** stores both runs as trajectories, forms candidates, and runs
-     admission on them. The task family is suggested from the supplied units, and admission
-     can be skipped so the new units wait as candidates.
+   - **Learn** stores the judged runs as two-step trajectories (`search` + `answer`), forms
+     candidates, and runs admission on them. The task family is suggested from the supplied
+     units, and admission can be skipped so the new units wait as candidates.
    - When a person and the model disagree on the same answer, the turn flags it and unchecks
      admission.
    - Earlier turns stay in the thread; the session is listed under its project in the
@@ -257,9 +257,9 @@ stored in the library, so they survive a reload and can be judged and learned fr
      short call and shows the reply or the provider's error.
    - **Embedder**: provider, model name, base URL, and API key. A library indexed with another
      embedder is not opened silently: the page offers to rebuild the index with the new one.
-   - **Web search**: off, or Tavily, with the number of results (1-10) and its API key
-     (`TAVILY_API_KEY`). `agentexp ui` starts with search off, with a warning, if the key is
-     missing.
+   - **Web search**: Tavily (required for session comparisons), with the number of results
+     (1-10) and its API key (`TAVILY_API_KEY`). `agentexp ui` still starts with a warning if
+     the key is missing so you can enter and save it here.
    - *Save and apply* opens the library and model and switches the whole app to them. If
      anything fails, the app keeps serving what it had. Comparisons of the previous setup are
      cleared; a running batch evaluation finishes on its own copy.
@@ -289,16 +289,16 @@ The UI follows the library's invariants (see [`docs/design.md`](../../../docs/de
 - **Learning happens only when you ask.** This means *Learn* on a comparison, *Read and learn*, *Form experience*,
   or *Load examples*. New units enter as candidates and only maintenance
   admits them.
-  - A run can be learned once, and only after the answer without or with experience has been
-    judged. The answer with web search is never learned from, and its verdict does not count
-    as the outcome of the consultation: search results are unverified and do not enter the
-    library.
+  - A run can be learned once, and only after at least one side has been judged. Each stored
+    trajectory records the shared web search as step 0 and the answer as step 1.
   - The two sides share an attempt group, so a success/failure pair can form contrastive
     lessons.
 - **Batch evaluation and the quality audit run on `ExperienceLibrary.fork()`.** The library
   you are viewing is unchanged afterwards. Reviewing stores each review as its own record and
   changes no unit.
-- **Web search records nothing in the library.** Its results are kept with the session turn.
+- **Web search itself records no usage event or unit.** Search results are kept with the
+  session turn (and as observation context on learned trajectories), never entered directly as
+  units.
 - **All model calls and searches are metered**, so their cost shows up in `agentexp stats` and in the
   library's cost report.
 
@@ -323,8 +323,8 @@ The page uses only these JSON endpoints. Interactive docs are at `/api/docs`.
 |---|---|---|
 | GET | `/api/status` | provider, model, embedder, web search, mechanism id, counts, cost |
 | POST | `/api/seed` | load the example trajectories and admit what forms |
-| POST | `/api/compare` | answer a task without and with experience (and with experience and web search, as `web`, when search is on), as a turn of a session (`session_id`, or a new one in `project`); `staged` searches by decision points and checks the answer with experience |
-| POST | `/api/judge` | record a manual or model verdict for each side (`left`, `right`, `web`) |
+| POST | `/api/compare` | run one shared web search and answer a task with web search only (`left`) vs. experience + web search (`right`), as a turn of a session (`session_id`, or a new one in `project`); `staged` searches by decision points and checks the right-hand answer |
+| POST | `/api/judge` | record a manual or model verdict for `left` or `right` |
 | POST | `/api/learn` | form (and optionally admit) candidates from a judged comparison |
 | GET / POST | `/api/projects` | list projects (with session and unit counts) / create one |
 | PATCH / DELETE | `/api/projects/{id}` | edit a project / delete it (its units become general) |

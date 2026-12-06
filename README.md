@@ -274,12 +274,11 @@ agentexp ui        # later: reopens the library and model last used
 
 ![AgentExp web UI: one task answered without and with experience, side by side](docs/images/web-ui.png)
 
-A local page shows a real model's answers to the same task without and with experience, side by
-side, and lets you judge them and learn from the run. When web search is enabled in Settings
-(`agentexp.search` / `TavilySearch` with `TAVILY_API_KEY`), a third column answers with
-experience and cited web search results (`[n]`); search results are judged like the other
-answers but never become experience. Sessions are kept in the library and grouped by project,
-as in a desktop chat client. Other pages show the experience learned, every unit with its
+A local page runs one shared web search (`agentexp.search` / `TavilySearch` with
+`TAVILY_API_KEY`) for each research question and compares a real model's two answers side by
+side — **web search only** vs. **experience + web search** — with `[n]` source citations, and
+lets you judge them and learn from the run. Sessions are kept in the library and grouped by
+project, as in a desktop chat client. Other pages show the experience learned, every unit with its
 history, and experience quality (the model's review, structural diagnostics, and the §7.2
 audit). You can also learn from an article or paper (pasted, uploaded, or fetched by URL), from
 stored trajectories, or from Agent Skills. The remaining pages are a retrieval debugger, batch

@@ -49,8 +49,13 @@ def test_yaml_fields_left_out_keep_their_defaults(tmp_path):
     loaded = load_settings(file)
     assert loaded.llm_spec == "glm:GLM-5.4@https://open.bigmodel.cn/api/coding/paas/v4"
     assert loaded.db == "agentexp.db" and loaded.embedder_provider == "auto"
-    assert loaded.search_provider == "" and loaded.search_max_results == 5
+    assert loaded.search_provider == "tavily" and loaded.search_max_results == 5
     assert (loaded.reading_max_units, loaded.reading_max_windows) == (12, 20)
+    # Legacy empty or 'none' search_provider migrates to tavily.
+    file.write_text("search:\n  provider: ''\n", encoding="utf-8")
+    assert load_settings(file).search_provider == "tavily"
+    file.write_text("search:\n  provider: none\n", encoding="utf-8")
+    assert load_settings(file).search_provider == "tavily"
 
 
 def test_model_and_base_url_default_per_provider():

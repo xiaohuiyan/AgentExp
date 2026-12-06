@@ -1,5 +1,5 @@
 """Settings of the web UI: which model answers, judges, and forms experience, which embedder
-indexes it, which web search (if any) adds a third answer, and which library file is open.
+indexes it, which web search serves comparisons, and which library file is open.
 
 They live in ``settings.yaml`` in the working directory (or the file named by ``--config`` or
 ``AGENTEXP_SETTINGS``). The web UI reads that file at start-up, and saving on the Settings page
@@ -59,7 +59,6 @@ EMBEDDER_KEYS: dict[str, str | None] = {
     "st": None,
 }
 SEARCH_KEYS: dict[str, str | None] = {
-    "": None,  # no web search: two answers, without and with experience
     "tavily": "TAVILY_API_KEY",
 }
 MAX_SEARCH_RESULTS = 10
@@ -102,9 +101,8 @@ class UISettings(BaseModel):
     """Admission asks the model whether the cited segments support each candidate."""
     judge_selection: bool = False
     """The model decides which retrieved experience fits a request, and restates it."""
-    search_provider: str = ""
-    """Empty: no web search. ``tavily``: each comparison adds an answer with experience and
-    web search results."""
+    search_provider: str = "tavily"
+    """Web search provider used on every session comparison (default: ``tavily``)."""
     search_max_results: int = Field(default=5, ge=1, le=MAX_SEARCH_RESULTS)
     reading_max_units: int = Field(default=12, ge=1, le=MAX_READ_UNITS)
     """At most this many candidates learned from one document or skill."""
@@ -115,8 +113,9 @@ class UISettings(BaseModel):
 
     @field_validator("search_provider", mode="before")
     @classmethod
-    def _no_search(cls, value: str | None) -> str:
-        return "" if not value or str(value).strip().lower() == "none" else str(value).strip()
+    def _default_search(cls, value: str | None) -> str:
+        text = ("" if value is None else str(value)).strip()
+        return "tavily" if not text or text.lower() == "none" else text
 
     @field_validator("embedder_provider", mode="before")
     @classmethod
@@ -464,19 +463,20 @@ def build_llm(settings: UISettings) -> LLM:
     return llm
 
 
-def build_search(settings: UISettings) -> WebSearch | None:
-    """The web search the settings name, or None when it is off."""
-    if not settings.search_provider:
-        return None
+def build_search(settings: UISettings) -> WebSearch:
+    """The web search the settings name; required for session comparisons."""
     if settings.search_provider not in SEARCH_KEYS:
         raise SettingsError(f"search: unknown provider {settings.search_provider}", "search")
     missing = missing_key(SEARCH_KEYS, settings.search_provider)
     if missing:
         raise SettingsError(f"search: {missing} is not set; enter the API key", "search_key")
     try:
-        return search_from_spec(settings.search_provider)
+        searcher = search_from_spec(settings.search_provider)
     except SearchError as exc:
         raise SettingsError(f"search: {exc}", "search") from exc
+    if searcher is None:
+        raise SettingsError("choose a web search provider", "search")
+    return searcher
 
 
 def default_factory(settings: UISettings, reindex: bool = False) -> tuple[ExperienceLibrary, LLM]:

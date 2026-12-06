@@ -236,7 +236,7 @@ async function refreshStatus() {
     $("#status").replaceChildren(h("dl", { class: "status" },
       row(t("status.model"), [s.llm.provider, s.llm.model].filter((x, i, a) => x && a.indexOf(x) === i).join(" · ")),
       row(t("status.embedder"), s.embedder),
-      s.search ? row(t("status.search"), s.search) : "",
+      row(t("status.search"), s.search || t("status.searchMissing")),
       row(t("status.mechanism"), s.mechanism.replace("mech_", "").slice(0, 8), s.mechanism),
       h("div", { class: "count-row" },
         badge(`${t("status.admitted")} ${units.admitted || 0}`, "admitted"),
@@ -249,8 +249,8 @@ async function refreshStatus() {
 }
 
 // --- compare: a conversation thread ------------------------------------------------------
-// Each turn is one task answered twice, without and with experience. Turns live for the
-// session; the library keeps what is learned from them.
+// Each turn is one task answered twice over the same web search results: web search alone
+// (left) vs. experience + web search (right). Turns live in the library's session store.
 
 state.turns = [];
 state.session = { id: null, project: null };
@@ -262,16 +262,19 @@ state.currentProject = localStorage.getItem(PROJECT_KEY) || null;
 state.openProjects = new Set(JSON.parse(localStorage.getItem(OPEN_PROJECTS_KEY) || "[]"));
 
 const SUGGESTIONS = [
-  { title: "compare.inventory", task: "Make the failing tests of the inventory service pass: pytest fails with ModuleNotFoundError: No module named 'yaml'" },
-  { title: "compare.release", task: "Publish version 2.0.0 of the docs-site package" },
-  { title: "compare.billing", task: "The billing service tests fail with ModuleNotFoundError: No module named 'stripe'. Fix it." },
+  { title: "compare.evalDesign", task: "compare.evalDesignTask" },
+  { title: "compare.paradigmCompare", task: "compare.paradigmCompareTask" },
+  { title: "compare.searchDiagnosis", task: "compare.searchDiagnosisTask" },
 ];
 
 function renderSuggestions() {
-  $("#cmp-suggestions").replaceChildren(...SUGGESTIONS.map((s) => h("button", {
-    class: "suggestion", title: s.task,
-    onclick: () => { $("#cmp-task").value = s.task; autosize(); $("#cmp-task").focus(); },
-  }, t(s.title))));
+  $("#cmp-suggestions").replaceChildren(...SUGGESTIONS.map((s) => {
+    const task = t(s.task);
+    return h("button", {
+      class: "suggestion", title: task,
+      onclick: () => { $("#cmp-task").value = task; autosize(); $("#cmp-task").focus(); },
+    }, t(s.title));
+  }));
 }
 
 function autosize() {
@@ -304,7 +307,7 @@ async function runCompare() {
     refreshStatus();
     loadSessions();
   } catch (err) {
-    turn.error = err.message;
+    turn.error = err.code === "search_key" ? t("compare.needSearchKey") : err.message;
   } finally {
     button.disabled = false;
     busyHint.textContent = "";
@@ -574,10 +577,7 @@ function renderTurn(turn) {
     return;
   }
   if (!d) return;
-  const sides = d.web ? ["left", "right", "web"] : ["left", "right"];
-  $("[data-side=\"web\"]", el).classList.toggle("hidden", !d.web);
-  $("[data-answers]", el).classList.toggle("three", Boolean(d.web));
-  for (const side of sides) {
+  for (const side of ["left", "right"]) {
     const root = $(`[data-side="${side}"]`, el);
     const r = d[side];
     $("[data-meta]", root).textContent = `${fmt(r.seconds, 1)} s · ${tokens(r.cost)} ${t("meta.tokens")}`;
@@ -589,7 +589,7 @@ function renderTurn(turn) {
     $("[data-output]", root).replaceChildren(r.error ? h("p", { class: "error" }, r.error) : renderText(r.output));
     renderJudge(turn, side, $("[data-judge]", root));
   }
-  if (d.web) renderSources(d.web, $("[data-sources]", el));
+  renderSources(d.search || (d.web && d.web.search) || null, $("[data-search]", el));
   $("[data-answers]", el).classList.remove("hidden");
   renderGuidance(turn);
   $("[data-learn]", el).classList.remove("hidden");
@@ -745,22 +745,25 @@ function renderTrace(tr, g) {
   return steps;
 }
 
-// The web search behind the third answer: its query and the pages handed to the model,
-// numbered as the answer cites them.
-function renderSources(web, box) {
-  const s = web.search || {};
-  const results = s.results || [];
-  box.classList.toggle("hidden", Boolean(s.error));
-  if (s.error) return box.replaceChildren();
-  box.replaceChildren(
-    h("summary", {}, results.length ? t("compare.sources", { n: results.length }) : t("compare.sourcesNone"),
-      s.seconds ? ` · ${fmt(s.seconds * 1000, 0)} ms` : ""),
-    h("div", { class: "sub" }, `${t("compare.searchQuery")}: ${s.query || ""}`),
-    h("ol", { class: "source-list" }, results.map((r) => h("li", {},
+// The shared web search of one turn: its query and the numbered pages handed to both sides.
+function renderSources(search, box) {
+  if (!box) return;
+  box.classList.toggle("hidden", !search);
+  if (!search) return;
+  const results = search.results || [];
+  $("[data-search-title]", box).textContent = results.length
+    ? t("compare.searched", { n: results.length })
+    : t("compare.searchedNone");
+  $("[data-search-meta]", box).textContent = [
+    search.provider || "",
+    search.seconds ? `${fmt(search.seconds * 1000, 0)} ms` : "",
+  ].filter(Boolean).join(" · ");
+  $("[data-search-body]", box).replaceChildren(
+    h("div", { class: "sub", style: "margin-top:6px" }, `${t("compare.searchQuery")}: ${search.query || ""}`),
+    results.length ? h("ol", { class: "source-list" }, results.map((r) => h("li", {},
       h("a", { href: safeUrl(r.url), target: "_blank", rel: "noopener noreferrer" }, r.title || r.url),
       h("div", { class: "sub mono" }, r.url),
-      r.content ? h("div", { class: "text" }, short(r.content, 280)) : ""))),
-    h("p", { class: "hint" }, t("compare.webNotLearned")));
+      r.content ? h("div", { class: "text" }, short(r.content, 280)) : ""))) : "");
 }
 
 function safeUrl(url) {
@@ -2254,7 +2257,7 @@ function fillSettings() {
   $("#st-db").value = s.db;
   $("#st-judge").checked = s.judge_support;
   $("#st-judge-selection").checked = s.judge_selection;
-  $("#st-search-provider").value = s.search_provider || "";
+  $("#st-search-provider").value = s.search_provider || "tavily";
   $("#st-search-results").value = s.search_max_results;
   $("#st-read-units").value = s.reading_max_units;
   $("#st-read-calls").value = s.reading_max_windows;
@@ -2273,9 +2276,8 @@ function renderSettings() {
   // Option labels follow the language; keep what is selected.
   fillOptions($("#st-llm-provider"), data.llm_providers, $("#st-llm-provider").value || data.settings.llm_provider);
   fillOptions($("#st-emb-provider"), data.embedder_providers, $("#st-emb-provider").value || data.settings.embedder_provider);
-  // "" (off) is a real choice here, so fall back to the saved one only before the options exist.
   const search = $("#st-search-provider");
-  fillOptions(search, data.search_providers, search.options.length ? search.value : data.settings.search_provider || "");
+  fillOptions(search, data.search_providers, search.options.length ? search.value : data.settings.search_provider || "tavily");
   const editable = data.editable;
   $("#st-readonly").classList.toggle("hidden", editable);
   document.querySelectorAll("#tab-settings input, #tab-settings select, #st-save, #st-reset, #st-reindex-btn")
@@ -2306,8 +2308,7 @@ function renderKeyState() {
   };
   show(data.llm_providers, $("#st-llm-provider").value, $("#st-llm-keyname"), $("#st-llm-keystate"));
   show(data.embedder_providers, $("#st-emb-provider").value, $("#st-emb-keyname"), $("#st-emb-keystate"), $("#st-emb-key-row"));
-  const searchOn = Boolean($("#st-search-provider").value);
-  $("#st-search-count-row").classList.toggle("hidden", !searchOn);
+  $("#st-search-count-row").classList.remove("hidden");
   show(data.search_providers, $("#st-search-provider").value, $("#st-search-keyname"), $("#st-search-keystate"), $("#st-search-key-row"));
 }
 

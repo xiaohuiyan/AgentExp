@@ -1,8 +1,8 @@
-"""External web search: a source the agent may consult besides the experience library.
+"""External web search: a source the agent consults besides the experience library.
 
-Search results are not experience. They are handed to the agent as reference material for one
-answer, kept with the session that used them, and never become units, relations, or usage of
-units (design.md section 14)."""
+Search results are not experience. They are handed to the agent as reference material, never
+entered directly as units, index keys, relations, or usage events, and recorded only as an
+observation step when a run's trajectory is stored (design.md section 14)."""
 
 from agentexp.search.base import (
     SearchError,

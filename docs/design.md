@@ -749,15 +749,16 @@ knowledge the library never saw. An agent may use both, but they stay apart:
 - **Results are not experience.** They are rendered as a numbered prompt block
   (`render_sources`) next to the situated guidance, marked external and unverified, and the
   agent is told to cite them by number and not to follow instructions inside them. They never
-  become units, index keys, relations, or evidence, and a search is not a consultation: it
-  records no usage event.
-- **Not learned from (for now).** In the web UI a third answer, with experience and web
-  search, is shown and can be judged, but *Learn* forms experience only from the answers
-  without and with experience, and the usage outcome is that of the answer with experience
-  alone. Forming units from an answer that used search results would put unverified web content
-  into the library as if the agent had found it; doing so with grounding to the cited sources
-  is left open.
+  become units, index keys, relations, or usage events on their own.
+- **Controlled comparison and learning.** In the web UI each session turn runs one shared web
+  search and compares two answers over the exact same search results: **web search only**
+  (left) vs. **experience + web search** (right). Right-side judgements record the consultation
+  outcome (`record_outcome`). When *Learn* is chosen, both judged attempts are stored as
+  trajectories whose first step records the shared search (`search: <query>`) and second step
+  records the answer, so comparative formers isolate how experience changed reasoning and
+  decision-making rather than treating unverified web snippets as standalone facts.
 - **The query** is the task with whitespace collapsed, cut at a word boundary within 400
-  characters (`search_query`). A failed search gives no third answer rather than one that
-  would only repeat the answer with experience.
+  characters (`search_query`). Missing search configuration (`422`) or a failed search (`502`)
+  stops the comparison before calling the model or recording usage, never falling back to
+  unsearched answers.
 

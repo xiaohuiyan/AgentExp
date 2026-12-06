@@ -667,8 +667,8 @@ def ui(
     host: Annotated[str, typer.Option(help="Interface to bind; keep it local.")] = "127.0.0.1",
     port: Annotated[int, typer.Option(help="Port to serve on.")] = 8765,
 ) -> None:
-    """Serve the web UI: compare answers with and without experience side by side, and
-    inspect formation, the library, quality, and retrieval. Options given here override
+    """Serve the web UI: compare answers with web search alone vs. experience + web search,
+    and inspect formation, the library, quality, and retrieval. Options given here override
     the settings saved from the UI's settings page."""
     try:
         import uvicorn
@@ -713,8 +713,11 @@ def ui(
         raise typer.BadParameter(str(exc)) from exc
     try:
         searcher = build_search(settings)
-    except SettingsError as exc:  # the UI still serves two answers; the page can fix the key
-        typer.echo(f"warning: web search is off: {exc}", err=True)
+    except SettingsError as exc:  # start anyway so the user can enter TAVILY_API_KEY in Settings
+        typer.echo(
+            f"warning: web search is not configured ({exc}); set the key in Settings to compare",
+            err=True,
+        )
         searcher = None
     try:
         save_settings(settings, config)  # the next plain `agentexp ui` reopens the same setup
