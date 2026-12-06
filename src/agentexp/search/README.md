@@ -5,10 +5,12 @@ but kept apart from it. Spec: [design.md §14](../../../docs/design.md#14-extern
 
 ## Results are not experience
 
-Search results go into the prompt as reference material for one answer. They never become
-units, index keys, relations, or evidence, and a search is not a consultation: it records no
-usage event. In the web UI the answer that used search is shown and can be judged, but
-*Learn* does not form experience from it.
+Search results go into the prompt as reference material for an answer. They never become
+units, index keys, or relations on their own, and a search is not a consultation: it records
+no usage event. In the web UI each comparison runs one shared search and compares web search
+only against experience + web search; when *Learn* is run, the shared search is recorded as step
+0 of each trajectory so formation contrasts how guidance shaped the answer over the same
+retrieved sources.
 
 ## API
 

@@ -1,8 +1,7 @@
-"""A single-turn answer agent for the web UI: the same model answers the same task without
-experience, with the guidance the library supplies, and, when web search is on, with that
-guidance and web search results, so the answers can be shown side by side. Every call goes
-through ``llm.base.complete`` (and every search through ``search.web_search``) inside a cost
-meter."""
+"""A single-turn answer agent for the web UI: the same model answers the same task with web
+search results alone and with situated guidance from the library plus the same web search
+results, so the two answers can be shown side by side. Every call goes through
+``llm.base.complete`` (and every search through ``search.web_search``) inside a cost meter."""
 
 from __future__ import annotations
 
@@ -200,20 +199,23 @@ class AnswerAgent:
         points = [] if out is None else [_clip(p, max_chars) for p in out.points if p.strip()]
         return points[:max_points], metered.cost
 
-    def answer_checked(self, task: str, guidance: str | None) -> Answer:
-        """Answer with the guidance, then check the draft against it and revise where the
-        draft misses or contradicts an item that holds for the task. Checking a draft against
-        a pitfall is easier than keeping every pitfall in mind while writing it. A failed
-        check keeps the draft."""
-        draft = self.answer(task, guidance)
+    def answer_checked(
+        self, task: str, guidance: str | None, sources: str | None = None
+    ) -> Answer:
+        """Answer with the guidance (and web search sources, if given), then check the draft
+        against the guidance and revise where the draft misses or contradicts an item that
+        holds for the task. Checking a draft against a pitfall is easier than keeping every
+        pitfall in mind while writing it. A failed check keeps the draft."""
+        draft = self.answer(task, guidance, sources)
         if not guidance or draft.error or not draft.output.strip():
             return draft
         started = time.perf_counter()
         prompt = CRITIQUE_PROMPT.format(
             task=task, guidance=guidance, draft=draft.output, applied_note=APPLIED_NOTE
         )
+        system = SYSTEM + ("\n\n" + WITH_SOURCES.format(sources=sources) if sources else "")
         with meter() as metered:
-            output, error = self._complete(prompt, SYSTEM)
+            output, error = self._complete(prompt, system)
         checked = replace(
             draft,
             seconds=draft.seconds + time.perf_counter() - started,
@@ -283,6 +285,7 @@ class AnswerAgent:
         attempt_group: str | None = None,
         tags: list[str] | None = None,
         project: str | None = None,
+        lookup: Lookup | None = None,
     ) -> Trajectory:
         notes = []
         if feedback.strip() or outcome != "unknown":
@@ -293,9 +296,19 @@ class AnswerAgent:
                     text=feedback.strip(),
                 )
             )
+        steps: list[Step] = []
+        if lookup is not None:
+            steps.append(
+                Step(
+                    action=f"search: {lookup.query}",
+                    observation=render_sources(lookup.results) or "(no results)",
+                    error=lookup.error,
+                )
+            )
+        steps.append(Step(action="answer", observation=answer.output, error=answer.error))
         return Trajectory(
             task=task,
-            steps=[Step(action="answer", observation=answer.output, error=answer.error)],
+            steps=steps,
             output=answer.output,
             outcome=outcome,
             feedback=notes,

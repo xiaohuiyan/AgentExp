@@ -1,11 +1,11 @@
 """The web UI's JSON API and static page.
 
 One library and one model per process, for a single local user: library operations run
-under one lock (the SQLite store holds a single connection). Comparisons only consult the
-library (and, when web search is on, the web); experience is formed or changed only when the
-user asks to learn or maintain, and never from web search results, and
-batch evaluation and the quality audit run on a fork. Reviews are stored as their own records
-and change no unit."""
+under one lock (the SQLite store holds a single connection). Comparisons run one shared web
+search and consult the library, comparing web search alone against experience + web search;
+experience is formed or changed only when the user asks to learn or maintain, and batch
+evaluation and the quality audit run on a fork. Reviews are stored as their own records and
+change no unit."""
 
 from __future__ import annotations
 
@@ -72,7 +72,7 @@ from agentexp.model import (
     new_id,
     utcnow,
 )
-from agentexp.search import WebSearch
+from agentexp.search import SearchResult, WebSearch, render_sources
 from agentexp.utilization import Context, SituatedGuidance
 from agentexp.utilization.retrieval import scope_of
 from agentexp.utilization.selection import Selector
@@ -131,7 +131,7 @@ class CompareIn(BaseModel):
     staged: bool = False
     """Name the decisions the task turns on first and search experience by them, then check
     the answer with experience against it and revise (``AnswerAgent.analyze`` and
-    ``answer_checked``). The answers without experience and with web search are unchanged."""
+    ``answer_checked``). The answer with web search alone is unchanged."""
 
 
 class ProjectIn(BaseModel):
@@ -166,8 +166,8 @@ class UnitProjectIn(BaseModel):
 class JudgeIn(BaseModel):
     compare_id: str
     session_id: str | None = None
-    side: Literal["left", "right", "web"]
-    """``web``: the answer with experience and web search results."""
+    side: Literal["left", "right"]
+    """``left``: web search only; ``right``: experience + web search."""
     success: bool | None = None
     feedback: str = ""
     auto: bool = False
@@ -352,8 +352,8 @@ def create_app(
     search: WebSearch | None = None,
 ):
     """``settings`` describe how ``library`` and ``llm`` were made, and ``factory`` builds new
-    ones from edited settings; without a factory the settings page is read-only. ``search``,
-    when given, adds a third answer to each comparison: with experience and web search."""
+    ones from edited settings; without a factory the settings page is read-only. ``search``
+    serves the shared web lookup required by ``/api/compare``."""
     try:
         from fastapi import FastAPI, HTTPException
         from fastapi.responses import FileResponse, JSONResponse
@@ -369,7 +369,7 @@ def create_app(
         provider,
         settings
         or UISettings.describe(library, llm, provider).model_copy(
-            update={"search_provider": search.name if search else ""}
+            update={"search_provider": search.name if search else "tavily"}
         ),
         search,
     )
@@ -573,13 +573,30 @@ def create_app(
                 project = sess.project
             else:
                 project = project_ref(body.project)
-        context = Context(project=project)
+            if rt.search is None:
+                raise HTTPException(
+                    422,
+                    {
+                        "code": "search_key",
+                        "message": "web search is required; set TAVILY_API_KEY in Settings",
+                    },
+                )
+            agent = rt.agent
+            searcher, max_results = rt.search, rt.settings.search_max_results
         points: list[str] = []
         analysis_cost = Cost()
         if body.staged:
-            with lock:
-                agent = rt.agent
-            points, analysis_cost = agent.analyze(body.task)
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                lookup_fut = pool.submit(agent.lookup, searcher, body.task, max_results)
+                analyze_fut = pool.submit(agent.analyze, body.task)
+                lookup = lookup_fut.result()
+                points, analysis_cost = analyze_fut.result()
+        else:
+            lookup = agent.lookup(searcher, body.task, max_results)
+        if lookup.error:
+            raise HTTPException(502, f"web search failed: {lookup.error}")
+        rendered_sources = render_sources(lookup.results) or None
+        context = Context(project=project)
         with lock:
             inspection = rt.library.consult_inspected(body.task, context=context, points=points)
             guidance = inspection.guidance
@@ -598,26 +615,17 @@ def create_app(
                 analysis_cost=analysis_cost,
                 consult_cost=event.cost if event else None,
             )
-            agent = rt.agent
-            searcher, max_results = rt.search, rt.settings.search_max_results
         rendered_guidance = guidance.render() or None
-        with ThreadPoolExecutor(max_workers=3) as pool:
-            left_fut = pool.submit(agent.answer, body.task)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            left_fut = pool.submit(agent.answer, body.task, None, rendered_sources)
             right_fut = pool.submit(
                 agent.answer_checked if body.staged else agent.answer,
                 body.task,
                 rendered_guidance,
-            )
-            web_fut = (
-                pool.submit(
-                    agent.answer_with_search, searcher, body.task, rendered_guidance, max_results
-                )
-                if searcher is not None
-                else None
+                rendered_sources,
             )
             left = left_fut.result()
             right = right_fut.result()
-            lookup, web = web_fut.result() if web_fut is not None else (None, None)
         right.cost = right.cost + analysis_cost
         # The units the answer says it relied on; without its say, every supplied unit counts.
         applied = (
@@ -629,10 +637,12 @@ def create_app(
         )
         trace["answer"] = {"applied": applied, "revised": right.revised, "error": right.error}
         compare_id = new_id("cmp")
+        search_view = _lookup(lookup, getattr(searcher, "name", None))
         data = {
             "id": compare_id,
             "task": body.task,
             "suggested_family": suggested,
+            "search": search_view,
             "left": _answer(left),
             "right": {
                 **_answer(right),
@@ -650,19 +660,8 @@ def create_app(
                 },
                 "trace": trace,
             },
-            "web": (
-                {
-                    **_answer(web),
-                    "search": _lookup(lookup, getattr(searcher, "name", None)),
-                    "supplied": len(guidance.items),
-                }
-                if web is not None and lookup is not None
-                else None
-            ),
         }
         answers = {"left": _answer(left), "right": _answer(right)}
-        if web is not None:
-            answers["web"] = _answer(web)
         with lock:
             sess = rt.library.store.get_session(body.session_id) if body.session_id else None
             if sess is None:  # a new session, or one deleted while the models answered
@@ -733,12 +732,12 @@ def create_app(
             sess, s = turn_of(body.compare_id, body.session_id)
             if s["learned"]:
                 raise HTTPException(409, "already learned from this comparison")
-            # Only the answers without and with experience are learned from: experience formed
-            # from the answer with web search would carry unverified web content into the
-            # library as if the agent had found it (design.md section 14).
+            # Both sides share the same web search step (recorded in the trajectory so
+            # comparative formers see the common search context vs. the guidance difference).
             sides = [side for side in ("left", "right") if side in s["judgements"]]
             if not sides:
-                raise HTTPException(422, "judge the answer without or with experience first")
+                raise HTTPException(422, "judge at least one answer first")
+            lookup = _lookup_of((s.get("data") or {}).get("search"))
             for n, side in enumerate(sides):  # the right attempt is formed with the left in view
                 judged = s["judgements"][side]
                 trajectory = rt.agent.trajectory(
@@ -751,6 +750,7 @@ def create_app(
                     attempt_group=body.compare_id,
                     tags=[f"web:{side}"],
                     project=sess.project,
+                    lookup=lookup,
                 )
                 if side == "right" and s["usage_id"]:
                     rt.library.record_outcome(s["usage_id"], trajectory=trajectory)
@@ -1595,6 +1595,18 @@ def _answer(answer: Answer) -> dict[str, Any]:
         "seconds": answer.seconds,
         "cost": answer.cost.model_dump(),
     }
+
+
+def _lookup_of(data: dict[str, Any] | None) -> Lookup | None:
+    if not data:
+        return None
+    return Lookup(
+        query=data.get("query") or "",
+        results=[SearchResult.model_validate(r) for r in (data.get("results") or [])],
+        seconds=data.get("seconds") or 0.0,
+        cost=Cost.model_validate(data.get("cost") or {}),
+        error=data.get("error"),
+    )
 
 
 def _lookup(lookup: Lookup, provider: str | None) -> dict[str, Any]:

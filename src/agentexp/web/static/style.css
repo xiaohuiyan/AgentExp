@@ -519,13 +519,10 @@ pre.block, .output pre {
 .raw pre { background: var(--subtle); padding: 10px; border-radius: var(--r-sm); white-space: pre-wrap; margin: 6px 0 0; }
 
 .answers { display: grid; align-items: start; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 12px; }
-.answers.three { grid-template-columns: repeat(3, minmax(0, 1fr)); }
-.answer .sources { margin: 0 14px 10px; font-size: 12.5px; }
-.answer .sources > summary { cursor: pointer; color: var(--faint); }
-.answer .source-list { margin: 6px 0; padding-left: 20px; display: grid; gap: 6px; }
-.answer .source-list a { color: var(--accent); text-decoration: none; overflow-wrap: anywhere; }
-.answer .source-list a:hover { text-decoration: underline; }
-.answer .source-list .sub { overflow-wrap: anywhere; }
+.source-list { margin: 8px 0 4px; padding-left: 20px; display: grid; gap: 6px; font-size: 12.5px; }
+.source-list a { color: var(--accent); text-decoration: none; overflow-wrap: anywhere; font-weight: 500; }
+.source-list a:hover { text-decoration: underline; }
+.source-list .sub { overflow-wrap: anywhere; }
 .answer {
   border: 1px solid var(--line); border-radius: var(--r-lg); background: var(--surface);
   display: flex; flex-direction: column; min-width: 0;
@@ -758,8 +755,6 @@ pre.block, .output pre {
   :root { --workspace: 1240px; }
 }
 @media (max-width: 1100px) {
-  .answers.three { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
-  .answers.three > .answer.web { grid-column: 1 / -1; }
   .stats, .transitions { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .xp-reviews-body, .xp-split, .xp-charts, .xp-dims { grid-template-columns: minmax(0, 1fr); }
   .grid5 { grid-template-columns: repeat(3, minmax(0, 1fr)); }
@@ -779,7 +774,7 @@ pre.block, .output pre {
   .page { padding: 16px 14px 48px; }
   .thread { padding: 18px 14px 8px; }
   .composer-wrap { padding: 6px var(--gutter) max(12px, env(safe-area-inset-bottom)); }
-  .answers, .answers.three { grid-template-columns: 1fr; }
+  .answers { grid-template-columns: 1fr; }
   .grid3, .grid4, .grid5 { grid-template-columns: 1fr 1fr; }
   .filters { flex-wrap: wrap; }
   .banner { width: calc(100% - 28px); }

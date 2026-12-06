@@ -24,7 +24,8 @@ TASK = (
 )
 GOOD = "Read pyproject.toml, then run pip install -e . to install the declared dependencies."
 BAD = "Wrap the yaml import in try/except so the tests can import the module."
-WEB = GOOD + " PyYAML is the distribution that provides yaml [1]."
+GOOD_WEB = GOOD + " PyYAML is the distribution that provides yaml [1]."
+BAD_WEB = BAD + " PyYAML is the distribution that provides yaml [1]."
 
 
 _local = threading.local()
@@ -34,9 +35,33 @@ def model(prompt: str) -> str:
     if prompt.startswith("Decide whether an answer"):
         ok = "pip install" in prompt.split("Answer:", 1)[1]
         return json.dumps({"success": ok, "reason": "installs deps" if ok else "edits code"})
-    if "Web search results" in (getattr(_local, "system", None) or ""):
-        return WEB
-    return GOOD if "Experience from earlier tasks" in (getattr(_local, "system", None) or "") else BAD
+    system = getattr(_local, "system", None) or ""
+    has_exp = "Experience from earlier tasks" in system
+    if "Web search results" in system:
+        return GOOD_WEB if has_exp else BAD_WEB
+    return GOOD if has_exp else BAD
+
+
+class FakeSearch:
+    name = "fake"
+
+    def __init__(self, error=None):
+        self.queries = []
+        self.error = error
+
+    def search(self, query, max_results=5):
+        from agentexp.search import SearchError, SearchResult
+
+        self.queries.append((query, max_results))
+        if self.error:
+            raise SearchError(self.error)
+        return [
+            SearchResult(
+                title="PyYAML",
+                url="https://pypi.org/project/PyYAML/",
+                content="YAML parser and emitter for Python; import yaml.",
+            ),
+        ]
 
 
 class Model(ScriptedLLM):
@@ -51,8 +76,13 @@ def lib():
 
 
 @pytest.fixture
-def client(lib):
-    return TestClient(create_app(lib, Model(model), provider="scripted"))
+def search():
+    return FakeSearch()
+
+
+@pytest.fixture
+def client(lib, search):
+    return TestClient(create_app(lib, Model(model), provider="scripted", search=search))
 
 
 @pytest.fixture
@@ -70,10 +100,13 @@ def test_the_page_and_status_are_served(client):
     assert status["llm"]["provider"] == "scripted" and status["mechanism"].startswith("mech_")
 
 
-def test_compare_answers_with_and_without_experience(seeded, lib):
+def test_compare_answers_with_web_only_vs_experience_and_web(seeded, lib, search):
     before = len(lib.store.list_usage())
     data = seeded.post("/api/compare", json={"task": TASK}).json()
-    assert data["left"]["output"] == BAD and data["right"]["output"] == GOOD
+    assert "web" not in data
+    assert data["left"]["output"] == BAD_WEB and data["right"]["output"] == GOOD_WEB
+    assert search.queries == [(TASK, 5)]
+    assert data["search"]["provider"] == "fake" and data["search"]["error"] is None
     guidance = data["right"]["guidance"]
     assert guidance["items"] and "Experience from earlier tasks" in guidance["rendered"]
     funnel = data["right"]["funnel"]
@@ -194,7 +227,9 @@ def test_a_provider_error_is_shown_as_the_answer_error(lib):
     def down(prompt):
         raise ConnectionError("connection refused")
 
-    client = TestClient(create_app(lib, ScriptedLLM(down), provider="scripted"))
+    client = TestClient(
+        create_app(lib, ScriptedLLM(down), provider="scripted", search=FakeSearch())
+    )
     data = client.post("/api/compare", json={"task": "Fix the failing import"}).json()
     assert data["left"]["error"] == "ConnectionError: connection refused"
     assert data["right"]["error"] and data["left"]["output"] == ""
@@ -571,24 +606,31 @@ def test_saving_settings_switches_the_library_and_persists_them(tmp_path, monkey
     second = str(tmp_path / "second.db")
     body = c.get("/api/settings").json()["settings"] | {"db": second, "llm_model": "deepseek-chat"}
     res = c.post(
-        "/api/settings", json={"settings": body, "api_keys": {"DEEPSEEK_API_KEY": "sk-new"}}
+        "/api/settings",
+        json={
+            "settings": body,
+            "api_keys": {"DEEPSEEK_API_KEY": "sk-new", "TAVILY_API_KEY": "tvly-new"},
+        },
     )
     assert res.status_code == 200, res.text
     data = res.json()
     assert data["settings"]["recent"][:2] == [second, first]
-    assert data["keys"]["DEEPSEEK_API_KEY"] is True
-    assert "sk-new" not in res.text
+    assert data["keys"]["DEEPSEEK_API_KEY"] is True and data["keys"]["TAVILY_API_KEY"] is True
+    assert "sk-new" not in res.text and "tvly-new" not in res.text
     saved = yaml.safe_load((tmp_path / "settings.yaml").read_text(encoding="utf-8"))
     assert saved["db"] == second and saved["llm"]["model"] == "deepseek-chat"
     assert "sk-new" not in json.dumps(saved) and "sk-new" not in (tmp_path / "settings.yaml").read_text()
     assert data["keys_saved_to"] == str((tmp_path / ".env").resolve())
-    assert (tmp_path / ".env").read_text(encoding="utf-8") == "DEEPSEEK_API_KEY=sk-new\n"
+    env_text = (tmp_path / ".env").read_text(encoding="utf-8")
+    assert "DEEPSEEK_API_KEY=sk-new\n" in env_text and "TAVILY_API_KEY=tvly-new\n" in env_text
     assert not c.get("/api/status").json()["stats"]["units"].get("admitted")  # the new, empty one
     assert built[-1][0].db == second
 
 
 def test_settings_refuse_unknown_variables_and_missing_folders(tmp_path, monkeypatch):
     c, _, _ = _settings_app(tmp_path, monkeypatch)
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "sk-test")
+    monkeypatch.setenv("TAVILY_API_KEY", "tvly-test")
     body = c.get("/api/settings").json()["settings"]
     res = c.post("/api/settings", json={"settings": body, "api_keys": {"PATH": "/evil"}})
     assert res.status_code == 422 and "PATH" in res.json()["detail"]["message"]
@@ -607,6 +649,8 @@ def test_a_different_embedder_asks_before_reindexing(tmp_path, monkeypatch):
         return FakeEmbedder(name="other")
 
     monkeypatch.setattr("agentexp.llm.specs.embedder_from_spec", other)
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "sk-test")
+    monkeypatch.setenv("TAVILY_API_KEY", "tvly-test")
     monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
     body = c.get("/api/settings").json()["settings"] | {"embedder_provider": "openai"}
     res = c.post("/api/settings", json={"settings": body})
@@ -657,111 +701,90 @@ def test_a_missing_key_is_named_before_any_client_is_built(tmp_path, monkeypatch
 # --- web search ------------------------------------------------------------------------------
 
 
-class FakeSearch:
-    name = "fake"
-
-    def __init__(self, error=None):
-        self.queries = []
-        self.error = error
-
-    def search(self, query, max_results=5):
-        from agentexp.search import SearchError, SearchResult
-
-        self.queries.append((query, max_results))
-        if self.error:
-            raise SearchError(self.error)
-        return [
-            SearchResult(title="PyYAML", url="https://pypi.org/project/PyYAML/",
-                         content="YAML parser and emitter for Python; import yaml."),
-        ]
+def test_without_web_search_compare_is_refused(lib):
+    unsearched = TestClient(create_app(lib, Model(model), provider="scripted"))
+    assert unsearched.get("/api/status").json()["search"] is None
+    res = unsearched.post("/api/compare", json={"task": TASK})
+    assert res.status_code == 422 and res.json()["detail"]["code"] == "search_key"
+    assert lib.store.list_usage() == []
 
 
-@pytest.fixture
-def searching(lib):
-    search = FakeSearch()
-    c = TestClient(create_app(lib, Model(model), provider="scripted", search=search))
-    assert c.post("/api/seed").json()["formed"] > 0
-    return c, search
-
-
-def test_without_web_search_there_is_no_third_answer(seeded):
-    data = seeded.post("/api/compare", json={"task": TASK}).json()
-    assert data["web"] is None
-    assert seeded.get("/api/status").json()["search"] is None
-    cid = data["id"]
-    res = seeded.post("/api/judge", json={"compare_id": cid, "side": "web", "success": True})
-    assert res.status_code == 422
-
-
-def test_web_search_adds_an_answer_with_experience_and_sources(searching, lib):
-    c, search = searching
+def test_compare_runs_one_shared_web_search_for_both_sides(seeded, lib, search):
     before = len(lib.store.list_usage())
-    data = c.post("/api/compare", json={"task": TASK}).json()
-    assert data["left"]["output"] == BAD and data["right"]["output"] == GOOD
-    web = data["web"]
-    assert web["output"] == WEB and web["supplied"] == len(data["right"]["guidance"]["items"])
-    assert web["search"]["provider"] == "fake" and web["search"]["error"] is None
-    assert web["search"]["results"][0]["url"] == "https://pypi.org/project/PyYAML/"
-    assert web["search"]["cost"]["search_calls"] == 1
+    data = seeded.post("/api/compare", json={"task": TASK}).json()
+    assert data["left"]["output"] == BAD_WEB and data["right"]["output"] == GOOD_WEB
+    assert "web" not in data
+    shared = data["search"]
+    assert shared["provider"] == "fake" and shared["error"] is None
+    assert shared["results"][0]["url"] == "https://pypi.org/project/PyYAML/"
+    assert shared["cost"]["search_calls"] == 1
     assert search.queries == [(TASK, 5)]
-    # The search is not a consultation of the library and changes no unit.
+    # Only one library consultation recorded; no unit changed.
     assert len(lib.store.list_usage()) == before + 1
-    assert c.get("/api/status").json()["search"] == "fake"
-    assert c.get("/api/settings").json()["settings"]["search_provider"] == "fake"
-    # The turn keeps the third answer when the session is reopened.
-    turn = c.get(f"/api/sessions/{data['session_id']}").json()["turns"][0]
-    assert turn["data"]["web"]["output"] == WEB
+    assert seeded.get("/api/status").json()["search"] == "fake"
+    assert seeded.get("/api/settings").json()["settings"]["search_provider"] == "fake"
+    # Reopening the session preserves the shared search results.
+    turn = seeded.get(f"/api/sessions/{data['session_id']}").json()["turns"][0]
+    assert turn["data"]["search"]["results"][0]["url"] == "https://pypi.org/project/PyYAML/"
+    assert seeded.post("/api/judge", json={"compare_id": data["id"], "side": "web", "success": True}).status_code == 422
 
 
-def test_the_web_answer_is_judged_but_never_learned_from(searching, lib):
-    c, _ = searching
-    cid = c.post("/api/compare", json={"task": TASK}).json()["id"]
-    usage = lib.store.list_usage()[-1]
-    judged = c.post("/api/judge", json={"compare_id": cid, "side": "web", "auto": True}).json()
-    assert judged["success"] is True and judged["source"] == "model"
-    # The usage event's outcome belongs to the answer with experience alone.
-    assert lib.store.get_usage(usage.id).outcome is None
-    res = c.post("/api/learn", json={"compare_id": cid})
-    assert res.status_code == 422
-    c.post("/api/judge", json={"compare_id": cid, "side": "right", "success": True})
+def test_learning_records_shared_search_step_on_stored_trajectories(seeded, lib):
+    cid = seeded.post("/api/compare", json={"task": TASK}).json()["id"]
+    seeded.post("/api/judge", json={"compare_id": cid, "side": "left", "auto": True})
+    seeded.post("/api/judge", json={"compare_id": cid, "side": "right", "auto": True})
     known = {t.id for t in lib.store.list_trajectories()}
-    learned = c.post("/api/learn", json={"compare_id": cid}).json()
+    learned = seeded.post("/api/learn", json={"compare_id": cid}).json()
     assert learned["formed"]
     stored = [t for t in lib.store.list_trajectories() if t.id not in known]
-    assert stored and all("web:web" not in t.tags for t in stored)
-    assert all("pypi.org" not in u.guidance_text() for u in lib.units())
+    assert len(stored) == 2
+    for traj in stored:
+        assert [s.action.split(":", 1)[0] for s in traj.steps] == ["search", "answer"]
+        assert "https://pypi.org/project/PyYAML/" in traj.steps[0].observation
+    assert lib.store.list_usage()[-1].outcome == "success"
 
 
-def test_a_failed_search_gives_no_third_answer_but_the_others_stand(lib):
-    c = TestClient(create_app(lib, Model(model), provider="scripted",
-                              search=FakeSearch(error="tavily: HTTP 401")))
+def test_a_failed_search_stops_before_consulting_or_calling_the_model(lib):
+    calls = []
+
+    def counting(prompt):
+        calls.append(prompt)
+        return model(prompt)
+
+    c = TestClient(
+        create_app(
+            lib, Model(counting), provider="scripted", search=FakeSearch(error="tavily: HTTP 401")
+        )
+    )
     c.post("/api/seed")
-    data = c.post("/api/compare", json={"task": TASK}).json()
-    assert data["right"]["output"] == GOOD
-    assert data["web"]["output"] == "" and "HTTP 401" in data["web"]["error"]
-    assert data["web"]["search"]["error"] == "tavily: HTTP 401"
-    assert data["web"]["cost"]["llm_calls"] == 0
+    before_usage = len(lib.store.list_usage())
+    before_calls = len(calls)
+    res = c.post("/api/compare", json={"task": TASK})
+    assert res.status_code == 502 and "HTTP 401" in res.json()["detail"]
+    assert len(lib.store.list_usage()) == before_usage
+    assert len(calls) == before_calls
 
 
-def test_web_search_is_turned_on_from_the_settings_page(tmp_path, monkeypatch):
+def test_web_search_is_required_and_configured_from_the_settings_page(tmp_path, monkeypatch):
     c, _, _ = _settings_app(tmp_path, monkeypatch)
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "sk-test")
     data = c.get("/api/settings").json()
-    assert data["search_providers"] == {"": None, "tavily": "TAVILY_API_KEY"}
+    assert data["search_providers"] == {"tavily": "TAVILY_API_KEY"}
+    assert data["settings"]["search_provider"] == "tavily"
     assert data["keys"]["TAVILY_API_KEY"] is False
-    body = data["settings"] | {"search_provider": "tavily", "search_max_results": 3}
+    body = data["settings"] | {"search_max_results": 3}
     res = c.post("/api/settings", json={"settings": body})
     assert res.status_code == 422 and res.json()["detail"]["code"] == "search_key"
-    res = c.post("/api/settings", json={"settings": body,
-                                        "api_keys": {"TAVILY_API_KEY": "tvly-new"}})
+    res = c.post(
+        "/api/settings",
+        json={"settings": body, "api_keys": {"TAVILY_API_KEY": "tvly-new"}},
+    )
     assert res.status_code == 200, res.text
     assert "tvly-new" not in res.text
     assert c.get("/api/status").json()["search"] == "tavily"
     saved = yaml.safe_load((tmp_path / "settings.yaml").read_text(encoding="utf-8"))
     assert saved["search"] == {"provider": "tavily", "max_results": 3}
     assert "tvly-new" not in (tmp_path / "settings.yaml").read_text(encoding="utf-8")
-    off = body | {"search_provider": ""}
-    assert c.post("/api/settings", json={"settings": off}).status_code == 200
-    assert c.get("/api/status").json()["search"] is None
 
 
 # --- projects and sessions ---------------------------------------------------------------------
@@ -786,7 +809,7 @@ def test_sessions_are_stored_by_project_and_resume_after_a_reload(seeded, lib):
     ]
 
     # A fresh app over the same library: judging and learning work from the stored turn.
-    fresh = TestClient(create_app(lib, Model(model), provider="scripted"))
+    fresh = TestClient(create_app(lib, Model(model), provider="scripted", search=FakeSearch()))
     stored = fresh.get(f"/api/sessions/{sid}").json()
     assert [t["id"] for t in stored["turns"]] == [cid, again["id"]]
     assert stored["turns"][0]["data"]["right"]["guidance"]["items"]
@@ -927,26 +950,29 @@ def staged_model(prompt: str) -> str:
     if prompt.startswith("Before the task below is answered"):
         return json.dumps({"points": ["which dependency is missing", "how to install it"]})
     if prompt.startswith("Check a draft answer"):
-        return GOOD + " Then rerun the tests.\nExperience applied: 1"
+        assert "Web search results" in system
+        return GOOD_WEB + " Then rerun the tests.\nExperience applied: 1"
     if "Experience from earlier tasks" in system:
-        return BAD + "\nExperience applied: none"
-    return BAD
+        assert "Web search results" in system
+        return BAD_WEB + "\nExperience applied: none"
+    assert "Web search results" in system
+    return BAD_WEB
 
 
 def test_staged_compare_searches_by_decision_points_and_checks_the_draft(lib):
     llm = Model(staged_model)
-    client = TestClient(create_app(lib, llm, provider="scripted"))
+    client = TestClient(create_app(lib, llm, provider="scripted", search=FakeSearch()))
     assert client.post("/api/seed").json()["formed"] > 0
     data = client.post("/api/compare", json={"task": TASK, "staged": True}).json()
     right = data["right"]
     assert right["staged"] and right["points"] == [
         "which dependency is missing", "how to install it"
     ]
-    assert right["revised"] is True and right["output"].startswith(GOOD)
+    assert right["revised"] is True and right["output"].startswith(GOOD_WEB)
     assert "Experience applied" not in right["output"]
     first = right["guidance"]["items"][0]["unit_id"]
     assert right["applied"] == [first]
-    assert data["left"]["output"] == BAD
+    assert data["left"]["output"] == BAD_WEB
     # The analysis and the check are counted in the answer's cost.
     assert right["cost"]["llm_calls"] >= 3
     cid = data["id"]
