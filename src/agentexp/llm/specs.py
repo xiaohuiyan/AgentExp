@@ -64,9 +64,9 @@ def llm_from_spec(spec: str | None) -> LLM | None:
 
         return GLMCodingPlanLLM(model or DEFAULT_GLM_MODEL, base_url=base_url or None)
     if provider == "deepseek":
-        from agentexp.llm.deepseek import DEFAULT_DEEPSEEK_MODEL, DeepSeekLLM
+        from agentexp.llm.deepseek import DeepSeekLLM
 
-        return DeepSeekLLM(model or DEFAULT_DEEPSEEK_MODEL, base_url=base_url or None)
+        return DeepSeekLLM(model or None, base_url=base_url or None)
     if provider == "anthropic":
         from agentexp.llm.anthropic import AnthropicLLM
 

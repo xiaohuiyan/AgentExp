@@ -231,8 +231,21 @@ def test_glm_coding_plan_reads_api_key_from_env(monkeypatch):
     assert seen == {"base_url": GLM_CODING_BASE_URL, "api_key": "glm-test-key"}
 
 
+def test_deepseek_model_from_env(monkeypatch):
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "ds-test-key")
+    monkeypatch.setenv("DEEPSEEK_MODEL", "deepseek-v4.1-flash")
+    monkeypatch.setattr(
+        "agentexp.llm.openai_compat._client", lambda client, base_url, api_key: object()
+    )
+    assert DeepSeekLLM().model == "deepseek-v4.1-flash"
+    assert parse_cli_llm("deepseek").model == "deepseek-v4.1-flash"
+    assert create_llm("deepseek").model == "deepseek-v4.1-flash"
+    assert parse_cli_llm("deepseek:deepseek-reasoner").model == "deepseek-reasoner"
+
+
 def test_deepseek_llm_defaults_and_env(monkeypatch):
     monkeypatch.delenv("DEEPSEEK_BASE_URL", raising=False)
+    monkeypatch.delenv("DEEPSEEK_MODEL", raising=False)
     monkeypatch.setenv("DEEPSEEK_API_KEY", "ds-test-key")
     seen = {}
     captured = {}
