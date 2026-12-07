@@ -15,3 +15,4 @@ build/
 .env
 .env.*.tmp
 settings.yaml
+papers/**/fulltext.parquet
