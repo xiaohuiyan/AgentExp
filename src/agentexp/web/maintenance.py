@@ -7,13 +7,13 @@ and preview-before-apply flows.
 
 from __future__ import annotations
 
-import math
+from collections import Counter
 from collections.abc import Callable
 from dataclasses import replace
 from difflib import SequenceMatcher
-from itertools import combinations
 from typing import Any, Literal
 
+import numpy as np
 from pydantic import BaseModel, Field
 
 from agentexp.evaluation.diagnostics import diagnose
@@ -250,38 +250,105 @@ def _unit_brief(u: ExperienceUnit, review=None) -> dict[str, Any]:
     }
 
 
-def _lexical_similarity(a: str, b: str) -> float:
-    """Combined token Jaccard and sequence similarity for lexical-only (BM25) libraries."""
-    wa = set(content_words(a))
-    wb = set(content_words(b))
-    jaccard = len(wa & wb) / len(wa | wb) if (wa and wb) else 0.0
-    seq = SequenceMatcher(None, a.lower().strip(), b.lower().strip()).ratio()
-    return 0.5 * jaccard + 0.5 * seq
+class _LexicalText:
+    """Guidance text for lexical-only (BM25) deduplication: ``0.5 * token Jaccard + 0.5 *
+    character sequence ratio``, with ``self`` as the second sequence. One side of a comparison,
+    tokenized once: a scan compares each unit with every other, and segmenting (jieba for CJK)
+    per pair dominated the cost."""
+
+    __slots__ = ("words", "text", "_matcher")
+
+    def __init__(self, text: str) -> None:
+        self.words = frozenset(content_words(text))
+        self.text = text.lower().strip()
+        self._matcher: SequenceMatcher | None = None
+
+    def jaccard(self, other: _LexicalText) -> float:
+        if not (self.words and other.words):
+            return 0.0
+        return len(self.words & other.words) / len(self.words | other.words)
+
+    def similarity(self, other: _LexicalText, floor: float = 0.0) -> float:
+        """``0.5 * jaccard + 0.5 * sequence ratio``; below ``floor`` it may return any lower
+        value, which lets a scan skip the sequence alignment using its cheap upper bounds."""
+        half = 0.5 * self.jaccard(other)
+        if half + 0.5 < floor:
+            return half
+        if self._matcher is None:  # b2j of this side is built once and reused
+            self._matcher = SequenceMatcher(None, autojunk=True)
+            self._matcher.set_seq2(self.text)
+        m = self._matcher
+        m.set_seq1(other.text)
+        for bound in (m.real_quick_ratio, m.quick_ratio):
+            if half + 0.5 * bound() < floor:
+                return half
+        return half + 0.5 * m.ratio()
 
 
-def _unit_similarity(
+_EMBED_BATCH = 10  # DashScope's per-request limit; smaller than OpenAI's
+
+
+def _scan_vectors(
+    maintainer: Maintainer, units: list[ExperienceUnit]
+) -> np.ndarray | None:
+    """Unit-normalized guidance vectors, one row per unit: the indexed vector where there is
+    one, otherwise embedded (in batches). ``None`` when they do not share one dimension."""
+    vectors: list[np.ndarray | None] = [maintainer._guidance_vector(u.id) for u in units]
+    dims = Counter(v.shape[0] for v in vectors if v is not None)
+    dim = dims.most_common(1)[0][0] if dims else None
+    missing = [i for i, v in enumerate(vectors) if v is None or v.shape[0] != dim]
+    assert maintainer.embedder is not None
+    for start in range(0, len(missing), _EMBED_BATCH):
+        chunk = missing[start : start + _EMBED_BATCH]
+        embedded = embed(maintainer.embedder, [units[i].guidance_text() for i in chunk])
+        for i, values in zip(chunk, embedded, strict=True):
+            vectors[i] = _unit_vector(values)
+    if not vectors:
+        return np.zeros((0, 0))
+    if len({v.shape[0] for v in vectors if v is not None}) != 1:
+        return None
+    return np.vstack(vectors)
+
+
+def _similar_pairs(
     maintainer: Maintainer,
-    a: ExperienceUnit,
-    b: ExperienceUnit,
-    vec_cache: dict[str, Any],
-) -> tuple[float, Literal["vector", "lexical"]]:
+    rows: list[ExperienceUnit],
+    cols: list[ExperienceUnit],
+    threshold: float,
+    *,
+    triangle: bool,
+) -> tuple[list[tuple[int, int, float]], Literal["vector", "lexical"]]:
+    """``(row, col, similarity)`` for every pair of the same form at or above ``threshold``,
+    highest first (ties in row, then column order). With ``triangle``, ``rows`` and ``cols``
+    are the same list and only ``row < col`` is compared."""
+    found: list[tuple[int, int, float]] = []
+    if not rows or not cols:
+        return found, "vector" if maintainer.embedder is not None else "lexical"
+    forms = {f: n for n, f in enumerate({u.form for u in (*rows, *cols)})}
+    same_form = np.equal.outer(
+        np.array([forms[u.form] for u in rows]), np.array([forms[u.form] for u in cols])
+    )
+    if triangle:
+        same_form &= np.triu(np.ones_like(same_form), k=1)
     if maintainer.embedder is not None:
-        va = vec_cache.get(a.id)
-        vb = vec_cache.get(b.id)
-        if va is None:
-            va = maintainer._guidance_vector(a.id)
-            if va is None:
-                va = _unit_vector(embed(maintainer.embedder, [a.guidance_text()])[0])
-            vec_cache[a.id] = va
-        if vb is None:
-            vb = maintainer._guidance_vector(b.id)
-            if vb is None:
-                vb = _unit_vector(embed(maintainer.embedder, [b.guidance_text()])[0])
-            vec_cache[b.id] = vb
-        sim = float(va @ vb)
-        if math.isfinite(sim):
-            return max(0.0, min(1.0, sim)), "vector"
-    return _lexical_similarity(a.guidance_text(), b.guidance_text()), "lexical"
+        units = rows if triangle else rows + cols
+        matrix = _scan_vectors(maintainer, units)
+        if matrix is not None:
+            r, c = (matrix, matrix) if triangle else (matrix[: len(rows)], matrix[len(rows) :])
+            with np.errstate(invalid="ignore", over="ignore"):
+                sims = np.clip(r @ c.T, 0.0, 1.0)
+            ii, jj = np.nonzero(same_form & np.isfinite(sims) & (sims >= threshold))
+            found = [(int(i), int(j), float(sims[i, j])) for i, j in zip(ii, jj, strict=True)]
+            found.sort(key=lambda t: -t[2])
+            return found, "vector"
+    texts_r = [_LexicalText(u.guidance_text()) for u in rows]
+    texts_c = texts_r if triangle else [_LexicalText(u.guidance_text()) for u in cols]
+    for i, j in zip(*np.nonzero(same_form), strict=True):
+        sim = texts_c[j].similarity(texts_r[i], floor=threshold)
+        if sim >= threshold:
+            found.append((int(i), int(j), sim))
+    found.sort(key=lambda t: -t[2])
+    return found, "lexical"
 
 
 def _pick_survivor(a: ExperienceUnit, b: ExperienceUnit) -> tuple[ExperienceUnit, ExperienceUnit]:
@@ -390,54 +457,51 @@ def register_maintenance_routes(
                 if body.include_candidates
                 else []
             )
-            mode: Literal["vector", "lexical"] = "vector" if m.embedder is not None else "lexical"
-            vec_cache: dict[str, Any] = {}
             pairs: list[dict[str, Any]] = []
 
-            # (a) Candidate / deferred vs admitted -> absorb
-            for cand in candidates:
-                best_target = None
-                best_sim = -1.0
-                for adm in admitted:
-                    if adm.form != cand.form:
-                        continue
-                    if body.require_same_conditions and not _same_conditions(cand, adm):
-                        continue
-                    sim, used_mode = _unit_similarity(m, cand, adm, vec_cache)
-                    mode = used_mode
-                    if sim >= body.threshold and sim > best_sim:
-                        best_sim = sim
-                        best_target = adm
-                if best_target is not None:
-                    pairs.append(
-                        {
-                            "operation": "absorb",
-                            "similarity": round(best_sim, 4),
-                            "same_conditions": _same_conditions(cand, best_target),
-                            "loser": _unit_brief(cand),
-                            "survivor": _unit_brief(best_target),
-                        }
-                    )
+            # (a) Candidate / deferred vs admitted -> absorb: the most similar admitted unit
+            found, mode = _similar_pairs(m, candidates, admitted, body.threshold, triangle=False)
+            best: dict[int, tuple[int, float]] = {}
+            for i, j, sim in found:  # highest first, so the first passing target is the best
+                if i in best:
+                    continue
+                if body.require_same_conditions and not _same_conditions(
+                    candidates[i], admitted[j]
+                ):
+                    continue
+                best[i] = (j, sim)
+            for i in sorted(best):
+                cand, (j, sim) = candidates[i], best[i]
+                pairs.append(
+                    {
+                        "operation": "absorb",
+                        "similarity": round(sim, 4),
+                        "same_conditions": _same_conditions(cand, admitted[j]),
+                        "loser": _unit_brief(cand),
+                        "survivor": _unit_brief(admitted[j]),
+                    }
+                )
 
             # (b) Admitted vs admitted -> merge
-            for a, b in combinations(admitted, 2):
-                if a.form != b.form:
+            found, merge_mode = _similar_pairs(
+                m, admitted, admitted, body.threshold, triangle=True
+            )
+            mode = merge_mode if admitted else mode
+            for i, j, sim in found:
+                a, b = admitted[i], admitted[j]
+                same = _same_conditions(a, b)
+                if body.require_same_conditions and not same:
                     continue
-                if body.require_same_conditions and not _same_conditions(a, b):
-                    continue
-                sim, used_mode = _unit_similarity(m, a, b, vec_cache)
-                mode = used_mode
-                if sim >= body.threshold:
-                    survivor, loser = _pick_survivor(a, b)
-                    pairs.append(
-                        {
-                            "operation": "merge",
-                            "similarity": round(sim, 4),
-                            "same_conditions": _same_conditions(a, b),
-                            "loser": _unit_brief(loser),
-                            "survivor": _unit_brief(survivor),
-                        }
-                    )
+                survivor, loser = _pick_survivor(a, b)
+                pairs.append(
+                    {
+                        "operation": "merge",
+                        "similarity": round(sim, 4),
+                        "same_conditions": same,
+                        "loser": _unit_brief(loser),
+                        "survivor": _unit_brief(survivor),
+                    }
+                )
 
             pairs.sort(key=lambda p: -p["similarity"])
             return respond(

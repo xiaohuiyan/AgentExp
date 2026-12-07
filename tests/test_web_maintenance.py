@@ -166,6 +166,70 @@ def test_dedup_scan_and_apply(client, lib):
     assert {lib.get(u1.id).status, lib.get(u2.id).status} == {"admitted", "retired"}
 
 
+def test_dedup_scan_lexical_bounds_match_full_similarity():
+    from difflib import SequenceMatcher
+
+    from agentexp.text import content_words
+    from agentexp.web.maintenance import _LexicalText
+
+    def full_similarity(a: str, b: str) -> float:  # the unbounded definition
+        wa, wb = set(content_words(a)), set(content_words(b))
+        jaccard = len(wa & wb) / len(wa | wb) if (wa and wb) else 0.0
+        return 0.5 * jaccard + 0.5 * SequenceMatcher(None, a.lower(), b.lower()).ratio()
+
+    texts = [
+        "Run pip install -e . to install declared dependencies from pyproject.toml",
+        "Run pip install -e . to install the declared dependencies in pyproject.toml",
+        "Check the lock file before upgrading packages",
+        "运行 pip install -e . 安装 pyproject.toml 中声明的依赖",
+        "运行 pip install -e . 安装声明的依赖",
+        "",
+    ]
+    for a in texts:
+        for b in texts:
+            full = full_similarity(a, b)
+            for floor in (0.0, 0.5, 0.85):
+                bounded = _LexicalText(b).similarity(_LexicalText(a), floor=floor)
+                if full >= floor:
+                    assert bounded == pytest.approx(full)
+                else:
+                    assert bounded < floor
+
+
+def test_dedup_scan_vector_mode_batches_embeddings():
+    from helpers import FakeEmbedder
+
+    class CountingEmbedder(FakeEmbedder):
+        calls = 0
+
+        def embed(self, texts):
+            CountingEmbedder.calls += 1
+            return super().embed(texts)
+
+    embedder = CountingEmbedder()
+    lib = ExperienceLibrary.open(":memory:", embedder=embedder)
+    text = "Run pip install -e . to install declared dependencies from pyproject.toml"
+    a = _add_unit(lib, text=text)
+    b = _add_unit(lib, text=text + " now")
+    other = _add_unit(lib, text="Pin the numpy version when the ABI changes")
+    for i in range(12):
+        _add_unit(lib, text=f"{text} variant {i}", status="candidate")
+    client = TestClient(create_app(lib, ScriptedLLM(_scripted_reply), provider="scripted"))
+
+    CountingEmbedder.calls = 0
+    scan = client.post("/api/maintenance/dedup/scan", json={"threshold": 0.8}).json()
+    assert scan["mode"] == "vector"
+    assert CountingEmbedder.calls == 2  # 12 unindexed candidates, in batches of 10
+    merges = [p for p in scan["pairs"] if p["operation"] == "merge"]
+    assert [{p["loser"]["id"], p["survivor"]["id"]} for p in merges] == [{a.id, b.id}]
+    absorbs = [p for p in scan["pairs"] if p["operation"] == "absorb"]
+    assert len(absorbs) == 12
+    assert all(p["survivor"]["id"] in {a.id, b.id} for p in absorbs)
+    assert other.id not in {p["survivor"]["id"] for p in scan["pairs"]}
+    sims = [p["similarity"] for p in scan["pairs"]]
+    assert sims == sorted(sims, reverse=True)
+
+
 def test_conflicts_scan_and_resolve(client, lib):
     a = _add_unit(lib, text="Always run pip install --no-deps to avoid upgrades.")
     b = _add_unit(lib, text="Always run pip install -e . with full dependency resolution.")
