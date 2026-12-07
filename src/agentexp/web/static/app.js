@@ -287,7 +287,7 @@ function autosize() {
 async function runCompare() {
   const task = $("#cmp-task").value.trim();
   if (!task) return $("#cmp-task").focus();
-  const turn = addTurn({ task, data: null, judgements: {}, learned: null });
+  const turn = addTurn({ task, data: null, judgements: {}, learned: null, comparison: null });
   $("#cmp-task").value = "";
   autosize();
   scrollToTurn(turn);
@@ -314,6 +314,7 @@ async function runCompare() {
     busyHint.textContent = "";
   }
   renderTurn(turn);
+  if ($("#cmp-contrast").checked && canContrast(turn)) runContrast(turn);
 }
 
 function scrollToTurn(turn) {
@@ -461,6 +462,7 @@ async function openSession(id) {
     const turn = addTurn({
       task: stored.task,
       data: stored.data, judgements: stored.judgements || {}, learned: stored.learned || null,
+      comparison: stored.comparison || null,
     });
     if (turn.data) $("[data-learn-family]", turn.el).value = turn.data.suggested_family || "";
   }
@@ -593,6 +595,7 @@ function renderTurn(turn) {
   renderSources(d.search || (d.web && d.web.search) || null, $("[data-search]", el));
   $("[data-answers]", el).classList.remove("hidden");
   renderGuidance(turn);
+  renderContrast(turn);
   $("[data-learn]", el).classList.remove("hidden");
   renderConflict(turn);
   renderLearned(turn);
@@ -845,9 +848,98 @@ function renderJudge(turn, side, root) {
       verdict.conflict ? badge(`⚠ ${t("compare.conflictBadge")}`, "flag") : "") : "");
 }
 
+// --- the model's comparison of the two answers ----------------------------------------------
+
+const CONTRAST_KEY = "agentexp.contrast";
+
+function canContrast(turn) {
+  const d = turn.data;
+  return Boolean(d && ["left", "right"].every((side) => d[side] && !d[side].error && d[side].output));
+}
+
+async function runContrast(turn) {
+  turn.contrasting = true;
+  turn.contrastError = null;
+  renderContrast(turn);
+  try {
+    const res = await api("/api/contrast", { compare_id: turn.data.id, session_id: state.session.id });
+    turn.comparison = res.comparison;
+    turn.judgements = res.judgements;
+    for (const side of ["left", "right"]) {
+      renderJudge(turn, side, $(`[data-side="${side}"] [data-judge]`, turn.el));
+    }
+    renderConflict(turn);
+    refreshStatus();
+  } catch (err) {
+    turn.contrastError = err.message;
+  } finally {
+    turn.contrasting = false;
+    renderContrast(turn);
+  }
+}
+
+function renderContrast(turn) {
+  const box = $("[data-contrast]", turn.el);
+  const c = turn.comparison;
+  const possible = canContrast(turn);
+  box.classList.toggle("hidden", !possible && !c);
+  for (const side of ["left", "right"]) {
+    const better = Boolean(c && c.better === side);
+    const root = $(`[data-side="${side}"]`, turn.el);
+    root.classList.toggle("better", better);
+    $("[data-better]", root).classList.toggle("hidden", !better);
+  }
+  const button = $("[data-contrast-btn]", box);
+  if (!button.dataset.wired) {
+    button.dataset.wired = "1";
+    button.addEventListener("click", () => runContrast(turn));
+  }
+  button.textContent = t(c ? "compare.contrastRerun" : "compare.contrastRun");
+  button.classList.toggle("hidden", !possible);
+  button.disabled = Boolean(turn.contrasting);
+  const verdict = $("[data-contrast-verdict]", box);
+  const body = $("[data-contrast-body]", box);
+  verdict.replaceChildren();
+  if (turn.contrasting) {
+    body.replaceChildren(h("div", { class: "pending", role: "status" },
+      h("span", { class: "dots" }, h("i"), h("i"), h("i")), h("span", {}, t("compare.contrasting"))));
+    return;
+  }
+  if (turn.contrastError) {
+    body.replaceChildren(h("p", { class: "error" }, `${t("error.generic")}: ${turn.contrastError}`));
+    return;
+  }
+  if (!c) {
+    body.replaceChildren(h("p", { class: "muted" }, t("compare.contrastIdle")));
+    return;
+  }
+  const name = (side) => t(side === "left" ? "compare.onlyWeb" : "compare.withWeb");
+  verdict.replaceChildren(h("span", { class: `contrast-headline ${c.better}` },
+    c.better === "tie" ? t("compare.contrastTie") : t("compare.contrastBetter", { side: name(c.better) })));
+  body.replaceChildren(
+    c.reason ? h("p", { class: "contrast-reason" }, c.reason) : "",
+    c.analysis ? h("div", { class: "output contrast-analysis" }, renderText(c.analysis)) : "",
+    h("p", { class: "hint" }, `${t("compare.contrastBlind")} ${turn.learned ? "" : t("compare.contrastFilled")}`,
+      c.cost ? ` · ${tokens(c.cost)} ${t("meta.tokens")}` : ""),
+  );
+}
+
 function renderConflict(turn) {
   const judged = Object.values(turn.judgements);
-  $("[data-conflict]", turn.el).classList.toggle("hidden", !judged.some((v) => v.conflict));
+  const conflict = judged.some((v) => v.conflict);
+  $("[data-conflict]", turn.el).classList.toggle("hidden", !conflict);
+  // Admission after learning is on by default only when a person has judged a side: a verdict
+  // from the model alone (auto-judge or the comparison) is one unchecked sample, so its units
+  // wait as candidates. Once the box is changed by hand, the choice is the user's.
+  const admit = $("[data-learn-admit]", turn.el);
+  const human = judged.some((v) => v.source === "human");
+  if (!admit.dataset.touched) admit.checked = human && !conflict;
+  if (!admit.dataset.wired) {
+    admit.dataset.wired = "1";
+    admit.addEventListener("change", () => { admit.dataset.touched = "1"; renderConflict(turn); });
+  }
+  $("[data-admit-note]", turn.el).classList.toggle("hidden",
+    admit.checked || conflict || !judged.length || human);
 }
 
 async function learn(turn) {
@@ -2666,6 +2758,9 @@ function init() {
     if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); if (!$("#cmp-run").disabled) runCompare(); }
   });
   $("#cmp-run").addEventListener("click", runCompare);
+  const contrast = $("#cmp-contrast");
+  contrast.checked = localStorage.getItem(CONTRAST_KEY) !== "off";
+  contrast.addEventListener("change", () => localStorage.setItem(CONTRAST_KEY, contrast.checked ? "on" : "off"));
   const debouncedLibrary = debounce(loadLibrary, 300);
   for (const id of ["lib-status", "lib-form", "lib-project"]) $(`#${id}`).addEventListener("change", loadLibrary);
   for (const id of ["lib-family", "lib-q"]) {

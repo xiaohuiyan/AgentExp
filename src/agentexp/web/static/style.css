@@ -560,6 +560,32 @@ pre.block, .output pre {
 .judge button svg { width: 15px; height: 15px; }
 .verdict { flex-basis: 100%; font-size: 12.5px; color: var(--muted); display: flex; align-items: center; gap: 4px; flex-wrap: wrap; }
 
+.answer.better { border-color: var(--good); box-shadow: 0 0 0 1px var(--good); }
+.better-badge {
+  font-size: 11px; font-weight: 600; color: var(--good); background: var(--good-soft);
+  border-radius: 999px; padding: 1px 8px;
+}
+.contrast {
+  margin-top: 12px; border: 1px solid var(--line); border-radius: var(--r-lg); background: var(--surface);
+}
+.contrast > header {
+  display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+  padding: 10px 14px; border-bottom: 1px solid var(--line);
+}
+.contrast-title { font-weight: 600; font-size: 13px; }
+.contrast-verdict { display: inline-flex; }
+.contrast > header button { margin-left: auto; }
+.contrast-headline {
+  font-size: 12.5px; font-weight: 650; border-radius: 999px; padding: 2px 10px;
+  background: var(--bg); color: var(--muted);
+}
+.contrast-headline.right { background: var(--good-soft); color: var(--good); }
+.contrast-headline.left { background: var(--warn-soft); color: var(--warn); }
+.contrast-body { padding: 12px 14px; }
+.contrast-body .pending { margin: 0; }
+.contrast-reason { margin: 0 0 8px; font-weight: 600; font-size: 13.5px; }
+.contrast-analysis { padding: 0; font-size: 13.5px; }
+.contrast-body .hint { margin: 8px 0 0; font-size: 12px; color: var(--faint); }
 .learn { margin-top: 12px; border-top: 1px solid var(--line); padding: 16px 0 4px; }
 .learn-row { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
 .learn-title { font-weight: 600; font-size: 13px; }

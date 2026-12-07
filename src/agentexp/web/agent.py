@@ -117,6 +117,37 @@ Task:
 
 Return JSON {{"success": true or false, "reason": "one sentence"}}."""
 
+CONTRAST_PROMPT = """Compare two answers to the same task and decide which is better.
+
+Task:
+{task}
+
+{sources}Answer A:
+{a}
+
+Answer B:
+{b}
+
+Judge each answer on its own merits first: does it accomplish the task? Then compare them on \
+correctness, completeness, concrete actionable detail, and faithful use of the sources. Ignore \
+length and style unless they change how useful the answer is, and do not favour an answer for \
+its position. Write the analysis in the language of the task, as 2 to 5 short bullet points \
+naming the differences that decide the comparison.
+
+Return JSON {{"analysis": "- ...\\n- ...", "a_success": true or false, "a_reason": "one \
+sentence", "b_success": true or false, "b_reason": "one sentence", "better": "A" or "B" or \
+"tie", "reason": "one sentence: why the better answer is better"}}."""
+
+
+class _Contrast(BaseModel):
+    analysis: str = ""
+    a_success: bool
+    a_reason: str = ""
+    b_success: bool
+    b_reason: str = ""
+    better: Literal["A", "B", "tie"]
+    reason: str = ""
+
 
 @dataclass
 class Answer:
@@ -146,6 +177,16 @@ class Lookup:
 class Verdict(BaseModel):
     success: bool
     reason: str = ""
+
+
+class Contrast(BaseModel):
+    """The model's comparison of the two answers of one turn, in page terms (left/right)."""
+
+    better: Literal["left", "right", "tie"]
+    reason: str = ""
+    analysis: str = ""
+    left: Verdict
+    right: Verdict
 
 
 class AnswerAgent:
@@ -274,6 +315,45 @@ class AnswerAgent:
             except Exception:  # a refusal or a provider error: no usable verdict
                 verdict = None
         return verdict, metered.cost
+
+    def contrast(
+        self,
+        task: str,
+        left: str,
+        right: str,
+        sources: str | None = None,
+        *,
+        swap: bool = False,
+    ) -> tuple[Contrast | None, Cost]:
+        """Compare two answers blind: the prompt does not say which had experience, and with
+        ``swap`` the right answer is shown first, so the caller can randomize the order against
+        position bias. ``None`` when the model gives no usable comparison."""
+        a, b = (right, left) if swap else (left, right)
+        block = f"{sources}\n\n" if sources else ""
+        with meter() as metered:
+            try:
+                out = complete_json(
+                    self.llm,
+                    CONTRAST_PROMPT.format(task=task, sources=block, a=a, b=b),
+                    _Contrast,
+                )
+            except Exception:  # a refusal or a provider error: no usable comparison
+                out = None
+        if out is None:
+            return None, metered.cost
+        first = Verdict(success=out.a_success, reason=out.a_reason)
+        second = Verdict(success=out.b_success, reason=out.b_reason)
+        sides = {"A": "right" if swap else "left", "B": "left" if swap else "right"}
+        return (
+            Contrast(
+                better=sides.get(out.better, "tie"),
+                reason=out.reason,
+                analysis=out.analysis,
+                left=second if swap else first,
+                right=first if swap else second,
+            ),
+            metered.cost,
+        )
 
     def trajectory(
         self,

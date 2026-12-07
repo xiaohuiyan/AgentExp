@@ -32,6 +32,16 @@ _local = threading.local()
 
 
 def model(prompt: str) -> str:
+    if prompt.startswith("Compare two answers"):
+        a, b = prompt.split("Answer A:", 1)[1].split("Answer B:", 1)
+        a_ok, b_ok = "pip install" in a, "pip install" in b.split("Judge each answer", 1)[0]
+        return json.dumps({
+            "analysis": "- one installs the declared dependency\n- the other edits code",
+            "a_success": a_ok, "a_reason": "installs deps" if a_ok else "edits code",
+            "b_success": b_ok, "b_reason": "installs deps" if b_ok else "edits code",
+            "better": "tie" if a_ok == b_ok else "A" if a_ok else "B",
+            "reason": "installing the declared package fixes the cause",
+        })
     if prompt.startswith("Decide whether an answer"):
         ok = "pip install" in prompt.split("Answer:", 1)[1]
         return json.dumps({"success": ok, "reason": "installs deps" if ok else "edits code"})
@@ -171,6 +181,67 @@ def test_judging_and_learning_close_the_loop(seeded, lib):
     assert learned["formed"] and learned["decisions"]
     assert lib.store.list_usage()[-1].trajectory_id is not None
     assert seeded.post("/api/learn", json={"compare_id": cid}).status_code == 409
+
+
+@pytest.mark.parametrize("swap", [False, True])
+def test_contrast_names_the_better_answer_whatever_the_order(seeded, lib, monkeypatch, swap):
+    monkeypatch.setattr("agentexp.web.app.random.random", lambda: 0.1 if swap else 0.9)
+    data = seeded.post("/api/compare", json={"task": TASK}).json()
+    res = seeded.post("/api/contrast", json={"compare_id": data["id"]}).json()
+    c = res["comparison"]
+    assert c["better"] == "right" and c["analysis"] and c["reason"]
+    assert c["right"]["success"] is True and c["left"]["success"] is False
+    # Unjudged sides take the model's verdicts, and the consultation outcome is recorded.
+    judged = res["judgements"]
+    assert judged["right"]["source"] == "model" and judged["right"]["success"] is True
+    assert judged["left"]["success"] is False and judged["left"]["feedback"] == "edits code"
+    assert lib.store.list_usage()[-1].outcome == "success"
+    turn = seeded.get(f"/api/sessions/{data['session_id']}").json()["turns"][-1]
+    assert turn["comparison"]["better"] == "right"
+
+
+def test_contrast_keeps_a_persons_verdict_and_feeds_learning(seeded, lib):
+    cid = seeded.post("/api/compare", json={"task": TASK}).json()["id"]
+    seeded.post("/api/judge", json={"compare_id": cid, "side": "left", "success": True,
+                                    "feedback": "good enough"})
+    judged = seeded.post("/api/contrast", json={"compare_id": cid}).json()["judgements"]
+    assert judged["left"] == {"success": True, "feedback": "good enough", "source": "human",
+                              "conflict": False}
+    assert judged["right"]["source"] == "model"
+    learned = seeded.post("/api/learn", json={"compare_id": cid, "maintain": False}).json()
+    assert learned["formed"]
+    stored = [t for t in lib.store.list_trajectories() if t.attempt_group == cid]
+    notes = {t.tags[0]: t.feedback[0].text for t in stored}
+    assert notes["web:left"].startswith("good enough Judged worse than the other answer")
+    assert "Judged better than the other answer" in notes["web:right"]
+    # After learning, a new comparison changes no verdict.
+    again = seeded.post("/api/contrast", json={"compare_id": cid}).json()
+    assert again["judgements"]["left"]["source"] == "human"
+
+
+def test_contrast_is_blind_and_maps_a_swapped_order_back():
+    from agentexp.web.agent import AnswerAgent
+
+    llm = ScriptedLLM(model)
+    agent = AnswerAgent(llm)
+    for swap in (False, True):
+        result, _ = agent.contrast(TASK, BAD, GOOD, swap=swap)
+        assert result.better == "right" and result.right.success and not result.left.success
+        prompt = llm.calls[-1].prompt
+        first = prompt.split("Answer A:", 1)[1].split("Answer B:", 1)[0]
+        assert (GOOD in first) is swap
+        assert "experience" not in prompt.lower()
+    assert AnswerAgent(ScriptedLLM(["not json"])).contrast(TASK, BAD, GOOD)[0] is None
+
+
+def test_contrast_needs_two_answers_and_a_usable_reply(lib):
+    def down(prompt):
+        raise ConnectionError("connection refused")
+
+    client = TestClient(create_app(lib, ScriptedLLM(down), provider="scripted",
+                                   search=FakeSearch()))
+    cid = client.post("/api/compare", json={"task": "Fix the failing import"}).json()["id"]
+    assert client.post("/api/contrast", json={"compare_id": cid}).status_code == 422
 
 
 def test_search_inspects_without_recording_use(seeded, lib):
