@@ -729,6 +729,16 @@ def register_maintenance_routes(
                 }
             )
 
+    @app.get("/api/maintenance/refine/unit/{unit_id}")
+    def refine_unit_brief(unit_id: str):
+        """One unit as the refinement editor shows it, for units outside the admitted list."""
+        with lock:
+            u = rt.library.get(unit_id)
+            if u is None:
+                raise HTTPException(404, f"no unit {unit_id}")
+            review = current_reviews(rt.library.store, [u]).get(u.id)
+            return respond({"unit": _unit_brief(u, review)})
+
     @app.post("/api/maintenance/refine/unit")
     def refine_unit(body: RefineUnitIn):
         with lock:

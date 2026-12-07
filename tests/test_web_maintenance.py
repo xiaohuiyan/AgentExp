@@ -423,3 +423,21 @@ def test_batch_admit_candidates(client, lib):
     assert r3["total"] == 0
     assert r3["processed"] == 0
     assert r3["remaining"] == 0
+
+
+def test_quality_lists_units_with_issues_and_refine_opens_any_unit(client, lib):
+    bad = _add_unit(lib, text="Install yaml package directly when pytest fails.", alpha=1, beta=6)
+    candidate = _add_unit(lib, text="Check the lock file first.", status="candidate")
+
+    quality = client.get("/api/quality").json()
+    health = quality["health"]
+    assert health["units"] == 2 and health["reviewed"] == 0 and health["with_issues"] == 1
+    assert health["unchecked"] == 1 and health["kinds"]["low_reliability"] == 1
+    [item] = quality["issues"]
+    assert item["id"] == bad.id and item["severity"] == "medium" and item["score"] is None
+    assert [i["kind"] for i in item["issues"]] == ["low_reliability"]
+    assert client.get("/api/quality?project=nope").json()["health"]["units"] == 0
+
+    brief = client.get(f"/api/maintenance/refine/unit/{candidate.id}").json()["unit"]
+    assert brief["id"] == candidate.id and brief["status"] == "candidate"
+    assert client.get("/api/maintenance/refine/unit/exp_nope").status_code == 404

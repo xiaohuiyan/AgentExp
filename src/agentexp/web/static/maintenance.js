@@ -12,6 +12,7 @@ const maintState = {
   refineList: null,
   refineSelected: null,
   refineDraft: null,
+  refineFeedback: "",
   refineAuto: null,
   mergeUnits: null,
   mergePicked: new Set(),
@@ -32,6 +33,7 @@ function resetMaintenanceState() {
   maintState.refineList = null;
   maintState.refineSelected = null;
   maintState.refineDraft = null;
+  maintState.refineFeedback = "";
   maintState.refineAuto = null;
   maintState.mergeUnits = null;
   maintState.mergePicked.clear();
@@ -265,16 +267,28 @@ function setRefineMode(mode) {
   $("#rf-panel-auto").classList.toggle("hidden", mode !== "auto");
 }
 
-async function openRefineFor(unitId) {
+// Open the refinement editor on a unit, optionally with feedback for the model already filled
+// in (the quality page passes the problems it found). Units outside the admitted list (a
+// candidate, say) are fetched on their own.
+async function openRefineFor(unitId, feedback = "") {
   showTab("refine");
   setRefineMode("unit");
   if (!maintState.refineList) await loadRefineCandidates();
-  const found = (maintState.refineList && maintState.refineList.units || []).find((u) => u.id === unitId);
-  if (found) {
-    maintState.refineSelected = found;
-    maintState.refineDraft = null;
-    renderRefine();
+  let found = (maintState.refineList && maintState.refineList.units || []).find((u) => u.id === unitId);
+  if (!found) {
+    try {
+      const d = await api(`/api/maintenance/refine/unit/${encodeURIComponent(unitId)}`);
+      found = { ...d.unit, diagnostics: [], unreviewed_failures: [] };
+    } catch (err) {
+      return toast(err.message, true);
+    }
   }
+  maintState.refineSelected = found;
+  maintState.refineDraft = null;
+  maintState.refineFeedback = feedback;
+  renderRefine();
+  const editor = $("#rf-editor");
+  if (editor) editor.scrollIntoView({ behavior: "smooth", block: "start" });
 }
 
 async function loadRefineCandidates() {
@@ -357,6 +371,7 @@ function renderRefine() {
           onclick: () => {
             maintState.refineSelected = u;
             maintState.refineDraft = null;
+            maintState.refineFeedback = "";
             renderRefine();
           },
         }, t("maint.refine.pick")));
@@ -376,7 +391,9 @@ function renderRefine() {
     summary: "",
   };
 
-  const fbInput = h("textarea", { rows: "2", placeholder: t("maint.refine.feedbackHint") });
+  const fbInput = h("textarea", { rows: maintState.refineFeedback ? "5" : "2", placeholder: t("maint.refine.feedbackHint") },
+    maintState.refineFeedback || "");
+  fbInput.addEventListener("input", () => { maintState.refineFeedback = fbInput.value; });
   const titleInput = h("input", { value: draft.title || "" });
   const textInput = h("textarea", { rows: "4" }, draft.text || "");
   const whenInput = h("input", { value: draft.when || "" });
@@ -409,6 +426,7 @@ function renderRefine() {
       toast(t("maint.refine.saved", { version: res.unit.version }));
       maintState.refineSelected = null;
       maintState.refineDraft = null;
+      maintState.refineFeedback = "";
       refreshStatus();
       loadRefineCandidates();
     },

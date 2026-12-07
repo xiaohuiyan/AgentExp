@@ -24,6 +24,14 @@ and keyed by a hash of the unit's guidance and conditions, so a review stops app
 rewrite changes what it read (`current_reviews`). Admission, retrieval, and maintenance never
 consult reviews. An `unreachable` unit is a reason to check its index keys, not to retire it.
 
+**Issues** (`issues.py`): `find_issues(units, reviews, findings, usage)` gathers, per unit, what
+the readings and the library's own records say is wrong: a review mean below 3 (`low_score`) or
+unreviewed failed uses (`failed_use`) are high; a criterion scored ≤ 2 (`weak_criterion`), low
+reliability over enough observations, a `review:` flag, `bound`, and `unreachable` are medium;
+`long` is low. Severity only orders the list; it is no score. An unreviewed unit without
+findings is not an issue: `health()` counts it as `unchecked`, apart from the reviewed
+`healthy` ones. Nothing is written. The web UI's quality page is built on it.
+
 ## Process (`process.py`, §7.3)
 
 - `utilization_report`: consultations per gate, the funnel retrieved → selected →

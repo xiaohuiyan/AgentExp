@@ -305,23 +305,28 @@
     <div id="ev-result"></div>
   </section>
     <section id="tab-quality" class="view page hidden">
-    <div class="card q-matrix" id="q-matrix"></div>
-    <div class="q-part">
-      <h2 data-i18n="quality.reviewTitle"></h2>
-      <p class="muted" data-i18n="quality.reviewHint"></p>
-    </div>
-    <div class="card xp-reviews" id="q-reviews"></div>
     <div class="card filters q-actions">
+      <select id="q-project" data-project-select="filter"></select>
       <label class="check"><input type="checkbox" id="q-redo"> <span data-i18n="xp.reviewRedo"></span></label>
       <span class="muted" id="q-review-note" data-busy="xp.reviewBusy"></span>
+      <button id="q-refresh" class="ghost" data-i18n="common.refresh"></button>
       <button id="q-review" class="primary" data-i18n="xp.reviewRun"></button>
       <div class="progress hidden" id="q-review-progress"><div class="bar"><span></span></div><span class="muted"></span></div>
     </div>
     <div class="q-part">
-      <h2 data-i18n="diag.sectionTitle"></h2>
-      <p class="muted" data-i18n="diag.hint"></p>
+      <h2 data-i18n="quality.overviewTitle"></h2>
+      <p class="muted" data-i18n="quality.overviewHint"></p>
     </div>
-    <div class="card" id="q-diag"></div>
+    <div class="q-health" id="q-health"></div>
+    <div class="card xp-reviews" id="q-reviews"></div>
+    <div class="q-part">
+      <h2 data-i18n="quality.issuesTitle"></h2>
+      <p class="muted" data-i18n="quality.issuesHint"></p>
+    </div>
+    <div class="card" id="q-issues"></div>
+    <details class="q-advanced" id="q-advanced">
+    <summary><span data-i18n="quality.advanced"></span> <span class="muted" data-i18n="quality.advancedHint"></span></summary>
+    <div class="card q-matrix" id="q-matrix"></div>
     <div class="q-part">
       <h2 data-i18n="quality.auditTitle"></h2>
       <p class="muted" data-i18n="audit.refHint"></p>
@@ -342,7 +347,9 @@
       </div>
       <div class="progress hidden" id="au-progress"><div class="bar"><span></span></div><span class="muted"></span></div>
     </div>
+    <div class="card hidden" id="q-diag"></div>
     <div id="au-result"></div>
+    </details>
   </section>
     <!-- Maintenance: Deduplication -->
     <section id="tab-dedup" class="view page hidden">

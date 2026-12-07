@@ -186,28 +186,31 @@ stored in the library, so they survive a reload and can be judged and learned fr
    - Reliability, supplied/applied counts, and utility gain.
    - The source trajectories and the cited steps each unit was distilled from.
    - The review score (1-5) on each card with its feedback and per-criterion scores; cards
-     can be sorted by it. Library-wide scores and reviewing are on the **Quality** page.
+     can be sorted by it. Library-wide scores, reviewing, and low-quality units are on the **Quality assessment** page.
 3. **All units**: a filterable table of every unit, in any status (deferred, rejected, and
    retired included), for checking what maintenance did.
    - The detail drawer shows guidance, evidence linked to trajectory steps, version history
      with the mechanism id, relations, index keys, usage, and gain.
-4. **Quality**: three readings (`ExperienceLibrary.assess`), reported side by side and never
-   combined. A table at the top shows which §7.2 question each one answers; a question has the
-   same name in all three places.
-   - *The model's review* (advisory): how well each unit is written, read next to the evidence
-     it cites. Library review scores over every candidate, deferred, and admitted unit: how
-     many are reviewed, the mean score, how the scores spread (≥4 / 3-4 / <3), the mean of
-     each criterion, the mean per status, and the lowest-scored units with their feedback,
-     which open in the detail drawer. *Review unscored experience* reviews every unit without
-     a review (one model call each), or all of them again with *Re-review scored units*.
-     It scores evidential support, actionability, and applicability (the §7.2 questions it can
-     read without a reference) plus reasoning and generality (outside §7.2). Reviews are stored
-     as their own records and change no unit; a review stops applying once the unit's guidance
-     or conditions are rewritten.
-   - *Structural diagnostics* (advisory, no model calls): over-long and case-bound admitted
-     units; unreachable ones too when the audit runs with representative requests.
-   - *Audit against declared references* (survey §7.2, `IntrinsicQualityEvaluator`): whether
-     experience holds against references declared beforehand and independently of the units.
+4. **Quality assessment**: the library's overall quality and its low-quality units, built on
+   `ExperienceLibrary.assess` and `evaluation/issues.py`; filterable by project.
+   - *Overall quality*: four tiles (the mean review score with review coverage, reviewed units
+     with no issue, units with issues by severity, unreviewed units without findings), then
+     how the review scores spread (≥4 / 3-4 / <3, per status), each criterion's mean, and how
+     many units have each kind of issue (a click filters the list). *Review unscored
+     experience* reviews every candidate, deferred, and admitted unit without a current
+     review (one model call each), or all of them again with *Re-review scored units*. Reviews
+     are stored as their own records and change no unit.
+   - *Low-quality experience and its problems*: every unit with an issue, most severe first,
+     filterable by severity, kind, status, and text. Each card lists its problems (low review
+     score, weak criteria with the reviewer's comment, failed uses not yet reviewed, low
+     reliability, `review:` flags, case-bound or over-long guidance) and the review's
+     feedback, with actions: open the unit, review it again, retire it (admitted units), or
+     *Refine with these problems*, which opens the refinement editor on it with the problems
+     filled in as feedback for the model. An unreviewed unit is never judged low quality.
+   - *Advanced: audit against declared references* (folded; survey §7.2,
+     `IntrinsicQualityEvaluator`): a table of which §7.2 question each reading answers, then
+     whether experience holds against references declared beforehand and independently of
+     the units.
      Paste or load a reference JSON (*Insert template* shows the format): claims with tests
      (correctness), claims marked observation or inferred (evidential support), required
      decisions (actionability), labeled contexts (applicability), all keyed by unit id; and
@@ -219,7 +222,8 @@ stored in the library, so they survive a reload and can be judged and learned fr
      open items* is on (one call per item; at most 50 discovered coherence groups). Coherence
      is compared with the previous audit of the same library and scorer. The audit runs in
      the background on a copy of the library; the reference is kept in the browser.
-     Representative requests entered below the reference add the unreachable diagnostic.
+     Representative requests entered below the reference add the unreachable diagnostic,
+     shown with the audit.
 5. **Learn from materials** (theory learning): experience from an article or paper.
    - Paste the text, upload a `.txt` / `.md` / `.pdf` / `.html` file, or give a URL (an arXiv
      abstract page is fetched as its PDF). PDF needs `pypdf`, which the `ui` extra installs.
@@ -355,7 +359,7 @@ The page uses only these JSON endpoints. Interactive docs are at `/api/docs`.
 | GET | `/api/units` | unit list (`status`, `form`, `family`, `project`: an id or `general`, `q`) |
 | GET | `/api/units/{id}` | unit detail: history, relations, keys, usage, evidence |
 | GET | `/api/experience` | distilled experience cards and overview (`status`, `form`, `family`, `project`, `q`, `sort`) |
-| GET | `/api/quality` | stored review scores over every candidate, deferred, and admitted unit; the criteria; long and case-bound findings |
+| GET | `/api/quality` | over every candidate, deferred, and admitted unit (`project`: an id or `general`): stored review scores, the criteria, long and case-bound findings, `health` (units, reviewed, healthy, unchecked, with issues by severity and kind), and `issues` (each unit with issues, its review, and each problem) |
 | POST | `/api/assess` | start an assessment (`review`: `none`/`missing`/`all`, `unit_ids`; `reference`, `coherence`, `judge`, `aces`, `max_groups`; `queries`); returns a job |
 | GET | `/api/assess/{job}` | progress (`stage`, `done` / `total`) and, when finished, the review counts, the audit with rates and the units it names, and the findings |
 | POST | `/api/search` | retrieval and selection trace without recording usage |
