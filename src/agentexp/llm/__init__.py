@@ -45,7 +45,7 @@ def create_llm(
 
     Supported providers:
     - ``"glm-coding"`` / ``"glm"`` / ``"default"`` (default): GLM Coding Plan (``GLM-5.4``)
-    - ``"deepseek"``: DeepSeek API (``deepseek-chat``)
+    - ``"deepseek"``: DeepSeek API (``DEEPSEEK_MODEL``, else ``deepseek-chat``)
     - ``"anthropic"``: Anthropic Messages API
     - ``"openai"``: OpenAI or any OpenAI-compatible endpoint
     """
@@ -60,7 +60,7 @@ def create_llm(
         )
     if normalized == "deepseek":
         return DeepSeekLLM(
-            model or DEFAULT_DEEPSEEK_MODEL,
+            model,
             base_url=base_url,
             api_key=api_key,
             client=client,

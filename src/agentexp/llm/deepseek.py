@@ -2,7 +2,8 @@
 (``pip install "agentexp[openai]"``).
 
 Defaults to ``https://api.deepseek.com`` and model ``deepseek-chat``, reading
-``DEEPSEEK_API_KEY`` and optional ``DEEPSEEK_BASE_URL`` from the environment.
+``DEEPSEEK_API_KEY`` and optional ``DEEPSEEK_BASE_URL`` and ``DEEPSEEK_MODEL`` from the
+environment. A model given explicitly (``deepseek:<model>``) wins over ``DEEPSEEK_MODEL``.
 """
 
 from __future__ import annotations
@@ -21,13 +22,14 @@ class DeepSeekLLM(OpenAICompatLLM):
 
     def __init__(
         self,
-        model: str = DEFAULT_DEEPSEEK_MODEL,
+        model: str | None = None,
         *,
         api_key: str | None = None,
         base_url: str | None = None,
         client: Any = None,
         max_tokens: int = 4096,
     ) -> None:
+        model = model or os.getenv("DEEPSEEK_MODEL") or DEFAULT_DEEPSEEK_MODEL
         resolved_base_url = base_url or os.getenv("DEEPSEEK_BASE_URL") or DEEPSEEK_BASE_URL
         resolved_api_key = api_key or os.getenv("DEEPSEEK_API_KEY")
         super().__init__(

@@ -23,7 +23,7 @@ rather than a guess.
 | Provider spec | Class | Module | Extra | Key |
 |---|---|---|---|---|
 | `glm` (default, `GLM-5.4`) | `GLMCodingPlanLLM` | `glm.py` | `openai` | `ZHIPUAI_API_KEY` (or `GLM_API_KEY`, `ZAI_API_KEY`) |
-| `deepseek` | `DeepSeekLLM` | `deepseek.py` | `openai` | `DEEPSEEK_API_KEY` |
+| `deepseek` (`DEEPSEEK_MODEL`, else `deepseek-chat`) | `DeepSeekLLM` | `deepseek.py` | `openai` | `DEEPSEEK_API_KEY` (optional `DEEPSEEK_BASE_URL`) |
 | `anthropic` | `AnthropicLLM` | `anthropic.py` | `anthropic` | `ANTHROPIC_API_KEY` |
 | `openai` | `OpenAICompatLLM` | `openai_compat.py` | `openai` | `OPENAI_API_KEY` |
 
