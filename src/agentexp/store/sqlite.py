@@ -30,7 +30,7 @@ from agentexp.model import (
     utcnow,
 )
 from agentexp.store.base import Direction, IndexKey, KeyKind
-from agentexp.text import content_words
+from agentexp.text import content_words, segmenter_name
 
 SCHEMA_VERSION = "6"
 
@@ -118,6 +118,13 @@ class SQLiteGraphStore:
         version = self.get_meta("schema_version")
         if version != SCHEMA_VERSION:
             self._migrate(version)
+        seg = segmenter_name()
+        if self.get_meta("fts_segmenter") != seg:
+            with self.transaction():
+                has_keys = self._conn.execute("SELECT 1 FROM keys LIMIT 1").fetchone() is not None
+                if has_keys:
+                    self._rebuild_fts()
+                self.set_meta("fts_segmenter", seg)
 
     def _ensure_usage_episode_index(self) -> None:
         cols = {row[1] for row in self._conn.execute("PRAGMA table_info(usage)").fetchall()}

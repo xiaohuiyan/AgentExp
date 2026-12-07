@@ -65,3 +65,24 @@ def test_a_version_1_library_is_reindexed_for_word_segmented_fts(tmp_path):
     # Unsegmented raw text would not contain the bigram/word "依赖" as a separate token.
     assert unit.id in [unit_id for unit_id, _ in store.search_lexical("依赖")]
     store.close()
+
+
+def test_fts_reindexes_automatically_when_segmenter_meta_changes(tmp_path):
+    path = tmp_path / "seg.db"
+    store = SQLiteGraphStore(path)
+    unit = chinese_unit()
+    admit(store, unit)
+    store.close()
+
+    conn = sqlite3.connect(path)
+    conn.execute("UPDATE meta SET value = 'stale' WHERE key = 'fts_segmenter'")
+    conn.execute("DELETE FROM keys_fts")
+    conn.commit()
+    conn.close()
+
+    reopened = SQLiteGraphStore(path)
+    try:
+        assert reopened.get_meta("fts_segmenter") != "stale"
+        assert unit.id in [unit_id for unit_id, _ in reopened.search_lexical("依赖")]
+    finally:
+        reopened.close()
