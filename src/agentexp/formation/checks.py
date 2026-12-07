@@ -1,11 +1,12 @@
-"""Formation checks: a candidate must cite trajectory segments that exist and must state when
-it applies. Correctness and benefit are left to maintenance."""
+"""Formation checks: a candidate must cite trajectory segments that exist, state when it
+applies, and (for LLM-derived lessons and procedures) include both analysis and decision
+reasoning. Correctness and benefit are left to maintenance."""
 
 from __future__ import annotations
 
 from collections.abc import Mapping
 
-from agentexp.model import ExperienceUnit, Precedent, Trajectory
+from agentexp.model import ExperienceUnit, Lesson, Precedent, Procedure, Trajectory
 
 
 def check_candidate(unit: ExperienceUnit, trajectories: Mapping[str, Trajectory]) -> list[str]:
@@ -18,6 +19,15 @@ def check_candidate(unit: ExperienceUnit, trajectories: Mapping[str, Trajectory]
     # Authored skills are grounded in their authors' practice, which is rarely recorded.
     if not unit.evidence and unit.origin == "agent_formed":
         problems.append("no execution evidence: cite the trajectory segments behind it")
+    if (
+        isinstance(unit.guidance, (Lesson, Procedure))
+        and unit.formed_by != "region_consolidation"
+        and any(e.derived for e in unit.evidence)
+    ):
+        if not unit.guidance.analysis.strip():
+            problems.append("missing analysis (why)")
+        if not unit.guidance.reasoning.strip():
+            problems.append("missing reasoning (how to decide)")
     refs = [(e.trajectory_id, e.step_span) for e in unit.evidence]
     if isinstance(unit.guidance, Precedent):
         refs.append((unit.guidance.trajectory_id, unit.guidance.step_span))

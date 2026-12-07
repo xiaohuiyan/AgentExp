@@ -34,6 +34,8 @@ Rerun a failing test in isolation before concluding that it is flaky.
 
 LESSON = {
     "text": "On ModuleNotFoundError in tests, read the declared dependencies before editing code.",
+    "analysis": "A ModuleNotFoundError usually means a declared package is not installed.",
+    "reasoning": "Editing code cannot fix a missing package, so inspect declared dependencies first.",
     "when": "A Python test run fails with ModuleNotFoundError",
     "conditions": [{"kind": "task", "statement": "Python project with declared dependencies"}],
     "evidence_spans": [[0, 0]],
@@ -42,6 +44,8 @@ LESSON = {
 PROCEDURE = {
     "name": "install_declared_dependencies",
     "steps": ["read pyproject.toml", "run pip install -e ."],
+    "analysis": "Editable install restores all declared project dependencies in one step.",
+    "reasoning": "Installing declared dependencies together avoids missing transitive packages compared to ad-hoc installs.",
     "when": "Declared dependencies are missing from the environment",
     "conditions": [
         {"kind": "permission", "statement": "may install", "key": "permission:write_env"}

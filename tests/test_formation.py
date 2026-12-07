@@ -54,22 +54,22 @@ def test_corrective_former_links_failure_to_observed_fix(repair_trajectory: Traj
     assert "<value>" in fix.conditions.when  # error specifics are normalized
 
 
-def test_corrective_former_with_a_model_asks_for_the_analysis_only(
+def test_corrective_former_with_a_model_asks_for_analysis_and_reasoning(
     repair_trajectory: Trajectory,
 ):
     reply = {
         "text": "On ModuleNotFoundError, install the declared dependencies and rerun.",
         "when": "a Python import fails for a declared package",
         "analysis": "The package is declared but not installed in the active environment.",
-        "reasoning": "Unasked: other causes were never tried in this run.",
+        "reasoning": "Check requirements.txt before editing code; installing declared packages fixes missing imports directly.",
     }
     llm = ScriptedLLM(lambda prompt: json.dumps(reply))
     result = CorrectiveFormer(llm).form(repair_trajectory, FormationContext())
     [fix] = [u for u in result.units if u.form == "semantic"]
     assert fix.guidance.analysis.startswith("The package is declared")
-    assert fix.guidance.reasoning == ""
+    assert fix.guidance.reasoning.startswith("Check requirements.txt")
     prompt = llm.calls[0].prompt
-    assert 'Give no "reasoning"' in prompt and "how to tell this cause" not in prompt
+    assert '"analysis"' in prompt and '"reasoning": how to decide' in prompt
 
 
 def test_corrective_former_needs_an_error(repair_trajectory: Trajectory):
@@ -103,6 +103,8 @@ def test_procedure_former_uses_llm_to_parameterize(repair_trajectory: Trajectory
                     "params": {"module": "the module named in the import error"},
                     "preconditions": ["the module is declared in requirements.txt"],
                     "termination": "the import check passes",
+                    "analysis": "A declared dependency is missing from the active environment.",
+                    "reasoning": "Confirm the module is declared before installing so you avoid ad-hoc installs.",
                     "when": "tests fail at import time with a missing declared module",
                     "conditions": [
                         {
@@ -123,7 +125,9 @@ def test_procedure_former_uses_llm_to_parameterize(repair_trajectory: Trajectory
     assert unit.conditions.items[0].key == "permission:write_env"
     assert unit.evidence[0].step_span == (0, 4)
     assert unit.evidence[0].derived  # parameterized content is derived, not observed
-    assert 'Give no "reasoning"' in llm.calls[0].prompt and unit.guidance.reasoning == ""
+    assert '"reasoning": how to decide' in llm.calls[0].prompt
+    assert unit.guidance.analysis.startswith("A declared dependency")
+    assert unit.guidance.reasoning.startswith("Confirm the module")
 
 
 def test_reflective_former_maps_llm_lessons(repair_trajectory: Trajectory):
@@ -161,12 +165,12 @@ def test_reflective_former_maps_llm_lessons(repair_trajectory: Trajectory):
     [unit] = result.units
     assert unit.guidance.text.startswith("Check declared dependencies")
     assert unit.guidance.analysis.startswith("An import failure")
-    # One run cannot show the alternatives: reasoning is not asked for, and dropped if given.
+    assert unit.guidance.reasoning.startswith("Editing code cannot fix")
     assert unit.guidance_text().splitlines()[1:] == [
         "Why: An import failure usually means a declared package is not installed.",
+        "How to decide: Editing code cannot fix a missing package; check the environment first.",
     ]
-    assert unit.guidance.reasoning == ""
-    assert '"analysis"' in llm.calls[0].prompt and 'Give no "reasoning"' in llm.calls[0].prompt
+    assert '"analysis"' in llm.calls[0].prompt and '"reasoning": how to decide' in llm.calls[0].prompt
     assert unit.evidence == [
         EvidenceRef(trajectory_id=repair_trajectory.id, step_span=(0, 2), derived=True)
     ]
@@ -223,6 +227,31 @@ def test_check_candidate_flags_ungrounded_or_unconditioned_units(repair_trajecto
     authored = no_evidence.model_copy(update={"origin": "human_authored"})
     assert check_candidate(authored, trajs) == []
 
+    # LLM-derived lessons and procedures must include both analysis (why) and reasoning (how to decide).
+    derived_ref = [EvidenceRef(trajectory_id=repair_trajectory.id, step_span=(0, 1), derived=True)]
+    missing_both = good.model_copy(update={"evidence": derived_ref})
+    problems = check_candidate(missing_both, trajs)
+    assert any("analysis" in p for p in problems) and any("reasoning" in p for p in problems)
+    only_analysis = missing_both.model_copy(
+        update={"guidance": Lesson(text="x", analysis="Why it fails.")}
+    )
+    assert check_candidate(only_analysis, trajs) == ["missing reasoning (how to decide)"]
+    complete = missing_both.model_copy(
+        update={"guidance": Lesson(text="x", analysis="Why it fails.", reasoning="How to decide.")}
+    )
+    assert check_candidate(complete, trajs) == []
+    derived_proc = ExperienceUnit(
+        guidance=Procedure(name="p", steps=["a", "b"]),
+        conditions=Conditions(when="import failure"),
+        evidence=derived_ref,
+    )
+    assert len(check_candidate(derived_proc, trajs)) == 2
+    # Heuristic (non-derived) and precedent units are not blocked.
+    heuristic_proc = derived_proc.model_copy(
+        update={"evidence": [EvidenceRef(trajectory_id=repair_trajectory.id, step_span=(0, 1))]}
+    )
+    assert check_candidate(heuristic_proc, trajs) == []
+
 
 def test_form_runs_default_heuristic_formers_offline(repair_trajectory: Trajectory):
     result = form(repair_trajectory)
@@ -254,6 +283,8 @@ def test_form_does_not_link_a_lesson_outside_the_procedure_span(repair_trajector
                     "name": "install_dependencies",
                     "description": "Install what the project declares.",
                     "steps": ["Install declared dependencies", "Rerun the tests"],
+                    "analysis": "Declared dependencies are missing from the active environment.",
+                    "reasoning": "Install declared dependencies before changing code when imports fail.",
                     "when": "declared dependencies are missing",
                     "conditions": [{"kind": "task", "statement": "a Python project"}],
                     "evidence_span": [3, 4],

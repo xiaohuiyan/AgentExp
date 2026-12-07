@@ -104,30 +104,20 @@ most twelve words (or about thirty Chinese characters), naming the problem or de
 than repeating the whole directive. Write it in the language of the item."""
 
 
-ANALYSIS_HELP = f"""{TITLE_HELP}
-Besides the directive itself, give each item an "analysis": the problem
-behind it, in two to four sentences: what goes wrong or what is at stake, why (the cause or
-mechanism), and how it shows up, so an agent can recognize the same problem in a task described
-differently. State it in general terms, not this case's values. It must rest on the evidence
-given here; where the evidence implies a cause without stating it, say so ("presumably
-because ..."). Leave it empty only if the evidence says nothing to it. Give no "reasoning": one
-run shows the path it took, not the alternatives to it, so how to decide between them is left
-to sources that compare runs."""
-"""For formers that read a single trajectory: the analysis only."""
-
 REASONING_HELP = f"""{TITLE_HELP}
-Besides the directive itself, give each item:
+Besides the directive itself, every item MUST include both:
 - "analysis": the problem behind it, in two to four sentences: what goes wrong or what is at
   stake, why (the cause or mechanism), and how it shows up, so an agent can recognize the same
   problem in a task described differently. State it in general terms, not this case's values.
 - "reasoning": how to decide at the points where the choice matters, in two to four sentences:
-  the signals to check, the alternatives the evidence shows and why they lose, and the
+  the signals to check, the alternatives or pitfalls and why this choice is better, and the
   trade-off. When the directive should not be followed at all is not reasoning: give it as a
   condition with "excludes": true.
-Both must rest on the evidence given here. Where it implies a cause without stating it, say so
-("presumably because ..."); do not invent facts, alternatives, or numbers it does not support.
-Leave a field empty only if the evidence says nothing to it."""
-"""For formers that compare runs or read a document: analysis and decision reasoning."""
+Both fields are required and must rest on the evidence given here. Where the evidence implies a
+cause without stating it, say so ("presumably because ..."); do not invent facts, alternatives,
+or numbers it does not support. If the evidence cannot support both "analysis" and "reasoning",
+omit the item rather than leaving either field empty."""
+"""For LLM formers: both analysis (why) and decision reasoning (how to decide) are required."""
 
 
 def _one_span_as_list(value: Any) -> Any:
