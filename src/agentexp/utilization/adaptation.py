@@ -4,6 +4,7 @@ experience only through formation and maintenance."""
 
 from __future__ import annotations
 
+import re
 from typing import Literal, Protocol
 
 from pydantic import BaseModel, Field
@@ -43,6 +44,8 @@ class GuidanceItem(BaseModel):
     """The unit's project relative to the request's (see ``scope_of``)."""
     condensed: bool = False
     """Supplied without its decision reasoning (see ``Selected.condensed``)."""
+    origin_title: str | None = None
+    """Clean document or paper title when the unit was learned from reading (``doc:...``)."""
 
 
 class StrategyStep(BaseModel):
@@ -140,6 +143,8 @@ class SituatedGuidance(BaseModel):
                     "procedural": "procedure",
                 }
                 lines.append(f"[{n}] {label[item.form]} (reliability {item.reliability:.2f})")
+                if item.origin_title:
+                    lines.append(f"    Source paper/document: {item.origin_title}")
                 lines.extend(f"    {line}" for line in item.text.splitlines())
                 if not item.judged:
                     lines.append(f"    Applies when: {item.when}")
@@ -169,6 +174,21 @@ class Adapter(Protocol):
     def adapt(self, selection: Selection, query: Query, context: Context) -> SituatedGuidance: ...
 
 
+_DOC_ID_PREFIX = re.compile(r"^\d{4}\.[a-z0-9-]+\.[a-z0-9-]+\s*[—–-]\s*", re.IGNORECASE)
+_UNREAD_SUFFIX = re.compile(r"\s*\(passages not yet learned from\)\s*$", re.IGNORECASE)
+
+
+def _document_title(unit: ExperienceUnit) -> str | None:
+    """Extract a clean paper or document title from ``unit.source`` when it starts with ``doc:``."""
+    raw = (unit.source or "").strip()
+    if not raw.startswith("doc:"):
+        return None
+    title = raw.removeprefix("doc:").strip()
+    title = _DOC_ID_PREFIX.sub("", title)
+    title = _UNREAD_SUFFIX.sub("", title).strip()
+    return title or None
+
+
 def _item(selected: Selected) -> GuidanceItem:
     unit: ExperienceUnit = selected.unit
     text = selected.text or unit.guidance_text(details=True)
@@ -190,6 +210,7 @@ def _item(selected: Selected) -> GuidanceItem:
         judged=selected.adapted is not None,
         scope=selected.scope,
         condensed=selected.condensed,
+        origin_title=_document_title(unit),
     )
 
 
@@ -355,19 +376,30 @@ class _StrategyOut(BaseModel):
 
 
 _STRATEGY_RULES = (
-    "Synthesize a concrete, actionable strategy for the current situation by combining the "
-    "selected experience with the immediate context (subgoal, next action, symptoms, latest "
-    "observations, facts, and environment). You may derive new tactical steps, decision "
-    "branches, and fallback contingencies needed to adapt on the fly, including bridging gaps "
-    "between stored experience and what is happening now.\n"
+    "Synthesize a concrete, actionable strategy for the current situation by combining "
+    "applicable items from the selected experience with the immediate context (subgoal, next "
+    "action, symptoms, latest observations, facts, and environment). You may derive new "
+    "tactical steps, decision branches, and fallback contingencies needed to adapt on the fly, "
+    "including bridging gaps between stored experience and what is happening now.\n"
     "Rules:\n"
-    "1. Provenance: every step and contingency must declare its `basis` using experience refs "
+    "1. Applicability filter: check each item's `Applies when` condition against the current "
+    "task first. Ignore any item (`E1`, `E2`, ...) whose domain, task type, or precondition "
+    "does not hold here—never force-fit unrelated items into steps or contingencies.\n"
+    "2. Breadth and anti-narrowing: when the task asks for open-ended design, troubleshooting, "
+    "or methodological advice, build a complete end-to-end framework via `context` (covering "
+    "upstream input/retrieval quality control such as source authority, freshness, and "
+    "deduplication, core classification/arbitration, structured output, and evaluation) and "
+    "embed applicable experience items as specialized high-depth techniques and pitfall checks—"
+    "never let niche items displace upstream stages or narrow the plan to one sub-case.\n"
+    "3. Provenance: every step and contingency must declare its `basis` using experience refs "
     '("E1", "E2", ...) where it draws from experience, and/or "context" where it is derived '
-    "from immediate context.\n"
-    "2. Hard constraints: when Available tools or Permissions are known (not 'unknown'), never "
+    "from immediate context. When an item plays a key role in a step and carries a "
+    "`Source paper/document:` title, keep that paper/document name in the step description; "
+    "omit raw benchmark percentages when no source study is named.\n"
+    "4. Hard constraints: when Available tools or Permissions are known (not 'unknown'), never "
     "propose a tool or permission that is absent from those lists. Preserve critical checks, "
-    "limits, and guardrails from the experience.\n"
-    "3. Keep the strategy concise, concrete, and directly usable for the next decision. Do not "
+    "limits, and guardrails from applicable experience.\n"
+    "5. Keep the strategy concise, concrete, and directly usable for the next decision. Do not "
     "mention internal unit ids or candidate labels in the prose."
 )
 
@@ -450,6 +482,8 @@ class StrategySynthesis:
                 f"[E{n}] {item.form} (reliability {item.reliability:.2f})",
                 f"Applies when: {item.when}",
             ]
+            if item.origin_title:
+                parts.append(f"Source paper/document: {item.origin_title}")
             if item.open_checks:
                 parts.append(f"Open checks: {'; '.join(item.open_checks)}")
             if item.unmet:

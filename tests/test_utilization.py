@@ -121,6 +121,38 @@ def test_retrieval_returns_nothing_for_an_unrelated_request(store):
     assert Retriever(store, None).retrieve(Query(task="translate a poem into French")) == []
 
 
+def test_hybrid_retrieval_prefers_semantic_vector_match_over_lexical_only_noise(store):
+    from agentexp.store import IndexKey
+
+    surface = ExperienceUnit(
+        guidance=Lesson(text="Measure batch latency across hardware."),
+        conditions=Conditions(when="general QA system benchmark"),
+        status="admitted",
+    )
+    semantic = ExperienceUnit(
+        guidance=Lesson(text="Delegate temporal constraints to a symbolic solver."),
+        conditions=Conditions(when="temporal reasoning in QA"),
+        status="admitted",
+    )
+    store.put_unit(surface)
+    store.put_unit(semantic)
+    # ``surface`` matches lexical words ("qa", "system") but is orthogonal in vector space;
+    # ``semantic`` uses disjoint wording ("temporal") yet aligns strongly in vector space.
+    store.put_keys(surface.id, [IndexKey(kind="condition", text="qa system", vector=[0.0, 1.0])])
+    store.put_keys(
+        semantic.id, [IndexKey(kind="guidance", text="temporal solver", vector=[0.95, 0.05])]
+    )
+
+    class FixedQueryEmbedder:
+        name = "fixed"
+
+        def embed(self, texts):
+            return [[1.0, 0.0] for _ in texts]
+
+    pool = Retriever(store, FixedQueryEmbedder()).retrieve(Query(task="qa system time bug"))
+    assert [c.unit.id for c in pool[:2]] == [semantic.id, surface.id]
+
+
 # --- selection --------------------------------------------------------------------------------
 
 
@@ -274,6 +306,38 @@ def test_empty_guidance_renders_nothing(store):
     selection = Selector(store).select([], Context())
     guidance = DirectUse().adapt(selection, IMPORT_QUERY, Context())
     assert guidance.is_empty() and guidance.render() == ""
+
+
+def test_document_source_title_is_cleaned_and_rendered_in_guidance(store):
+    paper_unit = admit(
+        store,
+        lesson(
+            "Use three-phase internal debate for conflicting sources.",
+            "ModuleNotFoundError or conflicting docs",
+            source=(
+                "doc:2026.acl-long.1651 — Debate-of-Thoughts: Resolving Knowledge Conflicts "
+                "(passages not yet learned from)"
+            ),
+        ),
+    )
+    plain_unit = admit(
+        store,
+        lesson(
+            "Check local wheels.",
+            "ModuleNotFoundError offline",
+            source="pack:bundle.jsonl",
+        ),
+    )
+    pool = Retriever(store, EMBEDDER).retrieve(IMPORT_QUERY)
+    selection = Selector(store).select(pool, Context())
+    guidance = DirectUse().adapt(selection, IMPORT_QUERY, Context())
+    by_id = {i.unit_id: i for i in guidance.items}
+    assert by_id[paper_unit.id].origin_title == "Debate-of-Thoughts: Resolving Knowledge Conflicts"
+    assert by_id[plain_unit.id].origin_title is None
+    assert (
+        "Source paper/document: Debate-of-Thoughts: Resolving Knowledge Conflicts"
+        in guidance.render()
+    )
 
 
 def test_llm_adapter_rewrites_text_without_storing_new_units(store, repair_trajectory):

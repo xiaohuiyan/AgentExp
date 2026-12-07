@@ -66,7 +66,7 @@ STOPWORDS = frozenset(
     ]
 )
 
-# Chinese function words, for the same reason as the English list above.
+# Chinese function, pronoun, and interrogative words, for the same reason as the English list.
 STOPWORDS = STOPWORDS | frozenset(
     [
         "的",
@@ -89,32 +89,78 @@ STOPWORDS = STOPWORDS | frozenset(
         "这",
         "那",
         "其",
+        "我",
+        "你",
+        "他",
+        "她",
+        "它",
+        "我们",
+        "你们",
+        "他们",
+        "个",
+        "一个",
+        "什么",
+        "有什么",
+        "怎么",
+        "怎么办",
+        "如何",
+        "为什么",
+        "哪些",
+        "哪个",
+        "吗",
+        "呢",
+        "吧",
+        "啊",
+        "呀",
+        "么",
+        "总是",
+        "经常",
     ]
 )
 
+_CJK_STOP_CHARS = "".join(
+    re.escape(w) for w in sorted(STOPWORDS) if len(w) == 1 and _CJK_RUN.fullmatch(w)
+)
+_CJK_STOP_SPLIT = re.compile(f"[{_CJK_STOP_CHARS}]+")
+
 _segmenter: Callable[[str], list[str]] | None = None
+_segmenter_kind: str | None = None
 
 
 def _jieba_segmenter() -> Callable[[str], list[str]]:
     """``jieba`` search-mode segmentation if it is installed, else character bigrams."""
-    global _segmenter
+    global _segmenter, _segmenter_kind
     segmenter = _segmenter
     if segmenter is None:
         try:
             import jieba  # pyright: ignore[reportMissingImports]  # optional
         except ImportError:
             segmenter = _bigrams
+            _segmenter_kind = "bigrams"
         else:
             jieba.setLogLevel(logging.WARNING)
             segmenter = jieba.lcut_for_search
+            _segmenter_kind = "jieba"
         _segmenter = segmenter
     return segmenter
 
 
+def segmenter_name() -> str:
+    """Identifier of the active CJK segmenter (``'jieba'`` or ``'bigrams'``)."""
+    _jieba_segmenter()
+    return _segmenter_kind or "bigrams"
+
+
 def _bigrams(run: str) -> list[str]:
-    if len(run) == 1:
-        return [run]
-    return [run[i : i + 2] for i in range(len(run) - 1)]
+    out: list[str] = []
+    for sub in _CJK_STOP_SPLIT.split(run):
+        if not sub:
+            continue
+        if len(sub) == 1:
+            out.append(sub)
+        else:
+            out.extend(sub[i : i + 2] for i in range(len(sub) - 1))
+    return out
 
 
 def content_words(text: str) -> list[str]:

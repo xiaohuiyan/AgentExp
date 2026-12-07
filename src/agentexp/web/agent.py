@@ -34,9 +34,16 @@ APPLIED_NOTE = (
 )
 WITH_EXPERIENCE = (
     SYSTEM + "\n\n{guidance}\n\nApply that experience only where its conditions hold for this "
-    "task. Treat it as constraints and key points to integrate into a full, thorough answer—"
-    "do not omit concrete details, coverage, or relevant web search findings just to stay "
-    "within the experience items. " + APPLIED_NOTE
+    "task, ignoring any item from an unrelated domain or setting. Embed applicable insights as "
+    "specialized depth and pitfall checks inside a complete end-to-end answer—never omit "
+    "upstream foundations (such as source credibility, freshness, or deduplication), clear "
+    "decision cascades, concrete templates, or pragmatic rollout priorities just because the "
+    "supplied plan focuses on downstream steps. When an applicable item plays a pivotal role "
+    "in the answer and provides a `Source paper/document:` title, explicitly credit that "
+    "source in the prose (for example, `根据《…》论文的经验` or `借鉴《…》的研究经验`); if an "
+    "item has no source title, integrate its insight naturally without inventing a paper name "
+    "or quoting anonymous study percentages. Reserve bracketed numbers like [1] strictly for "
+    "the web search results. " + APPLIED_NOTE
 )
 WITH_SOURCES = (
     "{sources}\n\nUse these results only where they bear on the task: they may be outdated or "
@@ -129,10 +136,14 @@ Answer B:
 {b}
 
 Judge each answer on its own merits first: does it accomplish the task? Then compare them on \
-correctness, completeness, concrete actionable detail, and faithful use of the sources. Ignore \
-length and style unless they change how useful the answer is, and do not favour an answer for \
-its position. Write the analysis in the language of the task, as 2 to 5 short bullet points \
-naming the differences that decide the comparison.
+correctness, completeness, concrete actionable detail, and accurate attribution when web \
+search results are cited (any [n] citation must match result [n], while named external \
+papers/studies, domain methods, or architectural insights beyond the search snippets are \
+valuable and must be judged on technical merit rather than penalized for not appearing in \
+the search results). Ignore \
+length and style unless they change how useful the answer is, and do not favour an answer \
+for its position. Write the analysis in the language of the task, as 2 to 5 short bullet \
+points naming the differences that decide the comparison.
 
 Return JSON {{"analysis": "- ...\\n- ...", "a_success": true or false, "a_reason": "one \
 sentence", "b_success": true or false, "b_reason": "one sentence", "better": "A" or "B" or \

@@ -534,7 +534,7 @@ def default_factory(settings: UISettings, reindex: bool = False) -> tuple[Experi
             policy=MaintenancePolicy(judge_support=settings.judge_support),
             adapter=adapter_from_name(settings.adapter, llm),
             selector_options=(
-                {"judge": Judge(llm, limit=3), "max_units": 8} if settings.judge_selection else {}
+                {"judge": Judge(llm, limit=3), "max_units": 12} if settings.judge_selection else {}
             ),
             reindex=reindex,
         )

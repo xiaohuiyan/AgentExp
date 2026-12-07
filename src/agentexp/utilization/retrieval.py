@@ -217,9 +217,14 @@ class Retriever:
                         similar.append((unit_id, weighted_sim))
                         similarity[unit_id] = max(similarity.get(unit_id, 0.0), min(1.0, raw_sim))
             this: dict[str, float] = {}
-            for ranking in (lexical, similar):
+            rankings = (
+                ((lexical, 0.75), (similar, 1.0)) if similar else ((lexical, 1.0),)
+            )
+            for ranking, modality_weight in rankings:
                 for rank, (unit_id, _) in enumerate(ranking):
-                    this[unit_id] = this.get(unit_id, 0.0) + weight / (RRF_K + rank + 1)
+                    this[unit_id] = this.get(unit_id, 0.0) + (
+                        weight * modality_weight / (RRF_K + rank + 1)
+                    )
             if take_best:
                 # Decision points (or multi-facet step focus): a unit counts by the focus facet
                 # it matches best rather than summing weak touches across facets.
