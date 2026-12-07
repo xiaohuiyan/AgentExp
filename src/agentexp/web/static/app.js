@@ -1144,18 +1144,187 @@ function renderExperience() {
   dash.replaceChildren(statusCard, splitRow, chartsRow, dimsRow);
 }
 
-// --- quality: three readings side by side, never combined: the model's review of each unit,
-// the structural diagnostics, and the audit against declared references (survey §7.2) ---------
+// --- quality assessment: the library's health at a glance, the units with issues and what is
+// wrong with each, and (folded away) the audit against declared references (survey §7.2) -------
 
 async function loadQuality() {
+  const project = $("#q-project").value || "";
   try {
-    state.quality = await api("/api/quality");
-    renderQualityMatrix();
-    renderLibraryReviews();
-    renderDiagnostics();
+    state.quality = await api(`/api/quality${project ? `?project=${encodeURIComponent(project)}` : ""}`);
+    renderQuality();
   } catch (err) {
     toast(err.message, true);
   }
+}
+
+function renderQuality() {
+  renderQualityMatrix();
+  renderHealth();
+  renderLibraryReviews();
+  renderIssues();
+  renderDiagnostics();
+}
+
+const SEVERITY_LEVEL = { high: "bad", medium: "warn", low: "plain" };
+const ISSUE_KINDS = ["low_score", "failed_use", "weak_criterion", "low_reliability", "flagged", "bound", "unreachable", "long"];
+
+// Four tiles: the mean review, how many reviewed units have no issue, how many have issues by
+// severity, and how many have neither a review nor an issue (not yet checked).
+function renderHealth() {
+  const box = $("#q-health");
+  if (!state.quality) return box.replaceChildren();
+  const hl = state.quality.health;
+  const r = state.quality.reviews;
+  const stat = (labelText, value, cls, extra) => h("div", { class: "stat" },
+    h("div", { class: "label" }, labelText),
+    h("div", { class: `value ${cls || ""}` }, value),
+    extra || "");
+  const of = (n, d) => (d ? pct(n / d) : "–");
+  box.replaceChildren(h("div", { class: "stats" },
+    stat(t("quality.tile.score"), r.score !== null ? `${fmt(r.score, 1)}/5` : "–",
+      r.score !== null ? `lv-${reviewLevel(r.score)}` : "",
+      h("div", {},
+        h("div", { class: "bar" }, h("span", { style: `width:${(hl.reviewed / Math.max(hl.units, 1)) * 100}%` })),
+        h("div", { class: "stat-sub muted" }, t("xp.reviewedOf", { n: hl.reviewed, total: hl.units })))),
+    stat(t("quality.tile.healthy"), hl.healthy, "lv-good",
+      h("div", { class: "stat-sub muted" }, t("quality.tile.healthySub", { share: of(hl.healthy, hl.reviewed) }))),
+    stat(t("quality.tile.issues"), hl.with_issues, hl.severity.high ? "lv-bad" : hl.with_issues ? "lv-warn" : "",
+      h("div", { class: "dist" }, ["high", "medium", "low"].map((sev) =>
+        badge(`${t(`severity.${sev}`)} ${hl.severity[sev]}`, SEVERITY_LEVEL[sev])))),
+    stat(t("quality.tile.unchecked"), hl.unchecked, "",
+      h("div", { class: "stat-sub muted" }, hl.unchecked ? t("quality.tile.uncheckedSub") : t("quality.tile.allChecked")))));
+}
+
+// Units with issues: filter by severity, kind, and status; each card says what is wrong and
+// offers the next step (open, refine with the problems as feedback, review again, retire).
+const ISSUE_PAGE = 20;
+
+function issueFilter() {
+  const q = state.qualityFilter || (state.qualityFilter = { severity: "", kind: "", status: "", text: "", shown: ISSUE_PAGE });
+  return q;
+}
+
+function shownIssues() {
+  const f = issueFilter();
+  const needle = f.text.trim().toLowerCase();
+  return (state.quality ? state.quality.issues : []).filter((x) =>
+    (!f.severity || x.severity === f.severity) &&
+    (!f.kind || x.issues.some((i) => i.kind === f.kind)) &&
+    (!f.status || x.status === f.status) &&
+    (!needle || `${x.title} ${x.text} ${x.id}`.toLowerCase().includes(needle)));
+}
+
+function issueLine(i) {
+  const text = {
+    low_score: () => t("issue.lowScore", { score: i.detail }),
+    weak_criterion: () => `${label("review", i.criterion)} ${i.detail}`,
+    failed_use: () => t("issue.failedUse", { n: i.count, tasks: i.detail }),
+    low_reliability: () => t("issue.lowReliability", { detail: i.detail }),
+    flagged: () => label("flag", i.detail),
+  }[i.kind];
+  return text ? text() : i.detail;
+}
+
+// The problems of one unit as feedback for the refinement model.
+function issueFeedback(x) {
+  const lines = x.issues.map((i) => `- ${label("issue", i.kind)}: ${issueLine(i)}`);
+  if (x.feedback) lines.unshift(x.feedback);
+  return lines.join("\n");
+}
+
+function renderIssues() {
+  const box = $("#q-issues");
+  if (!state.quality) return box.replaceChildren();
+  const f = issueFilter();
+  const all = state.quality.issues;
+  if (!all.length) {
+    const hl = state.quality.health;
+    return box.replaceChildren(h("div", { class: "muted" },
+      hl.units ? (hl.unchecked ? t("quality.noIssuesUnchecked", { n: hl.unchecked }) : t("quality.noIssues")) : t("quality.empty")));
+  }
+  const rerenderList = () => { f.shown = ISSUE_PAGE; renderIssues(); };
+  const sevSeg = h("div", { class: "seg q-seg" }, ["", "high", "medium", "low"].map((sev) => {
+    const n = sev ? all.filter((x) => x.severity === sev).length : all.length;
+    return h("button", { type: "button", class: f.severity === sev ? "active" : "",
+      onclick: () => { f.severity = sev; rerenderList(); } },
+    `${sev ? t(`severity.${sev}`) : t("quality.allSeverities")} ${n}`);
+  }));
+  const kinds = state.quality.health.kinds;
+  const kindSel = h("select", { onchange: (e) => { f.kind = e.target.value; rerenderList(); } },
+    h("option", { value: "" }, t("quality.allKinds")),
+    ISSUE_KINDS.filter((k) => kinds[k]).map((k) => h("option", { value: k }, `${label("issue", k)} (${kinds[k]})`)));
+  kindSel.value = f.kind;
+  const statuses = [...new Set(all.map((x) => x.status))];
+  const statusSel = h("select", { onchange: (e) => { f.status = e.target.value; rerenderList(); } },
+    h("option", { value: "" }, t("quality.allStatuses")),
+    statuses.map((st) => h("option", { value: st }, label("state", st))));
+  statusSel.value = f.status;
+  const search = h("input", { value: f.text, placeholder: t("library.search"),
+    oninput: debounce((e) => { f.text = e.target.value; f.shown = ISSUE_PAGE; renderIssueList(); }, 200) });
+  const list = h("div", { class: "q-issue-list", id: "q-issue-list" });
+  box.replaceChildren(h("div", { class: "filters q-issue-filters" }, sevSeg, kindSel, statusSel, search), list);
+  renderIssueList();
+}
+
+function renderIssueList() {
+  const list = $("#q-issue-list");
+  if (!list) return;
+  const f = issueFilter();
+  const items = shownIssues();
+  if (!items.length) return list.replaceChildren(h("div", { class: "muted" }, t("common.none")));
+  const cards = items.slice(0, f.shown).map(issueCard);
+  if (items.length > f.shown) {
+    cards.push(h("button", { class: "ghost q-more", type: "button",
+      onclick: () => { f.shown += ISSUE_PAGE; renderIssueList(); } },
+    t("quality.showMore", { n: items.length - f.shown })));
+  }
+  list.replaceChildren(h("div", { class: "muted q-count" }, t("quality.issueCount", { n: items.length })), ...cards);
+}
+
+function issueCard(x) {
+  const note = h("span", { class: "muted" });
+  const reviewBtn = h("button", { class: "small", type: "button",
+    onclick: (e) => reviewIssueUnit(x.id, e.currentTarget, note) }, t("quality.reviewAgain"));
+  const refineBtn = h("button", { class: "small primary", type: "button",
+    onclick: () => openRefineFor(x.id, issueFeedback(x)) }, t("quality.refine"));
+  const retireBtn = x.status === "admitted" ? h("button", { class: "small danger", type: "button",
+    onclick: (e) => retireIssueUnit(x, e.currentTarget, note) }, t("quality.retire")) : "";
+  return h("div", { class: `q-issue sev-${x.severity}` },
+    h("div", { class: "q-issue-head" },
+      badge(t(`severity.${x.severity}`), SEVERITY_LEVEL[x.severity]),
+      x.score !== null ? badge(`${fmt(x.score, 1)}/5`, reviewLevel(x.score)) : badge(t("quality.unreviewed"), "plain"),
+      tag("state", x.status),
+      h("span", { class: "unit-title" }, x.title || short(x.text, 80)),
+      unitLink(x.id)),
+    h("div", { class: "muted q-issue-text" }, shortExpandable(x.text, 220)),
+    h("ul", { class: "q-problems" }, x.issues.map((i) => h("li", {},
+      badge(label("issue", i.kind), SEVERITY_LEVEL[i.severity]), " ", h("span", {}, issueLine(i))))),
+    x.feedback ? h("div", { class: "q-feedback" }, h("strong", {}, `${t("reading.feedback")}: `), x.feedback) : "",
+    h("div", { class: "actions q-issue-actions" }, note,
+      h("button", { class: "small ghost", type: "button", onclick: () => openUnit(x.id) }, t("quality.open")),
+      reviewBtn, retireBtn, refineBtn));
+}
+
+async function reviewIssueUnit(id, button, note) {
+  try {
+    const r = await runAssessment({ review: "all", unit_ids: [id] }, button, null, note);
+    if (!r) return;
+    if (r.review.errors.length) toast(`${t("error.generic")}: ${r.review.errors[0]}`, true);
+    else toast(t("quality.reviewedOne"));
+    loadQuality();
+  } catch (err) {
+    toast(`${t("error.generic")}: ${err.message}`, true);
+  }
+}
+
+async function retireIssueUnit(x, button, note) {
+  if (!confirm(t("quality.retireConfirm", { title: x.title || x.id }))) return;
+  const reason = `quality: ${x.issues.map((i) => i.kind).join(", ")}`;
+  const res = await busy(button, () => api("/api/maintenance/retire/apply", { unit_ids: [x.id], reason }), note);
+  if (!res) return;
+  toast(t("quality.retired"));
+  refreshStatus();
+  loadQuality();
 }
 
 // Which question each reading answers. The review reads three §7.2 questions without a reference
@@ -1188,14 +1357,16 @@ function renderQualityMatrix() {
       t("matrix.col.diag")], rows));
 }
 
-// Structural findings: long and case-bound units from the library itself, unreachable ones only
-// after an assessment with representative requests.
+// The unreachable diagnostic needs representative requests, so it only runs with the audit;
+// long and case-bound units are among the issues above.
 function renderDiagnostics() {
   const box = $("#q-diag");
   const latest = state.diagnostics;
-  const findings = latest ? latest.findings : (state.quality ? state.quality.findings : []);
+  box.classList.toggle("hidden", !latest);
+  if (!latest) return box.replaceChildren();
+  const findings = latest.findings;
   const head = h("div", { class: "xp-reviews-head" }, h("h3", {}, t("diag.title")),
-    h("span", { class: "muted" }, latest ? t("diag.withQueries", { n: latest.queries }) : t("diag.noQueries")));
+    h("span", { class: "muted" }, t("diag.withQueries", { n: latest.queries })));
   if (!findings.length) return box.replaceChildren(head, h("div", { class: "muted" }, t("diag.none")));
   box.replaceChildren(head, table([t("diag.col.kind"), t("diag.col.unit"), t("diag.col.detail")],
     findings.map((f) => h("tr", {}, h("td", {}, badge(label("diag", f.kind), "warn")),
@@ -1269,7 +1440,7 @@ async function runAssessment(body, button, progress = null, note = undefined) {
 }
 
 // Review scores over the whole library: coverage, the mean and how the scores spread, each
-// criterion's mean, and the lowest-scored units to rewrite first.
+// criterion's mean, and how many units have each kind of issue (a click filters the list).
 function renderLibraryReviews() {
   if (!state.quality) return;
   const r = state.quality.reviews;
@@ -1280,11 +1451,9 @@ function renderLibraryReviews() {
   }
   const share = (n) => `${(n / r.reviewed) * 100}%`;
   const lv = (score) => `lv-${reviewLevel(score)}`;
+  // The mean and coverage are on the tiles above; this card shows how the scores spread.
   const summary = h("div", { class: "xp-reviews-col" },
-    h("div", { class: `xp-reviews-score ${lv(r.score)}` }, `${fmt(r.score, 1)}`, h("small", {}, "/5")),
-    h("div", { class: "sub muted" }, t("xp.reviewedOf", { n: r.reviewed, total: r.units })),
-    h("div", { class: "bar" }, h("span", { style: `width:${(r.reviewed / Math.max(r.units, 1)) * 100}%` })),
-    h("div", { class: "label", style: "margin-top:12px" }, t("xp.bands")),
+    h("div", { class: "label" }, t("xp.bands")),
     h("div", { class: "bands" }, ["good", "warn", "bad"].map((b) =>
       r.bands[b] ? h("span", { class: `lv-${b}`, style: `width:${share(r.bands[b])}` }) : "")),
     h("div", { class: "dist" }, ["good", "warn", "bad"].map((b) => badge(`${t(`xp.band.${b}`)} ${r.bands[b]}`, b))),
@@ -1298,12 +1467,18 @@ function renderLibraryReviews() {
         h("span", { class: "muted mono" }, (state.quality.criteria.find((c) => c.name === name) || {}).component || "")),
       h("div", { class: `bar ${lv(score)}` }, h("span", { style: `width:${(score / 5) * 100}%` })),
       h("span", { class: `num ${lv(score)}` }, fmt(score, 1)))));
-  const lowest = h("div", { class: "xp-reviews-col" },
-    h("div", { class: "label" }, t("xp.lowest")),
-    r.lowest.map((u) => h("button", { class: "low-item", type: "button", onclick: () => openUnit(u.id) },
-      h("div", {}, badge(`${fmt(u.score, 1)}/5`, reviewLevel(u.score)), tag("state", u.status), u.title),
-      u.feedback ? h("div", { class: "sub muted" }, short(u.feedback, 140)) : "")));
-  $("#q-reviews").replaceChildren(head, h("div", { class: "xp-reviews-body" }, summary, criteria, lowest));
+  const kinds = state.quality.health.kinds;
+  const most = Math.max(1, ...Object.values(kinds));
+  const problems = h("div", { class: "xp-reviews-col" },
+    h("div", { class: "label" }, t("quality.byKind")),
+    ISSUE_KINDS.some((k) => kinds[k])
+      ? ISSUE_KINDS.filter((k) => kinds[k]).map((k) => h("button", { class: "crit-row q-kind-row", type: "button",
+        onclick: () => { Object.assign(issueFilter(), { kind: k, severity: "", shown: ISSUE_PAGE }); renderIssues(); $("#q-issues").scrollIntoView({ behavior: "smooth" }); } },
+      h("span", { class: "crit" }, label("issue", k)),
+      h("div", { class: "bar lv-warn" }, h("span", { style: `width:${(kinds[k] / most) * 100}%` })),
+      h("span", { class: "num" }, String(kinds[k]))))
+      : h("div", { class: "muted" }, t("quality.noIssues")));
+  $("#q-reviews").replaceChildren(head, h("div", { class: "xp-reviews-body" }, summary, criteria, problems));
 }
 
 // Review every candidate, deferred, and admitted unit without a current review (or all, with redo).
@@ -2632,7 +2807,7 @@ function rerender() {
   renderSkillResults();
   renderSearch();
   renderEval();
-  renderLibraryReviews();
+  if (state.quality) renderQuality();
   renderAudit();
   renderSettings();
   if (typeof renderMaintenance === "function") renderMaintenance();
@@ -2677,6 +2852,8 @@ function init() {
   $("#xp-project").addEventListener("change", loadExperience);
   $("#xp-refresh").addEventListener("click", loadExperience);
   $("#q-review").addEventListener("click", reviewExperience);
+  $("#q-refresh").addEventListener("click", loadQuality);
+  $("#q-project").addEventListener("change", loadQuality);
   $("#drawer-close").addEventListener("click", closeDrawer);
   $("#drawer-scrim").addEventListener("click", closeDrawer);
   document.addEventListener("keydown", (e) => {

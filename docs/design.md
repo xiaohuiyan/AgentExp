@@ -684,6 +684,15 @@ outside the lifecycle packages, it is no part of the learning mechanism's id. Ru
 `unit.review`, schema 2) is migrated into records with `faithfulness` renamed
 `evidential_support`.
 
+**Issues.** `evaluation/issues.py` turns the readings into a work list: `find_issues` gathers,
+per unit, what the review (a mean below 3, a criterion scored at most 2, with the reviewer's
+comment), the diagnostics, unreviewed failed uses, low reliability over enough observations,
+and `review:` flags say is wrong, each kept with its own source and wording. Severity (high:
+low score, failed uses; medium: weak criterion, low reliability, flag, `bound`, `unreachable`;
+low: `long`) only orders the list and is no composite score. A unit with no review and no
+finding is not judged: `health()` counts it as unchecked, apart from the reviewed units with no
+issue. Reading issues writes nothing; acting on one (refine, retire) goes through maintenance.
+
 An evaluated agent is an `EvalAgent(task, library | None) -> Trajectory`: it may consult the
 library but not change it (a run that changes unit contents is refused). Every condition runs
 on its own `ExperienceLibrary.fork()`, so conditions share a start and nothing reaches the

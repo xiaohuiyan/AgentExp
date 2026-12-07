@@ -704,13 +704,39 @@ pre.block, .output pre {
 .acts .err { color: var(--bad); }
 .transitions { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; }
 
-/* --- quality: the model's review, then the audit against declared references ------------ */
+/* --- quality assessment: health, units with issues, then (folded) the reference audit ---- */
 
 .q-part { margin: 6px 0 12px; }
-.q-part + .q-part, .q-actions + .q-part { margin-top: 32px; }
+.q-part + .q-part, .q-actions + .q-part, .card + .q-part { margin-top: 28px; }
 .q-part h2 { margin: 0 0 4px; font-size: 16px; font-weight: 650; }
 .q-part p { margin: 0; font-size: 13px; max-width: 80ch; }
-.q-actions .primary { margin-left: auto; }
+.q-actions #q-review-note { margin-left: auto; }
+.stat .value.lv-good { color: var(--good); }
+.stat .value.lv-warn { color: var(--warn); }
+.stat .value.lv-bad { color: var(--bad); }
+.xp-reviews .q-kind-row { width: 100%; border: 0; background: transparent; padding: 2px 4px; border-radius: var(--r-sm); text-align: left; color: inherit; cursor: pointer; }
+.xp-reviews .q-kind-row:hover { background: var(--subtle); }
+.q-issue-filters { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-bottom: 12px; }
+.q-issue-filters .seg { margin-bottom: 0; }
+.q-issue-filters input { flex: 1 1 180px; min-width: 0; }
+.q-count { font-size: 12px; margin-bottom: 6px; }
+.q-issue { border: 1px solid var(--line); border-left: 3px solid var(--line-strong); border-radius: var(--r); padding: 10px 12px; margin-bottom: 10px; background: var(--surface); }
+.q-issue.sev-high { border-left-color: var(--bad); }
+.q-issue.sev-medium { border-left-color: var(--warn); }
+.q-issue-head { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.q-issue-head .unit-title { font-weight: 600; margin-right: auto; }
+.q-issue-text { font-size: 12.5px; margin-top: 6px; }
+.q-problems { margin: 8px 0 0; padding: 0; list-style: none; font-size: 13px; }
+.q-problems li { margin: 4px 0; }
+.q-feedback { margin-top: 8px; padding: 8px 10px; background: var(--subtle); border-radius: var(--r-sm); font-size: 12.5px; }
+.q-issue-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; align-items: center; gap: 6px; margin-top: 8px; }
+.q-issue-actions > .muted { margin-right: auto; font-size: 12px; }
+.q-more { display: block; margin: 4px auto 0; }
+.q-advanced { margin-top: 28px; }
+.q-advanced > summary { padding: 10px 0; font-size: 15px; font-weight: 650; }
+.q-advanced > summary .muted { font-size: 12.5px; font-weight: 400; margin-left: 6px; }
+.q-advanced > summary::before { content: "▸ "; color: var(--muted); }
+.q-advanced[open] > summary::before { content: "▾ "; }
 
 .au-tiles { margin-top: 16px; }
 .au-tile { color: inherit; text-decoration: none; transition: border-color .12s; }

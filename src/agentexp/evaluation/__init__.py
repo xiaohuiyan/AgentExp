@@ -28,6 +28,7 @@ from agentexp.evaluation.downstream import (
     stream_comparison,
 )
 from agentexp.evaluation.intrinsic import IntrinsicQualityEvaluator
+from agentexp.evaluation.issues import Issue, UnitIssues, find_issues, health
 from agentexp.evaluation.models import (
     ActionabilityResult,
     ActionabilitySpec,
@@ -115,6 +116,10 @@ __all__ = [
     "REVIEWABLE",
     "SURVEY_QUESTIONS",
     "Finding",
+    "Issue",
+    "UnitIssues",
+    "find_issues",
+    "health",
     "QualityReference",
     "QualityReport",
     "ReviewMode",

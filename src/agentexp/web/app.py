@@ -26,6 +26,7 @@ from pydantic import BaseModel, Field, ValidationError
 
 from agentexp.evaluation.diagnostics import Finding, diagnose
 from agentexp.evaluation.downstream import EvalTask, compare_access
+from agentexp.evaluation.issues import UnitIssues, find_issues, health
 from agentexp.evaluation.models import CoherenceResult, IntrinsicQualityReport, QualityReference
 from agentexp.evaluation.quality import ReviewMode
 from agentexp.evaluation.review import (
@@ -1282,18 +1283,23 @@ def create_app(
         return current_reviews(rt.library.store, units)
 
     @app.get("/api/quality")
-    def quality() -> JSONResponse:
-        """What is known about experience quality without running anything: the stored
-        reviews over every candidate, deferred, and admitted unit, and the structural
-        diagnostics of the admitted ones (without queries, so no unreachable check)."""
+    def quality(project: str | None = None) -> JSONResponse:
+        """What is known about experience quality without running anything, over every
+        candidate, deferred, and admitted unit (of ``project``, if given; ``general`` for
+        units without one): the stored review scores, the structural diagnostics of the
+        admitted ones (without queries, so no unreachable check), and the units with issues,
+        each with what is wrong with it."""
         with lock:
-            units = rt.library.units(status=REVIEWABLE)
+            units = _in_project(rt.library.units(status=REVIEWABLE), project)
             reviews = reviews_of(units)
             findings = diagnose(
                 rt.library.store,
                 rt.library.embedder,
                 retriever_options=rt.library.retriever_options,
             )
+            ids = {u.id for u in units}
+            findings = [f for f in findings if f.unit_id in ids]
+            issues = find_issues(units, reviews, findings, rt.library.store.list_usage())
             return respond(
                 {
                     "reviews": summarize(units, reviews),
@@ -1302,6 +1308,8 @@ def create_app(
                         for n in CRITERIA
                     ],
                     "findings": _findings(rt.library, findings),
+                    "health": health(units, reviews, issues),
+                    "issues": [_issue_view(x) for x in issues],
                 }
             )
 
@@ -1510,6 +1518,34 @@ def _findings(library: ExperienceLibrary, findings: list[Finding]) -> list[dict[
         {"unit_id": f.unit_id, "kind": f.kind, "detail": f.detail, "text": texts[f.unit_id]}
         for f in findings
     ]
+
+
+def _issue_view(x: UnitIssues) -> dict[str, Any]:
+    """A unit with issues: enough of the unit to recognize it, its review, and each issue."""
+    u = x.unit
+    return {
+        "id": u.id,
+        "title": u.title,
+        "status": u.status,
+        "project": u.project,
+        "text": u.guidance_text(),
+        "when": u.conditions.when,
+        "reliability": u.reliability.mean,
+        "observations": u.reliability.observations,
+        "severity": x.severity,
+        "score": x.review.score if x.review else None,
+        "feedback": x.review.feedback if x.review else "",
+        "issues": [
+            {
+                "kind": i.kind,
+                "severity": i.severity,
+                "detail": i.detail,
+                "criterion": i.criterion,
+                "count": i.count,
+            }
+            for i in x.issues
+        ],
+    }
 
 
 def _with_properties(value: Any) -> Any:
