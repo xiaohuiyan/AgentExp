@@ -153,3 +153,91 @@ def test_nested_transaction_rolls_back_only_its_own_changes(store: SQLiteGraphSt
             pass
     assert store.get_unit(outer.id) is not None
     assert store.get_unit(inner.id) is None
+
+
+def _random_vector(rng, dim: int = 8) -> list[float]:
+    return rng.normal(size=dim).tolist()
+
+
+def test_vector_index_follows_own_writes_without_reloading(tmp_path, monkeypatch):
+    """Writes update the loaded vector index in place: replacing, deleting and purging keys
+    give the same hits as a fresh load, and none of them reloads every vector."""
+    import numpy as np
+
+    import agentexp.store.sqlite as sqlite_mod
+
+    rng = np.random.default_rng(0)
+    path = tmp_path / "v.db"
+    store = SQLiteGraphStore(path)
+    units = [unit(f"lesson {i}") for i in range(40)]
+    for u in units:
+        store.put_unit(u)
+        store.put_keys(
+            u.id,
+            [
+                IndexKey(kind="guidance", text=u.guidance.text, vector=_random_vector(rng)),
+                IndexKey(kind="task", text="t", vector=_random_vector(rng)),
+                IndexKey(kind="tag", text="no vector"),
+            ],
+        )
+    query = _random_vector(rng)
+    store.search_vectors(query)  # load the index
+
+    loads = []
+    real_index = sqlite_mod._VectorIndex
+    monkeypatch.setattr(
+        sqlite_mod, "_VectorIndex", lambda rows: loads.append(len(rows)) or real_index(rows)
+    )
+    for i, u in enumerate(units):
+        if i % 3 == 0:
+            store.put_keys(u.id, [IndexKey(kind="guidance", text="x", vector=_random_vector(rng))])
+        elif i % 3 == 1:
+            store.delete_keys(u.id)
+        store.search_vectors(query)
+    store.purge_unit(units[2].id, "test")
+    hits = store.search_vectors(query, limit=50, kind_weights={"task": 0.5})
+    assert loads == []
+    assert units[1].id not in dict(hits) and units[2].id not in dict(hits)
+
+    fresh = SQLiteGraphStore(path)
+    expected = fresh.search_vectors(query, limit=50, kind_weights={"task": 0.5})
+    assert [u for u, _ in hits] == [u for u, _ in expected]
+    assert np.allclose([s for _, s in hits], [s for _, s in expected])
+    store.close()
+    fresh.close()
+
+
+def test_vector_index_compacts_and_survives_rollback(store: SQLiteGraphStore):
+    import numpy as np
+
+    rng = np.random.default_rng(1)
+    u, v = unit("a"), unit("b")
+    store.put_unit(u)
+    store.put_unit(v)
+    store.put_keys(v.id, [IndexKey(kind="guidance", text="b", vector=[0.0, 1.0])])
+    store.search_vectors([1.0, 0.0])
+    for _ in range(3000):  # enough dead rows to compact several times
+        store.put_keys(u.id, [IndexKey(kind="guidance", text="a", vector=_random_vector(rng, 2))])
+    store.put_keys(u.id, [IndexKey(kind="guidance", text="a", vector=[1.0, 0.0])])
+    assert store.search_vectors([1.0, 0.0], limit=5) == [(u.id, 1.0), (v.id, 0.0)]
+
+    try:
+        with store.transaction():
+            store.delete_keys(u.id)
+            assert [h for h, _ in store.search_vectors([1.0, 0.0])] == [v.id]
+            raise RuntimeError
+    except RuntimeError:
+        pass
+    assert [h for h, _ in store.search_vectors([1.0, 0.0])] == [u.id, v.id]
+
+
+def test_vector_index_switches_to_a_new_embedding_dimension(store: SQLiteGraphStore):
+    u, v = unit("a"), unit("b")
+    store.put_unit(u)
+    store.put_unit(v)
+    store.put_keys(u.id, [IndexKey(kind="guidance", text="a", vector=[1.0, 0.0])])
+    assert store.search_vectors([1.0, 0.0])[0][0] == u.id
+    store.put_keys(v.id, [IndexKey(kind="guidance", text="b", vector=[0.0, 0.0, 1.0])])
+    # Like a fresh load of a mixed library: the most recent dimension is the one searched.
+    assert store.search_vectors([1.0, 0.0]) == []
+    assert [h for h, _ in store.search_vectors([0.0, 0.0, 1.0])] == [v.id]
