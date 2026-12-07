@@ -9,6 +9,7 @@ import threading
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from pathlib import Path
+from typing import get_args
 
 import numpy as np
 
@@ -94,6 +95,132 @@ CREATE INDEX IF NOT EXISTS sessions_project ON sessions (project, updated_at);
 """
 
 
+class _VectorIndex:
+    """Normalized key vectors in memory, kept in step with this connection's own writes.
+
+    Rows are appended into buffers that double when full, and a unit's rows are marked dead
+    when its keys are replaced or deleted, so a write costs only its own keys: rebuilding the
+    whole matrix from the database after every write made admitting N units O(N²). Dead rows
+    are dropped once they outnumber the live ones. Each row carries its unit's code and its
+    key kind's code, so a search ranks units with array operations, not a loop over rows."""
+
+    def __init__(self, rows: Sequence[tuple[str, str, bytes]]) -> None:
+        vecs = [np.frombuffer(blob, dtype=np.float32) for _, _, blob in rows]
+        keep = list(range(len(rows)))
+        if len({v.shape[0] for v in vecs}) > 1:  # mixed embedders: keep the most recent dim
+            keep = [i for i, v in enumerate(vecs) if v.shape[0] == vecs[-1].shape[0]]
+        self.dim = vecs[keep[-1]].shape[0] if keep else 0
+        self.unit_ids: list[str] = []
+        self._code: dict[str, int] = {}
+        self.rows: dict[str, list[int]] = {}
+        self._allocate(max(len(keep), 16))
+        self.size = len(keep)
+        self.dead = 0
+        if keep:
+            self.matrix[: self.size] = _normalized(np.vstack([vecs[i] for i in keep]))
+        for row, i in enumerate(keep):
+            unit_id, kind = rows[i][0], rows[i][1]
+            self.units[row] = self._unit_code(unit_id)
+            self.kinds[row] = _KIND_CODE.get(kind, len(_KINDS))
+            self.rows.setdefault(unit_id, []).append(row)
+
+    def _allocate(self, capacity: int) -> None:
+        self.matrix = np.zeros((capacity, self.dim), dtype=np.float32)
+        self.units = np.zeros(capacity, dtype=np.int64)
+        self.kinds = np.zeros(capacity, dtype=np.int8)
+        self.alive = np.ones(capacity, dtype=bool)
+
+    def _unit_code(self, unit_id: str) -> int:
+        code = self._code.get(unit_id)
+        if code is None:
+            code = self._code[unit_id] = len(self.unit_ids)
+            self.unit_ids.append(unit_id)
+        return code
+
+    def add(self, unit_id: str, kind: str, vector: np.ndarray) -> bool:
+        """Append one key's vector; False when its dimension differs, so the caller rebuilds
+        (the rebuild keeps the most recent dimension, as a fresh load would)."""
+        if self.size == 0 and self.dead == 0 and vector.shape[0] != self.dim:
+            self.dim = vector.shape[0]
+            self._allocate(16)
+        if vector.shape[0] != self.dim:
+            return False
+        if self.size == self.matrix.shape[0]:
+            old = (self.matrix, self.units, self.kinds, self.alive)
+            self._allocate(self.size * 2)
+            for new, previous in zip((self.matrix, self.units, self.kinds, self.alive), old,
+                                     strict=True):
+                new[: self.size] = previous[: self.size]
+        row = self.size
+        self.matrix[row] = _normalized(vector[None, :])[0]
+        self.units[row] = self._unit_code(unit_id)
+        self.kinds[row] = _KIND_CODE.get(kind, len(_KINDS))
+        self.alive[row] = True
+        self.rows.setdefault(unit_id, []).append(row)
+        self.size += 1
+        return True
+
+    def remove(self, unit_id: str) -> None:
+        for row in self.rows.pop(unit_id, []):
+            self.alive[row] = False
+            self.dead += 1
+        if self.dead > max(1024, self.size - self.dead):
+            self._compact()
+
+    def _compact(self) -> None:
+        keep = np.flatnonzero(self.alive[: self.size])
+        old = (self.matrix, self.units, self.kinds)
+        self._allocate(max(len(keep), 16))
+        for new, previous in zip((self.matrix, self.units, self.kinds), old, strict=True):
+            new[: len(keep)] = previous[keep]
+        self.size = len(keep)
+        self.dead = 0
+        self.rows = {}
+        for row, code in enumerate(self.units[: self.size].tolist()):
+            self.rows.setdefault(self.unit_ids[code], []).append(row)
+
+    def search(
+        self,
+        query: np.ndarray,
+        limit: int,
+        kind_weights: Mapping[KeyKind, float] | None,
+    ) -> list[tuple[str, float]]:
+        """Each unit's best weighted similarity over its live keys, highest first; ties keep
+        the order of the units' first matching rows. A key whose kind weighs 0 is skipped."""
+        n = self.size
+        if n == 0 or self.dim != query.shape[0]:
+            return []
+        scores = (self.matrix[:n] @ query).astype(np.float64)
+        valid = self.alive[:n].copy()
+        if kind_weights is not None:
+            table = np.array(
+                [float(kind_weights.get(k, 1.0)) for k in _KINDS] + [1.0], dtype=np.float64
+            )
+            weights = table[self.kinds[:n]]
+            valid &= weights > 0
+            scores = np.where(scores > 0, scores * weights, scores)
+        rows = np.flatnonzero(valid)
+        if rows.size == 0:
+            return []
+        codes = self.units[rows]
+        best = np.full(len(self.unit_ids), -np.inf, dtype=np.float64)
+        np.maximum.at(best, codes, scores[rows])
+        first = np.full(len(self.unit_ids), n, dtype=np.int64)
+        np.minimum.at(first, codes, rows)
+        present = np.flatnonzero(first < n)
+        order = present[np.lexsort((first[present], -best[present]))][:limit]
+        return [(self.unit_ids[c], float(best[c])) for c in order.tolist()]
+
+
+_KINDS: tuple[str, ...] = get_args(KeyKind)
+_KIND_CODE = {kind: code for code, kind in enumerate(_KINDS)}
+
+
+def _normalized(matrix: np.ndarray) -> np.ndarray:
+    norms = np.linalg.norm(matrix, axis=1, keepdims=True)
+    return (matrix / np.where(norms == 0, 1, norms)).astype(np.float32)
+
+
 class SQLiteGraphStore:
     """``SQLiteGraphStore("exp.db")`` for a file, ``SQLiteGraphStore(":memory:")`` for tests."""
 
@@ -107,7 +234,7 @@ class SQLiteGraphStore:
             self._conn.execute("PRAGMA journal_mode = WAL")
         self._depth = 0
         self.mechanism_id: str | None = None
-        self._vector_cache: tuple[list[str], list[str], np.ndarray] | None = None
+        self._vector_cache: _VectorIndex | None = None
         self._vector_data_version: int | None = None
         self._conn.executescript(_SCHEMA)
         self._ensure_usage_episode_index()
@@ -388,7 +515,7 @@ class SQLiteGraphStore:
                 "INSERT INTO history (unit_id, version, data) VALUES (?, ?, ?)",
                 (unit_id, tombstone.version, tombstone.model_dump_json()),
             )
-            self._vector_cache = None
+            self._index_keys(unit_id, [])
         return tombstone
 
     # --- trajectories ---------------------------------------------------------------------
@@ -493,12 +620,13 @@ class SQLiteGraphStore:
         with self.transaction():
             self._conn.execute("DELETE FROM keys WHERE unit_id = ?", (unit_id,))
             self._conn.execute("DELETE FROM keys_fts WHERE unit_id = ?", (unit_id,))
+            vectors: list[tuple[str, np.ndarray]] = []
             for key in keys:
-                blob = (
-                    np.asarray(key.vector, dtype=np.float32).tobytes()
-                    if key.vector is not None
-                    else None
-                )
+                blob = None
+                if key.vector is not None:
+                    array = np.asarray(key.vector, dtype=np.float32)
+                    vectors.append((key.kind, array))
+                    blob = array.tobytes()
                 self._conn.execute(
                     "INSERT INTO keys (unit_id, kind, text, vector) VALUES (?, ?, ?, ?)",
                     (unit_id, key.kind, key.text, blob),
@@ -507,15 +635,13 @@ class SQLiteGraphStore:
                     "INSERT INTO keys_fts (text, unit_id, kind) VALUES (?, ?, ?)",
                     (" ".join(content_words(key.text)), unit_id, key.kind),
                 )
-            self._vector_cache = None
-            self._vector_data_version = None
+            self._index_keys(unit_id, vectors)
 
     def delete_keys(self, unit_id: str) -> None:
         with self.transaction():
             self._conn.execute("DELETE FROM keys WHERE unit_id = ?", (unit_id,))
             self._conn.execute("DELETE FROM keys_fts WHERE unit_id = ?", (unit_id,))
-            self._vector_cache = None
-            self._vector_data_version = None
+            self._index_keys(unit_id, [])
 
     def keys(self, unit_id: str) -> list[IndexKey]:
         with self._lock:
@@ -564,49 +690,38 @@ class SQLiteGraphStore:
         limit: int = 20,
         kind_weights: Mapping[KeyKind, float] | None = None,
     ) -> list[tuple[str, float]]:
-        with self._lock:
-            ids, kinds, matrix = self._vectors()
         query = np.asarray(vector, dtype=np.float32)
-        if not ids or matrix.shape[1] != query.shape[0]:
-            return []
         norm = np.linalg.norm(query)
         if norm == 0:
             return []
-        scores = matrix @ (query / norm)
-        best: dict[str, float] = {}
-        for unit_id, kind, score in zip(ids, kinds, scores.tolist(), strict=True):
-            weight = 1.0 if kind_weights is None else float(kind_weights.get(kind, 1.0))
-            if weight <= 0:
-                continue
-            weighted = score * weight if score > 0 else score
-            best[unit_id] = max(best.get(unit_id, float("-inf")), weighted)
-        return sorted(best.items(), key=lambda kv: kv[1], reverse=True)[:limit]
+        # Under the lock: a write updates the index in place.
+        with self._lock:
+            return self._vectors().search(query / norm, limit, kind_weights)
 
-    def _vectors(self) -> tuple[list[str], list[str], np.ndarray]:
+    def _vectors(self) -> _VectorIndex:
+        """The vector index, loaded from the database when there is none or another
+        connection has committed since (``PRAGMA data_version`` changes only for those);
+        this connection's own writes update it in place (``_index_keys``)."""
         data_version = self._conn.execute("PRAGMA data_version").fetchone()[0]
         if self._vector_cache is None or self._vector_data_version != data_version:
             rows = self._conn.execute(
                 "SELECT unit_id, kind, vector FROM keys WHERE vector IS NOT NULL ORDER BY seq"
             ).fetchall()
-            ids = [r[0] for r in rows]
-            kinds = [r[1] for r in rows]
-            vecs = [np.frombuffer(r[2], dtype=np.float32) for r in rows]
-            dims = {v.shape[0] for v in vecs}
-            if len(dims) > 1:  # mixed embedders: keep the most recent dimension only
-                dim = vecs[-1].shape[0]
-                keep = [i for i, v in enumerate(vecs) if v.shape[0] == dim]
-                ids = [ids[i] for i in keep]
-                kinds = [kinds[i] for i in keep]
-                vecs = [vecs[i] for i in keep]
-            if vecs:
-                matrix = np.vstack(vecs)
-                norms = np.linalg.norm(matrix, axis=1, keepdims=True)
-                matrix = matrix / np.where(norms == 0, 1, norms)
-            else:
-                matrix = np.zeros((0, 0), dtype=np.float32)
-            self._vector_cache = (ids, kinds, matrix)
+            self._vector_cache = _VectorIndex(rows)
             self._vector_data_version = data_version
         return self._vector_cache
+
+    def _index_keys(self, unit_id: str, vectors: Sequence[tuple[str, np.ndarray]]) -> None:
+        """Replace a unit's rows in a loaded vector index after writing its keys. Nothing is
+        loaded when there is no index yet: the next search loads one."""
+        index = self._vector_cache
+        if index is None:
+            return
+        index.remove(unit_id)
+        for kind, vector in vectors:
+            if not index.add(unit_id, kind, vector):
+                self._vector_cache = None
+                return
 
     # --- reviews --------------------------------------------------------------------------
 

@@ -243,7 +243,9 @@ Schema 4 adds `projects` and `sessions` tables; units and trajectories stored be
 no project, so they are general. Schema 5 indexes `usage.episode_id`, removes stale index keys
 from retired or rejected units, guards `SQLiteGraphStore` with a reentrant lock, `BEGIN
 IMMEDIATE`, and `busy_timeout`, and invalidates the in-memory vector cache across processes via
-`PRAGMA data_version`. Schema 6 stores `kind` in `keys_fts` so lexical and vector search both
+`PRAGMA data_version`. A connection's own key writes update that cache in place (a unit's
+rows replaced, dead rows compacted), so admitting many units does not reload every vector
+after each one. Schema 6 stores `kind` in `keys_fts` so lexical and vector search both
 support per-`KeyKind` weighting (`kind_weights`).
 
 Other backends (Neo4j, Kuzu, a vector database for large libraries) implement the same
