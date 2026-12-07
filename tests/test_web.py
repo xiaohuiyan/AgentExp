@@ -378,6 +378,8 @@ When tests fail with ModuleNotFoundError, read the declared dependencies before 
 READ = {
     "lessons": [{
         "text": "On ModuleNotFoundError, read the declared dependencies before editing code.",
+        "analysis": "A ModuleNotFoundError usually indicates a declared package is not installed.",
+        "reasoning": "Check declared dependencies before editing code because code changes cannot fix missing installs.",
         "when": "A Python test run fails with ModuleNotFoundError",
         "evidence_spans": [[0, 0]],
         "quote": "read the declared dependencies before editing code",

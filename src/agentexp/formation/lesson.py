@@ -8,7 +8,6 @@ from collections.abc import Sequence
 from pydantic import BaseModel
 
 from agentexp.formation.base import (
-    ANALYSIS_HELP,
     CONDITION_KEY_HELP,
     DEFAULT_LANGUAGE,
     REASONING_HELP,
@@ -46,10 +45,9 @@ Return at most {n} lessons, one per distinct problem. If nothing reusable can be
 an empty list."""
 
 
-def _rules(n: int, language: str, *, single: bool = False) -> str:
-    """The lesson rules; ``single`` (one trajectory) asks for the analysis only."""
-    guide = ANALYSIS_HELP if single else REASONING_HELP
-    rules = _RULES.format(key_help=CONDITION_KEY_HELP, reasoning_help=guide, n=n)
+def _rules(n: int, language: str) -> str:
+    """The lesson rules, requiring both analysis and decision reasoning."""
+    rules = _RULES.format(key_help=CONDITION_KEY_HELP, reasoning_help=REASONING_HELP, n=n)
     return f"{rules}\n\n{language_help(language)}"
 
 
@@ -90,15 +88,10 @@ def _lesson_unit(
     types: list[ExperienceType],
     trajectory: Trajectory,
     formed_by: str,
-    *,
-    reasoned: bool = True,
 ) -> ExperienceUnit:
-    """``reasoned=False`` drops decision reasoning the model gave unasked: a single trajectory
-    cannot ground it."""
-    reasoning = out.reasoning if reasoned else ""
     return ExperienceUnit(
         title=out.title,
-        guidance=Lesson(text=out.text, analysis=out.analysis, reasoning=reasoning),
+        guidance=Lesson(text=out.text, analysis=out.analysis, reasoning=out.reasoning),
         conditions=Conditions(when=out.when, items=[c.to_condition() for c in out.conditions]),
         evidence=evidence,
         reliability=Reliability(label_source=trajectory.label_source()),
@@ -128,7 +121,7 @@ class ReflectiveLessonFormer:
             "Form reusable experience for an LLM agent from this task trajectory.\n\n"
             f"{trajectory.render()}\n\n"
             + existing_help(context.existing)
-            + _rules(self.max_lessons, self.language, single=True)
+            + _rules(self.max_lessons, self.language)
         )
         out = complete_json(self.llm, prompt, _LessonsOut)
         if out is None:
@@ -143,7 +136,6 @@ class ReflectiveLessonFormer:
                 outcome_types(trajectory),
                 trajectory,
                 self.name,
-                reasoned=False,
             )
             for lesson in out.lessons[: self.max_lessons]
         ]
