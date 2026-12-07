@@ -732,7 +732,7 @@ pre.block, .output pre {
 
 /* --- quality assessment: health, units with issues, then (folded) the reference audit ---- */
 
-.q-part { margin: 6px 0 12px; }
+.q-part { margin-top: 6px; margin-bottom: 12px; }
 .q-part + .q-part, .q-actions + .q-part, .card + .q-part { margin-top: 28px; }
 .q-part h2 { margin: 0 0 4px; font-size: 16px; font-weight: 650; }
 .q-part p { margin: 0; font-size: 13px; max-width: 80ch; }
@@ -758,30 +758,6 @@ pre.block, .output pre {
 .q-issue-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; align-items: center; gap: 6px; margin-top: 8px; }
 .q-issue-actions > .muted { margin-right: auto; font-size: 12px; }
 .q-more { display: block; margin: 4px auto 0; }
-.q-advanced { margin-top: 28px; }
-.q-advanced > summary { padding: 10px 0; font-size: 15px; font-weight: 650; }
-.q-advanced > summary .muted { font-size: 12.5px; font-weight: 400; margin-left: 6px; }
-.q-advanced > summary::before { content: "▸ "; color: var(--muted); }
-.q-advanced[open] > summary::before { content: "▾ "; }
-
-.au-tiles { margin-top: 16px; }
-.au-tile { color: inherit; text-decoration: none; transition: border-color .12s; }
-.au-tile:hover { border-color: var(--line-strong); }
-.au-tile .label .mono { color: var(--faint); font-size: 11px; }
-.au-tile .value { font-size: 20px; }
-.au-tile.off .value { font-size: 14px; font-weight: 500; }
-.au-tile .sub { font-size: 12px; margin-top: 2px; }
-.au-section { scroll-margin-top: 16px; }
-.au-head { display: flex; align-items: baseline; flex-wrap: wrap; gap: 4px 10px; }
-.au-head h3 { margin: 0; }
-.au-head .muted { font-size: 12.5px; }
-.au-ref { font-size: 12px; margin: 4px 0 8px; }
-.au-block { padding-top: 10px; margin-top: 10px; border-top: 1px solid var(--line); }
-.au-block:first-of-type { border-top: 0; }
-.au-unit { display: flex; align-items: baseline; flex-wrap: wrap; gap: 2px 6px; font-size: 13px; }
-.au-section .table-scroll { margin-top: 8px; }
-.au-section .sub { font-size: 12.5px; margin-top: 6px; }
-.au-cost { font-size: 12px; text-align: right; }
 
 /* --- drawer ----------------------------------------------------------------------------- */
 
@@ -902,11 +878,6 @@ button[aria-busy=true] { cursor: progress; }
 }
 #tab-settings { padding-bottom: 0; }
 #st-recent-chips > .muted { font-size: 12.5px; }
-
-/* quality: which reading answers which question, and the structural findings */
-.q-matrix, #q-diag { margin-bottom: 16px; }
-.q-matrix h3, #q-diag h3 { margin: 0 0 4px; }
-.q-matrix td .good { color: var(--good); font-weight: 650; }
 
 /* --- maintenance menu & subpages -------------------------------------------------------- */
 

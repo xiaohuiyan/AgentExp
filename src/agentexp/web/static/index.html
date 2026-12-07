@@ -324,32 +324,6 @@
       <p class="muted" data-i18n="quality.issuesHint"></p>
     </div>
     <div class="card" id="q-issues"></div>
-    <details class="q-advanced" id="q-advanced">
-    <summary><span data-i18n="quality.advanced"></span> <span class="muted" data-i18n="quality.advancedHint"></span></summary>
-    <div class="card q-matrix" id="q-matrix"></div>
-    <div class="q-part">
-      <h2 data-i18n="quality.auditTitle"></h2>
-      <p class="muted" data-i18n="audit.refHint"></p>
-    </div>
-    <div class="card">
-      <label class="field"><span data-i18n="audit.ref"></span>
-        <textarea id="au-ref" rows="12" class="mono" spellcheck="false" data-i18n-placeholder="audit.refPlaceholder"></textarea></label>
-      <label class="field"><span data-i18n="audit.queries"></span>
-        <textarea id="au-queries" rows="3" spellcheck="false" data-i18n-placeholder="audit.queriesPlaceholder"></textarea></label>
-      <div class="actions">
-        <button id="au-template" class="ghost" data-i18n="audit.template"></button>
-        <button id="au-load" class="ghost" data-i18n="audit.load"></button>
-        <input type="file" id="au-file" accept=".json,application/json" class="hidden">
-        <label class="check"><input type="checkbox" id="au-coherence" checked> <span data-i18n="audit.coherence"></span></label>
-        <label class="check"><input type="checkbox" id="au-llm"> <span data-i18n="audit.useLlm"></span></label>
-        <label class="check"><input type="checkbox" id="au-aces"> <span data-i18n="audit.aces"></span></label>
-        <button id="au-run" class="primary" data-i18n="audit.run"></button>
-      </div>
-      <div class="progress hidden" id="au-progress"><div class="bar"><span></span></div><span class="muted"></span></div>
-    </div>
-    <div class="card hidden" id="q-diag"></div>
-    <div id="au-result"></div>
-    </details>
   </section>
     <!-- Maintenance: Deduplication -->
     <section id="tab-dedup" class="view page hidden">
