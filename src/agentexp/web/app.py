@@ -13,6 +13,7 @@ import base64
 import binascii
 import json
 import math
+import random
 import threading
 import time
 from collections import OrderedDict
@@ -77,7 +78,7 @@ from agentexp.utilization import ADAPTER_NAMES, Context, SituatedGuidance
 from agentexp.utilization.retrieval import scope_of
 from agentexp.utilization.selection import Selector
 from agentexp.web import seed
-from agentexp.web.agent import Answer, Lookup
+from agentexp.web.agent import Answer, Contrast, Lookup
 from agentexp.web.maintenance import register_maintenance_routes
 from agentexp.web.settings import (
     EMBEDDER_KEYS,
@@ -178,6 +179,11 @@ class Tracked(BaseModel):
 
     progress_id: str | None = Field(default=None, max_length=64)
     """Chosen by the page; read at ``/api/progress/{progress_id}``."""
+
+
+class ContrastIn(BaseModel):
+    compare_id: str
+    session_id: str | None = None
 
 
 class LearnIn(Tracked):
@@ -689,6 +695,24 @@ def create_app(
             save_session(sess)
         return respond({**data, "session_id": sess.id, "project": sess.project})
 
+    def record_judgement(
+        s: dict[str, Any], side: str, success: bool, feedback: str, source: str
+    ) -> None:
+        """Set a turn's verdict on one side; call under the lock, then save the session."""
+        s["judgements"][side] = {"success": success, "feedback": feedback, "source": source}
+        # A person and the model may disagree on the same answer; learning then proceeds on
+        # the latest verdict, but the page flags it so the units can wait for review.
+        verdicts = s["verdicts"].setdefault(side, {})
+        verdicts[source] = success
+        s["judgements"][side]["conflict"] = len(set(verdicts.values())) > 1
+        if side == "right" and s["usage_id"]:
+            applied = s.get("applied")
+            rt.library.record_outcome(
+                s["usage_id"],
+                outcome="success" if success else "failure",
+                applied=s["supplied"] if applied is None else applied,
+            )
+
     @app.post("/api/judge")
     def judge(body: JudgeIn) -> JSONResponse:
         with lock:
@@ -708,22 +732,48 @@ def create_app(
             raise HTTPException(422, "give success or ask for an automatic verdict")
         with lock:
             sess, s = turn_of(body.compare_id, body.session_id)  # read again: it may have moved
-            s["judgements"][body.side] = {"success": success, "feedback": reason, "source": source}
-            # A person and the model may disagree on the same answer; learning then proceeds on
-            # the latest verdict, but the page flags it so the units can wait for review.
-            verdicts = s["verdicts"].setdefault(body.side, {})
-            verdicts[source] = success
-            s["judgements"][body.side]["conflict"] = len(set(verdicts.values())) > 1
-            if body.side == "right" and s["usage_id"]:
-                applied = s.get("applied")
-                rt.library.record_outcome(
-                    s["usage_id"],
-                    outcome="success" if success else "failure",
-                    applied=s["supplied"] if applied is None else applied,
-                )
+            record_judgement(s, body.side, success, reason, source)
             payload = {"side": body.side, **s["judgements"][body.side], "cost": cost.model_dump()}
             save_session(sess)
         return respond(payload)
+
+    @app.post("/api/contrast")
+    def contrast(body: ContrastIn) -> JSONResponse:
+        """The model compares the two answers blind (in random order) and says which is better.
+        Its per-side verdicts become the model's judgements of each side that a person has not
+        judged, so a turn can be learned from without judging by hand; a person's later verdict
+        replaces them (and is flagged if it disagrees). After *Learn* the comparison is shown
+        but changes no judgement."""
+        with lock:
+            _, s = turn_of(body.compare_id, body.session_id)
+            answers = {side: _answer_of(s["answers"][side]) for side in ("left", "right")}
+            lookup = _lookup_of((s.get("data") or {}).get("search"))
+            task, agent = s["task"], rt.agent
+        if any(a.error or not a.output.strip() for a in answers.values()):
+            raise HTTPException(422, "both answers are needed to compare them")
+        sources = render_sources(lookup.results) if lookup else ""
+        result, cost = agent.contrast(
+            task,
+            answers["left"].output,
+            answers["right"].output,
+            sources or None,
+            swap=random.random() < 0.5,
+        )
+        if result is None:
+            raise HTTPException(502, "the model gave no usable comparison")
+        with lock:
+            sess, s = turn_of(body.compare_id, body.session_id)
+            s["comparison"] = {**result.model_dump(), "cost": cost.model_dump()}
+            if not s["learned"]:
+                for side in ("left", "right"):
+                    if (s["judgements"].get(side) or {}).get("source") == "human":
+                        continue
+                    verdict = getattr(result, side)
+                    record_judgement(s, side, verdict.success, verdict.reason, "model")
+            save_session(sess)
+            return respond(
+                {"comparison": s["comparison"], "judgements": s["judgements"]}
+            )
 
     @app.post("/api/learn")
     def learn(body: LearnIn) -> JSONResponse:
@@ -745,7 +795,7 @@ def create_app(
                     s["task"],
                     _answer_of(s["answers"][side]),
                     "success" if judged["success"] else "failure",
-                    feedback=judged["feedback"],
+                    feedback=_with_contrast(judged["feedback"], s.get("comparison"), side),
                     feedback_source=judged["source"],
                     task_family=body.task_family or None,
                     attempt_group=body.compare_id,
@@ -1553,6 +1603,23 @@ def _finite(value: Any) -> Any:
     return value
 
 
+def _with_contrast(feedback: str, comparison: dict[str, Any] | None, side: str) -> str:
+    """A side's feedback for its trajectory: the verdict's reason, then how the answer fared
+    against the other one, which is what lets a lesson credit the difference between them."""
+    own = (feedback or "").strip()
+    if not comparison:
+        return own
+    result = Contrast.model_validate(comparison)
+    if result.better == "tie":
+        versus = "Judged about as good as the other answer"
+    elif result.better == side:
+        versus = "Judged better than the other answer"
+    else:
+        versus = "Judged worse than the other answer"
+    why = result.reason.strip()
+    return " ".join(x for x in (own, f"{versus}{': ' + why if why else '.'}") if x)
+
+
 def _answer_of(data: dict[str, Any]) -> Answer:
     return Answer(
         output=data.get("output") or "",
@@ -1585,7 +1652,7 @@ def _turn_view(turn: dict[str, Any]) -> dict[str, Any]:
     """A stored turn as the page shows it again: what the user saw, not the bookkeeping."""
     return {
         k: turn.get(k)
-        for k in ("id", "task", "data", "judgements", "learned")
+        for k in ("id", "task", "data", "judgements", "learned", "comparison")
     }
 
 

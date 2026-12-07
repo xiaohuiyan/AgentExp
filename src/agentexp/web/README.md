@@ -151,6 +151,14 @@ stored in the library, so they survive a reload and can be judged and learned fr
      both citing the same `[n]` search results, with time and tokens. Mark each 👍/👎 with
      feedback, or **auto-judge** with the model. If `TAVILY_API_KEY` is missing or the search
      fails, the comparison stops with an error rather than falling back to unsearched answers.
+   - **Compare** (composer toggle, on by default, remembered in the browser): once both
+     answers are in, the page calls `/api/contrast`. The model compares them blind — in random
+     order, not told which one had experience (`AnswerAgent.contrast`) — and returns a short
+     analysis, a verdict on each answer, and which is better (`left` / `right` / `tie`). The
+     better answer is outlined; the card can be re-run. Each side no person has judged takes
+     the model's verdict from it (recording the consultation outcome as a judgement does); a
+     person's verdict is never overwritten, and a later one replaces the model's (flagged if
+     they disagree). After *Learn* a comparison changes no verdict.
    - **Staged** (composer toggle, `staged` in `/api/compare`): the model first names the
      decisions the task turns on (in parallel with the web search), experience is searched by
      them (`Query.points`), and the answer with experience + web search is checked against the
@@ -160,11 +168,14 @@ stored in the library, so they survive a reload and can be judged and learned fr
    - An answer given experience ends with an `Experience applied:` line naming the numbered
      items it relied on; the line is cut from the answer, mapped to unit ids, and recorded as
      the applied set when the answer is judged. Without that line every supplied unit counts.
-   - **Learn** stores the judged runs as two-step trajectories (`search` + `answer`), forms
+   - **Learn** stores the judged runs as two-step trajectories (`search` + `answer`), with
+     the comparison's conclusion appended to each side's feedback, forms
      candidates, and runs admission on them. The task family is suggested from the supplied
      units, and admission can be skipped so the new units wait as candidates.
-   - When a person and the model disagree on the same answer, the turn flags it and unchecks
-     admission.
+   - Admission after *Learn* is checked by default only when a person has judged a side: with
+     verdicts from the model alone (auto-judge or *Compare*) the new units stay candidates,
+     unless you tick it. When a person and the model disagree on the same answer, the turn
+     flags it and unchecks admission.
    - Earlier turns stay in the thread; the session is listed under its project in the
      sidebar. *New session* starts an empty one in the current project.
 2. **Experience overview**: what the library has learned, as cards grouped by task family.
@@ -325,6 +336,7 @@ The page uses only these JSON endpoints. Interactive docs are at `/api/docs`.
 | POST | `/api/seed` | load the example trajectories and admit what forms |
 | POST | `/api/compare` | run one shared web search and answer a task with web search only (`left`) vs. experience + web search (`right`), as a turn of a session (`session_id`, or a new one in `project`); `staged` searches by decision points and checks the right-hand answer |
 | POST | `/api/judge` | record a manual or model verdict for `left` or `right` |
+| POST | `/api/contrast` | the model compares both answers blind and names the better one; fills unjudged verdicts |
 | POST | `/api/learn` | form (and optionally admit) candidates from a judged comparison |
 | GET / POST | `/api/projects` | list projects (with session and unit counts) / create one |
 | PATCH / DELETE | `/api/projects/{id}` | edit a project / delete it (its units become general) |
@@ -373,7 +385,8 @@ Embedded this way the settings page is read-only. Pass `settings=` and `factory=
 ```
 web/
   app.py      FastAPI app and endpoints (one lock serializes library access)
-  agent.py    single-turn answer agent (optionally with web search), LLM judge, run → Trajectory
+  agent.py    single-turn answer agent (optionally with web search), LLM judge, blind pairwise
+              comparison, run → Trajectory
   seed.py     example trajectories for an empty library
   settings.py settings model, saving (keys to .env), factory that opens a setup
   static/     index.html, app.js, i18n.js (zh/en strings), style.css

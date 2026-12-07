@@ -757,10 +757,12 @@ knowledge the library never saw. An agent may use both, but they stay apart:
   become units, index keys, relations, or usage events on their own.
 - **Controlled comparison and learning.** In the web UI each session turn runs one shared web
   search and compares two answers over the exact same search results: **web search only**
-  (left) vs. **experience + web search** (right). Right-side judgements record the consultation
-  outcome (`record_outcome`). When *Learn* is chosen, both judged attempts are stored as
+  (left) vs. **experience + web search** (right). By default the model then compares the two
+  answers blind (random order, not told which had experience) and names the better one; its
+  per-side verdicts fill in sides no person has judged, never a person's. Right-side
+  judgements record the consultation outcome (`record_outcome`). When *Learn* is chosen, both judged attempts are stored as
   trajectories whose first step records the shared search (`search: <query>`) and second step
-  records the answer, so comparative formers isolate how experience changed reasoning and
+  records the answer, with the comparison's conclusion in each side's feedback, so comparative formers isolate how experience changed reasoning and
   decision-making rather than treating unverified web snippets as standalone facts.
 - **The query** is the task with whitespace collapsed, cut at a word boundary within 400
   characters (`search_query`). Missing search configuration (`422`) or a failed search (`502`)

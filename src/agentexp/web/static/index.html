@@ -114,6 +114,7 @@
           <div class="composer-bar">
             <label class="chip-btn project-pick" data-i18n-title="project.pickHint"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg><select id="cmp-project" data-project-select="none"></select></label>
             <label class="chip-btn staged-pick" data-i18n-title="compare.stagedHint"><input type="checkbox" id="cmp-staged"><span data-i18n="compare.staged"></span></label>
+            <label class="chip-btn staged-pick" data-i18n-title="compare.contrastHint"><input type="checkbox" id="cmp-contrast" checked><span data-i18n="compare.contrastToggle"></span></label>
             <span class="composer-hint" id="cmp-busy"></span>
             <button class="send" id="cmp-run" data-i18n-title="compare.run"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 19V5M5 12l7-7 7 7"/></svg></button>
           </div>
@@ -645,24 +646,33 @@
         </details>
         <div class="answers hidden" data-answers>
           <section class="answer" data-side="left">
-            <header><span class="answer-label"><i class="dot"></i><span data-i18n="compare.onlyWeb"></span></span><span class="header-right"><span class="meta" data-meta></span><button class="icon-btn copy-btn" type="button" data-copy data-i18n-title="common.copy"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg></button></span></header>
+            <header><span class="answer-label"><i class="dot"></i><span data-i18n="compare.onlyWeb"></span><span class="better-badge hidden" data-better data-i18n="compare.betterBadge"></span></span><span class="header-right"><span class="meta" data-meta></span><button class="icon-btn copy-btn" type="button" data-copy data-i18n-title="common.copy"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg></button></span></header>
             <div class="output" data-output></div>
             <footer class="judge" data-judge></footer>
           </section>
           <section class="answer with" data-side="right">
-            <header><span class="answer-label"><i class="dot"></i><span data-i18n="compare.withWeb"></span></span><span class="header-right"><span class="meta" data-meta></span><button class="icon-btn copy-btn" type="button" data-copy data-i18n-title="common.copy"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg></button></span></header>
+            <header><span class="answer-label"><i class="dot"></i><span data-i18n="compare.withWeb"></span><span class="better-badge hidden" data-better data-i18n="compare.betterBadge"></span></span><span class="header-right"><span class="meta" data-meta></span><button class="icon-btn copy-btn" type="button" data-copy data-i18n-title="common.copy"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg></button></span></header>
             <div class="output" data-output></div>
             <footer class="judge" data-judge></footer>
           </section>
         </div>
+        <section class="contrast hidden" data-contrast aria-live="polite">
+          <header>
+            <span class="contrast-title" data-i18n="compare.contrastTitle"></span>
+            <span class="contrast-verdict" data-contrast-verdict></span>
+            <button class="ghost small" data-contrast-btn></button>
+          </header>
+          <div class="contrast-body" data-contrast-body></div>
+        </section>
         <div class="learn hidden" data-learn>
           <div class="learn-row">
             <span class="learn-title" data-i18n="compare.learn"></span>
             <label class="inline-field"><span data-i18n="common.family"></span><input data-learn-family data-i18n-placeholder="compare.familyHint"></label>
-            <label class="check"><input type="checkbox" data-learn-admit checked> <span data-i18n="formation.admit"></span></label>
+            <label class="check"><input type="checkbox" data-learn-admit> <span data-i18n="formation.admit"></span></label>
             <button class="primary small" data-learn-btn data-i18n="compare.learnRun"></button>
           </div>
           <p class="hint" data-i18n="compare.learnHint"></p>
+          <p class="hint hidden" data-admit-note data-i18n="compare.modelOnly"></p>
           <div class="warn hidden" data-conflict data-i18n="compare.conflict"></div>
           <div data-learned></div>
         </div>
