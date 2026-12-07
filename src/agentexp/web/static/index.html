@@ -130,6 +130,7 @@
         <button data-kind="text" class="active" data-i18n="reading.kindText"></button>
         <button data-kind="file" data-i18n="reading.kindFile"></button>
         <button data-kind="url" data-i18n="reading.kindUrl"></button>
+        <button data-kind="directory" data-i18n="reading.kindDir"></button>
       </div>
       <div class="rd-input" data-kind="text">
         <label class="field"><span data-i18n="reading.text"></span>
@@ -142,6 +143,14 @@
       <div class="rd-input hidden" data-kind="url">
         <label class="field"><span>URL</span>
           <input id="rd-url" placeholder="https://arxiv.org/abs/..."></label>
+      </div>
+      <div class="rd-input hidden" data-kind="directory">
+        <label class="field"><span data-i18n="reading.dir"></span>
+          <input id="rd-dir" placeholder="/path/to/docs"></label>
+        <div class="actions">
+          <label class="check"><input type="checkbox" id="rd-recursive" checked> <span data-i18n="reading.recursive"></span></label>
+          <label class="check"><input type="checkbox" id="rd-skip-existing"> <span data-i18n="reading.skipExisting"></span></label>
+        </div>
       </div>
       <label class="field narrow"><span data-i18n="common.project"></span>
         <select id="rd-project" data-project-select="general"></select></label>
@@ -499,6 +508,10 @@
           <div class="setting-row">
             <div class="setting-label"><span data-i18n="settings.baseUrl"></span><small data-i18n="settings.baseUrlHint"></small></div>
             <div class="setting-control"><input id="st-llm-url" data-i18n-placeholder="settings.providerDefault"></div>
+          </div>
+          <div class="setting-row">
+            <div class="setting-label"><span data-i18n="settings.llmConcurrency"></span><small data-i18n="settings.llmConcurrencyHint"></small></div>
+            <div class="setting-control"><input id="st-llm-concurrency" type="number" min="1" max="32" step="1"></div>
           </div>
           <div class="setting-row">
             <div class="setting-label"><span data-i18n="settings.apiKey"></span><small id="st-llm-keyname" class="mono"></small></div>

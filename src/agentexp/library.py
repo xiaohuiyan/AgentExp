@@ -10,7 +10,9 @@ lib.record_outcome(g.usage_id, outcome="success", applied=[...])
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import nullcontext, suppress
+from dataclasses import dataclass, field
 from functools import partial
 from pathlib import Path
 from typing import Any, Literal
@@ -29,7 +31,17 @@ from agentexp.formation import (
     default_formers,
     form,
 )
-from agentexp.io.documents import Document, ReadLimitError, is_reading, to_trajectory
+from agentexp.io.documents import (
+    DOCUMENT_EXTENSIONS,
+    Document,
+    DocumentError,
+    ReadLimitError,
+    discover_documents,
+    document_info,
+    is_reading,
+    read_file,
+    to_trajectory,
+)
 from agentexp.io.packs import export_pack, import_pack
 from agentexp.io.skills import import_skills
 from agentexp.llm.base import LLM, Embedder, LLMError, embedder_name
@@ -79,6 +91,58 @@ from agentexp.utilization import (
     utility,
     utility_gain,
 )
+
+
+@dataclass
+class DocumentBatchItem:
+    """Result of reading and forming experience from one file in a batch."""
+
+    path: str
+    title: str | None = None
+    kind: str | None = None
+    trajectory_id: str | None = None
+    passages: int = 0
+    units: list[ExperienceUnit] = field(default_factory=list)
+    rejected: list[tuple[ExperienceUnit, str]] = field(default_factory=list)
+    errors: list[str] = field(default_factory=list)
+    error: str | None = None
+    skipped: bool = False
+    cost: Cost = field(default_factory=Cost)
+
+
+@dataclass
+class DocumentBatchResult:
+    """Aggregated outcome of ``learn_from_directory`` / ``learn_from_documents``."""
+
+    directory: str
+    items: list[DocumentBatchItem] = field(default_factory=list)
+    units: list[ExperienceUnit] = field(default_factory=list)
+    rejected: list[tuple[ExperienceUnit, str]] = field(default_factory=list)
+    errors: list[str] = field(default_factory=list)
+    plan: MaintenancePlan | None = None
+    formation_cost: Cost = field(default_factory=Cost)
+    evaluation_cost: Cost = field(default_factory=Cost)
+    maintenance_cost: Cost = field(default_factory=Cost)
+
+    @property
+    def total_files(self) -> int:
+        return len(self.items)
+
+    @property
+    def succeeded(self) -> int:
+        return sum(1 for item in self.items if item.error is None and not item.skipped)
+
+    @property
+    def failed(self) -> int:
+        return sum(1 for item in self.items if item.error is not None)
+
+    @property
+    def skipped(self) -> int:
+        return sum(1 for item in self.items if item.skipped)
+
+    @property
+    def cost(self) -> Cost:
+        return self.formation_cost + self.evaluation_cost + self.maintenance_cost
 
 
 class ExperienceLibrary:
@@ -360,6 +424,218 @@ class ExperienceLibrary:
             result.errors += run.errors
             self._spend("evaluation", run.cost)
         return result
+
+    def learn_from_documents(
+        self,
+        paths: Sequence[str | Path],
+        *,
+        directory: str | Path = "",
+        focus: str = "",
+        task_family: str | None = None,
+        max_units: int = 12,
+        max_windows: int = 20,
+        review: bool = True,
+        maintain: bool = True,
+        skip_existing: bool = False,
+        project: str | None = None,
+        max_concurrency: int = 1,
+        progress: quality.Progress | None = None,
+        store_lock: Any | None = None,
+    ) -> DocumentBatchResult:
+        """Read multiple document files concurrently, store candidates, optionally review them
+        concurrently, and optionally admit them via maintenance.
+
+        ``max_concurrency`` bounds concurrent LLM calls in both extraction and review. Store
+        reads and writes remain serialized (guarded by ``store_lock`` if given). A failure on
+        one file is recorded on its item and does not abort the rest of the batch."""
+        if self.llm is None:
+            raise ValueError("learning from documents needs an LLM")
+        if max_concurrency < 1:
+            raise ValueError("max_concurrency must be at least 1")
+
+        guard = store_lock if store_lock is not None else nullcontext()
+        file_paths = [Path(p) for p in paths]
+        batch = DocumentBatchResult(
+            directory=Path(directory).as_posix() if directory else "",
+            items=[DocumentBatchItem(path=p.as_posix()) for p in file_paths],
+        )
+        if not file_paths:
+            return batch
+
+        existing_sources: set[str] = set()
+        if skip_existing:
+            with guard:
+                for traj in self.store.list_trajectories():
+                    info = document_info(traj)
+                    src = info.get("source") if info else None
+                    if src:
+                        existing_sources.add(src)
+                        with suppress(OSError):
+                            existing_sources.add(Path(src).resolve().as_posix())
+
+        todo: list[tuple[int, Path]] = []
+        for idx, path in enumerate(file_paths):
+            if skip_existing:
+                candidates = {path.as_posix()}
+                with suppress(OSError):
+                    candidates.add(path.resolve().as_posix())
+                if candidates & existing_sources:
+                    batch.items[idx].skipped = True
+                    continue
+            todo.append((idx, path))
+
+        if not todo:
+            return batch
+
+        llm = self.llm
+        workers = min(int(max_concurrency), len(todo))
+        if progress is not None:
+            progress("read", 0, len(todo))
+
+        def extract_one(
+            index: int, path: Path
+        ) -> tuple[
+            int, Document | None, Trajectory | None, FormationResult | None, Cost, str | None
+        ]:
+            try:
+                doc = read_file(path)
+                trajectory = to_trajectory(doc, task_family=task_family, project=project)
+                former = DocumentFormer(
+                    llm,
+                    focus=focus,
+                    language=self.language,
+                    max_units=max_units,
+                )
+                windows = len(former.windows(trajectory))
+                if windows > max_windows:
+                    raise DocumentError(
+                        f"the document needs {windows} model calls to read (limit {max_windows}); "
+                        "pass a shorter excerpt"
+                    )
+                with meter() as metered:
+                    formed = form(trajectory, [former], FormationContext())
+                return index, doc, trajectory, formed, metered.cost, None
+            except Exception as exc:
+                return index, None, None, None, Cost(), str(exc)
+
+        done_read = 0
+        if workers == 1:
+            outcomes = [extract_one(idx, path) for idx, path in todo]
+            for index, doc, trajectory, formed, cost, err in outcomes:
+                self._record_batch_item(batch, index, doc, trajectory, formed, cost, err, guard)
+                done_read += 1
+                if progress is not None:
+                    progress("read", done_read, len(todo))
+        else:
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                futures = [pool.submit(extract_one, idx, path) for idx, path in todo]
+                for fut in as_completed(futures):
+                    index, doc, trajectory, formed, cost, err = fut.result()
+                    self._record_batch_item(batch, index, doc, trajectory, formed, cost, err, guard)
+                    done_read += 1
+                    if progress is not None:
+                        progress("read", done_read, len(todo))
+
+        # Preserve deterministic item order in aggregated units/rejected/errors.
+        for item in batch.items:
+            batch.units.extend(item.units)
+            batch.rejected.extend(item.rejected)
+            batch.errors.extend(item.errors)
+
+        if review and batch.units:
+            report_review = partial(progress, "review") if progress else None
+            if report_review is not None:
+                report_review(0, len(batch.units))
+            run = review_units(
+                self.store,
+                llm,
+                batch.units,
+                progress=report_review,
+                language=self.language,
+                max_concurrency=max_concurrency,
+                store_lock=store_lock,
+            )
+            batch.errors.extend(run.errors)
+            batch.evaluation_cost = run.cost
+            with guard:
+                self._spend("evaluation", run.cost)
+
+        if maintain and batch.units:
+            if progress is not None:
+                progress("admit", 0, len(batch.units))
+            with guard:
+                plan = self.maintain(batch.units, sweep=False)
+            batch.plan = plan
+            batch.maintenance_cost = plan.cost
+            if progress is not None:
+                progress("admit", len(batch.units), len(batch.units))
+
+        return batch
+
+    def _record_batch_item(
+        self,
+        batch: DocumentBatchResult,
+        index: int,
+        doc: Document | None,
+        trajectory: Trajectory | None,
+        formed: FormationResult | None,
+        cost: Cost,
+        err: str | None,
+        guard: Any,
+    ) -> None:
+        item = batch.items[index]
+        if err is not None or doc is None or trajectory is None or formed is None:
+            item.error = err or "failed to read document"
+            batch.errors.append(f"{item.path}: {item.error}")
+            return
+        with guard:
+            stored = self._store_formation(trajectory, formed, cost)
+        item.title = doc.title
+        item.kind = doc.kind
+        item.trajectory_id = trajectory.id
+        item.passages = len(trajectory.steps)
+        item.units = list(stored.units)
+        item.rejected = list(stored.rejected)
+        item.errors = list(stored.errors)
+        item.cost = cost
+        batch.formation_cost = batch.formation_cost + cost
+
+    def learn_from_directory(
+        self,
+        directory: str | Path,
+        *,
+        recursive: bool = True,
+        extensions: Sequence[str] = DOCUMENT_EXTENSIONS,
+        focus: str = "",
+        task_family: str | None = None,
+        max_units: int = 12,
+        max_windows: int = 20,
+        review: bool = True,
+        maintain: bool = True,
+        skip_existing: bool = False,
+        project: str | None = None,
+        max_concurrency: int = 1,
+        progress: quality.Progress | None = None,
+        store_lock: Any | None = None,
+    ) -> DocumentBatchResult:
+        """Discover readable documents (txt/md/pdf/html) under ``directory`` and learn from
+        them in parallel up to ``max_concurrency``."""
+        paths = discover_documents(directory, recursive=recursive, extensions=extensions)
+        return self.learn_from_documents(
+            paths,
+            directory=directory,
+            focus=focus,
+            task_family=task_family,
+            max_units=max_units,
+            max_windows=max_windows,
+            review=review,
+            maintain=maintain,
+            skip_existing=skip_existing,
+            project=project,
+            max_concurrency=max_concurrency,
+            progress=progress,
+            store_lock=store_lock,
+        )
 
     def _store_formation(
         self, trajectory: Trajectory, result: FormationResult, cost: Cost

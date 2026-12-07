@@ -23,6 +23,7 @@ def test_settings_round_trip_through_yaml_without_secrets(tmp_path):
         db=str(tmp_path / "lib.db"),
         llm_provider="anthropic",
         llm_model="claude-x",
+        llm_max_concurrency=6,
         embedder_provider="st",
         embedder_model="m",
         judge_support=True,
@@ -36,7 +37,12 @@ def test_settings_round_trip_through_yaml_without_secrets(tmp_path):
     save_settings(saved, file)
     text = file.read_text(encoding="utf-8")
     doc = yaml.safe_load(text)
-    assert doc["llm"] == {"provider": "anthropic", "model": "claude-x", "base_url": ""}
+    assert doc["llm"] == {
+        "provider": "anthropic",
+        "model": "claude-x",
+        "base_url": "",
+        "max_concurrency": 6,
+    }
     assert doc["embedder"]["provider"] == "st" and doc["judge_support"] is True
     assert doc["adapter"] == "strategy_synthesis"
     assert doc["search"] == {"provider": "tavily", "max_results": 7}
@@ -50,6 +56,7 @@ def test_yaml_fields_left_out_keep_their_defaults(tmp_path):
     file.write_text("llm:\n  provider: glm\n", encoding="utf-8")
     loaded = load_settings(file)
     assert loaded.llm_spec == "glm:GLM-5.4@https://open.bigmodel.cn/api/coding/paas/v4"
+    assert loaded.llm_max_concurrency == 4
     assert loaded.db == "agentexp.db" and loaded.embedder_provider == "auto"
     assert loaded.adapter == "strategy_synthesis"
     assert loaded.search_provider == "tavily" and loaded.search_max_results == 5
@@ -59,6 +66,18 @@ def test_yaml_fields_left_out_keep_their_defaults(tmp_path):
     assert load_settings(file).search_provider == "tavily"
     file.write_text("search:\n  provider: none\n", encoding="utf-8")
     assert load_settings(file).search_provider == "tavily"
+
+
+def test_llm_max_concurrency_is_bounded():
+    from pydantic import ValidationError
+
+    assert UISettings().llm_max_concurrency == 4
+    assert UISettings(llm_max_concurrency=1).llm_max_concurrency == 1
+    assert UISettings(llm_max_concurrency=32).llm_max_concurrency == 32
+    with pytest.raises(ValidationError):
+        UISettings(llm_max_concurrency=0)
+    with pytest.raises(ValidationError):
+        UISettings(llm_max_concurrency=33)
 
 
 def test_model_and_base_url_default_per_provider():

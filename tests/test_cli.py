@@ -263,3 +263,46 @@ def test_cli_loads_dotenv_without_overriding_env(tmp_path, monkeypatch):
     finally:
         os.environ.pop("AGENTEXP_DB", None)
         os.environ.pop("TEST_CLI_KEY", None)
+
+
+def test_read_directory_batch_cli(tmp_path, monkeypatch):
+    from agentexp import cli
+    from agentexp.llm.base import ScriptedLLM
+
+    lesson = {
+        "text": "Check declared dependencies before editing code.",
+        "analysis": "A ModuleNotFoundError usually means a declared package is not installed.",
+        "reasoning": "Editing code cannot fix a missing package, so inspect declared dependencies first.",
+        "when": "A test fails with ModuleNotFoundError",
+        "conditions": [{"kind": "task", "statement": "Python tests"}],
+        "evidence_spans": [[0, 0]],
+        "quote": "First read the declared dependencies.",
+    }
+    review = {
+        "scores": [
+            {"criterion": c, "score": 4}
+            for c in [
+                "evidential_support",
+                "actionability",
+                "applicability",
+                "reasoning",
+                "generality",
+            ]
+        ],
+        "feedback": "Clear and grounded.",
+    }
+
+    def respond(prompt):
+        return json.dumps(review if prompt.startswith("You review") else {"lessons": [lesson]})
+
+    monkeypatch.setattr(cli, "_llm", lambda spec: ScriptedLLM(respond))
+    docs = tmp_path / "materials"
+    docs.mkdir()
+    (docs / "a.md").write_text("# A\n\nFirst read the declared dependencies.\n", encoding="utf-8")
+    (docs / "b.txt").write_text("First read the declared dependencies.", encoding="utf-8")
+
+    db = str(tmp_path / "batch.db")
+    out = invoke("read", str(docs), "--db", db, "--llm", "scripted", "--concurrency", "2")
+    assert "concurrency=2" in out
+    assert "2/2 files succeeded" in out
+    assert "maintenance:" in out

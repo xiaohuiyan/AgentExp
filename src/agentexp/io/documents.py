@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import re
 import urllib.request
+from collections.abc import Sequence
 from dataclasses import dataclass
 from html.parser import HTMLParser
 from io import BytesIO
@@ -22,6 +23,7 @@ from agentexp.model import Step, Trajectory
 
 DocumentKind = Literal["text", "markdown", "pdf", "html", "skill"]
 DOCUMENT_TAG = "document"
+DOCUMENT_EXTENSIONS: tuple[str, ...] = (".txt", ".md", ".markdown", ".pdf", ".html", ".htm")
 MAX_FETCH_BYTES = 20 * 1024 * 1024
 
 
@@ -80,6 +82,50 @@ def read_bytes(
 def read_file(path: str | Path, title: str | None = None) -> Document:
     path = Path(path)
     return read_bytes(path.read_bytes(), path.name, title=title, source=path.as_posix())
+
+
+def _normalize_extensions(extensions: Sequence[str]) -> set[str]:
+    normalized: set[str] = set()
+    for ext in extensions:
+        item = ext.strip().lower()
+        if not item:
+            continue
+        if not item.startswith("."):
+            item = f".{item}"
+        normalized.add(item)
+    return normalized
+
+
+def discover_documents(
+    path: str | Path,
+    *,
+    recursive: bool = True,
+    extensions: Sequence[str] = DOCUMENT_EXTENSIONS,
+) -> list[Path]:
+    """Find readable document files under ``path`` (or ``[path]`` if a matching file).
+    Skips hidden files and directories (names starting with ``.``). Returns sorted paths."""
+    root = Path(path).expanduser()
+    if not root.exists():
+        raise DocumentError(f"path does not exist: {path}")
+    allowed = _normalize_extensions(extensions)
+    if not allowed:
+        raise DocumentError("at least one file extension is required")
+    if root.is_file():
+        return [root] if root.suffix.lower() in allowed else []
+    if not root.is_dir():
+        raise DocumentError(f"path is neither a file nor a directory: {path}")
+    candidates = root.rglob("*") if recursive else root.iterdir()
+    found: list[Path] = []
+    for entry in candidates:
+        if not entry.is_file():
+            continue
+        rel_parts = entry.relative_to(root).parts
+        if any(part.startswith(".") for part in rel_parts):
+            continue
+        if entry.suffix.lower() in allowed:
+            found.append(entry)
+    found.sort(key=lambda p: p.as_posix().casefold())
+    return found
 
 
 def read_pdf(data: bytes, title: str | None = None, source: str | None = None) -> Document:

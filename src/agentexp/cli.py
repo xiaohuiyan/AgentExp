@@ -192,14 +192,16 @@ def ingest(
 
 @app.command()
 def read(
-    document: Annotated[str, typer.Argument(help="A .txt/.md/.pdf/.html file, or a URL.")],
+    document: Annotated[
+        str, typer.Argument(help="A .txt/.md/.pdf/.html file, a directory of them, or a URL.")
+    ],
     db: Db = "agentexp.db",
-    title: Annotated[str | None, typer.Option(help="Document title.")] = None,
+    title: Annotated[str | None, typer.Option(help="Document title (single file/URL).")] = None,
     focus: Annotated[
         str, typer.Option(help="Who the experience is for, e.g. 'a coding agent'.")
     ] = "",
     family: Annotated[str | None, typer.Option(help="Task family of the units.")] = None,
-    max_units: Annotated[int, typer.Option(help="At most this many units.")] = 12,
+    max_units: Annotated[int, typer.Option(help="At most this many units per document.")] = 12,
     max_windows: Annotated[
         int, typer.Option(help="At most this many model calls to read; longer is refused.")
     ] = 20,
@@ -208,20 +210,94 @@ def read(
         bool,
         typer.Option(help="Review each candidate with the model (one call each; see assess)."),
     ] = True,
+    maintain: Annotated[
+        bool | None,
+        typer.Option(
+            "--maintain/--no-maintain",
+            help="Run admission after reading (default: on for directories, off for single files).",
+        ),
+    ] = None,
+    recursive: Annotated[
+        bool,
+        typer.Option(
+            "--recursive/--no-recursive",
+            help="Scan subdirectories when reading a folder.",
+        ),
+    ] = True,
+    concurrency: Annotated[
+        int | None,
+        typer.Option(
+            "--concurrency",
+            min=1,
+            help="Max concurrent LLM requests for directory batch learning "
+            "(defaults to llm.max_concurrency in settings.yaml, else 4).",
+        ),
+    ] = None,
+    skip_existing: Annotated[
+        bool,
+        typer.Option("--skip-existing", help="Skip files already stored as reading trajectories."),
+    ] = False,
     llm: LlmSpec = None,
     embedder: EmbedderSpec = AUTO,
 ) -> None:
-    """Learn candidate experience by reading an article or paper (theory learning)."""
+    """Learn candidate experience by reading an article, paper, or directory of documents."""
     from agentexp.io.documents import DocumentError, fetch_url, read_file
+    from agentexp.web.settings import DEFAULT_LLM_CONCURRENCY, load_settings
 
     if not llm:
         raise typer.BadParameter("reading a document needs a model; pass --llm", param_hint="--llm")
-    try:
-        doc = (
-            fetch_url(document, title=title)
-            if document.startswith(("http://", "https://"))
-            else read_file(document, title=title)
+    is_url = document.startswith(("http://", "https://"))
+    if not is_url and Path(document).expanduser().is_dir():
+        saved = load_settings()
+        workers = (
+            concurrency
+            if concurrency is not None
+            else (saved.llm_max_concurrency if saved else DEFAULT_LLM_CONCURRENCY)
         )
+        run_maintain = True if maintain is None else maintain
+        try:
+            with _open(db, llm, embedder) as lib:
+                batch = lib.learn_from_directory(
+                    document,
+                    recursive=recursive,
+                    focus=focus,
+                    task_family=family,
+                    max_units=max_units,
+                    review=review,
+                    maintain=run_maintain,
+                    skip_existing=skip_existing,
+                    project=_project(lib, project),
+                    max_concurrency=workers,
+                    progress=lambda stage, done, total: typer.echo(
+                        f"[{stage} {done}/{total}]", err=True
+                    ),
+                )
+        except (DocumentError, OSError, ValueError) as exc:
+            raise typer.BadParameter(str(exc), param_hint="DOCUMENT") from exc
+        typer.echo(
+            f"read directory {batch.directory!r} (concurrency={workers}): "
+            f"{batch.succeeded}/{batch.total_files} files succeeded, "
+            f"{batch.failed} failed, {batch.skipped} skipped; "
+            f"{len(batch.units)} units formed, {len(batch.rejected)} rejected"
+        )
+        for item in batch.items:
+            if item.skipped:
+                typer.echo(f"  skipped  {item.path}")
+            elif item.error:
+                typer.echo(f"  failed   {item.path}: {item.error}")
+            else:
+                typer.echo(
+                    f"  ok       {item.path} ({item.passages} passages): "
+                    f"{len(item.units)} candidates, {len(item.rejected)} rejected"
+                )
+        if batch.plan is not None:
+            typer.echo(f"maintenance: {json.dumps(batch.plan.summary())}")
+        elif not run_maintain:
+            typer.echo("run `agentexp maintain` to decide which candidates to admit")
+        return
+
+    try:
+        doc = fetch_url(document, title=title) if is_url else read_file(document, title=title)
         with _open(db, llm, embedder) as lib:
             result = lib.learn_from_document(
                 doc,
@@ -232,6 +308,7 @@ def read(
                 review=review,
                 project=_project(lib, project),
             )
+            plan = lib.maintain(result.units, sweep=False) if maintain and result.units else None
             reviews = {u.id: lib.review_of(u.id) for u in result.units}
     except (DocumentError, OSError) as exc:
         raise typer.BadParameter(str(exc), param_hint="DOCUMENT") from exc
@@ -247,7 +324,10 @@ def read(
         typer.echo(f"  rejected {unit.form}: {reason}")
     for error in result.errors:
         typer.echo(f"  note: {error}")
-    typer.echo("run `agentexp maintain` to decide which candidates to admit")
+    if plan is not None:
+        typer.echo(f"maintenance: {json.dumps(plan.summary())}")
+    else:
+        typer.echo("run `agentexp maintain` to decide which candidates to admit")
 
 
 @app.command()

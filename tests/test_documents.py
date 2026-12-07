@@ -406,3 +406,175 @@ def test_review_can_be_turned_off():
     lib = ExperienceLibrary.open(":memory:", llm=llm)
     result = lib.learn_from_document(read_text(ARTICLE), review=False)
     assert all(lib.review_of(u.id) is None for u in result.units) and len(llm.calls) == 1
+
+
+# --- batch directory learning -----------------------------------------------------------------
+
+
+def _minimal_pdf(text: str) -> bytes:
+    """Build a tiny valid single-page PDF with extractable ASCII text."""
+    escaped = text.replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)")
+    stream = f"BT /F1 12 Tf 72 720 Td ({escaped}) Tj ET".encode("ascii")
+    objs = [
+        b"1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n",
+        b"2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj\n",
+        b"3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] "
+        b"/Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >> endobj\n",
+        b"4 0 obj << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> endobj\n",
+        f"5 0 obj << /Length {len(stream)} >> stream\n".encode("ascii")
+        + stream
+        + b"\nendstream endobj\n",
+    ]
+    out = bytearray(b"%PDF-1.4\n")
+    offsets = []
+    for obj in objs:
+        offsets.append(len(out))
+        out.extend(obj)
+    xref = len(out)
+    out.extend(f"xref\n0 {len(objs) + 1}\n0000000000 65535 f \n".encode("ascii"))
+    for off in offsets:
+        out.extend(f"{off:010d} 00000 n \n".encode("ascii"))
+    out.extend(
+        f"trailer << /Size {len(objs) + 1} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n".encode(
+            "ascii"
+        )
+    )
+    return bytes(out)
+
+
+def test_discover_documents_filters_extensions_and_hidden(tmp_path):
+    (tmp_path / "a.txt").write_text("hello", encoding="utf-8")
+    (tmp_path / "b.md").write_text("# title\nbody", encoding="utf-8")
+    (tmp_path / "c.html").write_text("<html><body><p>hi</p></body></html>", encoding="utf-8")
+    (tmp_path / "d.pdf").write_bytes(_minimal_pdf("Read the project dependency list first."))
+    (tmp_path / "ignore.py").write_text("x = 1", encoding="utf-8")
+    (tmp_path / ".secret.md").write_text("# secret", encoding="utf-8")
+    sub = tmp_path / "sub"
+    sub.mkdir()
+    (sub / "nested.htm").write_text("<p>nested</p>", encoding="utf-8")
+    hidden = tmp_path / ".git"
+    hidden.mkdir()
+    (hidden / "notes.md").write_text("hidden", encoding="utf-8")
+
+    found_recursive = documents.discover_documents(tmp_path, recursive=True)
+    assert [p.name for p in found_recursive] == ["a.txt", "b.md", "c.html", "d.pdf", "nested.htm"]
+
+    found_flat = documents.discover_documents(tmp_path, recursive=False)
+    assert [p.name for p in found_flat] == ["a.txt", "b.md", "c.html", "d.pdf"]
+
+    with pytest.raises(DocumentError, match="does not exist"):
+        documents.discover_documents(tmp_path / "missing")
+
+
+def test_learn_from_directory_concurrent_extract_review_and_admit(tmp_path):
+    import threading
+    import time
+
+    (tmp_path / "01.txt").write_text(
+        "Read the project's dependency list before changing any code.", encoding="utf-8"
+    )
+    (tmp_path / "02.md").write_text(ARTICLE, encoding="utf-8")
+    (tmp_path / "03.html").write_text(
+        "<html><head><title>HTML Guide</title></head><body><p>"
+        "Read the project's dependency list before changing any code."
+        "</p></body></html>",
+        encoding="utf-8",
+    )
+    (tmp_path / "04.pdf").write_bytes(
+        _minimal_pdf("Read the project's dependency list before changing any code.")
+    )
+    (tmp_path / "05_empty.txt").write_text("   \n ", encoding="utf-8")
+
+    active = 0
+    peak = 0
+    counter_lock = threading.Lock()
+
+    def respond(prompt: str) -> str:
+        nonlocal active, peak
+        with counter_lock:
+            active += 1
+            peak = max(peak, active)
+        time.sleep(0.03)
+        try:
+            if prompt.startswith("You review"):
+                return json.dumps(review_of())
+            # Give each document a distinct lesson text so consolidation does not merge all into 1.
+            title_line = next(
+                (line for line in prompt.splitlines() if line.startswith("Document:")), "Document: x"
+            )
+            item = {
+                **LESSON,
+                "text": f"Check declared dependencies first ({title_line}).",
+            }
+            return json.dumps({"lessons": [item], "procedures": []})
+        finally:
+            with counter_lock:
+                active -= 1
+
+    llm = ScriptedLLM(respond)
+    lib = ExperienceLibrary.open(":memory:", llm=llm)
+    stages: list[tuple[str, int, int]] = []
+    batch = lib.learn_from_directory(
+        tmp_path,
+        max_concurrency=3,
+        review=True,
+        maintain=True,
+        progress=lambda s, d, t: stages.append((s, d, t)),
+    )
+
+    assert batch.total_files == 5
+    assert batch.succeeded == 4
+    assert batch.failed == 1
+    assert batch.skipped == 0
+    assert any(item.path.endswith("05_empty.txt") and item.error for item in batch.items)
+    assert len(batch.units) == 4
+    assert peak >= 2 and peak <= 3
+    assert batch.plan is not None
+    assert all(lib.review_of(u.id) is not None for u in batch.units)
+    assert any(lib.get(u.id).status == "admitted" for u in batch.units)
+    assert batch.formation_cost.llm_calls == 4
+    assert batch.evaluation_cost.llm_calls == 4
+    assert any(s == "read" for s, _, _ in stages)
+    assert any(s == "review" for s, _, _ in stages)
+    assert any(s == "admit" for s, _, _ in stages)
+
+    # Re-running with skip_existing=True skips the 4 already-learned files.
+    second = lib.learn_from_directory(tmp_path, skip_existing=True, max_concurrency=2)
+    assert second.skipped == 4
+    assert second.failed == 1
+
+
+def test_openai_compat_last_usage_is_thread_local():
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+    from types import SimpleNamespace
+
+    from agentexp.cost import meter
+    from agentexp.llm.base import complete
+    from agentexp.llm.openai_compat import OpenAICompatLLM
+
+    barrier = threading.Barrier(2)
+
+    class FakeCompletions:
+        def create(self, *, model, messages, max_tokens):
+            prompt = messages[-1]["content"]
+            tokens = 100 if prompt == "A" else 250
+            barrier.wait(timeout=2)
+            return SimpleNamespace(
+                choices=[SimpleNamespace(message=SimpleNamespace(content="ok"))],
+                usage=SimpleNamespace(prompt_tokens=tokens, completion_tokens=10),
+            )
+
+    client = SimpleNamespace(chat=SimpleNamespace(completions=FakeCompletions()))
+    llm = OpenAICompatLLM("test-model", client=client)
+
+    def run(tag: str) -> int:
+        with meter() as m:
+            complete(llm, tag)
+        return m.cost.input_tokens
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        f1 = pool.submit(run, "A")
+        f2 = pool.submit(run, "B")
+        assert f1.result() == 100
+        assert f2.result() == 250

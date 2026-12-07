@@ -65,6 +65,8 @@ SEARCH_KEYS: dict[str, str | None] = {
 MAX_SEARCH_RESULTS = 10
 MAX_READ_UNITS = 100
 MAX_READ_CALLS = 200
+DEFAULT_LLM_CONCURRENCY = 4
+MAX_LLM_CONCURRENCY = 32
 # Provider -> the model and base URL the Settings page fills in for it. Left empty, a field
 # still means the provider's own default.
 LLM_DEFAULTS: dict[str, dict[str, str]] = {
@@ -92,6 +94,10 @@ class UISettings(BaseModel):
     """Not given: the provider's model from ``LLM_DEFAULTS`` (GLM-5.4 for ``glm``)."""
     llm_base_url: str = ""
     """Not given: the provider's base URL from ``LLM_DEFAULTS`` (the Coding Plan endpoint)."""
+    llm_max_concurrency: int = Field(
+        default=DEFAULT_LLM_CONCURRENCY, ge=1, le=MAX_LLM_CONCURRENCY
+    )
+    """Maximum concurrent LLM requests for batch operations (e.g. batch document learning)."""
     embedder_provider: str = AUTO
     """``auto``: the embedder the library was indexed with, or for a new library the first one
     whose API key is set, else ``bm25`` (``resolve_embedder_spec``). ``bm25``: no embedder,
@@ -230,6 +236,7 @@ def to_document(settings: UISettings) -> dict[str, Any]:
             "provider": settings.llm_provider,
             "model": settings.llm_model,
             "base_url": settings.llm_base_url,
+            "max_concurrency": settings.llm_max_concurrency,
         },
         "embedder": {
             "provider": settings.embedder_provider,
@@ -267,6 +274,7 @@ def from_document(doc: Any) -> UISettings:
         "llm_provider": llm.get("provider"),
         "llm_model": llm.get("model"),
         "llm_base_url": llm.get("base_url"),
+        "llm_max_concurrency": llm.get("max_concurrency"),
         "embedder_provider": embedder.get("provider"),
         "embedder_model": embedder.get("model"),
         "embedder_base_url": embedder.get("base_url"),
