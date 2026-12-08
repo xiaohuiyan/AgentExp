@@ -149,7 +149,10 @@ class SituatedGuidance(BaseModel):
                 if item.basis:
                     lines.append(f"    Basis: {item.basis}")
                 lines.extend(f"    {line}" for line in item.text.splitlines())
-                if not item.judged:
+                # A judged restatement has been checked against the request, except where it
+                # rests on one paper: the agent then needs that paper's setting to see the
+                # finding's reach, which the restatement no longer shows.
+                if not item.judged or item.basis:
                     lines.append(f"    Applies when: {item.when}")
                 if item.open_checks:
                     lines.append(f"    Check first: {'; '.join(item.open_checks)}")

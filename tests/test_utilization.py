@@ -367,6 +367,45 @@ def test_the_judge_sees_a_paper_units_basis(store):
     assert "Debate-of-Thoughts" not in prompt and paper_unit.id not in prompt
 
 
+def test_one_unit_per_source_document(store):
+    first = admit(
+        store,
+        lesson("Check declared ModuleNotFoundError dependencies.", "import fails", source="doc:P"),
+    )
+    second = admit(
+        store,
+        lesson("Pin the ModuleNotFoundError package version.", "import fails", source="doc:P"),
+    )
+    other = admit(
+        store,
+        lesson("Check local ModuleNotFoundError wheels.", "import fails", source="doc:Q"),
+    )
+    pool = Retriever(store, EMBEDDER).retrieve(IMPORT_QUERY)
+    selection = Selector(store).select(pool, Context())
+    ids = {s.unit.id for s in selection.items}
+    assert other.id in ids and len(ids & {first.id, second.id}) == 1
+    dropped = second.id if first.id in ids else first.id
+    kept = first.id if first.id in ids else second.id
+    assert (dropped, f"same document as {kept}") in selection.excluded
+
+
+def test_a_judged_paper_item_keeps_its_setting_and_restating_keeps_its_subject(store):
+    admit(
+        store,
+        lesson(
+            "Use three-phase internal debate for conflicting sources.",
+            "ModuleNotFoundError in a debate benchmark",
+            source="doc:Debate-of-Thoughts",
+        ),
+    )
+    llm = ScriptedLLM([_reply({"ref": "E1", "guidance": "Debate conflicting sources."})])
+    selection = _judged(store, llm)
+    assert "it never changes what the item is about" in llm.calls[0].prompt
+    text = DirectUse().adapt(selection, IMPORT_QUERY, Context()).render()
+    assert "Debate conflicting sources." in text
+    assert "Applies when: ModuleNotFoundError in a debate benchmark" in text
+
+
 def test_llm_adapter_rewrites_text_without_storing_new_units(store, repair_trajectory):
     check = admit(store, env_check_lesson(repair_trajectory.id))
     pool = Retriever(store, EMBEDDER).retrieve(IMPORT_QUERY)

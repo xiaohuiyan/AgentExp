@@ -401,7 +401,9 @@ The four runtime questions of the survey are four steps:
    on the usage event as what the agent read. Ranking combines relevance,
    reliability, and observed gain (the executor's own where it rests on enough episodes,
    otherwise over all executors); the set step removes near-duplicates (linked, or identically
-   worded under the same conditions) and keeps one of two `alternative_to` units, flags
+   worded under the same conditions), keeps one unit per source document (findings of one
+   paper share its setting, and a second one crowds out other aspects of the request:
+   `experiments/nlp_frontier`), keeps one of two `alternative_to` units, flags
    conflicts, and adds `requires` dependencies under a *delivery* budget. A unit enters with
    everything it requires or not at all. Selection may return nothing; when every candidate of
    the pool is excluded, the library searches once more past it. Ranking is relative to the
@@ -436,7 +438,9 @@ The four runtime questions of the survey are four steps:
    units whose conditions hold, possibly none, up to its own `limit`, skips a unit whose
    basis is one paper's findings unless the request is in that paper's setting, keeps the chosen set
    free of contradictions, and restates each kept unit for the request (up to `max_chars`, 800
-   by default; see adaptation). A
+   by default; see adaptation). Binding fills a reference and never changes what a unit is
+   about: a finding about another subject (a toxicity classifier's transfer restated as
+   instruction tuning's) is a unit that does not hold, to be skipped, not restated. A
    kept unit brings its `requires` dependencies as stored. **A failed judge supplies
    nothing**: unjudged guidance is the copy-paste reuse the judge exists to prevent.
 3. **Adaptation** — `Adapter.adapt(selection, query, context) -> SituatedGuidance`. Built-ins:
@@ -463,7 +467,8 @@ The four runtime questions of the survey are four steps:
    (without unit ids, which would leak into the agent's output), lists open checks, and
    states an item's **basis** where it limits how far the item carries (`evidence_basis`: a unit
    read from a paper is one study's findings in its own setting, and whether it has been observed
-   in execution). The paper's title stays on `GuidanceItem.origin_title` for display and is not
+   in execution). Such an item keeps its `Applies when` even when the judge restated it, since
+   the restatement no longer shows the paper's setting. The paper's title stays on `GuidanceItem.origin_title` for display and is not
    rendered: an agent given it credits the paper instead of checking that the finding carries
    over, and answers that cite papers for single-study claims were judged worse. It
    carries a procedure's code as text; running it is the agent's side. Guidance placed ahead

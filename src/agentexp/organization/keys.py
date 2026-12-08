@@ -9,6 +9,7 @@ by its applicability conditions, by the tasks behind its evidence, and by the sy
 from __future__ import annotations
 
 import re
+from collections.abc import Sequence
 
 from agentexp.io.documents import is_reading, passage_section
 from agentexp.llm.base import Embedder, embed
@@ -35,11 +36,8 @@ def compact_task_key(task: str, max_chars: int = MAX_TASK_KEY_CHARS) -> str:
     return (cut[:space] if space > max_chars // 2 else cut).rstrip(" ,:;，、：；")
 
 
-def index_keys(
-    store: GraphStore, embedder: Embedder | None, unit: ExperienceUnit
-) -> list[IndexKey]:
-    """Keys for ``unit``. Without an embedder the keys carry no vectors and are matched by BM25
-    only."""
+def index_key_texts(store: GraphStore, unit: ExperienceUnit) -> list[tuple[KeyKind, str]]:
+    """``(kind, text)`` pairs for ``unit`` before embedding."""
     # Decision reasoning and excluded situations are delivered but not keyed: the first is
     # written in general words that match unrelated requests, the second names exactly the
     # requests the unit should not reach.
@@ -83,7 +81,15 @@ def index_keys(
     tags = [t for t in unit.tags if ":" not in t]
     if tags:
         texts.append(("tag", " ".join(tags)))
+    return texts
 
+
+def index_keys(
+    store: GraphStore, embedder: Embedder | None, unit: ExperienceUnit
+) -> list[IndexKey]:
+    """Keys for ``unit``. Without an embedder the keys carry no vectors and are matched by BM25
+    only."""
+    texts = index_key_texts(store, unit)
     vectors: list[list[float] | None] = (
         [*embed(embedder, [text for _, text in texts])]
         if embedder is not None
@@ -93,6 +99,28 @@ def index_keys(
         IndexKey(kind=kind, text=text, vector=vector)
         for (kind, text), vector in zip(texts, vectors, strict=True)
     ]
+
+
+def index_keys_batch(
+    store: GraphStore, embedder: Embedder | None, units: Sequence[ExperienceUnit]
+) -> dict[str, list[IndexKey]]:
+    """Build index keys for many units in one batched embedding call (deduplicating texts)."""
+    per_unit = [(u.id, index_key_texts(store, u)) for u in units]
+    if embedder is None:
+        return {
+            uid: [IndexKey(kind=kind, text=text, vector=None) for kind, text in texts]
+            for uid, texts in per_unit
+        }
+    unique_texts = list(dict.fromkeys(text for _, texts in per_unit for _, text in texts))
+    vec_map = (
+        dict(zip(unique_texts, embed(embedder, unique_texts), strict=True))
+        if unique_texts
+        else {}
+    )
+    return {
+        uid: [IndexKey(kind=kind, text=text, vector=vec_map[text]) for kind, text in texts]
+        for uid, texts in per_unit
+    }
 
 
 def index_unit(store: GraphStore, embedder: Embedder | None, unit: ExperienceUnit) -> None:
