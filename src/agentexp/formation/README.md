@@ -54,7 +54,9 @@ linked. Relations are kept only between candidates that passed.
 `checks.check_candidate` rejects a candidate whose evidence refs do not point to existing step
 spans (invariant 4) or that states no applicability conditions (invariant 5). Correctness and
 benefit are left to maintenance. `DocumentFormer` also drops a unit whose verbatim quote is not
-in the passages it cites.
+in the passages it cites, and, for a document (not a skill), one that states no evidence scope;
+the scope is kept as a non-essential `task` condition (`scope_condition`), and reported
+limitations as exclusion conditions.
 
 LLM formers validate structured output; malformed output yields nothing rather than a guess.
 

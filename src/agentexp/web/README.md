@@ -50,7 +50,7 @@ embedder:
   model: ''
   base_url: ''
 judge_support: false
-judge_selection: false   # the model decides which retrieved experience fits (`ui --judge`)
+judge_selection: true    # the model decides which retrieved experience fits (`ui --no-judge` to skip)
 search:
   provider: tavily      # required for session comparisons
   max_results: 5

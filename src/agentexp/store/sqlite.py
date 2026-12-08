@@ -116,9 +116,10 @@ class _VectorIndex:
         self._allocate(max(len(keep), 16))
         self.size = len(keep)
         self.dead = 0
-        if keep:
-            self.matrix[: self.size] = _normalized(np.vstack([vecs[i] for i in keep]))
         for row, i in enumerate(keep):
+            v = vecs[i]
+            norm = float(np.linalg.norm(v))
+            self.matrix[row] = v / norm if norm else v
             unit_id, kind = rows[i][0], rows[i][1]
             self.units[row] = self._unit_code(unit_id)
             self.kinds[row] = _KIND_CODE.get(kind, len(_KINDS))
@@ -147,7 +148,8 @@ class _VectorIndex:
             return False
         if self.size == self.matrix.shape[0]:
             old = (self.matrix, self.units, self.kinds, self.alive)
-            self._allocate(self.size * 2)
+            next_cap = self.size * 2 if self.size < 32768 else self.size + max(self.size // 4, 4096)
+            self._allocate(next_cap)
             for new, previous in zip((self.matrix, self.units, self.kinds, self.alive), old,
                                      strict=True):
                 new[: self.size] = previous[: self.size]
@@ -218,7 +220,7 @@ _KIND_CODE = {kind: code for code, kind in enumerate(_KINDS)}
 
 def _normalized(matrix: np.ndarray) -> np.ndarray:
     norms = np.linalg.norm(matrix, axis=1, keepdims=True)
-    return (matrix / np.where(norms == 0, 1, norms)).astype(np.float32)
+    return (matrix / np.where(norms == 0, np.float32(1.0), norms)).astype(np.float32)
 
 
 class SQLiteGraphStore:

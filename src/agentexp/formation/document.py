@@ -6,6 +6,12 @@ analysis and decision reasoning the document gives for it, cites the passages be
 quotes one of them verbatim; a unit whose quote is not in the passages it cites is
 dropped, since the model would then be stating something the document does not say.
 
+A result holds in the setting it was obtained in. Each item from a document (not from a skill)
+states that setting, its scope: the models, languages, tasks or data the cited evidence comes
+from. It becomes a non-essential condition, so an agent sees how far the evidence reaches
+before following it; an item without one is dropped. Limitations and failure cases the document
+reports become exclusion conditions; none are asked for where the document gives none.
+
 Nothing learned this way has been seen to work: the units carry no outcome label, and
 admission records that they are not yet observed in execution.
 """
@@ -31,6 +37,7 @@ from agentexp.formation.base import (
 from agentexp.io.documents import section_path
 from agentexp.llm.base import LLM, complete_json
 from agentexp.model import (
+    Condition,
     Conditions,
     EvidenceRef,
     ExperienceType,
@@ -48,6 +55,7 @@ NOT_OBSERVED = "Learned from a document; not yet observed in execution."
 class _Item(ReasonedOut):
     when: str
     conditions: list[ConditionOut] = []
+    scope: str = ""
     evidence_spans: Spans
     quote: str
     types: list[ExperienceType] = []
@@ -95,7 +103,15 @@ tasks); the reported result belongs in the analysis as the reason for it.
 {reasoning_help}
 
 For each item also give:
-- "when": the situations in which it applies;
+- "when": the situations in which it applies, specific enough that an agent can tell before
+  acting whether its task is one of them;
+- "scope": the setting the guidance rests on, as the document states it: the models (and their
+  size), languages, tasks or datasets, and data conditions of the reported evidence, or for
+  advice given without experiments, the setting the authors speak from. Name only what the
+  document states; do not widen it;
+- "conditions": where the document reports a limitation, a failure case, or a setting in which
+  the result did not hold, state it as a condition with "excludes": true. Do not add an
+  exclusion the document does not give;
 - "evidence_spans": a list of the passage ranges it rests on, each [start, end] (inclusive, using
   the numbers above), for example [[2, 2], [4, 5]];
 - "quote": a short sentence or phrase copied exactly from one of those passages.
@@ -181,13 +197,15 @@ class DocumentFormer:
                 continue
             items: list[_LessonOut | _ProcedureOut] = [*out.lessons, *out.procedures]
             for item in items[:quota]:
-                unit = self._unit(item, trajectory, title, kind)
+                unit = self._unit(item, trajectory, title, kind, self.language)
                 # The directive identifies an item; its analysis may be worded differently.
                 key = _norm(item.text if isinstance(item, _LessonOut) else item.name)
                 if key in seen:
                     continue
                 seen.add(key)
-                problem = _grounding_problem(item, trajectory)
+                problem = _grounding_problem(item, trajectory) or (
+                    "states no evidence scope" if kind == "doc" and not item.scope.strip() else None
+                )
                 if problem:
                     result.rejected.append((unit, problem))
                 else:
@@ -197,7 +215,12 @@ class DocumentFormer:
         return result
 
     def _unit(
-        self, item: _LessonOut | _ProcedureOut, trajectory: Trajectory, title: str, kind: str
+        self,
+        item: _LessonOut | _ProcedureOut,
+        trajectory: Trajectory,
+        title: str,
+        kind: str,
+        language: str,
     ) -> ExperienceUnit:
         if isinstance(item, _LessonOut):
             guidance: Lesson | Procedure = Lesson(
@@ -219,7 +242,9 @@ class DocumentFormer:
             title=item.title,
             guidance=guidance,
             conditions=Conditions(
-                when=item.when, items=[c.to_condition() for c in item.conditions]
+                when=item.when,
+                items=[c.to_condition() for c in item.conditions]
+                + ([scope_condition(item.scope, language)] if item.scope.strip() else []),
             ),
             evidence=[
                 EvidenceRef(
@@ -240,6 +265,21 @@ class DocumentFormer:
             task_family=trajectory.task_family,
             tags=["document", "skill"] if kind == "skill" else ["document"],
         )
+
+
+_SCOPE_STATEMENT = {
+    "zh": "任务场景接近证据来源：{scope}",
+    "en": "the setting resembles the one the evidence comes from: {scope}",
+}
+
+
+def scope_condition(scope: str, language: str = DEFAULT_LANGUAGE) -> Condition:
+    """The setting a document's evidence comes from, as a condition: not essential, since
+    guidance may well hold beyond it, and without a key, so it is left to the agent to judge."""
+    template = _SCOPE_STATEMENT.get(language, _SCOPE_STATEMENT["en"])
+    return Condition(
+        kind="task", statement=template.format(scope=scope.strip()), essential=False
+    )
 
 
 def _render(trajectory: Trajectory, start: int, end: int) -> str:
