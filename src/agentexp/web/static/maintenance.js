@@ -465,7 +465,7 @@ async function loadMergeUnits() {
   if (project) params.set("project", project);
   if (q) params.set("q", q);
   try {
-    maintState.mergeUnits = await api(`/api/units?${params}`);
+    maintState.mergeUnits = (await api(`/api/units?${params}`)).units;
     renderMergeList();
   } catch (err) {
     toast(err.message, true);

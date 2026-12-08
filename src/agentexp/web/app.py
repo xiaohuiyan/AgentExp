@@ -78,6 +78,7 @@ from agentexp.model import (
     utcnow,
 )
 from agentexp.search import SearchResult, WebSearch, render_sources
+from agentexp.store import UnitFacets
 from agentexp.utilization import ADAPTER_NAMES, Context, SituatedGuidance
 from agentexp.utilization.retrieval import scope_of
 from agentexp.utilization.selection import Selector
@@ -381,7 +382,7 @@ def create_app(
     ones from edited settings; without a factory the settings page is read-only. ``search``
     serves the shared web lookup required by ``/api/compare``."""
     try:
-        from fastapi import FastAPI, HTTPException
+        from fastapi import FastAPI, HTTPException, Query
         from fastapi.responses import FileResponse, JSONResponse
         from fastapi.staticfiles import StaticFiles
     except ImportError as exc:  # pragma: no cover - depends on the environment
@@ -1113,8 +1114,8 @@ def create_app(
         Readings (documents, skills) and invalidated trajectories are not episodes to form."""
         with lock:
             cited: dict[str, int] = {}
-            for u in rt.library.units():
-                for trajectory_id in {e.trajectory_id for e in u.evidence}:
+            for f in rt.library.store.unit_facets():
+                for trajectory_id in f.evidence_trajectories:
                     cited[trajectory_id] = cited.get(trajectory_id, 0) + 1
             wanted = None if project in (None, "general") else project
             needle = q.strip().casefold()
@@ -1190,19 +1191,29 @@ def create_app(
         family: str | None = None,
         q: str | None = None,
         project: str | None = None,
+        limit: int = Query(default=200, ge=1, le=1000),
+        offset: int = Query(default=0, ge=0),
     ) -> JSONResponse:
+        """One page of units, most recently updated first, filtered in the store."""
         with lock:
-            found = rt.library.units(status=status, form=form)
-        found = _in_project(found, project)
-        if family:
-            found = [u for u in found if u.task_family == family]
-        if q:
-            needle = q.lower()
-            found = [u for u in found if needle in f"{u.title}\n{u.guidance_text()}".lower()]
-        found.sort(key=lambda u: u.updated_at, reverse=True)
-        with lock:
+            found, total = rt.library.store.find_units(
+                status=status,
+                form=form,
+                task_family=family or None,
+                projects=_project_scope(project),
+                text=q or None,
+                limit=limit,
+                offset=offset,
+            )
             reviews = reviews_of(found)
-        return respond([_summary(u, reviews.get(u.id)) for u in found])
+        return respond(
+            {
+                "units": [_summary(u, reviews.get(u.id)) for u in found],
+                "total": total,
+                "offset": offset,
+                "limit": limit,
+            }
+        )
 
     @app.get("/api/units/{unit_id}")
     def unit(unit_id: str) -> JSONResponse:
@@ -1247,17 +1258,16 @@ def create_app(
             key = (id(store), store.revision(), project)
             if overview_cache.get("key") == key and overview_cache.get("store") is store:
                 return respond(overview_cache["data"])
-            all_units = _in_project(rt.library.units(), project)
+            facets = store.unit_facets(projects=_project_scope(project))
             events = store.list_usage()
-            reviews = reviews_of(all_units)
             project_names = {p.id: p.name for p in rt.library.projects()}
             refs: list[str] = []
-            for u in all_units:
-                refs.extend(e.trajectory_id for e in u.evidence)
-                if u.guidance.kind == "precedent":
-                    refs.append(u.guidance.trajectory_id)
+            for f in facets:
+                refs.extend(f.evidence_trajectories)
+                if f.precedent_trajectory:
+                    refs.append(f.precedent_trajectory)
             tags = store.trajectory_tags(refs)
-            data = _experience_overview(all_units, events, reviews, tags, project_names)
+            data = _experience_overview(facets, events, tags, project_names)
             # Taken before computing, under the lock: a write since then changes the revision.
             overview_cache.update(key=key, store=store, data=data)
             return respond(data)
@@ -1275,8 +1285,11 @@ def create_app(
 
     # --- projects and sessions ------------------------------------------------------------
 
-    def project_view(project: Project) -> dict[str, Any]:
-        units = [u for u in rt.library.units() if u.project == project.id]
+    def project_view(project: Project, facets: list[UnitFacets] | None = None) -> dict[str, Any]:
+        """``facets``: every unit's, when listing all projects (read once for all of them)."""
+        if facets is None:
+            facets = rt.library.store.unit_facets(projects=[project.id])
+        units = [u for u in facets if u.project == project.id]
         return {
             **project.model_dump(mode="json"),
             "sessions": len(rt.library.store.list_sessions(project=project.id)),
@@ -1287,7 +1300,8 @@ def create_app(
     @app.get("/api/projects")
     def projects() -> JSONResponse:
         with lock:
-            return respond([project_view(p) for p in rt.library.projects()])
+            facets = rt.library.store.unit_facets(status=["admitted", "candidate"])
+            return respond([project_view(p, facets) for p in rt.library.projects()])
 
     @app.post("/api/projects")
     def create_project(body: ProjectIn) -> JSONResponse:
@@ -1814,6 +1828,14 @@ def _answer_of(data: dict[str, Any]) -> Answer:
     )
 
 
+def _project_scope(project: str | None) -> list[str | None] | None:
+    """The store's ``projects`` filter for a page's ``project``: all units without it,
+    ``general`` for those of no project, else one's."""
+    if not project:
+        return None
+    return [None] if project == "general" else [project]
+
+
 def _in_project(units: list[ExperienceUnit], project: str | None) -> list[ExperienceUnit]:
     """All units without ``project``; ``general`` for those of no project; else one's."""
     if not project:
@@ -1897,28 +1919,27 @@ def _summary(u: ExperienceUnit, review: Review | None = None) -> dict[str, Any]:
     }
 
 
-def _source_kind(u: ExperienceUnit) -> str:
+def _source_kind(u: UnitFacets) -> str:
     src = u.source or ""
     if src.startswith(("skill:", "skills:")):
         return "skill"
     if src.startswith("doc:"):
         return "document"
-    if u.evidence or u.guidance.kind == "precedent":
+    if u.evidence_trajectories or u.precedent_trajectory:
         return "trajectory"
     return "other"
 
 
 def _experience_overview(
-    units: list[ExperienceUnit],
+    units: list[UnitFacets],
     events: list,
-    reviews: dict[str, Review],
     trajectory_tags: dict[str, list[str]],
     project_names: dict[str, str],
 ) -> dict[str, Any]:
     total = len(units)
 
     def count_attr(
-        subset: list[ExperienceUnit], key: Callable[[ExperienceUnit], Any]
+        subset: list[UnitFacets], key: Callable[[UnitFacets], Any]
     ) -> dict[str, int]:
         counts: dict[str, int] = {}
         for u in subset:
@@ -1929,7 +1950,7 @@ def _experience_overview(
                     counts[str(v)] = counts.get(str(v), 0) + 1
         return counts
 
-    def usage_of(subset: list[ExperienceUnit]) -> dict[str, Any]:
+    def usage_of(subset: list[UnitFacets]) -> dict[str, Any]:
         ids = {u.id for u in subset}
         supplied = applied = success = 0
         if ids:
@@ -1946,15 +1967,15 @@ def _experience_overview(
             "success_rate": success / applied if applied else None,
         }
 
-    def bucket_summary(subset: list[ExperienceUnit]) -> dict[str, Any]:
+    def bucket_summary(subset: list[UnitFacets]) -> dict[str, Any]:
         n = len(subset)
-        rev = [reviews[u.id] for u in subset if u.id in reviews]
+        rev = [u.review for u in subset if u.review is not None]
         return {
             "units": n,
             "share": n / total if total else 0.0,
-            "reliability": sum(u.reliability.mean for u in subset) / n if n else None,
+            "reliability": sum(u.reliability for u in subset) / n if n else None,
             "reviewed": len(rev),
-            "review": sum(r.score for r in rev) / len(rev) if rev else None,
+            "review": sum(rev) / len(rev) if rev else None,
             "by_form": count_attr(subset, lambda u: u.form),
             "by_type": count_attr(subset, lambda u: list(u.types)),
             "by_origin": count_attr(subset, lambda u: u.origin),
@@ -1965,7 +1986,7 @@ def _experience_overview(
     admitted_units = [u for u in units if u.status == "admitted"]
     candidate_units = [u for u in units if u.status == "candidate"]
     reviewable_units = [u for u in units if u.status in REVIEWABLE]
-    all_reviewed = [reviews[u.id] for u in reviewable_units if u.id in reviews]
+    all_reviewed = [u.review for u in reviewable_units if u.review is not None]
 
     by_status: dict[str, int] = {}
     for status_name in ("admitted", "candidate", "deferred", "rejected", "retired"):
@@ -1973,14 +1994,14 @@ def _experience_overview(
         if c:
             by_status[status_name] = c
 
-    family_buckets: dict[str | None, list[ExperienceUnit]] = {}
-    project_buckets: dict[str | None, list[ExperienceUnit]] = {}
+    family_buckets: dict[str | None, list[UnitFacets]] = {}
+    project_buckets: dict[str | None, list[UnitFacets]] = {}
     for u in units:
         family_buckets.setdefault(u.task_family or None, []).append(u)
         project_buckets.setdefault(u.project or None, []).append(u)
 
     def group_rows(
-        buckets: dict[str | None, list[ExperienceUnit]],
+        buckets: dict[str | None, list[UnitFacets]],
         label_fn: Callable[[str | None], dict[str, Any]],
     ) -> list[dict[str, Any]]:
         rows = []
@@ -1995,7 +2016,7 @@ def _experience_overview(
                     "candidate": cand,
                     "other": len(items) - adm - cand,
                     "share": len(items) / total if total else 0.0,
-                    "reliability": sum(u.reliability.mean for u in items) / len(items),
+                    "reliability": sum(u.reliability for u in items) / len(items),
                 }
             )
         rows.sort(key=lambda r: (-r["total"], (r.get("family") or r.get("name") or "")))
@@ -2029,11 +2050,11 @@ def _experience_overview(
             "projects": distinct_projects,
             "trajectories": episode_count,
             "documents": document_count,
-            "reliability": sum(u.reliability.mean for u in units) / total if total else None,
+            "reliability": sum(u.reliability for u in units) / total if total else None,
             "reviewable": len(reviewable_units),
             "reviewed": len(all_reviewed),
             "review": (
-                sum(r.score for r in all_reviewed) / len(all_reviewed) if all_reviewed else None
+                sum(all_reviewed) / len(all_reviewed) if all_reviewed else None
             ),
             "usage": usage_of(units),
         },

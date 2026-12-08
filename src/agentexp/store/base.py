@@ -5,6 +5,7 @@ from __future__ import annotations
 
 from collections.abc import Hashable, Iterable, Mapping, Sequence
 from contextlib import AbstractContextManager
+from dataclasses import dataclass
 from typing import Literal, Protocol
 
 from pydantic import BaseModel, Field
@@ -36,6 +37,30 @@ class IndexKey(BaseModel):
     kind: KeyKind
     text: str
     vector: list[float] | None = Field(default=None, repr=False)
+
+
+@dataclass(slots=True)
+class UnitFacets:
+    """What lists and aggregates need of a unit, read without parsing the unit: the web UI's
+    overview, project counts, and library stats. ``review`` is the score of the unit's current
+    review (the latest one of its present ``content_hash``), if any."""
+
+    id: str
+    title: str
+    status: Status
+    form: Form
+    origin: Origin
+    types: list[str]
+    source: str | None
+    task_family: str | None
+    project: str | None
+    reliability: float
+    updated_at: str
+    evidence_trajectories: list[str]
+    """Distinct trajectories the unit's evidence cites."""
+    precedent_trajectory: str | None
+    """The trajectory a precedent replays."""
+    review: float | None
 
 
 class GraphStore(Protocol):
@@ -76,12 +101,39 @@ class GraphStore(Protocol):
 
     def history(self, unit_id: str) -> list[HistoryRecord]: ...
 
+    def unit_facets(
+        self,
+        *,
+        status: Status | Sequence[Status] | None = None,
+        projects: Sequence[str | None] | None = None,
+    ) -> list[UnitFacets]:
+        """Facets of the units in ``status`` and in one of ``projects`` (``None`` in it for
+        general units; all units without ``projects``), in storage order."""
+        ...
+
+    def find_units(
+        self,
+        *,
+        status: Status | Sequence[Status] | None = None,
+        form: Form | None = None,
+        task_family: str | None = None,
+        projects: Sequence[str | None] | None = None,
+        text: str | None = None,
+        limit: int | None = None,
+        offset: int = 0,
+    ) -> tuple[list[ExperienceUnit], int]:
+        """One page of the matching units, most recently updated first, and how many match.
+        ``text`` matches a substring of the title or guidance text, case ignored."""
+        ...
+
     # trajectories
     def put_trajectory(self, trajectory: Trajectory) -> None: ...
 
     def get_trajectory(self, trajectory_id: str) -> Trajectory | None: ...
 
     def list_trajectories(self) -> list[Trajectory]: ...
+
+    def trajectory_count(self) -> int: ...
 
     def trajectory_tags(self, trajectory_ids: Iterable[str]) -> dict[str, list[str]]:
         """The tags of each stored trajectory among ``trajectory_ids`` (missing ones are left
@@ -135,11 +187,18 @@ class GraphStore(Protocol):
 
     def list_usage(self) -> list[UsageEvent]: ...
 
+    def usage_count(self) -> int: ...
+
     # reviews (evaluation records, kept apart from the units they read)
     def put_review(self, review: Review) -> None: ...
 
     def reviews(self, unit_id: str | None = None) -> list[Review]:
         """Oldest first; all of them without ``unit_id``."""
+        ...
+
+    def latest_reviews(self, wanted: Mapping[str, str]) -> dict[str, Review]:
+        """For each unit id in ``wanted``, its latest review of the content hash given for it,
+        if there is one; no other review is parsed."""
         ...
 
     # projects and the web UI's sessions
