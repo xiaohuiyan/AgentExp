@@ -20,6 +20,7 @@ from collections import OrderedDict
 from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Literal
 
@@ -47,7 +48,6 @@ from agentexp.io.documents import (
     discover_documents,
     document_info,
     fetch_url,
-    is_reading,
     read_bytes,
     read_text,
 )
@@ -1117,24 +1117,25 @@ def create_app(
             for f in rt.library.store.unit_facets():
                 for trajectory_id in f.evidence_trajectories:
                     cited[trajectory_id] = cited.get(trajectory_id, 0) + 1
-            wanted = None if project in (None, "general") else project
+            summaries = rt.library.store.trajectory_summaries(
+                projects=_project_scope(project),
+                outcome=outcome or None,
+                without_tags=_UNFORMABLE_TAGS,
+            )
             needle = q.strip().casefold()
             found = [
                 {
                     "id": t.id,
                     "task": t.task,
                     "outcome": t.outcome,
-                    "steps": len(t.steps),
+                    "steps": t.steps,
                     "task_family": t.task_family,
                     "project": t.project,
-                    "created_at": t.created_at.isoformat(),
+                    "created_at": datetime.fromisoformat(t.created_at).isoformat(),
                     "units": cited.get(t.id, 0),
                 }
-                for t in reversed(rt.library.store.list_trajectories())
-                if _formable(t)
-                and (not project or t.project == wanted)
-                and (not outcome or t.outcome == outcome)
-                and needle in f"{t.task} {t.task_family or ''}".casefold()
+                for t in summaries
+                if needle in f"{t.task} {t.task_family or ''}".casefold()
             ]
         return respond({"trajectories": found})
 
@@ -2232,8 +2233,12 @@ def _evidence(library: ExperienceLibrary, ref) -> dict[str, Any]:
     }
 
 
+_UNFORMABLE_TAGS = (DOCUMENT_TAG, "invalidated")
+"""Readings (documents, skills) and invalidated runs are not episodes to form."""
+
+
 def _formable(trajectory: Trajectory) -> bool:
-    return not is_reading(trajectory) and "invalidated" not in trajectory.tags
+    return not any(tag in trajectory.tags for tag in _UNFORMABLE_TAGS)
 
 
 def _parse_trajectory(body: TrajectoryIn) -> Trajectory:

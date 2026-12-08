@@ -133,6 +133,42 @@ def test_current_review_follows_the_content(store: SQLiteGraphStore):
     assert store.latest_reviews({u.id: rewritten.content_hash()}) == {}
 
 
+def test_trajectory_summaries_follow_writes_and_are_backfilled(
+    tmp_path, repair_trajectory: Trajectory, failed_attempt: Trajectory
+):
+    path = tmp_path / "lib.db"
+    store = SQLiteGraphStore(path)
+    store.put_trajectory(repair_trajectory)
+    reading = failed_attempt.model_copy(update={"tags": ["document"], "project": "p1"})
+    store.put_trajectory(reading)
+    newest, oldest = store.trajectory_summaries()
+    assert (newest.id, oldest.id) == (reading.id, repair_trajectory.id)
+    assert (oldest.task, oldest.outcome, oldest.steps, oldest.tags) == (
+        repair_trajectory.task,
+        repair_trajectory.outcome,
+        len(repair_trajectory.steps),
+        list(repair_trajectory.tags),
+    )
+    assert datetime.fromisoformat(oldest.created_at) == repair_trajectory.created_at
+    assert [t.id for t in store.trajectory_summaries(without_tags=["document"])] == [
+        repair_trajectory.id
+    ]
+    assert [t.id for t in store.trajectory_summaries(projects=["p1"])] == [reading.id]
+    assert [t.id for t in store.trajectory_summaries(projects=[None])] == [repair_trajectory.id]
+    assert store.trajectory_summaries(outcome="no such outcome") == []
+    # Rewritten (an upsert) and deleted: the index follows.
+    store.put_trajectory(repair_trajectory.model_copy(update={"task": "Renamed"}))
+    assert {t.task for t in store.trajectory_summaries()} == {"Renamed", reading.task}
+    store._conn.execute("DELETE FROM trajectories WHERE id = ?", (reading.id,))
+    assert [t.id for t in store.trajectory_summaries()] == [repair_trajectory.id]
+    # A library from before the index: its rows are filled when it is opened.
+    store._conn.execute("DELETE FROM trajectory_index")
+    store.close()
+    reopened = SQLiteGraphStore(path)
+    assert [t.task for t in reopened.trajectory_summaries()] == ["Renamed"]
+    reopened.close()
+
+
 def test_trajectory_tags_without_loading_and_backfilled(
     tmp_path, repair_trajectory: Trajectory, failed_attempt: Trajectory
 ):

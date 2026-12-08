@@ -31,7 +31,7 @@ from agentexp.model import (
     UsageEvent,
     utcnow,
 )
-from agentexp.store.base import Direction, IndexKey, KeyKind, UnitFacets
+from agentexp.store.base import Direction, IndexKey, KeyKind, TrajectorySummary, UnitFacets
 from agentexp.text import content_words, segmenter_name
 
 SCHEMA_VERSION = "7"
@@ -116,11 +116,31 @@ CREATE TRIGGER IF NOT EXISTS review_index_on_insert AFTER INSERT ON reviews BEGI
 END;
 CREATE TRIGGER IF NOT EXISTS review_index_on_delete AFTER DELETE ON reviews
     BEGIN DELETE FROM review_index WHERE id = OLD.id; END;
-"""
-"""``unit_index`` and ``review_index`` hold what lists and aggregates read, apart from the JSON
-payloads so a scan stays small. The triggers keep them right whoever writes, an older
-version of this code included: a written unit's row is dropped, and refilled from the unit
-by ``_sync_unit_index`` before the next read; a review's row is filled in SQL."""
+CREATE TABLE IF NOT EXISTS trajectory_index (
+    id TEXT PRIMARY KEY, task TEXT, outcome TEXT, steps INTEGER, task_family TEXT,
+    project TEXT, created_at TEXT, tags TEXT
+);
+CREATE TRIGGER IF NOT EXISTS trajectory_index_on_insert AFTER INSERT ON trajectories BEGIN
+    INSERT OR REPLACE INTO trajectory_index SELECT NEW.id, {summary};
+END;
+CREATE TRIGGER IF NOT EXISTS trajectory_index_on_update AFTER UPDATE ON trajectories BEGIN
+    DELETE FROM trajectory_index WHERE id = OLD.id;
+    INSERT OR REPLACE INTO trajectory_index SELECT NEW.id, {summary};
+END;
+CREATE TRIGGER IF NOT EXISTS trajectory_index_on_delete AFTER DELETE ON trajectories
+    BEGIN DELETE FROM trajectory_index WHERE id = OLD.id; END;
+""".replace(
+    "{summary}",
+    "json_extract(NEW.data, '$.task'), json_extract(NEW.data, '$.outcome'), "
+    "json_array_length(NEW.data, '$.steps'), json_extract(NEW.data, '$.task_family'), "
+    "json_extract(NEW.data, '$.project'), json_extract(NEW.data, '$.created_at'), "
+    "json_extract(NEW.data, '$.tags')",
+)
+"""``unit_index``, ``review_index``, and ``trajectory_index`` hold what lists and aggregates
+read, apart from the JSON payloads so a scan stays small. The triggers keep them right
+whoever writes, an older version of this code included: a written unit's row is dropped, and
+refilled from the unit by ``_sync_unit_index`` before the next read; a review's or a
+trajectory's row is filled in SQL."""
 
 
 def _facet_row(unit: ExperienceUnit) -> tuple[Any, ...]:
@@ -313,6 +333,7 @@ class SQLiteGraphStore:
         if version != SCHEMA_VERSION:
             self._migrate(version)
         self._fill_review_index()
+        self._fill_trajectory_index()
         seg = segmenter_name()
         if self.get_meta("fts_segmenter") != seg:
             with self.transaction():
@@ -339,6 +360,21 @@ class SQLiteGraphStore:
             with self.transaction():
                 self._conn.execute("ALTER TABLE trajectories ADD COLUMN tags TEXT")
                 self._conn.execute("UPDATE trajectories SET tags = json_extract(data, '$.tags')")
+
+    def _fill_trajectory_index(self) -> None:
+        """Trajectories stored before ``trajectory_index`` existed get their rows."""
+        missing = "SELECT 1 FROM trajectories WHERE id NOT IN (SELECT id FROM trajectory_index)"
+        if self._conn.execute(f"{missing} LIMIT 1").fetchone() is None:
+            return
+        with self.transaction():
+            self._conn.execute(
+                """INSERT OR REPLACE INTO trajectory_index
+                   SELECT id, json_extract(data, '$.task'), json_extract(data, '$.outcome'),
+                          json_array_length(data, '$.steps'),
+                          json_extract(data, '$.task_family'), json_extract(data, '$.project'),
+                          json_extract(data, '$.created_at'), json_extract(data, '$.tags')
+                   FROM trajectories WHERE id NOT IN (SELECT id FROM trajectory_index)"""
+            )
 
     def _fill_review_index(self) -> None:
         """Reviews stored before ``review_index`` existed get their rows."""
@@ -383,7 +419,8 @@ class SQLiteGraphStore:
         units and trajectories stored before it have no project (general). Version 5 indexes
         ``usage.episode_id`` and removes stale index keys left on retired or rejected units.
         Version 6 adds ``kind`` to ``keys_fts`` for field-weighted lexical search. Version 7
-        adds ``unit_index`` and ``review_index``; their rows are filled on first read."""
+        adds ``unit_index``, ``review_index``, and ``trajectory_index``: review and trajectory
+        rows are filled on open, unit rows on first read."""
         before = int(version) if version and version.isdigit() else 1
         with self.transaction():
             if before < 3:
@@ -738,6 +775,43 @@ class SQLiteGraphStore:
     def trajectory_count(self) -> int:
         with self._lock:
             return self._conn.execute("SELECT COUNT(*) FROM trajectories").fetchone()[0]
+
+    def trajectory_summaries(
+        self,
+        *,
+        projects: Sequence[str | None] | None = None,
+        outcome: str | None = None,
+        without_tags: Sequence[str] = (),
+    ) -> list[TrajectorySummary]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if projects is not None:
+            clauses.append(_in_clause("i.project", list(projects), params))
+        if outcome is not None:
+            clauses.append("i.outcome = ?")
+            params.append(outcome)
+        if without_tags:
+            clauses.append(
+                "NOT EXISTS (SELECT 1 FROM json_each(i.tags) "
+                f"WHERE value IN ({','.join('?' * len(without_tags))}))"
+            )
+            params.extend(without_tags)
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        with self._lock:
+            rows = self._conn.execute(
+                f"""SELECT i.id, i.task, i.outcome, i.steps, i.task_family, i.project,
+                       i.created_at, i.tags
+                    FROM trajectory_index i JOIN trajectories t ON t.id = i.id {where}
+                    ORDER BY t.rowid DESC""",
+                params,
+            ).fetchall()
+        return [
+            TrajectorySummary(
+                id=r[0], task=r[1], outcome=r[2], steps=r[3] or 0, task_family=r[4],
+                project=r[5], created_at=r[6], tags=json.loads(r[7]) if r[7] else [],
+            )
+            for r in rows
+        ]  # fmt: skip
 
     def trajectory_tags(self, trajectory_ids: Iterable[str]) -> dict[str, list[str]]:
         ids = list(dict.fromkeys(trajectory_ids))

@@ -63,6 +63,20 @@ class UnitFacets:
     review: float | None
 
 
+@dataclass(slots=True)
+class TrajectorySummary:
+    """What a list of trajectories shows, read without parsing the trajectory."""
+
+    id: str
+    task: str
+    outcome: str
+    steps: int
+    task_family: str | None
+    project: str | None
+    created_at: str
+    tags: list[str]
+
+
 class GraphStore(Protocol):
     mechanism_id: str | None
     """The learning mechanism stamped on the history records this store writes; set by the
@@ -134,6 +148,18 @@ class GraphStore(Protocol):
     def list_trajectories(self) -> list[Trajectory]: ...
 
     def trajectory_count(self) -> int: ...
+
+    def trajectory_summaries(
+        self,
+        *,
+        projects: Sequence[str | None] | None = None,
+        outcome: str | None = None,
+        without_tags: Sequence[str] = (),
+    ) -> list[TrajectorySummary]:
+        """Newest first: the trajectories in one of ``projects`` (``None`` in it for those of
+        no project; all without ``projects``), with ``outcome``, carrying none of
+        ``without_tags``."""
+        ...
 
     def trajectory_tags(self, trajectory_ids: Iterable[str]) -> dict[str, list[str]]:
         """The tags of each stored trajectory among ``trajectory_ids`` (missing ones are left

@@ -316,7 +316,16 @@ def test_experience_is_formed_from_stored_trajectories(client, lib):
     lib.add_trajectory(Trajectory(task="Read: notes", steps=steps, tags=["document"]))
     lib.add_trajectory(Trajectory(task="Withdrawn", steps=steps, tags=["invalidated"]))
     [listed] = client.get("/api/trajectories").json()["trajectories"]
-    assert listed["id"] == first.id and listed["units"] == 0
+    assert listed == {
+        "id": first.id,
+        "task": "Fix the tests",
+        "outcome": "success",
+        "steps": 1,
+        "task_family": first.task_family,
+        "project": None,
+        "created_at": first.created_at.isoformat(),
+        "units": 0,
+    }
     assert client.get("/api/trajectories?outcome=failure").json()["trajectories"] == []
     assert client.get("/api/trajectories?q=nothing").json()["trajectories"] == []
     data = client.post("/api/trajectories/form", json={"ids": [first.id]}).json()

@@ -1,4 +1,4 @@
-from agentexp.store.base import GraphStore, IndexKey, UnitFacets
+from agentexp.store.base import GraphStore, IndexKey, TrajectorySummary, UnitFacets
 from agentexp.store.sqlite import SQLiteGraphStore
 
-__all__ = ["GraphStore", "IndexKey", "SQLiteGraphStore", "UnitFacets"]
+__all__ = ["GraphStore", "IndexKey", "SQLiteGraphStore", "TrajectorySummary", "UnitFacets"]

@@ -353,7 +353,7 @@ The page uses only these JSON endpoints. Interactive docs are at `/api/docs`.
 | POST / GET | `/api/documents/batch` / `/api/documents/batch/{job}` | start / poll concurrent batch learning from a directory of `.txt`/`.md`/`.pdf`/`.html` files using `llm_max_concurrency` |
 | POST | `/api/skills/load` | list the skills at a `path`, in an uploaded `file`, or behind a `url` |
 | POST | `/api/skills/learn` | distill one loaded skill (`references`, `whole`, `project`) |
-| GET | `/api/trajectories` | stored episodes (`project`: an id or `general`, `outcome`, `q`) with how many units cite each |
+| GET | `/api/trajectories` | stored episodes, newest first (`project`: an id or `general`, `outcome`, `q`) with how many units cite each; read from the store's trajectory and unit indexes, no trajectory or unit parsed |
 | POST | `/api/trajectories/form` | form (and optionally admit) candidates from stored trajectories (`ids`) |
 | GET | `/api/trajectories/{id}` | one stored trajectory |
 | GET | `/api/progress/{progress_id}` | stage and `done` / `total` of a running `/api/learn`, `/api/documents`, `/api/skills/learn`, or `/api/trajectories/form` request that sent this `progress_id` |
