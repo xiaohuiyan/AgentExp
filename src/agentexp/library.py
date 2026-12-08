@@ -381,6 +381,7 @@ class ExperienceLibrary:
         task_family: str | None = None,
         max_units: int = 12,
         max_windows: int = 20,
+        window_chars: int = 12_000,
         review: bool = True,
         project: str | None = None,
         progress: quality.Progress | None = None,
@@ -406,6 +407,7 @@ class ExperienceLibrary:
             focus=focus,
             language=self.language,
             max_units=max_units,
+            window_chars=window_chars,
             progress=partial(progress, "read") if progress else None,
         )
         windows = len(former.windows(trajectory))
@@ -434,6 +436,7 @@ class ExperienceLibrary:
         task_family: str | None = None,
         max_units: int = 12,
         max_windows: int = 20,
+        window_chars: int = 12_000,
         review: bool = True,
         maintain: bool = True,
         skip_existing: bool = False,
@@ -505,6 +508,7 @@ class ExperienceLibrary:
                     focus=focus,
                     language=self.language,
                     max_units=max_units,
+                    window_chars=window_chars,
                 )
                 windows = len(former.windows(trajectory))
                 if windows > max_windows:
@@ -610,6 +614,7 @@ class ExperienceLibrary:
         task_family: str | None = None,
         max_units: int = 12,
         max_windows: int = 20,
+        window_chars: int = 12_000,
         review: bool = True,
         maintain: bool = True,
         skip_existing: bool = False,
@@ -628,6 +633,7 @@ class ExperienceLibrary:
             task_family=task_family,
             max_units=max_units,
             max_windows=max_windows,
+            window_chars=window_chars,
             review=review,
             maintain=maintain,
             skip_existing=skip_existing,

@@ -422,6 +422,13 @@ class Selector:
             near = next((s.unit.id for s in chosen if _advice(s.unit) == same), None)
         if near:
             return f"near-duplicate of {near}"
+        # Findings from one document share its setting: a second one crowds out other aspects
+        # of the request rather than adding one (experiments/nlp_frontier).
+        source = item.unit.source or ""
+        if source.startswith("doc:"):
+            same_doc = next((s.unit.id for s in chosen if s.unit.source == source), None)
+            if same_doc:
+                return f"same document as {same_doc}"
         other = self._related(item.unit.id, chosen_ids, ("alternative_to",))
         return f"alternative to {other}" if other else None
 

@@ -53,8 +53,9 @@ from agentexp.model import (
     default_title,
 )
 from agentexp.organization import index_unit, link_provenance, link_similar, link_variants
+from agentexp.organization.keys import index_keys_batch
 from agentexp.organization.linker import link_judged
-from agentexp.store.base import GraphStore
+from agentexp.store.base import GraphStore, IndexKey
 from agentexp.text import lexical_similarity
 from agentexp.utilization.adaptation import Adapter, DirectUse, SituatedGuidance
 from agentexp.utilization.context import Query
@@ -158,7 +159,18 @@ class Maintainer:
         if candidates is None:
             statuses: list[Status] = ["candidate", "deferred"] if sweep else ["candidate"]
             candidates = self.store.list_units(status=statuses)
-        plan = MaintenancePlan(decisions=[self._admission(u) for u in candidates])
+        prefetched_vectors: dict[str, np.ndarray] = {}
+        if self.embedder is not None and len(candidates) > 1:
+            unique_texts = list(dict.fromkeys(u.guidance_text() for u in candidates))
+            if unique_texts:
+                vecs = embed(self.embedder, unique_texts)
+                prefetched_vectors = {
+                    text: _unit_vector(vec)
+                    for text, vec in zip(unique_texts, vecs, strict=True)
+                }
+        plan = MaintenancePlan(
+            decisions=[self._admission(u, prefetched_vectors) for u in candidates]
+        )
         review_regions = self.policy.nominate_regions or self.policy.consolidate_regions
         stages: tuple[tuple[Stage, bool, Callable[[MaintenancePlan], None]], ...] = (
             ("refinement", self.policy.review_failures, self._review_failures),
@@ -175,9 +187,22 @@ class Maintainer:
         return plan
 
     def apply(self, plan: MaintenancePlan) -> MaintenancePlan:
+        precomputed_keys: dict[str, list[IndexKey]] = {}
+        admit_units = [
+            u
+            for d in plan.decisions
+            if d.operation == "admit"
+            and (u := (d.unit if d.unit is not None else self.store.get_unit(d.unit_id)))
+            is not None
+        ]
+        if len(admit_units) > 1:
+            precomputed_keys = index_keys_batch(self.store, self.embedder, admit_units)
         with self.store.transaction():
             for decision in plan.decisions:
-                getattr(self, f"_apply_{decision.operation}")(decision)
+                if decision.operation == "admit":
+                    self._apply_admit(decision, precomputed_keys.get(decision.unit_id))
+                else:
+                    getattr(self, f"_apply_{decision.operation}")(decision)
             for usage_id in plan.reviewed_usage:
                 event = self.store.get_usage(usage_id)
                 if event is not None:
@@ -395,7 +420,11 @@ class Maintainer:
 
     # --- admission ------------------------------------------------------------------------
 
-    def _admission(self, unit: ExperienceUnit) -> MaintenanceDecision:
+    def _admission(
+        self,
+        unit: ExperienceUnit,
+        prefetched_vectors: dict[str, np.ndarray] | None = None,
+    ) -> MaintenanceDecision:
         def decide(op: Operation, level: CheckLevel, reason: str, target: str | None = None):
             return MaintenanceDecision(
                 operation=op,
@@ -410,7 +439,7 @@ class Maintainer:
         problems = support_problems(self.store, unit)
         if problems:
             return decide("reject", "support", "; ".join(problems))
-        duplicate = self._duplicate_of(unit)
+        duplicate = self._duplicate_of(unit, prefetched_vectors)
         if duplicate is not None:
             return decide("absorb", "support", f"duplicate of {duplicate.id}", duplicate.id)
         from_pack = (unit.source or "").startswith("pack:") and not self.policy.trust_packs
@@ -469,10 +498,18 @@ class Maintainer:
             return decide("defer", level, f"from {unit.source}: no paired or collection check ran")
         return decide("admit", level, reason)
 
-    def _duplicate_of(self, unit: ExperienceUnit) -> ExperienceUnit | None:
+    def _duplicate_of(
+        self,
+        unit: ExperienceUnit,
+        prefetched_vectors: dict[str, np.ndarray] | None = None,
+    ) -> ExperienceUnit | None:
         text = unit.guidance_text(reasoning=False)
         if self.embedder is not None:
-            vector = _unit_vector(embed(self.embedder, [unit.guidance_text()])[0])
+            full_text = unit.guidance_text()
+            if prefetched_vectors is not None and full_text in prefetched_vectors:
+                vector = prefetched_vectors[full_text]
+            else:
+                vector = _unit_vector(embed(self.embedder, [full_text])[0])
             candidates = self.store.search_vectors(vector.tolist(), limit=10)
         else:
             vector = None
@@ -915,9 +952,12 @@ class Maintainer:
         updated = unit.model_copy(update={"status": status, "reliability": reliability})
         return self._write(updated, operation, d.check_level, d.reason)
 
-    def _apply_admit(self, d: MaintenanceDecision) -> None:
+    def _apply_admit(self, d: MaintenanceDecision, keys: list[IndexKey] | None = None) -> None:
         unit = self._set_status(d, "admitted", "admit")
-        index_unit(self.store, self.embedder, unit)
+        if keys is not None:
+            self.store.put_keys(unit.id, keys)
+        else:
+            index_unit(self.store, self.embedder, unit)
         link_provenance(self.store, unit)
         link_similar(self.store, unit)
         link_variants(self.store, unit)

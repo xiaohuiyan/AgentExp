@@ -45,7 +45,7 @@ the condition stays open) and `Query` (the retrieval request; observed symptoms 
   from its cited `step_span` are expanded (condensing back to `summary` when tight on budget).
   `min_relevance` drops weak matches (off by default). Every `explore_every`-th consultation
   ranks without the gain term, so disuse caused by downweighting is not taken as evidence.
-- **Set construction.** Drops near-duplicates and one of two `alternative_to` units, flags
+- **Set construction.** Drops near-duplicates, all but one unit per source document (`doc:`), and one of two `alternative_to` units, flags
   `conflicts_with`, and supplies a unit only together with the units it `requires`.
 - **Budget.** At most `max_units` units (5) and `max_chars` characters (4000).
 - **Decision reasoning.** The first `reasoning_units` supplied units, in rank order (1 by
@@ -72,7 +72,8 @@ lib = ExperienceLibrary.open(
 reasoning preserved until after the judge chooses) against the request, keeps those whose
 conditions hold (possibly none), keeps the set free of contradictions, and restates each one.
 Each candidate shows its basis (`evidence_basis`); one paper's findings are kept only when the
-request is in that paper's setting. The web UI turns the judge on by default (`judge_selection`).
+request is in that paper's setting, and restating never moves a unit to another subject. The
+web UI turns the judge on by default (`judge_selection`).
 A rewrite may only remove, bind to entities the request names, and reorder; an over-long
 rewrite is discarded, not truncated. A failed or malformed call supplies nothing.
 
@@ -82,8 +83,8 @@ rewrite is discarded, not truncated. A failed or malformed call supplies nothing
 `SynthesizedStrategy` when `StrategySynthesis` produced one, followed by the numbered
 supporting experience items); `render_reminders()` is the short tail appended to every later
 request. Rendered text omits unit ids and paper titles; an item read from a paper says so as
-its `Basis` (one study's findings in its own setting, and whether observed in execution), and
-the title stays on `GuidanceItem.origin_title` for display.
+its `Basis` (one study's findings in its own setting, and whether observed in execution) and
+keeps its `Applies when` even after the judge restated it; the title stays on `GuidanceItem.origin_title` for display.
 
 ## Tests
 

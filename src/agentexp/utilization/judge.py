@@ -54,8 +54,11 @@ not contradict each other; when two conflict, keep the one that fits the request
 remove parts that do not bear on it, replace abstract references with entities, files, tools, \
 or values the request already names, and reorder. Do not add sources, tools, commands, steps, \
 parameters, entities, numbers, or conclusions that neither the item nor the request contains. \
-Keep the item's checks and limits. Conditions are for judging fit; do not copy them into the \
-rewrite, and do not mention experience, candidates, or reference labels.
+Binding fills a reference; it never changes what the item is about: keep its own models, tasks, \
+data, and setting. An item that holds only for another subject fails rule 1; skip it rather than \
+restate it for this request. Keep the item's checks and limits. Conditions are for judging \
+fit; do not copy them into the rewrite, and do not mention experience, candidates, or \
+reference labels.
 4. If a chosen candidate has a reminder, restate it for the request as one line of at most \
 {max_reminder} characters; otherwise leave reminder empty.
 
