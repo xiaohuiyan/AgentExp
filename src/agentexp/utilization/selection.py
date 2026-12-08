@@ -56,6 +56,19 @@ class ApplicabilityChecker:
         return ConditionCheck(condition=condition, status=status)
 
 
+def evidence_basis(unit: ExperienceUnit) -> str | None:
+    """What the unit rests on, for whoever weighs it (the judge, the agent): a unit read from a
+    paper or document is one study's finding in its own setting, not a general rule. The title
+    stays out: an agent given it credits the paper in its answer instead of checking whether
+    the finding carries over."""
+    if not (unit.source or "").startswith("doc:"):
+        return None
+    basis = "findings reported in one paper/document, under its own setting"
+    if "not yet observed" in unit.reliability.notes:
+        basis += "; not yet observed in execution"
+    return basis
+
+
 def gain_weight(store: GraphStore, unit_id: str, executor: str | None = None) -> float:
     """0.5 plus half the observed gain, clamped to [0, 1]; neutral without enough data. The
     gain observed with ``executor`` counts when it rests on enough episodes of its own,

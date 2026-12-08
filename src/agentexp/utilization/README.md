@@ -71,6 +71,8 @@ lib = ExperienceLibrary.open(
 `Judge(llm, limit=..., max_chars=800)` reads the pooled candidates (with full decision
 reasoning preserved until after the judge chooses) against the request, keeps those whose
 conditions hold (possibly none), keeps the set free of contradictions, and restates each one.
+Each candidate shows its basis (`evidence_basis`); one paper's findings are kept only when the
+request is in that paper's setting. The web UI turns the judge on by default (`judge_selection`).
 A rewrite may only remove, bind to entities the request names, and reorder; an over-long
 rewrite is discarded, not truncated. A failed or malformed call supplies nothing.
 
@@ -79,7 +81,9 @@ rewrite is discarded, not truncated. A failed or malformed call supplies nothing
 `SituatedGuidance.render()` is the block placed ahead of the work (starting with the
 `SynthesizedStrategy` when `StrategySynthesis` produced one, followed by the numbered
 supporting experience items); `render_reminders()` is the short tail appended to every later
-request. Rendered text omits unit ids.
+request. Rendered text omits unit ids and paper titles; an item read from a paper says so as
+its `Basis` (one study's findings in its own setting, and whether observed in execution), and
+the title stays on `GuidanceItem.origin_title` for display.
 
 ## Tests
 

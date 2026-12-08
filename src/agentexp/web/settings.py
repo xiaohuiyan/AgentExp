@@ -106,8 +106,11 @@ class UISettings(BaseModel):
     embedder_base_url: str = ""
     judge_support: bool = False
     """Admission asks the model whether the cited segments support each candidate."""
-    judge_selection: bool = False
-    """The model decides which retrieved experience fits a request, and restates it."""
+    judge_selection: bool = True
+    """The model decides which retrieved experience fits a request, and restates it. On by
+    default: it is the only check that reads a unit's prose conditions against the request and
+    may supply nothing, and similarity alone keeps supplying units on the right topic in the
+    wrong setting (experiments/nlp_frontier)."""
     adapter: str = "strategy_synthesis"
     """How selected experience is adapted for the current decision (``strategy_synthesis`` by
     default, or ``direct``, ``contextual_grounding``, ``guidance_specialization``,

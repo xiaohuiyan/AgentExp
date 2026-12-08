@@ -308,7 +308,7 @@ def test_empty_guidance_renders_nothing(store):
     assert guidance.is_empty() and guidance.render() == ""
 
 
-def test_document_source_title_is_cleaned_and_rendered_in_guidance(store):
+def test_paper_units_state_their_basis_and_keep_the_title_out_of_the_prompt(store):
     paper_unit = admit(
         store,
         lesson(
@@ -317,6 +317,9 @@ def test_document_source_title_is_cleaned_and_rendered_in_guidance(store):
             source=(
                 "doc:2026.acl-long.1651 — Debate-of-Thoughts: Resolving Knowledge Conflicts "
                 "(passages not yet learned from)"
+            ),
+            reliability=Reliability(
+                notes="Learned from a document; not yet observed in execution."
             ),
         ),
     )
@@ -334,10 +337,34 @@ def test_document_source_title_is_cleaned_and_rendered_in_guidance(store):
     by_id = {i.unit_id: i for i in guidance.items}
     assert by_id[paper_unit.id].origin_title == "Debate-of-Thoughts: Resolving Knowledge Conflicts"
     assert by_id[plain_unit.id].origin_title is None
-    assert (
-        "Source paper/document: Debate-of-Thoughts: Resolving Knowledge Conflicts"
-        in guidance.render()
+    assert by_id[paper_unit.id].basis == (
+        "findings reported in one paper/document, under its own setting; "
+        "not yet observed in execution"
     )
+    assert by_id[plain_unit.id].basis is None
+    text = guidance.render()
+    # The agent is told what the item rests on, not which paper to credit.
+    assert "Basis: findings reported in one paper/document" in text
+    assert "Debate-of-Thoughts" not in text
+    assert text.count("Basis:") == 1
+
+
+def test_the_judge_sees_a_paper_units_basis(store):
+    paper_unit = admit(
+        store,
+        lesson(
+            "Use three-phase internal debate for conflicting sources.",
+            "ModuleNotFoundError or conflicting docs",
+            source="doc:Debate-of-Thoughts",
+        ),
+    )
+    llm = ScriptedLLM([_reply()])
+    selection = _judged(store, llm)
+    assert selection.decision == "none"
+    prompt = llm.calls[0].prompt
+    assert "Basis: findings reported in one paper/document, under its own setting\n" in prompt
+    assert "skip it unless the request is in that setting" in prompt
+    assert "Debate-of-Thoughts" not in prompt and paper_unit.id not in prompt
 
 
 def test_llm_adapter_rewrites_text_without_storing_new_units(store, repair_trajectory):

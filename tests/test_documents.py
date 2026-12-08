@@ -38,6 +38,7 @@ LESSON = {
     "reasoning": "Editing code cannot fix a missing package, so inspect declared dependencies first.",
     "when": "A Python test run fails with ModuleNotFoundError",
     "conditions": [{"kind": "task", "statement": "Python project with declared dependencies"}],
+    "scope": "Python projects that declare dependencies in pyproject.toml",
     "evidence_spans": [[0, 0]],
     "quote": "Read the project's dependency list before changing any code.",
 }
@@ -50,6 +51,7 @@ PROCEDURE = {
     "conditions": [
         {"kind": "permission", "statement": "may install", "key": "permission:write_env"}
     ],
+    "scope": "Python projects",
     "evidence_spans": [[0, 0]],
     "quote": "installs every declared dependency at once",
 }
@@ -212,6 +214,41 @@ def test_items_carry_analysis_and_reasoning_and_are_deduplicated_by_directive():
     assert procedure.guidance.analysis == "Installs everything."
     prompt = llm.calls[0].prompt
     assert '"analysis"' in prompt and "one item per problem" in prompt
+
+
+def test_items_state_the_scope_of_their_evidence_and_reported_limitations():
+    limited = {
+        **LESSON,
+        "conditions": [
+            {"kind": "environment", "statement": "the package is vendored", "excludes": True}
+        ],
+    }
+    unscoped = {**LESSON, "text": "Another lesson.", "scope": "  "}
+    llm = reader([limited, unscoped], [])
+    trajectory = to_trajectory(read_text(ARTICLE))
+    result = form(trajectory, [DocumentFormer(llm, language="en")], FormationContext())
+    assert [r for _, r in result.rejected] == ["states no evidence scope"]
+    (unit,) = result.units
+    exclusion, scope = unit.conditions.items
+    assert exclusion.excludes and exclusion.essential
+    assert scope.statement == (
+        "the setting resembles the one the evidence comes from: "
+        "Python projects that declare dependencies in pyproject.toml"
+    )
+    assert not scope.essential and scope.key is None and not scope.excludes
+    prompt = llm.calls[0].prompt
+    assert '"scope"' in prompt and "limitation" in prompt
+    zh = form(trajectory, [DocumentFormer(reader([LESSON], []))], FormationContext()).units
+    assert zh[0].conditions.items[-1].statement.startswith("任务场景接近证据来源：")
+
+
+def test_a_skill_needs_no_evidence_scope():
+    trajectory = to_trajectory(read_text(ARTICLE))
+    trajectory.environment["document"]["kind"] = "skill"
+    unscoped = {**LESSON, "scope": ""}
+    result = form(trajectory, [DocumentFormer(reader([unscoped], []))], FormationContext())
+    assert not result.rejected and len(result.units) == 1
+    assert len(result.units[0].conditions.items) == 1  # no scope condition added
 
 
 def test_a_single_span_written_without_its_list_is_read_as_one_span():

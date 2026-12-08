@@ -38,12 +38,13 @@ WITH_EXPERIENCE = (
     "specialized depth and pitfall checks inside a complete end-to-end answer—never omit "
     "upstream foundations (such as source credibility, freshness, or deduplication), clear "
     "decision cascades, concrete templates, or pragmatic rollout priorities just because the "
-    "supplied plan focuses on downstream steps. When an applicable item plays a pivotal role "
-    "in the answer and provides a `Source paper/document:` title, explicitly credit that "
-    "source in the prose (for example, `根据《…》论文的经验` or `借鉴《…》的研究经验`); if an "
-    "item has no source title, integrate its insight naturally without inventing a paper name "
-    "or quoting anonymous study percentages. Reserve bracketed numbers like [1] strictly for "
-    "the web search results. " + APPLIED_NOTE
+    "supplied plan focuses on downstream steps. Experience adds depth and pitfall checks to "
+    "the standard answer; it never replaces a key consideration the task calls for. An item "
+    "whose `Basis` is one paper's findings holds in that paper's setting: use it only where "
+    "this task is in that setting, and do not present it as a general rule. Integrate what "
+    "you use in your own words: do not name papers, studies, or experience items in the prose, "
+    "and do not quote study percentages. Reserve bracketed numbers like [1] strictly for the "
+    "web search results. " + APPLIED_NOTE
 )
 WITH_SOURCES = (
     "{sources}\n\nUse these results only where they bear on the task: they may be outdated or "

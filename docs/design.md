@@ -337,7 +337,13 @@ the windows still to read, so every part of a long document gets its share and a
 in one window may yield all of `max_units`) and proposes lessons and procedures an agent can act on, not
 summaries of findings; a reported result becomes a conditional recommendation scoped to the
 document's setting. Each item cites passage spans and quotes one of them verbatim; an item whose
-quote is not in the passages it cites is dropped. Each candidate that passes the formation
+quote is not in the passages it cites is dropped. A result holds in the setting it was obtained in, so each item from a
+document (not from a skill) also states its scope, the models, languages, tasks or data its
+evidence comes from, and an item without one is dropped. The scope becomes a non-essential,
+unkeyed `task` condition ("the setting resembles the one the evidence comes from: ..."), which
+selection leaves unresolved and the agent sees as a check before following the unit. Limitations
+and failure cases the document reports become exclusion conditions; the model is told not to add
+exclusions the document does not give. Each candidate that passes the formation
 checks is then reviewed after it is stored (on by default, `review=False` turns it off): the
 model's review of section 12, whose calls count as evaluation cost, not formation. A document that would take more than
 `max_windows` model calls (20 by default; raised with the CLI's `--max-windows` or the UI's
@@ -399,7 +405,10 @@ The four runtime questions of the survey are four steps:
    conflicts, and adds `requires` dependencies under a *delivery* budget. A unit enters with
    everything it requires or not at all. Selection may return nothing; when every candidate of
    the pool is excluded, the library searches once more past it. Ranking is relative to the
-   pool, so `min_relevance` (off by default) is the floor for matches without a judge.
+   pool, so `min_relevance` (off by default) is the floor for matches without a judge. A floor
+   does not catch a unit on the right topic in the wrong setting: on the NLP frontier set the
+   paper-derived units that made answers worse matched as strongly as those that helped
+   (`experiments/nlp_frontier`), which is what the judge is for.
 
    `Context.executor` names the model receiving the guidance: a condition keyed
    `executor:<substring>` is checked against it, and per-executor utility feeds the ranking.
@@ -424,7 +433,8 @@ The four runtime questions of the survey are four steps:
    conditions are prose that `Context` cannot settle. An optional `Judge` therefore reads the
    pool (sized by `max_units`, with full decision reasoning preserved until after the judge
    chooses) against the request in one model call: it keeps only the
-   units whose conditions hold, possibly none, up to its own `limit`, keeps the chosen set
+   units whose conditions hold, possibly none, up to its own `limit`, skips a unit whose
+   basis is one paper's findings unless the request is in that paper's setting, keeps the chosen set
    free of contradictions, and restates each kept unit for the request (up to `max_chars`, 800
    by default; see adaptation). A
    kept unit brings its `requires` dependencies as stored. **A failed judge supplies
@@ -451,6 +461,11 @@ The four runtime questions of the survey are four steps:
 4. **Application** — `SituatedGuidance` records the intended application function
    (interpretation, generation, decision, procedure reuse, evaluation), renders a prompt block
    (without unit ids, which would leak into the agent's output), lists open checks, and
+   states an item's **basis** where it limits how far the item carries (`evidence_basis`: a unit
+   read from a paper is one study's findings in its own setting, and whether it has been observed
+   in execution). The paper's title stays on `GuidanceItem.origin_title` for display and is not
+   rendered: an agent given it credits the paper instead of checking that the finding carries
+   over, and answers that cite papers for single-study claims were judged worse. It
    carries a procedure's code as text; running it is the agent's side. Guidance placed ahead
    of the work steers one-off choices but does not hold a habit the agent must repeat every
    turn, so a unit may carry a one-line `reminder`; `render_reminders()` returns the supplied

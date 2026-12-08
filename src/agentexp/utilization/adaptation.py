@@ -12,7 +12,7 @@ from pydantic import BaseModel, Field
 from agentexp.llm.base import LLM, complete_json
 from agentexp.model import ApplicationFunction, ExperienceUnit, Form, Procedure
 from agentexp.utilization.context import Context, Query
-from agentexp.utilization.selection import Selected, Selection
+from agentexp.utilization.selection import Selected, Selection, evidence_basis
 
 _DEFAULT_FUNCTION: dict[Form, ApplicationFunction] = {
     "trajectory": "generation",
@@ -45,7 +45,10 @@ class GuidanceItem(BaseModel):
     condensed: bool = False
     """Supplied without its decision reasoning (see ``Selected.condensed``)."""
     origin_title: str | None = None
-    """Clean document or paper title when the unit was learned from reading (``doc:...``)."""
+    """Clean document or paper title when the unit was learned from reading (``doc:...``), for
+    display. It is not rendered to the agent: ``basis`` is."""
+    basis: str | None = None
+    """What the guidance rests on when that limits how far it carries (``evidence_basis``)."""
 
 
 class StrategyStep(BaseModel):
@@ -143,8 +146,8 @@ class SituatedGuidance(BaseModel):
                     "procedural": "procedure",
                 }
                 lines.append(f"[{n}] {label[item.form]} (reliability {item.reliability:.2f})")
-                if item.origin_title:
-                    lines.append(f"    Source paper/document: {item.origin_title}")
+                if item.basis:
+                    lines.append(f"    Basis: {item.basis}")
                 lines.extend(f"    {line}" for line in item.text.splitlines())
                 if not item.judged:
                     lines.append(f"    Applies when: {item.when}")
@@ -211,6 +214,7 @@ def _item(selected: Selected) -> GuidanceItem:
         scope=selected.scope,
         condensed=selected.condensed,
         origin_title=_document_title(unit),
+        basis=evidence_basis(unit),
     )
 
 
@@ -393,9 +397,10 @@ _STRATEGY_RULES = (
     "never let niche items displace upstream stages or narrow the plan to one sub-case.\n"
     "3. Provenance: every step and contingency must declare its `basis` using experience refs "
     '("E1", "E2", ...) where it draws from experience, and/or "context" where it is derived '
-    "from immediate context. When an item plays a key role in a step and carries a "
-    "`Source paper/document:` title, keep that paper/document name in the step description; "
-    "omit raw benchmark percentages when no source study is named.\n"
+    "from immediate context. Do not name papers or studies in step descriptions, and omit raw "
+    "benchmark percentages. An item whose `Basis` is one paper's findings holds in that "
+    "paper's setting: use it only where the current task is in that setting, and never state "
+    "it as a general rule.\n"
     "4. Hard constraints: when Available tools or Permissions are known (not 'unknown'), never "
     "propose a tool or permission that is absent from those lists. Preserve critical checks, "
     "limits, and guardrails from applicable experience.\n"
@@ -482,8 +487,8 @@ class StrategySynthesis:
                 f"[E{n}] {item.form} (reliability {item.reliability:.2f})",
                 f"Applies when: {item.when}",
             ]
-            if item.origin_title:
-                parts.append(f"Source paper/document: {item.origin_title}")
+            if item.basis:
+                parts.append(f"Basis: {item.basis}")
             if item.open_checks:
                 parts.append(f"Open checks: {'; '.join(item.open_checks)}")
             if item.unmet:

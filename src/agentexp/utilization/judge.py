@@ -20,7 +20,7 @@ from pydantic import BaseModel
 
 from agentexp.llm.base import LLM, complete_json
 from agentexp.utilization.context import Context, Query
-from agentexp.utilization.selection import JudgeError, Selected
+from agentexp.utilization.selection import JudgeError, Selected, evidence_basis
 
 _STATUS = {"supported": "holds", "contradicted": "does not hold here", "unresolved": "unverified"}
 _LABEL = {"trajectory": "precedent", "semantic": "lesson", "procedural": "procedure"}
@@ -45,6 +45,8 @@ Executor: {executor}
 ## Rules
 1. Check each candidate's conditions against the current request. Skip it when they do not \
 hold, when it does not bear on the request, or when the request asks for a different approach. \
+A candidate whose basis is one paper's findings holds in that paper's setting (its models, \
+tasks, scale): skip it unless the request is in that setting, however close the topic. \
 Choosing none is a valid answer.
 2. Choose at most {limit}, most important first. The chosen items are used together and must \
 not contradict each other; when two conflict, keep the one that fits the request better.
@@ -151,6 +153,9 @@ def _candidate(n: int, item: Selected) -> str:
         f"Applies when: {unit.conditions.when}",
     ]
     lines += [f"- {check.condition.describe()} ({_STATUS[check.status]})" for check in item.checks]
+    basis = evidence_basis(unit)
+    if basis:
+        lines.append(f"Basis: {basis}")
     lines.append("Guidance:")
     lines.extend(f"  {line}" for line in (item.text or unit.guidance_text()).splitlines())
     if unit.reminder:
