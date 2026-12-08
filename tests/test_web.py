@@ -254,7 +254,7 @@ def test_search_inspects_without_recording_use(seeded, lib):
 
 
 def test_unit_details_show_keys_evidence_and_history(seeded):
-    units = seeded.get("/api/units", params={"status": "admitted"}).json()
+    units = seeded.get("/api/units", params={"status": "admitted"}).json()["units"]
     assert units and all(u["status"] == "admitted" for u in units)
     detail = seeded.get(f"/api/units/{units[0]['id']}").json()
     assert detail["keys"] and detail["history"] and detail["summary"]["id"] == units[0]["id"]
@@ -316,7 +316,16 @@ def test_experience_is_formed_from_stored_trajectories(client, lib):
     lib.add_trajectory(Trajectory(task="Read: notes", steps=steps, tags=["document"]))
     lib.add_trajectory(Trajectory(task="Withdrawn", steps=steps, tags=["invalidated"]))
     [listed] = client.get("/api/trajectories").json()["trajectories"]
-    assert listed["id"] == first.id and listed["units"] == 0
+    assert listed == {
+        "id": first.id,
+        "task": "Fix the tests",
+        "outcome": "success",
+        "steps": 1,
+        "task_family": first.task_family,
+        "project": None,
+        "created_at": first.created_at.isoformat(),
+        "units": 0,
+    }
     assert client.get("/api/trajectories?outcome=failure").json()["trajectories"] == []
     assert client.get("/api/trajectories?q=nothing").json()["trajectories"] == []
     data = client.post("/api/trajectories/form", json={"ids": [first.id]}).json()
@@ -436,6 +445,23 @@ def test_experience_overview_returns_aggregate_metrics_only(seeded, lib):
     assert {row["family"] for row in data["by_family"]} >= {"python-test-repair"}
     assert sum(row["total"] for row in data["by_project"]) == len(all_units)
     assert any(row["project"] is None for row in data["by_project"])
+
+
+def test_units_are_paged_newest_first_and_filtered_in_the_store(seeded, lib):
+    every = sorted(lib.units(), key=lambda u: u.updated_at, reverse=True)
+    first = seeded.get("/api/units", params={"limit": 2}).json()
+    assert first["total"] == len(every) > 2
+    assert [u["id"] for u in first["units"]] == [u.id for u in every[:2]]
+    rest = seeded.get("/api/units", params={"limit": 1000, "offset": 2}).json()
+    assert [u["id"] for u in rest["units"]] == [u.id for u in every[2:]]
+    some = every[0]
+    word = some.title.split()[0].upper()
+    found = seeded.get("/api/units", params={"q": word}).json()
+    assert some.id in {u["id"] for u in found["units"]}
+    assert found["total"] == sum(
+        word.lower() in f"{u.title}\n{u.guidance_text()}".lower() for u in every
+    )
+    assert seeded.get("/api/units", params={"limit": 0}).status_code == 422
 
 
 def test_experience_overview_is_cached_until_the_library_changes(seeded, lib, monkeypatch):
@@ -918,12 +944,14 @@ def test_supplied_guidance_says_whose_experience_it_is(seeded, lib):
 
 def test_units_are_filtered_and_rescoped_by_project(seeded, lib):
     project = seeded.post("/api/projects", json={"name": "inventory"}).json()
-    unit_id = seeded.get("/api/units?status=admitted").json()[0]["id"]
+    unit_id = seeded.get("/api/units?status=admitted").json()["units"][0]["id"]
     summary = seeded.patch(f"/api/units/{unit_id}/project",
                            json={"project": project["id"]}).json()
     assert summary["project"] == project["id"]
-    assert [u["id"] for u in seeded.get(f"/api/units?project={project['id']}").json()] == [unit_id]
-    assert unit_id not in {u["id"] for u in seeded.get("/api/units?project=general").json()}
+    assert [u["id"] for u in seeded.get(f"/api/units?project={project['id']}").json()["units"]] == [
+        unit_id
+    ]
+    assert unit_id not in {u["id"] for u in seeded.get("/api/units?project=general").json()["units"]}
     xp_all = seeded.get("/api/experience").json()
     proj_row = next(r for r in xp_all["by_project"] if r["project"] == project["id"])
     assert proj_row["name"] == "inventory" and proj_row["total"] == 1
@@ -940,7 +968,7 @@ def test_deleting_a_project_keeps_its_sessions_and_experience(seeded, lib):
     sid = seeded.post("/api/compare", json={"task": TASK, "project": project["id"]}).json()[
         "session_id"
     ]
-    unit_id = seeded.get("/api/units").json()[0]["id"]
+    unit_id = seeded.get("/api/units").json()["units"][0]["id"]
     seeded.patch(f"/api/units/{unit_id}/project", json={"project": project["id"]})
     renamed = seeded.patch(f"/api/projects/{project['id']}", json={"name": "inv"}).json()
     assert renamed["name"] == "inv" and renamed["sessions"] == 1

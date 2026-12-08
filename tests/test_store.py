@@ -1,8 +1,11 @@
+from datetime import UTC, datetime, timedelta
+
 from agentexp.model import (
     Conditions,
     ExperienceUnit,
     Lesson,
     Relation,
+    Review,
     Trajectory,
     UsageEvent,
 )
@@ -50,6 +53,120 @@ def test_trajectory_round_trip(store: SQLiteGraphStore, repair_trajectory: Traje
     store.put_trajectory(repair_trajectory)
     assert store.get_trajectory(repair_trajectory.id) == repair_trajectory
     assert [t.id for t in store.list_trajectories()] == [repair_trajectory.id]
+
+
+def test_unit_facets_mirror_the_units_and_filter_by_status_and_project(
+    store: SQLiteGraphStore,
+):
+    a = store.put_unit(unit("Pin the version.", project="p1", task_family="fam", status="admitted"))
+    b = store.put_unit(unit("Read the log first."))
+    c = store.put_unit(unit("Retry once.", project="p2", source="doc:Guide"))
+    facets = store.unit_facets()
+    assert [f.id for f in facets] == [a.id, b.id, c.id]
+    fa = facets[0]
+    assert (fa.title, fa.status, fa.form, fa.project, fa.task_family) == (
+        a.title, "admitted", a.form, "p1", "fam"
+    )
+    assert fa.reliability == a.reliability.mean and fa.review is None
+    assert facets[2].source == "doc:Guide"
+    assert [f.id for f in store.unit_facets(status="admitted")] == [a.id]
+    assert [f.id for f in store.unit_facets(projects=[None])] == [b.id]
+    assert [f.id for f in store.unit_facets(projects=["p2", None])] == [b.id, c.id]
+
+
+def test_find_units_pages_newest_first_and_matches_text(store: SQLiteGraphStore):
+    day = datetime(2026, 1, 1, tzinfo=UTC)
+    units = [
+        store.put_unit(unit(f"Lesson number {i}.", updated_at=day + timedelta(hours=i)))
+        for i in range(5)
+    ]
+    later = store.update_unit(units[1].model_copy(update={"title": "Renamed"}), operation="edit")
+    page, total = store.find_units(limit=2)
+    assert total == 5 and [u.id for u in page] == [later.id, units[4].id]
+    page, total = store.find_units(limit=10, offset=2)
+    assert [u.id for u in page] == [units[3].id, units[2].id, units[0].id]
+    found, total = store.find_units(text="NUMBER 3")
+    assert total == 1 and found[0].id == units[3].id
+    found, total = store.find_units(text="renamed")
+    assert [u.id for u in found] == [later.id]
+
+
+def test_unit_index_follows_writes_that_bypass_it(tmp_path):
+    """An older version of the code writes ``units`` without the index: the triggers drop
+    the stale row and the next read refills it from the unit."""
+    store = SQLiteGraphStore(tmp_path / "lib.db")
+    u = store.put_unit(unit("Old text."))
+    changed = u.model_copy(update={"title": "Changed", "status": "admitted"})
+    store._conn.execute(
+        "UPDATE units SET data = ?, status = ? WHERE id = ?",
+        (changed.model_dump_json(), "admitted", u.id),
+    )
+    raw = unit("Inserted raw.")
+    store._conn.execute(
+        "INSERT INTO units (id, status, form, origin, version, data) VALUES (?, ?, ?, ?, ?, ?)",
+        (raw.id, raw.status, raw.form, raw.origin, raw.version, raw.model_dump_json()),
+    )
+    facets = {f.id: f for f in store.unit_facets()}
+    assert (facets[u.id].title, facets[u.id].status) == ("Changed", "admitted")
+    assert raw.id in facets
+    store._conn.execute("DELETE FROM units WHERE id = ?", (raw.id,))
+    assert [f.id for f in store.unit_facets()] == [u.id]
+    store.close()
+
+
+def test_current_review_follows_the_content(store: SQLiteGraphStore):
+    u = store.put_unit(unit("Check the lockfile."))
+
+    def review(score: float, content_hash: str) -> Review:
+        return Review(unit_id=u.id, unit_version=1, content_hash=content_hash, score=score)
+
+    store.put_review(review(2.0, u.content_hash()))
+    store.put_review(review(4.0, u.content_hash()))
+    store.put_review(review(5.0, "other"))
+    assert store.unit_facets()[0].review == 4.0
+    assert store.latest_reviews({u.id: u.content_hash()})[u.id].score == 4.0
+    rewritten = store.update_unit(
+        u.model_copy(update={"guidance": Lesson(text="Check the lockfile and the venv.")}),
+        operation="refine",
+    )
+    assert store.unit_facets()[0].review is None
+    assert store.latest_reviews({u.id: rewritten.content_hash()}) == {}
+
+
+def test_trajectory_summaries_follow_writes_and_are_backfilled(
+    tmp_path, repair_trajectory: Trajectory, failed_attempt: Trajectory
+):
+    path = tmp_path / "lib.db"
+    store = SQLiteGraphStore(path)
+    store.put_trajectory(repair_trajectory)
+    reading = failed_attempt.model_copy(update={"tags": ["document"], "project": "p1"})
+    store.put_trajectory(reading)
+    newest, oldest = store.trajectory_summaries()
+    assert (newest.id, oldest.id) == (reading.id, repair_trajectory.id)
+    assert (oldest.task, oldest.outcome, oldest.steps, oldest.tags) == (
+        repair_trajectory.task,
+        repair_trajectory.outcome,
+        len(repair_trajectory.steps),
+        list(repair_trajectory.tags),
+    )
+    assert datetime.fromisoformat(oldest.created_at) == repair_trajectory.created_at
+    assert [t.id for t in store.trajectory_summaries(without_tags=["document"])] == [
+        repair_trajectory.id
+    ]
+    assert [t.id for t in store.trajectory_summaries(projects=["p1"])] == [reading.id]
+    assert [t.id for t in store.trajectory_summaries(projects=[None])] == [repair_trajectory.id]
+    assert store.trajectory_summaries(outcome="no such outcome") == []
+    # Rewritten (an upsert) and deleted: the index follows.
+    store.put_trajectory(repair_trajectory.model_copy(update={"task": "Renamed"}))
+    assert {t.task for t in store.trajectory_summaries()} == {"Renamed", reading.task}
+    store._conn.execute("DELETE FROM trajectories WHERE id = ?", (reading.id,))
+    assert [t.id for t in store.trajectory_summaries()] == [repair_trajectory.id]
+    # A library from before the index: its rows are filled when it is opened.
+    store._conn.execute("DELETE FROM trajectory_index")
+    store.close()
+    reopened = SQLiteGraphStore(path)
+    assert [t.task for t in reopened.trajectory_summaries()] == ["Renamed"]
+    reopened.close()
 
 
 def test_trajectory_tags_without_loading_and_backfilled(

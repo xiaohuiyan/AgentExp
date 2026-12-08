@@ -251,7 +251,19 @@ support per-`KeyKind` weighting (`kind_weights`). Trajectories also keep their t
 which runs were readings without parsing any trajectory. `revision()` changes whenever the
 contents may have (`PRAGMA data_version` for other processes' commits, `total_changes` for the
 connection's own writes); derived views such as the web UI's experience overview are cached
-against it.
+against it. Schema 7 adds `unit_index` and `review_index`: what lists and aggregates read
+of a unit (status, form, origin, title, types, source, task family, project, reliability
+mean, `updated_at`, cited trajectories, `content_hash`, lowercased title + guidance text) and
+of a review (unit, content hash, score), in small tables apart from the JSON payloads.
+`unit_facets` (`UnitFacets`, with the current review's score) and `find_units` (filtered in
+SQL, newest first, one page and the total) read them; `latest_reviews` finds current reviews
+without parsing the others. Triggers keep both right whoever writes, an older version of the
+code included: a written or deleted unit drops its row, which is refilled from the unit on
+the next read (all rows, the first time a library from before schema 7 is read), and a
+review's row is filled in SQL. Library stats count from them too. `trajectory_index` (also
+schema 7) holds each trajectory's task, outcome, step count, task family, project, creation
+time, and tags, filled entirely in SQL by triggers (and on open for older files), so
+`trajectory_summaries` lists trajectories, newest first, without parsing any.
 
 Other backends (Neo4j, Kuzu, a vector database for large libraries) implement the same
 protocol.

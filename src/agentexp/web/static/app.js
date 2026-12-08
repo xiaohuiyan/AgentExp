@@ -1544,14 +1544,22 @@ async function reviewExperience() {
 
 // --- library -----------------------------------------------------------------------------
 
-async function loadLibrary() {
+// The unit list comes a page at a time, newest first; "more" appends the next page.
+const LIBRARY_PAGE = 200;
+
+async function loadLibrary(more = false) {
   const params = new URLSearchParams();
   for (const [key, id] of [["status", "lib-status"], ["form", "lib-form"], ["project", "lib-project"], ["family", "lib-family"], ["q", "lib-q"]]) {
     const value = $(`#${id}`).value.trim();
     if (value) params.set(key, value);
   }
+  const offset = more && state.library ? state.library.length : 0;
+  params.set("limit", String(LIBRARY_PAGE));
+  params.set("offset", String(offset));
   try {
-    state.library = await api(`/api/units?${params}`);
+    const page = await api(`/api/units?${params}`);
+    state.library = offset ? state.library.concat(page.units) : page.units;
+    state.libraryTotal = page.total;
     renderLibrary();
   } catch (err) {
     toast(err.message, true);
@@ -1561,8 +1569,14 @@ async function loadLibrary() {
 function renderLibrary() {
   const rows = state.library || [];
   const countEl = $("#lib-count");
-  if (countEl) countEl.textContent = state.library ? t("common.count", { n: rows.length }) : "";
+  const total = state.libraryTotal ?? rows.length;
+  if (countEl) countEl.textContent = state.library ? t("common.count", { n: total }) : "";
   updateLibraryAdmitButton();
+  const moreEl = $("#lib-more");
+  if (moreEl) {
+    moreEl.classList.toggle("hidden", rows.length >= total);
+    moreEl.textContent = t("library.more", { shown: rows.length, total });
+  }
   const el = $("#lib-table");
   if (!rows.length) return el.replaceChildren(h("tr", {}, h("td", { class: "muted" }, t("library.empty"))));
   const cols = ["status", "form", "guidance", "when", "reliability", "project"];
@@ -2533,7 +2547,7 @@ async function saveSettings(reindex) {
     // A new library or model: everything shown so far belonged to the old one.
     clearThread();
     state.session = { id: null, project: null };
-    state.library = null; state.experience = null; state.drawer = null;
+    state.library = null; state.libraryTotal = null; state.experience = null; state.drawer = null;
     if (typeof resetMaintenanceState === "function") resetMaintenanceState();
     $("#drawer").classList.add("hidden"); $("#drawer-scrim").classList.add("hidden");
     loadProjects();
@@ -2724,13 +2738,14 @@ function init() {
   const contrast = $("#cmp-contrast");
   contrast.checked = localStorage.getItem(CONTRAST_KEY) !== "off";
   contrast.addEventListener("change", () => localStorage.setItem(CONTRAST_KEY, contrast.checked ? "on" : "off"));
-  const debouncedLibrary = debounce(loadLibrary, 300);
-  for (const id of ["lib-status", "lib-form", "lib-project"]) $(`#${id}`).addEventListener("change", loadLibrary);
+  const debouncedLibrary = debounce(() => loadLibrary(), 300);
+  for (const id of ["lib-status", "lib-form", "lib-project"]) $(`#${id}`).addEventListener("change", () => loadLibrary());
   for (const id of ["lib-family", "lib-q"]) {
     $(`#${id}`).addEventListener("input", debouncedLibrary);
     $(`#${id}`).addEventListener("keydown", (e) => e.key === "Enter" && loadLibrary());
   }
-  $("#lib-refresh").addEventListener("click", loadLibrary);
+  $("#lib-refresh").addEventListener("click", () => loadLibrary());
+  $("#lib-more").addEventListener("click", () => loadLibrary(true));
   $("#lib-admit").addEventListener("click", admitCandidatesBatch);
   $("#xp-project").addEventListener("change", loadExperience);
   $("#xp-refresh").addEventListener("click", loadExperience);

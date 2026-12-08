@@ -302,13 +302,7 @@ def review_units(
 def current_reviews(store: GraphStore, units: Iterable[ExperienceUnit]) -> dict[str, Review]:
     """The latest review of each unit that still applies to its guidance and conditions."""
     wanted = {u.id: u.content_hash() for u in units}
-    if not wanted:
-        return {}
-    found: dict[str, Review] = {}
-    for review in store.reviews() if len(wanted) != 1 else store.reviews(next(iter(wanted))):
-        if wanted.get(review.unit_id) == review.content_hash:
-            found[review.unit_id] = review
-    return found
+    return store.latest_reviews(wanted) if wanted else {}
 
 
 def summarize(

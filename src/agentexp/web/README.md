@@ -353,14 +353,14 @@ The page uses only these JSON endpoints. Interactive docs are at `/api/docs`.
 | POST / GET | `/api/documents/batch` / `/api/documents/batch/{job}` | start / poll concurrent batch learning from a directory of `.txt`/`.md`/`.pdf`/`.html` files using `llm_max_concurrency` |
 | POST | `/api/skills/load` | list the skills at a `path`, in an uploaded `file`, or behind a `url` |
 | POST | `/api/skills/learn` | distill one loaded skill (`references`, `whole`, `project`) |
-| GET | `/api/trajectories` | stored episodes (`project`: an id or `general`, `outcome`, `q`) with how many units cite each |
+| GET | `/api/trajectories` | stored episodes, newest first (`project`: an id or `general`, `outcome`, `q`) with how many units cite each; read from the store's trajectory and unit indexes, no trajectory or unit parsed |
 | POST | `/api/trajectories/form` | form (and optionally admit) candidates from stored trajectories (`ids`) |
 | GET | `/api/trajectories/{id}` | one stored trajectory |
 | GET | `/api/progress/{progress_id}` | stage and `done` / `total` of a running `/api/learn`, `/api/documents`, `/api/skills/learn`, or `/api/trajectories/form` request that sent this `progress_id` |
 | POST | `/api/maintain` | maintenance plan (`dry_run`) or apply it (`sweep` for the whole library) |
-| GET | `/api/units` | unit list (`status`, `form`, `family`, `project`: an id or `general`, `q`) |
+| GET | `/api/units` | one page of units, newest first, filtered in the store (`status`, `form`, `family`, `project`: an id or `general`, `q`; `limit` 1-1000, default 200, `offset`): `{units, total, offset, limit}`; the *All units* table loads more on demand |
 | GET | `/api/units/{id}` | unit detail: history, relations, keys, usage, evidence |
-| GET | `/api/experience` | aggregate overview (`project`); counts trajectories from their tags only, and is cached until the store's `revision()` changes |
+| GET | `/api/experience` | aggregate overview (`project`) from the store's unit facets (no unit or trajectory parsed); cached until the store's `revision()` changes |
 | GET | `/api/quality` | over every candidate, deferred, and admitted unit (`project`: an id or `general`): stored review scores, the criteria, long and case-bound findings, `health` (units, reviewed, healthy, unchecked, with issues by severity and kind), and `issues` (each unit with issues, its review, and each problem) |
 | POST | `/api/assess` | start an assessment (`review`: `none`/`missing`/`all`, `unit_ids`; `reference`, `coherence`, `judge`, `aces`, `max_groups`; `queries`); returns a job |
 | GET | `/api/assess/{job}` | progress (`stage`, `done` / `total`) and, when finished, the review counts, the audit with rates and the units it names, and the findings |

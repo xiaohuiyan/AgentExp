@@ -8,8 +8,9 @@ import sqlite3
 import threading
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
+from datetime import UTC
 from pathlib import Path
-from typing import get_args
+from typing import Any, get_args
 
 import numpy as np
 
@@ -30,10 +31,10 @@ from agentexp.model import (
     UsageEvent,
     utcnow,
 )
-from agentexp.store.base import Direction, IndexKey, KeyKind
+from agentexp.store.base import Direction, IndexKey, KeyKind, TrajectorySummary, UnitFacets
 from agentexp.text import content_words, segmenter_name
 
-SCHEMA_VERSION = "6"
+SCHEMA_VERSION = "7"
 
 def recorded_embedder(path: str | Path) -> str | None:
     """The embedder a library file was indexed with (its ``embedder`` meta), read without
@@ -92,7 +93,90 @@ CREATE TABLE IF NOT EXISTS sessions (
     id TEXT PRIMARY KEY, project TEXT, updated_at TEXT, data TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS sessions_project ON sessions (project, updated_at);
-"""
+CREATE TABLE IF NOT EXISTS unit_index (
+    id TEXT PRIMARY KEY, status TEXT, form TEXT, origin TEXT, title TEXT, types TEXT,
+    source TEXT, task_family TEXT, project TEXT, reliability REAL, updated_at TEXT,
+    evidence TEXT, precedent TEXT, content_hash TEXT, search TEXT
+);
+CREATE INDEX IF NOT EXISTS unit_index_updated ON unit_index (updated_at);
+CREATE TRIGGER IF NOT EXISTS unit_index_stale_on_insert AFTER INSERT ON units
+    BEGIN DELETE FROM unit_index WHERE id = NEW.id; END;
+CREATE TRIGGER IF NOT EXISTS unit_index_stale_on_update AFTER UPDATE ON units
+    BEGIN DELETE FROM unit_index WHERE id = OLD.id; END;
+CREATE TRIGGER IF NOT EXISTS unit_index_stale_on_delete AFTER DELETE ON units
+    BEGIN DELETE FROM unit_index WHERE id = OLD.id; END;
+CREATE TABLE IF NOT EXISTS review_index (
+    id TEXT PRIMARY KEY, seq INTEGER, unit_id TEXT, content_hash TEXT, score REAL
+);
+CREATE INDEX IF NOT EXISTS review_index_unit ON review_index (unit_id, content_hash, seq);
+CREATE TRIGGER IF NOT EXISTS review_index_on_insert AFTER INSERT ON reviews BEGIN
+    INSERT OR REPLACE INTO review_index (id, seq, unit_id, content_hash, score) VALUES (
+        NEW.id, NEW.rowid, NEW.unit_id, json_extract(NEW.data, '$.content_hash'),
+        json_extract(NEW.data, '$.score'));
+END;
+CREATE TRIGGER IF NOT EXISTS review_index_on_delete AFTER DELETE ON reviews
+    BEGIN DELETE FROM review_index WHERE id = OLD.id; END;
+CREATE TABLE IF NOT EXISTS trajectory_index (
+    id TEXT PRIMARY KEY, task TEXT, outcome TEXT, steps INTEGER, task_family TEXT,
+    project TEXT, created_at TEXT, tags TEXT
+);
+CREATE TRIGGER IF NOT EXISTS trajectory_index_on_insert AFTER INSERT ON trajectories BEGIN
+    INSERT OR REPLACE INTO trajectory_index SELECT NEW.id, {summary};
+END;
+CREATE TRIGGER IF NOT EXISTS trajectory_index_on_update AFTER UPDATE ON trajectories BEGIN
+    DELETE FROM trajectory_index WHERE id = OLD.id;
+    INSERT OR REPLACE INTO trajectory_index SELECT NEW.id, {summary};
+END;
+CREATE TRIGGER IF NOT EXISTS trajectory_index_on_delete AFTER DELETE ON trajectories
+    BEGIN DELETE FROM trajectory_index WHERE id = OLD.id; END;
+""".replace(
+    "{summary}",
+    "json_extract(NEW.data, '$.task'), json_extract(NEW.data, '$.outcome'), "
+    "json_array_length(NEW.data, '$.steps'), json_extract(NEW.data, '$.task_family'), "
+    "json_extract(NEW.data, '$.project'), json_extract(NEW.data, '$.created_at'), "
+    "json_extract(NEW.data, '$.tags')",
+)
+"""``unit_index``, ``review_index``, and ``trajectory_index`` hold what lists and aggregates
+read, apart from the JSON payloads so a scan stays small. The triggers keep them right
+whoever writes, an older version of this code included: a written unit's row is dropped, and
+refilled from the unit by ``_sync_unit_index`` before the next read; a review's or a
+trajectory's row is filled in SQL."""
+
+
+def _facet_row(unit: ExperienceUnit) -> tuple[Any, ...]:
+    """A unit's ``unit_index`` row, in column order."""
+    evidence = list(dict.fromkeys(e.trajectory_id for e in unit.evidence))
+    precedent = unit.guidance.trajectory_id if unit.guidance.kind == "precedent" else None
+    return (
+        unit.id,
+        unit.status,
+        unit.form,
+        unit.origin,
+        unit.title,
+        json.dumps(list(unit.types)),
+        unit.source,
+        unit.task_family,
+        unit.project,
+        unit.reliability.mean,
+        unit.updated_at.astimezone(UTC).isoformat(timespec="microseconds"),
+        json.dumps(evidence),
+        precedent,
+        unit.content_hash(),
+        f"{unit.title}\n{unit.guidance_text()}".lower(),
+    )
+
+
+_INSERT_FACETS = f"INSERT OR REPLACE INTO unit_index VALUES ({','.join('?' * 15)})"
+
+
+def _in_clause(column: str, values: Sequence[Any], params: list[Any]) -> str:
+    """``column IN (...)``, with ``None`` among ``values`` matching NULL."""
+    present = [v for v in values if v is not None]
+    params.extend(present)
+    parts = [f"{column} IN ({','.join('?' * len(present))})"] if present else []
+    if len(present) != len(values):
+        parts.append(f"{column} IS NULL")
+    return f"({' OR '.join(parts) or '0'})"
 
 
 class _VectorIndex:
@@ -248,6 +332,8 @@ class SQLiteGraphStore:
         version = self.get_meta("schema_version")
         if version != SCHEMA_VERSION:
             self._migrate(version)
+        self._fill_review_index()
+        self._fill_trajectory_index()
         seg = segmenter_name()
         if self.get_meta("fts_segmenter") != seg:
             with self.transaction():
@@ -275,6 +361,56 @@ class SQLiteGraphStore:
                 self._conn.execute("ALTER TABLE trajectories ADD COLUMN tags TEXT")
                 self._conn.execute("UPDATE trajectories SET tags = json_extract(data, '$.tags')")
 
+    def _fill_trajectory_index(self) -> None:
+        """Trajectories stored before ``trajectory_index`` existed get their rows."""
+        missing = "SELECT 1 FROM trajectories WHERE id NOT IN (SELECT id FROM trajectory_index)"
+        if self._conn.execute(f"{missing} LIMIT 1").fetchone() is None:
+            return
+        with self.transaction():
+            self._conn.execute(
+                """INSERT OR REPLACE INTO trajectory_index
+                   SELECT id, json_extract(data, '$.task'), json_extract(data, '$.outcome'),
+                          json_array_length(data, '$.steps'),
+                          json_extract(data, '$.task_family'), json_extract(data, '$.project'),
+                          json_extract(data, '$.created_at'), json_extract(data, '$.tags')
+                   FROM trajectories WHERE id NOT IN (SELECT id FROM trajectory_index)"""
+            )
+
+    def _fill_review_index(self) -> None:
+        """Reviews stored before ``review_index`` existed get their rows."""
+        missing = "SELECT 1 FROM reviews WHERE id NOT IN (SELECT id FROM review_index) LIMIT 1"
+        if self._conn.execute(missing).fetchone() is None:
+            return
+        with self.transaction():
+            self._conn.execute(
+                """INSERT OR REPLACE INTO review_index (id, seq, unit_id, content_hash, score)
+                   SELECT id, rowid, unit_id, json_extract(data, '$.content_hash'),
+                          json_extract(data, '$.score')
+                   FROM reviews WHERE id NOT IN (SELECT id FROM review_index)"""
+            )
+
+    def _sync_unit_index(self) -> None:
+        """Refill the ``unit_index`` rows of units written since their row was made (all of
+        them, the first time a library from before schema 7 is read). Call under the lock."""
+        stale = [
+            r[0]
+            for r in self._conn.execute(
+                "SELECT id FROM units WHERE id NOT IN (SELECT id FROM unit_index)"
+            ).fetchall()
+        ]
+        if not stale:
+            return
+        with self.transaction():
+            for start in range(0, len(stale), 500):
+                chunk = stale[start : start + 500]
+                rows = self._conn.execute(
+                    f"SELECT data FROM units WHERE id IN ({','.join('?' * len(chunk))})", chunk
+                ).fetchall()
+                self._conn.executemany(
+                    _INSERT_FACETS,
+                    [_facet_row(ExperienceUnit.model_validate_json(r[0])) for r in rows],
+                )
+
     def _migrate(self, version: str | None) -> None:
         """Version 2 stores index keys in FTS5 as word-segmented text (see ``agentexp.text``);
         earlier libraries are re-tokenized from their stored key text. Version 3 keeps reviews
@@ -282,7 +418,9 @@ class SQLiteGraphStore:
         Version 4 adds projects and sessions; their tables are created with the schema, and
         units and trajectories stored before it have no project (general). Version 5 indexes
         ``usage.episode_id`` and removes stale index keys left on retired or rejected units.
-        Version 6 adds ``kind`` to ``keys_fts`` for field-weighted lexical search."""
+        Version 6 adds ``kind`` to ``keys_fts`` for field-weighted lexical search. Version 7
+        adds ``unit_index``, ``review_index``, and ``trajectory_index``: review and trajectory
+        rows are filled on open, unit rows on first read."""
         before = int(version) if version and version.isdigit() else 1
         with self.transaction():
             if before < 3:
@@ -429,6 +567,7 @@ class SQLiteGraphStore:
                     unit.model_dump_json(),
                 ),
             )
+            self._conn.execute(_INSERT_FACETS, _facet_row(unit))
             record = HistoryRecord(
                 unit_id=unit.id,
                 version=unit.version,
@@ -486,6 +625,85 @@ class SQLiteGraphStore:
                 f"SELECT data FROM units {where} ORDER BY rowid", params
             ).fetchall()
         return [ExperienceUnit.model_validate_json(r[0]) for r in rows]
+
+    def unit_facets(
+        self,
+        *,
+        status: Status | Sequence[Status] | None = None,
+        projects: Sequence[str | None] | None = None,
+    ) -> list[UnitFacets]:
+        clauses, params = self._unit_filter(status=status, projects=projects)
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        with self._lock:
+            self._sync_unit_index()
+            rows = self._conn.execute(
+                f"""SELECT i.id, i.title, i.status, i.form, i.origin, i.types, i.source,
+                       i.task_family, i.project, i.reliability, i.updated_at, i.evidence,
+                       i.precedent,
+                       (SELECT r.score FROM review_index r WHERE r.unit_id = i.id
+                          AND r.content_hash = i.content_hash ORDER BY r.seq DESC LIMIT 1)
+                    FROM unit_index i JOIN units u ON u.id = i.id {where}
+                    ORDER BY u.rowid""",
+                params,
+            ).fetchall()
+        return [
+            UnitFacets(
+                id=r[0], title=r[1], status=r[2], form=r[3], origin=r[4],
+                types=json.loads(r[5]), source=r[6], task_family=r[7], project=r[8],
+                reliability=r[9], updated_at=r[10], evidence_trajectories=json.loads(r[11]),
+                precedent_trajectory=r[12], review=r[13],
+            )
+            for r in rows
+        ]  # fmt: skip
+
+    def find_units(
+        self,
+        *,
+        status: Status | Sequence[Status] | None = None,
+        form: Form | None = None,
+        task_family: str | None = None,
+        projects: Sequence[str | None] | None = None,
+        text: str | None = None,
+        limit: int | None = None,
+        offset: int = 0,
+    ) -> tuple[list[ExperienceUnit], int]:
+        clauses, params = self._unit_filter(status=status, projects=projects)
+        if form is not None:
+            clauses.append("i.form = ?")
+            params.append(form)
+        if task_family is not None:
+            clauses.append("i.task_family = ?")
+            params.append(task_family)
+        if text:
+            clauses.append("instr(i.search, ?) > 0")
+            params.append(text.lower())
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        with self._lock:
+            self._sync_unit_index()
+            total = self._conn.execute(
+                f"SELECT COUNT(*) FROM unit_index i {where}", params
+            ).fetchone()[0]
+            rows = self._conn.execute(
+                f"""SELECT u.data FROM unit_index i JOIN units u ON u.id = i.id {where}
+                    ORDER BY i.updated_at DESC, u.rowid LIMIT ? OFFSET ?""",
+                [*params, -1 if limit is None else limit, offset],
+            ).fetchall()
+        return [ExperienceUnit.model_validate_json(r[0]) for r in rows], total
+
+    @staticmethod
+    def _unit_filter(
+        *,
+        status: Status | Sequence[Status] | None,
+        projects: Sequence[str | None] | None,
+    ) -> tuple[list[str], list[Any]]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if status is not None:
+            statuses = [status] if isinstance(status, str) else list(status)
+            clauses.append(_in_clause("i.status", statuses, params))
+        if projects is not None:
+            clauses.append(_in_clause("i.project", list(projects), params))
+        return clauses, params
 
     def history(self, unit_id: str) -> list[HistoryRecord]:
         with self._lock:
@@ -553,6 +771,47 @@ class SQLiteGraphStore:
                 "SELECT data FROM trajectories WHERE id = ?", (trajectory_id,)
             ).fetchone()
         return Trajectory.model_validate_json(row[0]) if row else None
+
+    def trajectory_count(self) -> int:
+        with self._lock:
+            return self._conn.execute("SELECT COUNT(*) FROM trajectories").fetchone()[0]
+
+    def trajectory_summaries(
+        self,
+        *,
+        projects: Sequence[str | None] | None = None,
+        outcome: str | None = None,
+        without_tags: Sequence[str] = (),
+    ) -> list[TrajectorySummary]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if projects is not None:
+            clauses.append(_in_clause("i.project", list(projects), params))
+        if outcome is not None:
+            clauses.append("i.outcome = ?")
+            params.append(outcome)
+        if without_tags:
+            clauses.append(
+                "NOT EXISTS (SELECT 1 FROM json_each(i.tags) "
+                f"WHERE value IN ({','.join('?' * len(without_tags))}))"
+            )
+            params.extend(without_tags)
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        with self._lock:
+            rows = self._conn.execute(
+                f"""SELECT i.id, i.task, i.outcome, i.steps, i.task_family, i.project,
+                       i.created_at, i.tags
+                    FROM trajectory_index i JOIN trajectories t ON t.id = i.id {where}
+                    ORDER BY t.rowid DESC""",
+                params,
+            ).fetchall()
+        return [
+            TrajectorySummary(
+                id=r[0], task=r[1], outcome=r[2], steps=r[3] or 0, task_family=r[4],
+                project=r[5], created_at=r[6], tags=json.loads(r[7]) if r[7] else [],
+            )
+            for r in rows
+        ]  # fmt: skip
 
     def trajectory_tags(self, trajectory_ids: Iterable[str]) -> dict[str, list[str]]:
         ids = list(dict.fromkeys(trajectory_ids))
@@ -778,6 +1037,31 @@ class SQLiteGraphStore:
                 ).fetchall()
         return [Review.model_validate_json(r[0]) for r in rows]
 
+    def latest_reviews(self, wanted: Mapping[str, str]) -> dict[str, Review]:
+        ids = list(wanted)
+        latest: dict[str, str] = {}
+        with self._lock:
+            for start in range(0, len(ids), 500):
+                chunk = ids[start : start + 500]
+                rows = self._conn.execute(
+                    "SELECT unit_id, content_hash, id FROM review_index "
+                    f"WHERE unit_id IN ({','.join('?' * len(chunk))}) ORDER BY seq",
+                    chunk,
+                ).fetchall()
+                for unit_id, content_hash, review_id in rows:
+                    if wanted[unit_id] == content_hash:
+                        latest[unit_id] = review_id
+            found: dict[str, Review] = {}
+            chosen = list(latest.values())
+            for start in range(0, len(chosen), 500):
+                chunk = chosen[start : start + 500]
+                for (raw,) in self._conn.execute(
+                    f"SELECT data FROM reviews WHERE id IN ({','.join('?' * len(chunk))})", chunk
+                ):
+                    review = Review.model_validate_json(raw)
+                    found[review.unit_id] = review
+        return found
+
     # --- usage ----------------------------------------------------------------------------
 
     def put_usage(self, event: UsageEvent) -> None:
@@ -816,6 +1100,10 @@ class SQLiteGraphStore:
                 (episode_id,),
             ).fetchall()
         return [UsageEvent.model_validate_json(r[0]) for r in rows]
+
+    def usage_count(self) -> int:
+        with self._lock:
+            return self._conn.execute("SELECT COUNT(*) FROM usage").fetchone()[0]
 
     def list_usage(self) -> list[UsageEvent]:
         with self._lock:
