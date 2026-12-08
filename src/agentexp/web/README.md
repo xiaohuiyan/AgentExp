@@ -360,7 +360,7 @@ The page uses only these JSON endpoints. Interactive docs are at `/api/docs`.
 | POST | `/api/maintain` | maintenance plan (`dry_run`) or apply it (`sweep` for the whole library) |
 | GET | `/api/units` | unit list (`status`, `form`, `family`, `project`: an id or `general`, `q`) |
 | GET | `/api/units/{id}` | unit detail: history, relations, keys, usage, evidence |
-| GET | `/api/experience` | distilled experience cards and overview (`status`, `form`, `family`, `project`, `q`, `sort`) |
+| GET | `/api/experience` | aggregate overview (`project`); counts trajectories from their tags only, and is cached until the store's `revision()` changes |
 | GET | `/api/quality` | over every candidate, deferred, and admitted unit (`project`: an id or `general`): stored review scores, the criteria, long and case-bound findings, `health` (units, reviewed, healthy, unchecked, with issues by severity and kind), and `issues` (each unit with issues, its review, and each problem) |
 | POST | `/api/assess` | start an assessment (`review`: `none`/`missing`/`all`, `unit_ids`; `reference`, `coherence`, `judge`, `aces`, `max_groups`; `queries`); returns a job |
 | GET | `/api/assess/{job}` | progress (`stage`, `done` / `total`) and, when finished, the review counts, the audit with rates and the units it names, and the findings |

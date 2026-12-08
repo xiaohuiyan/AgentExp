@@ -40,6 +40,7 @@ from agentexp.evaluation.review import (
 )
 from agentexp.io.documents import (
     DOCUMENT_EXTENSIONS,
+    DOCUMENT_TAG,
     Document,
     DocumentError,
     ReadLimitError,
@@ -1233,27 +1234,33 @@ def create_app(
             shown["summary"] = _summary(u, rt.library.review_of(unit_id))
             return respond(shown)
 
+    overview_cache: dict[str, Any] = {}
+    """The last overview served, keyed by store, store revision, and project."""
+
     @app.get("/api/experience")
     def experience(project: str | None = None) -> JSONResponse:
         """The experience overview: aggregate library metrics, admitted vs. candidate
         summaries, domain (task family) and project shares, and composition breakdowns.
         Individual units are listed by /api/units."""
         with lock:
+            store = rt.library.store
+            key = (id(store), store.revision(), project)
+            if overview_cache.get("key") == key and overview_cache.get("store") is store:
+                return respond(overview_cache["data"])
             all_units = _in_project(rt.library.units(), project)
-            events = rt.library.store.list_usage()
+            events = store.list_usage()
             reviews = reviews_of(all_units)
             project_names = {p.id: p.name for p in rt.library.projects()}
-            trajectories: dict[str, Trajectory | None] = {}
+            refs: list[str] = []
             for u in all_units:
-                refs = [e.trajectory_id for e in u.evidence]
+                refs.extend(e.trajectory_id for e in u.evidence)
                 if u.guidance.kind == "precedent":
                     refs.append(u.guidance.trajectory_id)
-                for tid in refs:
-                    if tid not in trajectories:
-                        trajectories[tid] = rt.library.store.get_trajectory(tid)
-            return respond(
-                _experience_overview(all_units, events, reviews, trajectories, project_names)
-            )
+            tags = store.trajectory_tags(refs)
+            data = _experience_overview(all_units, events, reviews, tags, project_names)
+            # Taken before computing, under the lock: a write since then changes the revision.
+            overview_cache.update(key=key, store=store, data=data)
+            return respond(data)
 
     @app.patch("/api/units/{unit_id}/project")
     def unit_project(unit_id: str, body: UnitProjectIn) -> JSONResponse:
@@ -1905,7 +1912,7 @@ def _experience_overview(
     units: list[ExperienceUnit],
     events: list,
     reviews: dict[str, Review],
-    trajectories: dict[str, Trajectory | None],
+    trajectory_tags: dict[str, list[str]],
     project_names: dict[str, str],
 ) -> dict[str, Any]:
     total = len(units)
@@ -2000,8 +2007,8 @@ def _experience_overview(
         lambda k: {"project": k, "name": project_names.get(k, k) if k else None},
     )
 
-    episode_count = sum(1 for t in trajectories.values() if t is not None and not is_reading(t))
-    document_count = sum(1 for t in trajectories.values() if t is not None and is_reading(t))
+    document_count = sum(1 for tags in trajectory_tags.values() if DOCUMENT_TAG in tags)
+    episode_count = len(trajectory_tags) - document_count
     distinct_families = len({u.task_family for u in units if u.task_family})
     distinct_projects = len({u.project for u in units if u.project})
 
