@@ -3,7 +3,7 @@ relations among them; index keys are the access points that retrieval matches ag
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Hashable, Iterable, Mapping, Sequence
 from contextlib import AbstractContextManager
 from typing import Literal, Protocol
 
@@ -82,6 +82,11 @@ class GraphStore(Protocol):
     def get_trajectory(self, trajectory_id: str) -> Trajectory | None: ...
 
     def list_trajectories(self) -> list[Trajectory]: ...
+
+    def trajectory_tags(self, trajectory_ids: Iterable[str]) -> dict[str, list[str]]:
+        """The tags of each stored trajectory among ``trajectory_ids`` (missing ones are left
+        out), without loading the trajectories themselves."""
+        ...
 
     # relations
     def add_relation(self, relation: Relation) -> None: ...
@@ -164,6 +169,12 @@ class GraphStore(Protocol):
     def set_meta(self, key: str, value: str) -> None: ...
 
     def transaction(self) -> AbstractContextManager[None]: ...
+
+    def revision(self) -> Hashable:
+        """A token that changes whenever the stored contents may have changed, through this
+        store or another process; equal tokens mean nothing was written in between. Callers
+        cache derived views (the web UI's experience overview) against it."""
+        ...
 
     def clone(self, path: str = ":memory:") -> GraphStore:
         """An independent copy of the whole store."""

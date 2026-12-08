@@ -11,13 +11,13 @@ The protocol every backend implements:
 | Group | Methods |
 |---|---|
 | Units | `put_unit`, `update_unit` (each writes a history record stamped with the store's `mechanism_id`), `get_unit`, `list_units`, `history`, `purge_unit` (tombstone) |
-| Trajectories | `put_trajectory`, `get_trajectory`, `list_trajectories` |
+| Trajectories | `put_trajectory`, `get_trajectory`, `list_trajectories`, `trajectory_tags` (tags only, no trajectory parsed) |
 | Relations | `add_relation`, `remove_relation`, `relations` |
 | Index keys | `put_keys`, `delete_keys`, `keys`, `search_lexical`, `search_vectors` |
 | Usage | `put_usage`, `get_usage`, `usage_for`, `usage_for_episode`, `list_usage` |
 | Reviews | `put_review`, `reviews` |
 | Projects, sessions | `put_project`, `get_project`, `list_projects`, `delete_project`, and the same for sessions |
-| Other | `get_meta` / `set_meta`, `transaction()`, `clone(path)`, `close()` |
+| Other | `get_meta` / `set_meta`, `transaction()`, `revision()` (changes on any write, here or in another process; caches key on it), `clone(path)`, `close()` |
 
 `IndexKey` is an access point for a unit: a task description, a condition, a symptom, or the
 guidance text, with an optional vector.
@@ -27,7 +27,8 @@ guidance text, with an optional vector.
 The default, embedded backend; needs no external service.
 
 - one SQLite file (`SQLiteGraphStore("exp.db")`), or `":memory:"` in tests;
-- records stored as JSON payloads of the pydantic models in `agentexp.model`;
+- records stored as JSON payloads of the pydantic models in `agentexp.model`; `trajectories.tags` copies each trajectory's tags out of its payload (backfilled once in older files) so `trajectory_tags` parses no trajectory;
+- `revision()` is `PRAGMA data_version` (other connections' commits) with the connection's `total_changes` (its own writes);
 - FTS5 for lexical (BM25) search over index keys (with `kind` stored for `kind_weights` field routing), with CJK text segmented by `agentexp.text`;
 - exact cosine search over key vectors with numpy (supporting `kind_weights`); the in-memory matrix is updated in place by this connection's own key writes and reloaded only when another process commits (`PRAGMA data_version`) or a transaction rolls back;
 - thread-safe via a reentrant lock, with `BEGIN IMMEDIATE` and `busy_timeout` for multi-process WAL access, and nestable `transaction()` savepoints so maintenance applies a whole plan atomically;

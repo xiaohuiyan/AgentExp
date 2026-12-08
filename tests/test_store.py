@@ -52,6 +52,42 @@ def test_trajectory_round_trip(store: SQLiteGraphStore, repair_trajectory: Traje
     assert [t.id for t in store.list_trajectories()] == [repair_trajectory.id]
 
 
+def test_trajectory_tags_without_loading_and_backfilled(
+    tmp_path, repair_trajectory: Trajectory, failed_attempt: Trajectory
+):
+    path = tmp_path / "lib.db"
+    store = SQLiteGraphStore(path)
+    reading = repair_trajectory.model_copy(update={"tags": ["document", "x"]})
+    store.put_trajectory(reading)
+    store.put_trajectory(failed_attempt)
+    assert store.trajectory_tags([reading.id, "missing", reading.id]) == {
+        reading.id: ["document", "x"]
+    }
+    # A file from before the column: dropped and re-opened, the tags are backfilled.
+    store._conn.execute("ALTER TABLE trajectories DROP COLUMN tags")
+    store.close()
+    reopened = SQLiteGraphStore(path)
+    assert reopened.trajectory_tags([reading.id, failed_attempt.id]) == {
+        reading.id: ["document", "x"],
+        failed_attempt.id: list(failed_attempt.tags),
+    }
+    reopened.close()
+
+
+def test_revision_changes_on_own_and_other_writes(tmp_path, repair_trajectory: Trajectory):
+    path = tmp_path / "lib.db"
+    store, other = SQLiteGraphStore(path), SQLiteGraphStore(path)
+    first = store.revision()
+    assert store.revision() == first
+    store.put_trajectory(repair_trajectory)
+    second = store.revision()
+    assert second != first
+    other.set_meta("k", "v")
+    assert store.revision() != second
+    store.close()
+    other.close()
+
+
 def test_relations_by_type_and_direction(store: SQLiteGraphStore):
     r1 = Relation(type="fixed_by", src="a", dst="b", check="observed")
     r2 = Relation(type="requires", src="b", dst="c")

@@ -246,7 +246,12 @@ IMMEDIATE`, and `busy_timeout`, and invalidates the in-memory vector cache acros
 `PRAGMA data_version`. A connection's own key writes update that cache in place (a unit's
 rows replaced, dead rows compacted), so admitting many units does not reload every vector
 after each one. Schema 6 stores `kind` in `keys_fts` so lexical and vector search both
-support per-`KeyKind` weighting (`kind_weights`).
+support per-`KeyKind` weighting (`kind_weights`). Trajectories also keep their tags in a
+`tags` column (backfilled once from the payload in older files), so `trajectory_tags` answers
+which runs were readings without parsing any trajectory. `revision()` changes whenever the
+contents may have (`PRAGMA data_version` for other processes' commits, `total_changes` for the
+connection's own writes); derived views such as the web UI's experience overview are cached
+against it.
 
 Other backends (Neo4j, Kuzu, a vector database for large libraries) implement the same
 protocol.

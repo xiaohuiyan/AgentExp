@@ -6,7 +6,7 @@ from __future__ import annotations
 import json
 import sqlite3
 import threading
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from pathlib import Path
 from typing import get_args
@@ -65,7 +65,7 @@ CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT);
 CREATE TABLE IF NOT EXISTS units (
     id TEXT PRIMARY KEY, status TEXT, form TEXT, origin TEXT, version INTEGER, data TEXT NOT NULL
 );
-CREATE TABLE IF NOT EXISTS trajectories (id TEXT PRIMARY KEY, data TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS trajectories (id TEXT PRIMARY KEY, data TEXT NOT NULL, tags TEXT);
 CREATE TABLE IF NOT EXISTS relations (
     id TEXT PRIMARY KEY, type TEXT, src TEXT, dst TEXT, data TEXT NOT NULL
 );
@@ -240,6 +240,7 @@ class SQLiteGraphStore:
         self._vector_data_version: int | None = None
         self._conn.executescript(_SCHEMA)
         self._ensure_usage_episode_index()
+        self._ensure_trajectory_tags()
         self._conn.execute(
             "INSERT OR IGNORE INTO meta (key, value) VALUES ('schema_version', ?)",
             (SCHEMA_VERSION,),
@@ -264,6 +265,15 @@ class SQLiteGraphStore:
                 "WHERE episode_id IS NULL"
             )
         self._conn.execute("CREATE INDEX IF NOT EXISTS usage_episode ON usage (episode_id)")
+
+    def _ensure_trajectory_tags(self) -> None:
+        """``trajectories.tags`` copies each trajectory's tags (a JSON array) out of its payload,
+        so counting reading runs needs no trajectory parsed; older files are backfilled once."""
+        cols = {row[1] for row in self._conn.execute("PRAGMA table_info(trajectories)")}
+        if "tags" not in cols:
+            with self.transaction():
+                self._conn.execute("ALTER TABLE trajectories ADD COLUMN tags TEXT")
+                self._conn.execute("UPDATE trajectories SET tags = json_extract(data, '$.tags')")
 
     def _migrate(self, version: str | None) -> None:
         """Version 2 stores index keys in FTS5 as word-segmented text (see ``agentexp.text``);
@@ -368,6 +378,13 @@ class SQLiteGraphStore:
             else:
                 self._depth = depth
                 self._conn.execute("COMMIT" if depth == 0 else f"RELEASE {savepoint}")
+
+    def revision(self) -> tuple[int, int]:
+        """``PRAGMA data_version`` (bumped by other connections' commits) with this
+        connection's ``total_changes`` (its own writes, rolled back ones included)."""
+        with self._lock:
+            data_version = self._conn.execute("PRAGMA data_version").fetchone()[0]
+            return data_version, self._conn.total_changes
 
     def close(self) -> None:
         with self._lock:
@@ -525,9 +542,9 @@ class SQLiteGraphStore:
     def put_trajectory(self, trajectory: Trajectory) -> None:
         with self.transaction():
             self._conn.execute(
-                """INSERT INTO trajectories (id, data) VALUES (?, ?)
-                   ON CONFLICT (id) DO UPDATE SET data = excluded.data""",
-                (trajectory.id, trajectory.model_dump_json()),
+                """INSERT INTO trajectories (id, data, tags) VALUES (?, ?, ?)
+                   ON CONFLICT (id) DO UPDATE SET data = excluded.data, tags = excluded.tags""",
+                (trajectory.id, trajectory.model_dump_json(), json.dumps(trajectory.tags)),
             )
 
     def get_trajectory(self, trajectory_id: str) -> Trajectory | None:
@@ -536,6 +553,22 @@ class SQLiteGraphStore:
                 "SELECT data FROM trajectories WHERE id = ?", (trajectory_id,)
             ).fetchone()
         return Trajectory.model_validate_json(row[0]) if row else None
+
+    def trajectory_tags(self, trajectory_ids: Iterable[str]) -> dict[str, list[str]]:
+        ids = list(dict.fromkeys(trajectory_ids))
+        found: dict[str, list[str]] = {}
+        with self._lock:
+            for start in range(0, len(ids), 500):
+                chunk = ids[start : start + 500]
+                # A row written by an older version without the column falls back to the payload.
+                rows = self._conn.execute(
+                    "SELECT id, COALESCE(tags, json_extract(data, '$.tags')) FROM trajectories "
+                    f"WHERE id IN ({','.join('?' * len(chunk))})",
+                    chunk,
+                ).fetchall()
+                for tid, tags in rows:
+                    found[tid] = json.loads(tags) if tags else []
+        return found
 
     def list_trajectories(self) -> list[Trajectory]:
         with self._lock:

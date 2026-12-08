@@ -438,6 +438,17 @@ def test_experience_overview_returns_aggregate_metrics_only(seeded, lib):
     assert any(row["project"] is None for row in data["by_project"])
 
 
+def test_experience_overview_is_cached_until_the_library_changes(seeded, lib, monkeypatch):
+    first = seeded.get("/api/experience").json()
+    calls = []
+    real = lib.store.list_usage
+    monkeypatch.setattr(lib.store, "list_usage", lambda: calls.append(1) or real())
+    assert seeded.get("/api/experience").json() == first and calls == []
+    lib.store.set_meta("touched", "1")
+    after = seeded.get("/api/experience").json()
+    assert calls == [1] and after["overview"]["total"] == first["overview"]["total"]
+
+
 # --- theory learning ------------------------------------------------------------------------
 
 ARTICLE = """# Fixing test failures
