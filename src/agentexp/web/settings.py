@@ -37,6 +37,8 @@ CONFIG_ENV = "AGENTEXP_SETTINGS"
 CONFIG_FILE = "settings.yaml"  # in the working directory, unless a path is given
 ENV_FILE = ".env"  # beside the settings file; holds the API keys
 LEGACY_CONFIG = Path.home() / ".agentexp" / "ui.json"  # read once if no settings.yaml exists
+DEFAULT_LIBRARY_DIR = "library"
+DEFAULT_DB = f"{DEFAULT_LIBRARY_DIR}/agentexp.db"
 _HEADER = """\
 # AgentExp settings, read by `agentexp ui` and the web UI's Settings page.
 # Saving on the page rewrites this file. API keys are never stored here: set them in the
@@ -89,7 +91,10 @@ class SettingsError(ValueError):
 
 
 class UISettings(BaseModel):
-    db: str = "agentexp.db"
+    library_dir: str = DEFAULT_LIBRARY_DIR
+    """Default directory for experience library ``.db`` files; all ``.db`` files inside are
+    automatically loaded as candidate libraries by the web UI."""
+    db: str = DEFAULT_DB
     llm_provider: str = "glm"  # GLM-5.4 on the Zhipu (BigModel) Coding Plan endpoint
     llm_model: str = ""
     """Not given: the provider's model from ``LLM_DEFAULTS`` (GLM-5.4 for ``glm``)."""
@@ -161,8 +166,19 @@ class UISettings(BaseModel):
         self._sync_libraries()
         return self
 
+    @field_validator("library_dir", mode="before")
+    @classmethod
+    def _clean_library_dir(cls, value: str | None) -> str:
+        if value is None:
+            return DEFAULT_LIBRARY_DIR
+        return str(value).strip()
+
+    def _default_db_path(self) -> str:
+        folder = self.library_dir.strip().rstrip("/\\")
+        return f"{folder}/agentexp.db" if folder else "agentexp.db"
+
     def _sync_libraries(self) -> None:
-        db = self.db.strip() or "agentexp.db"
+        db = self.db.strip() or self._default_db_path()
         if not self.libraries:
             name = _library_label(db)
             lid = self.default_library or "default"
@@ -217,6 +233,7 @@ class UISettings(BaseModel):
         model = getattr(llm, "model", None)
         policy = getattr(library, "policy", None)
         return cls(
+            library_dir="",
             db=str(getattr(library.store, "path", "") or ""),
             llm_provider=provider or getattr(llm, "name", "") or "",
             llm_model=model if isinstance(model, str) else "",
@@ -237,7 +254,7 @@ class UISettings(BaseModel):
 
     def with_db_selected(self, db: str) -> UISettings:
         """Return settings with ``db`` as the active default library (registering it if new)."""
-        clean = db.strip() or "agentexp.db"
+        clean = db.strip() or self._default_db_path()
         for cfg in self.libraries:
             if cfg.path == clean:
                 return self.model_copy(update={"db": clean, "default_library": cfg.id})
@@ -296,6 +313,7 @@ def config_path(path: str | Path | None = None) -> Path:
 def to_document(settings: UISettings) -> dict[str, Any]:
     """The YAML layout: the library file, then the model and embedder each with its fields."""
     return {
+        "library_dir": settings.library_dir,
         "db": settings.db,
         "llm": {
             "provider": settings.llm_provider,
@@ -337,6 +355,7 @@ def from_document(doc: Any) -> UISettings:
     if not all(isinstance(part, dict) for part in (llm, embedder, search, reading)):
         raise ValueError("llm, embedder, search, and reading must be mappings")
     pairs = {
+        "library_dir": doc.get("library_dir"),
         "db": doc.get("db"),
         "llm_provider": llm.get("provider"),
         "llm_model": llm.get("model"),
@@ -594,7 +613,11 @@ def open_library_for_settings(
     if db != ":memory:":
         parent = Path(db).expanduser().resolve().parent
         if not parent.is_dir():
-            raise SettingsError(f"folder does not exist: {parent}", "db")
+            lib_dir = settings.library_dir.strip()
+            if lib_dir and parent == Path(lib_dir).expanduser().resolve():
+                parent.mkdir(parents=True, exist_ok=True)
+            else:
+                raise SettingsError(f"folder does not exist: {parent}", "db")
     spec = resolve_embedder_spec(settings.embedder_spec, recorded_embedder(db))
     provider, _, base_url = _parse(spec)
     missing = missing_key(EMBEDDER_KEYS, provider, base_url)
@@ -672,6 +695,12 @@ class Runtime:
                 opener=opener,
             )
         self.manager = manager
+        if settings.library_dir.strip():
+            discovered = self.manager.discover_from_directory(settings.library_dir)
+            if discovered:
+                self.settings = self.settings.model_copy(
+                    update={"libraries": self.manager.list_configs()}
+                )
         self._tools_cache: dict[int, ExperienceTools] = {}
 
     @property

@@ -294,3 +294,77 @@ def test_web_api_multi_library_compare_acquire_and_maintain(tmp_path: Path):
     )
     assert ev.status_code == 200, ev.text
     assert [x["id"] for x in ev.json()["libraries"]] == [default_id, extra_id]
+
+
+def test_library_dir_default_autodiscovery_and_web_config(tmp_path: Path, monkeypatch):
+    # Default library_dir is "library" and default db lives under it.
+    defaults = UISettings()
+    assert defaults.library_dir == "library"
+    assert defaults.db == "library/agentexp.db"
+
+    lib_dir = tmp_path / "library"
+    lib_dir.mkdir()
+    db_one = lib_dir / "alpha.db"
+    db_two = lib_dir / "beta.db"
+    ExperienceLibrary.open(db_one).close()
+    ExperienceLibrary.open(db_two).close()
+    # Non-.db files and SQLite sidecars must be ignored.
+    (lib_dir / "notes.txt").write_text("ignore", encoding="utf-8")
+    (lib_dir / "alpha.db-wal").write_bytes(b"")
+
+    llm = ScriptedLLM(lambda _: "ok")
+    lib_primary = ExperienceLibrary.open(db_one)
+    cfg_file = tmp_path / "settings.yaml"
+    settings = UISettings(db=str(db_one), library_dir=str(lib_dir))
+
+    def fake_factory(new_settings: UISettings, reindex: bool = False):
+        return ExperienceLibrary.open(new_settings.db), llm
+
+    monkeypatch.setenv("TAVILY_API_KEY", "test-key")
+    app = create_app(
+        lib_primary,
+        llm,
+        settings=settings,
+        factory=fake_factory,
+        config_file=cfg_file,
+        search=_FakeSearch(),
+    )
+    client = TestClient(app)
+
+    # Startup automatically discovers all *.db files in library_dir as candidates.
+    listing = client.get("/api/libraries").json()
+    names = {lib["name"] for lib in listing["libraries"]}
+    assert {"alpha", "beta"} <= names
+    assert "notes" not in names
+
+    # Settings view exposes library_dir and its resolved status.
+    st_view = client.get("/api/settings").json()
+    assert st_view["settings"]["library_dir"] == str(lib_dir)
+    assert st_view["library_dir_exists"] is True
+
+    # Creating a new library without an explicit path places it inside library_dir.
+    created = client.post("/api/libraries", json={"name": "Gamma"}).json()
+    assert Path(created["path"]).resolve().parent == lib_dir.resolve()
+
+    # Dropping a new .db file into library_dir and calling /api/libraries/scan loads it.
+    db_delta = lib_dir / "delta.db"
+    ExperienceLibrary.open(db_delta).close()
+    scanned = client.post("/api/libraries/scan").json()
+    assert [x["name"] for x in scanned["added"]] == ["delta"]
+
+    # Configuring a new library_dir via POST /api/settings loads .db files from that folder
+    # and persists library_dir in settings.yaml.
+    other_dir = tmp_path / "custom_libs"
+    other_dir.mkdir()
+    db_other = other_dir / "omega.db"
+    ExperienceLibrary.open(db_other).close()
+
+    current = client.get("/api/settings").json()["settings"]
+    current["library_dir"] = str(other_dir)
+    saved_res = client.post("/api/settings", json={"settings": current, "api_keys": {}})
+    assert saved_res.status_code == 200, saved_res.text
+    assert saved_res.json()["settings"]["library_dir"] == str(other_dir)
+
+    libs_after = client.get("/api/libraries").json()["libraries"]
+    assert any(x["name"] == "omega" for x in libs_after)
+    assert "library_dir:" in cfg_file.read_text(encoding="utf-8")

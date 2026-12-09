@@ -528,6 +528,10 @@ def create_app(
             raise HTTPException(422, {"code": exc.code, "message": str(exc)}) from exc
         return cfg.id, lib, cfg
 
+    def _library_base_dir() -> Path | None:
+        raw = rt.settings.library_dir.strip()
+        return Path(raw).expanduser() if raw else None
+
     def resolve_target_library(
         library_id: str | None, new_library: NewLibraryIn | None
     ) -> tuple[str, ExperienceLibrary, LibraryConfig]:
@@ -539,6 +543,7 @@ def create_app(
                     path=new_library.path,
                     description=new_library.description,
                     reindex=new_library.reindex,
+                    base_dir=_library_base_dir(),
                 )
             except ValueError as exc:
                 raise HTTPException(422, str(exc)) from exc
@@ -588,6 +593,7 @@ def create_app(
                     path=body.path,
                     description=body.description,
                     reindex=body.reindex,
+                    base_dir=_library_base_dir(),
                 )
             except ValueError as exc:
                 raise HTTPException(422, str(exc)) from exc
@@ -596,6 +602,23 @@ def create_app(
             rt.sync_settings_libraries()
             note = persist_settings_soft()
             return respond({**library_view(cfg), "note": note})
+
+    @app.post("/api/libraries/scan")
+    def scan_libraries() -> JSONResponse:
+        with lock:
+            added = rt.manager.discover_from_directory(rt.settings.library_dir)
+            note = None
+            if added:
+                rt.sync_settings_libraries()
+                note = persist_settings_soft()
+            return respond(
+                {
+                    "added": [library_view(c) for c in added],
+                    "default_library": rt.manager.default_id,
+                    "libraries": [library_view(c) for c in rt.manager.list_configs()],
+                    "note": note,
+                }
+            )
 
     @app.patch("/api/libraries/{library_id}")
     def update_library(library_id: str, body: LibraryPatchIn) -> JSONResponse:
@@ -635,12 +658,16 @@ def create_app(
     def settings_view() -> dict[str, Any]:
         db = rt.settings.db
         resolved = Path(db).expanduser().resolve() if db and db != ":memory:" else None
+        lib_dir = rt.settings.library_dir.strip()
+        lib_dir_resolved = Path(lib_dir).expanduser().resolve() if lib_dir else None
         return {
             "settings": rt.settings.model_dump(),
             "editable": factory is not None,
             "config_path": str(config_path(config_file)),
             "db_resolved": str(resolved) if resolved else db,
             "db_exists": bool(resolved and resolved.exists()),
+            "library_dir_resolved": str(lib_dir_resolved) if lib_dir_resolved else "",
+            "library_dir_exists": bool(lib_dir_resolved and lib_dir_resolved.is_dir()),
             "keys": key_status(),
             "llm_providers": dict(LLM_KEYS),
             "llm_defaults": LLM_DEFAULTS,
@@ -678,6 +705,7 @@ def create_app(
                 searcher,
                 opener=_open_library,
             )
+            settings = rt.settings
             old_manager.close_all()
         saved, keys_saved, notes = None, None, []
         try:

@@ -504,6 +504,13 @@
         <div class="card setting-group">
           <div class="group-head"><h3 data-i18n="settings.library"></h3><p data-i18n="settings.libraryHint"></p></div>
           <div class="setting-row">
+            <div class="setting-label"><span data-i18n="settings.libraryDir"></span><small data-i18n="settings.libraryDirHint"></small></div>
+            <div class="setting-control">
+              <input id="st-library-dir" class="mono" spellcheck="false" placeholder="library">
+              <div class="setting-note" id="st-library-dir-state"></div>
+            </div>
+          </div>
+          <div class="setting-row">
             <div class="setting-label"><span data-i18n="settings.db"></span><small data-i18n="settings.dbHint"></small></div>
             <div class="setting-control">
               <input id="st-db" class="mono" list="st-recent" spellcheck="false">
@@ -532,6 +539,7 @@
                 <input id="st-lib-name" data-i18n-placeholder="lib.newNamePlaceholder">
                 <input id="st-lib-path" class="mono" data-i18n-placeholder="lib.newPathPlaceholder">
                 <button type="button" id="st-lib-add" class="small primary" data-i18n="lib.addBtn"></button>
+                <button type="button" id="st-lib-scan" class="small ghost" data-i18n="lib.scanBtn"></button>
               </div>
               <div class="setting-note" id="st-lib-note"></div>
             </div>

@@ -893,13 +893,21 @@ def ui(
         )
     except ImportError as exc:
         raise typer.BadParameter('the web UI needs: pip install "agentexp[ui]"') from exc
+    from agentexp.multi import _display_path, discover_library_files
+
     load_keys(env_path(config))  # keys saved from the settings page, or written by hand
     saved = load_settings(config)
     base = saved or UISettings()  # default model: GLM-5.4 on the Zhipu Coding Plan
+    initial_db = db or base.db
+    if not db and saved is None:
+        discovered = discover_library_files(base.library_dir)
+        if discovered and not Path(base.db).expanduser().exists():
+            initial_db = _display_path(discovered[0])
     settings = UISettings.from_specs(
-        db or base.db,
+        initial_db,
         llm or base.llm_spec,
         embedder or base.embedder_spec,
+        library_dir=base.library_dir,
         judge_support=base.judge_support,
         judge_selection=base.judge_selection if judge is None else judge,
         adapter=base.adapter if adapter is None else adapter,
