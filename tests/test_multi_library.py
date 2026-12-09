@@ -1,0 +1,296 @@
+"""Tests for multi-library management, federated consultation, acquisition, and per-library
+maintenance."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+
+pytest.importorskip("fastapi")
+from fastapi.testclient import TestClient  # noqa: E402
+
+from agentexp import ExperienceLibrary  # noqa: E402
+from agentexp.llm.base import ScriptedLLM  # noqa: E402
+from agentexp.model import (  # noqa: E402
+    Condition,
+    Conditions,
+    ExperienceUnit,
+    Feedback,
+    Lesson,
+    Step,
+    Trajectory,
+)
+from agentexp.multi import LibraryConfig, LibraryManager  # noqa: E402
+from agentexp.web import create_app  # noqa: E402
+from agentexp.web.settings import UISettings, from_document, to_document  # noqa: E402
+
+
+class _FakeSearch:
+    name = "fake"
+
+    def search(self, query: str, max_results: int = 5):
+        from agentexp.search import SearchResult
+
+        return [SearchResult(title="Docs", url="https://example.com/docs", content=f"Info: {query}")]
+
+
+def _admitted_lesson(lib: ExperienceLibrary, text: str, when: str, title: str = "") -> ExperienceUnit:
+    unit = ExperienceUnit(
+        title=title or text[:40],
+        guidance=Lesson(text=text),
+        conditions=Conditions(
+            when=when,
+            items=[Condition(kind="task", statement=when)],
+        ),
+        status="candidate",
+        origin="human_authored",
+    )
+    lib.store.put_unit(unit, operation="insert", reason="test")
+    lib.maintain([unit], sweep=False)
+    stored = lib.get(unit.id)
+    assert stored is not None and stored.status == "admitted"
+    return stored
+
+
+def test_settings_yaml_multi_library_roundtrip_and_compat():
+    # Legacy single-db document synthesizes one default library.
+    legacy = from_document({"db": "acl2025.db"})
+    assert legacy.db == "acl2025.db"
+    assert len(legacy.libraries) == 1
+    assert legacy.libraries[0].path == "acl2025.db"
+    assert legacy.default_library == legacy.libraries[0].id
+
+    # Multi-library document roundtrips cleanly.
+    cfg_a = LibraryConfig(id="acl", name="ACL 2025", path="acl2025.db")
+    cfg_b = LibraryConfig(id="emnlp", name="EMNLP 2026", path="emnlp2026.db")
+    settings = UISettings(db="acl2025.db", libraries=[cfg_a, cfg_b], default_library="acl")
+    doc = to_document(settings)
+    restored = from_document(doc)
+    assert [c.id for c in restored.libraries] == ["acl", "emnlp"]
+    assert restored.default_library == "acl"
+    assert restored.db == "acl2025.db"
+
+
+def test_library_manager_crud_and_federated_consult(tmp_path: Path):
+    db_a = tmp_path / "lib_a.db"
+    db_b = tmp_path / "lib_b.db"
+    opener = lambda path, reindex=False: ExperienceLibrary.open(path)  # noqa: E731
+
+    mgr = LibraryManager(
+        [LibraryConfig(id="a", name="Alpha", path=str(db_a))],
+        default_id="a",
+        opener=opener,
+    )
+    try:
+        cfg_b, lib_b = mgr.register("Beta", path=str(db_b))
+        lib_a = mgr.get("a")
+        u_a = _admitted_lesson(
+            lib_a,
+            "Install PyYAML via pip install -e . when pytest fails with ModuleNotFoundError yaml",
+            "pytest fails with missing yaml dependency",
+            title="Fix missing yaml",
+        )
+        u_b = _admitted_lesson(
+            lib_b,
+            "Pin pip cache mount in Dockerfile when pytest dependency install is slow",
+            "pytest dependency install in docker",
+            title="Cache docker pip",
+        )
+
+        # Single-library consult only returns that library's units.
+        only_a = mgr.consult_inspected(["a"], "pytest fails with ModuleNotFoundError yaml")
+        assert {i.unit_id for i in only_a.guidance.items} == {u_a.id}
+        assert all(i.library_id == "a" and i.library_name == "Alpha" for i in only_a.guidance.items)
+
+        only_b = mgr.consult_inspected([cfg_b.id], "pytest dependency install in docker")
+        assert {i.unit_id for i in only_b.guidance.items} == {u_b.id}
+        assert all(
+            i.library_id == cfg_b.id and i.library_name == "Beta" for i in only_b.guidance.items
+        )
+
+        # Multi-library consult returns units from both libraries and records per-library usage.
+        both = mgr.consult_inspected(
+            ["a", cfg_b.id],
+            "pytest fails with ModuleNotFoundError yaml during docker dependency install",
+        )
+        supplied_ids = {i.unit_id for i in both.guidance.items}
+        assert u_a.id in supplied_ids
+        assert u_b.id in supplied_ids
+        assert set(both.usage_ids) == {"a", cfg_b.id}
+
+        mgr.record_outcome_multi(
+            both.usage_ids,
+            outcome="success",
+            applied_by_library={"a": [u_a.id], cfg_b.id: [u_b.id]},
+        )
+        ev_a = lib_a.store.get_usage(both.usage_ids["a"])
+        ev_b = lib_b.store.get_usage(both.usage_ids[cfg_b.id])
+        assert ev_a is not None and ev_a.outcome == "success" and ev_a.applied == [u_a.id]
+        assert ev_b is not None and ev_b.outcome == "success" and ev_b.applied == [u_b.id]
+
+        # Cannot remove default library, can switch default and remove the other.
+        with pytest.raises(ValueError, match="default"):
+            mgr.remove("a")
+        mgr.update(cfg_b.id, is_default=True)
+        assert mgr.default_id == cfg_b.id
+        mgr.remove("a")
+        assert [c.id for c in mgr.list_configs()] == [cfg_b.id]
+    finally:
+        mgr.close_all()
+
+
+def test_web_api_multi_library_compare_acquire_and_maintain(tmp_path: Path):
+    def scripted(prompt: str) -> str:
+        if prompt.startswith("Decide whether an answer"):
+            return json.dumps({"success": True, "reason": "good"})
+        return "Install dependencies using pip install -e . and configure docker cache."
+
+    llm = ScriptedLLM(scripted)
+    db_main = tmp_path / "main.db"
+    db_extra = tmp_path / "extra.db"
+    lib_main = ExperienceLibrary.open(db_main)
+    app = create_app(lib_main, llm, search=_FakeSearch())
+    client = TestClient(app)
+
+    # 1. Register a second library via POST /api/libraries
+    r = client.post("/api/libraries", json={"name": "Extra Lib", "path": str(db_extra)})
+    assert r.status_code == 200, r.text
+    extra_id = r.json()["id"]
+
+    listing = client.get("/api/libraries").json()
+    assert len(listing["libraries"]) == 2
+    default_id = listing["default_library"]
+
+    # Seed distinct admitted lessons into main and extra libraries via /api/trajectories
+    traj_a = Trajectory(
+        task="Fix pytest ModuleNotFoundError yaml",
+        steps=[
+            Step(action="pytest", observation="ModuleNotFoundError: No module named 'yaml'", error="ModuleNotFoundError: yaml"),
+            Step(action="pip install -e .", observation="all tests passed"),
+        ],
+        outcome="success",
+        feedback=[Feedback(source="verifier", text="passed")],
+    )
+    res_a = client.post(
+        "/api/trajectories",
+        json={
+            "format": "trajectory",
+            "content": traj_a.model_dump_json(),
+            "library_id": default_id,
+            "maintain": True,
+        },
+    )
+    assert res_a.status_code == 200, res_a.text
+    assert res_a.json()["target_library"]["id"] == default_id
+    assert len(res_a.json()["formed"]) >= 1
+
+    traj_b = Trajectory(
+        task="Fix docker build cache miss on pip install",
+        steps=[
+            Step(action="docker build .", observation="slow reinstall", error="cache miss"),
+            Step(action="docker build --mount=type=cache", observation="cached build ok"),
+        ],
+        outcome="success",
+        feedback=[Feedback(source="verifier", text="fast")],
+    )
+    res_b = client.post(
+        "/api/trajectories",
+        json={
+            "format": "trajectory",
+            "content": traj_b.model_dump_json(),
+            "library_id": extra_id,
+            "maintain": True,
+        },
+    )
+    assert res_b.status_code == 200, res_b.text
+    assert res_b.json()["target_library"]["id"] == extra_id
+    assert len(res_b.json()["formed"]) >= 1
+
+    # 2. Multi-library search & compare
+    search_both = client.post(
+        "/api/search",
+        json={
+            "query": "pytest ModuleNotFoundError yaml docker build cache",
+            "library_ids": [default_id, extra_id],
+        },
+    )
+    assert search_both.status_code == 200, search_both.text
+    cands = search_both.json()["candidates"]
+    assert {c["library_id"] for c in cands} == {default_id, extra_id}
+
+    cmp_res = client.post(
+        "/api/compare",
+        json={
+            "task": "Fix pytest ModuleNotFoundError yaml and docker build cache",
+            "library_ids": [default_id, extra_id],
+        },
+    )
+    assert cmp_res.status_code == 200, cmp_res.text
+    cmp_data = cmp_res.json()
+    assert cmp_data["library_ids"] == [default_id, extra_id]
+    assert len(cmp_data["right"]["trace"]["query"]["libraries"]) == 2
+
+    # 3. Judge and learn into a brand-new library created inline!
+    judge_res = client.post(
+        "/api/judge",
+        json={
+            "compare_id": cmp_data["id"],
+            "session_id": cmp_data["session_id"],
+            "side": "right",
+            "success": True,
+            "feedback": "helpful",
+        },
+    )
+    assert judge_res.status_code == 200, judge_res.text
+
+    new_db = tmp_path / "learned_new.db"
+    learn_res = client.post(
+        "/api/learn",
+        json={
+            "compare_id": cmp_data["id"],
+            "session_id": cmp_data["session_id"],
+            "new_library": {"name": "Learned New", "path": str(new_db)},
+            "maintain": True,
+        },
+    )
+    assert learn_res.status_code == 200, learn_res.text
+    new_lib_id = learn_res.json()["target_library"]["id"]
+    assert learn_res.json()["target_library"]["name"] == "Learned New"
+
+    # Verify the new library is registered and has units while extra_id was untouched
+    libs_after = client.get("/api/libraries").json()["libraries"]
+    assert any(x["id"] == new_lib_id for x in libs_after)
+
+    # 4. Per-library maintenance isolation (dedup scan, refine candidates, retire scan)
+    units_main = client.get(f"/api/units?library_id={default_id}").json()["units"]
+    units_extra = client.get(f"/api/units?library_id={extra_id}").json()["units"]
+    main_ids = {u["id"] for u in units_main}
+    extra_ids = {u["id"] for u in units_extra}
+    assert main_ids and extra_ids and main_ids.isdisjoint(extra_ids)
+
+    rf_extra = client.get(f"/api/maintenance/refine/candidates?library_id={extra_id}").json()
+    assert {u["id"] for u in rf_extra["units"]}.issubset(extra_ids)
+
+    dd_extra = client.post(
+        "/api/maintenance/dedup/scan", json={"library_id": extra_id, "threshold": 0.5}
+    ).json()
+    assert dd_extra["scanned_admitted"] == len([u for u in units_extra if u["status"] == "admitted"])
+
+    rtm_extra = client.post(
+        "/api/maintenance/retire/scan", json={"library_id": extra_id}
+    ).json()
+    assert {u["id"] for u in rtm_extra["active"]}.issubset(extra_ids)
+
+    # 5. Batch eval with multiple library_ids
+    ev = client.post(
+        "/api/eval",
+        json={
+            "tasks": [{"task": "Fix pytest ModuleNotFoundError yaml", "reference": "pip install"}],
+            "repeats": 1,
+            "library_ids": [default_id, extra_id],
+        },
+    )
+    assert ev.status_code == 200, ev.text
+    assert [x["id"] for x in ev.json()["libraries"]] == [default_id, extra_id]

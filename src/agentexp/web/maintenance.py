@@ -49,6 +49,7 @@ from agentexp.text import content_words
 class DedupScanIn(BaseModel):
     threshold: float = Field(default=0.85, ge=0.3, le=1.0)
     project: str | None = None
+    library_id: str | None = None
     include_candidates: bool = True
     require_same_conditions: bool = False
 
@@ -61,12 +62,14 @@ class DedupPairIn(BaseModel):
 
 class DedupApplyIn(BaseModel):
     pairs: list[DedupPairIn] = Field(min_length=1, max_length=100)
+    library_id: str | None = None
 
 
 class ConflictScanIn(BaseModel):
     use_llm: bool = False
     max_groups: int = Field(default=30, ge=1, le=200)
     project: str | None = None
+    library_id: str | None = None
     progress_id: str | None = Field(default=None, max_length=64)
 
 
@@ -74,15 +77,18 @@ class ConflictResolveIn(BaseModel):
     action: Literal["mark_conflict", "mark_alternative", "dismiss", "retire_unit"]
     unit_ids: list[str] = Field(min_length=1, max_length=2)
     retire_id: str | None = None
+    library_id: str | None = None
     reason: str = ""
 
 
 class RefineAutoIn(BaseModel):
     dry_run: bool = True
+    library_id: str | None = None
 
 
 class RefineUnitIn(BaseModel):
     unit_id: str
+    library_id: str | None = None
     mode: Literal["propose", "apply"] = "propose"
     feedback: str = ""
     title: str | None = None
@@ -96,12 +102,14 @@ class RefineUnitIn(BaseModel):
 
 class MergePreviewIn(BaseModel):
     unit_ids: list[str] = Field(min_length=2, max_length=20)
+    library_id: str | None = None
     mode: Literal["absorb", "llm"] = "absorb"
     survivor_id: str | None = None
 
 
 class MergeApplyIn(BaseModel):
     unit_ids: list[str] = Field(min_length=2, max_length=20)
+    library_id: str | None = None
     mode: Literal["absorb", "llm"] = "absorb"
     survivor_id: str | None = None
     # For mode="llm", the previewed/edited merged unit fields:
@@ -120,29 +128,35 @@ class RetireScanIn(BaseModel):
     min_applied: int | None = Field(default=None, ge=1, le=1000)
     protect_coverage: bool | None = None
     project: str | None = None
+    library_id: str | None = None
 
 
 class RetireApplyIn(BaseModel):
     unit_ids: list[str] = Field(min_length=1, max_length=100)
+    library_id: str | None = None
     reason: str = "retired via maintenance UI"
 
 
 class UnitActionIn(BaseModel):
     unit_id: str
+    library_id: str | None = None
     reason: str = ""
 
 
 class DistillUnitsIn(BaseModel):
     unit_ids: list[str] = Field(min_length=2, max_length=20)
+    library_id: str | None = None
 
 
 class DistillRollbackIn(BaseModel):
     region_id: str
+    library_id: str | None = None
     reason: str = "rolled back via maintenance UI"
 
 
 class AdmitBatchIn(BaseModel):
     project: str | None = None
+    library_id: str | None = None
     include_deferred: bool = False
     batch_size: int = Field(default=50, ge=1, le=200)
     limit: int | None = Field(default=None, ge=1)
@@ -389,6 +403,16 @@ def register_maintenance_routes(
 ) -> None:
     from fastapi import HTTPException
 
+    from agentexp.web.settings import SettingsError
+
+    def _lib(library_id: str | None = None):
+        try:
+            return rt.get_library(library_id)
+        except KeyError as exc:
+            raise HTTPException(404, f"no library {library_id}") from exc
+        except SettingsError as exc:
+            raise HTTPException(422, {"code": exc.code, "message": str(exc)}) from exc
+
     # ==================================================================================
     # 0. Batch Candidate Admission (候选经验批量入库)
     # ==================================================================================
@@ -398,7 +422,7 @@ def register_maintenance_routes(
         with tracked(body.progress_id) as report:
             statuses = ["candidate", "deferred"] if body.include_deferred else ["candidate"]
             with lock:
-                lib = rt.library
+                lib = _lib(body.library_id)
                 targets = _in_project(lib.units(status=statuses), body.project)
                 if body.limit is not None:
                     targets = targets[: body.limit]
@@ -414,7 +438,7 @@ def register_maintenance_routes(
                 chunk_ids = target_ids[i : i + body.batch_size]
                 try:
                     with lock:
-                        lib = rt.library
+                        lib = _lib(body.library_id)
                         batch = [
                             u
                             for uid in chunk_ids
@@ -431,7 +455,9 @@ def register_maintenance_routes(
                 report("admit_batch", processed, total)
 
             with lock:
-                remaining = len(_in_project(rt.library.units(status=statuses), body.project))
+                remaining = len(
+                    _in_project(_lib(body.library_id).units(status=statuses), body.project)
+                )
             return respond(
                 {
                     "total": total,
@@ -449,7 +475,7 @@ def register_maintenance_routes(
     @app.post("/api/maintenance/dedup/scan")
     def dedup_scan(body: DedupScanIn):
         with lock:
-            lib = rt.library
+            lib = _lib(body.library_id)
             m = lib.maintainer
             admitted = _in_project(lib.units(status="admitted"), body.project)
             candidates = (
@@ -517,7 +543,7 @@ def register_maintenance_routes(
     @app.post("/api/maintenance/dedup/apply")
     def dedup_apply(body: DedupApplyIn):
         with lock:
-            lib = rt.library
+            lib = _lib(body.library_id)
             m = lib.maintainer
             decisions: list[MaintenanceDecision] = []
             skipped: list[str] = []
@@ -573,7 +599,7 @@ def register_maintenance_routes(
     @app.post("/api/maintenance/conflicts/scan")
     def conflicts_scan(body: ConflictScanIn):
         with tracked(body.progress_id) as report, lock:
-            lib = rt.library
+            lib = _lib(body.library_id)
             llm = lib.llm or rt.llm
             if body.use_llm and llm is None:
                 raise HTTPException(422, "LLM conflict detection needs a configured model")
@@ -643,7 +669,7 @@ def register_maintenance_routes(
     @app.post("/api/maintenance/conflicts/resolve")
     def conflicts_resolve(body: ConflictResolveIn):
         with lock:
-            lib = rt.library
+            lib = _lib(body.library_id)
             if body.action == "retire_unit":
                 target = body.retire_id or body.unit_ids[0]
                 if lib.get(target) is None:
@@ -699,9 +725,9 @@ def register_maintenance_routes(
     # ==================================================================================
 
     @app.get("/api/maintenance/refine/candidates")
-    def refine_candidates(project: str | None = None):
+    def refine_candidates(project: str | None = None, library_id: str | None = None):
         with lock:
-            lib = rt.library
+            lib = _lib(library_id)
             admitted = _in_project(lib.units(status="admitted"), project)
             reviews = current_reviews(lib.store, admitted)
             findings = diagnose(
@@ -759,7 +785,7 @@ def register_maintenance_routes(
     @app.post("/api/maintenance/refine/auto")
     def refine_auto(body: RefineAutoIn):
         with lock:
-            lib = rt.library
+            lib = _lib(body.library_id)
             m = lib.maintainer
             plan = MaintenancePlan()
             m._review_failures(plan)
@@ -794,19 +820,20 @@ def register_maintenance_routes(
             )
 
     @app.get("/api/maintenance/refine/unit/{unit_id}")
-    def refine_unit_brief(unit_id: str):
+    def refine_unit_brief(unit_id: str, library_id: str | None = None):
         """One unit as the refinement editor shows it, for units outside the admitted list."""
         with lock:
-            u = rt.library.get(unit_id)
+            lib = _lib(library_id)
+            u = lib.get(unit_id)
             if u is None:
                 raise HTTPException(404, f"no unit {unit_id}")
-            review = current_reviews(rt.library.store, [u]).get(u.id)
+            review = current_reviews(lib.store, [u]).get(u.id)
             return respond({"unit": _unit_brief(u, review)})
 
     @app.post("/api/maintenance/refine/unit")
     def refine_unit(body: RefineUnitIn):
         with lock:
-            lib = rt.library
+            lib = _lib(body.library_id)
             u = lib.get(body.unit_id)
             if u is None:
                 raise HTTPException(404, f"no unit {body.unit_id}")
@@ -908,7 +935,7 @@ def register_maintenance_routes(
     @app.post("/api/maintenance/merge/preview")
     def merge_preview(body: MergePreviewIn):
         with lock:
-            lib = rt.library
+            lib = _lib(body.library_id)
             unique_ids = list(dict.fromkeys(body.unit_ids))
             if len(unique_ids) < 2:
                 raise HTTPException(422, "select at least two distinct units")
@@ -981,7 +1008,7 @@ def register_maintenance_routes(
     @app.post("/api/maintenance/merge/apply")
     def merge_apply(body: MergeApplyIn):
         with lock:
-            lib = rt.library
+            lib = _lib(body.library_id)
             m = lib.maintainer
             unique_ids = list(dict.fromkeys(body.unit_ids))
             if len(unique_ids) < 2:
@@ -1099,7 +1126,7 @@ def register_maintenance_routes(
     @app.post("/api/maintenance/retire/scan")
     def retire_scan(body: RetireScanIn):
         with lock:
-            lib = rt.library
+            lib = _lib(body.library_id)
             base_policy = lib.maintainer.policy
             overrides: dict[str, Any] = {}
             if body.retire_below is not None:
@@ -1173,7 +1200,7 @@ def register_maintenance_routes(
     @app.post("/api/maintenance/retire/apply")
     def retire_apply(body: RetireApplyIn):
         with lock:
-            lib = rt.library
+            lib = _lib(body.library_id)
             retired = []
             reason = body.reason.strip() or "retired via maintenance UI"
             for uid in dict.fromkeys(body.unit_ids):
@@ -1187,7 +1214,7 @@ def register_maintenance_routes(
     @app.post("/api/maintenance/retire/restore")
     def retire_restore(body: UnitActionIn):
         with lock:
-            lib = rt.library
+            lib = _lib(body.library_id)
             try:
                 plan = lib.restore(body.unit_id, body.reason.strip() or "restored via web UI")
             except ValueError as exc:
@@ -1206,7 +1233,7 @@ def register_maintenance_routes(
     @app.post("/api/maintenance/retire/purge")
     def retire_purge(body: UnitActionIn):
         with lock:
-            lib = rt.library
+            lib = _lib(body.library_id)
             try:
                 record = lib.purge(body.unit_id, body.reason.strip() or "purged via web UI")
             except KeyError as exc:
@@ -1220,9 +1247,9 @@ def register_maintenance_routes(
     # ==================================================================================
 
     @app.get("/api/maintenance/distill/regions")
-    def distill_regions(project: str | None = None):
+    def distill_regions(project: str | None = None, library_id: str | None = None):
         with lock:
-            lib = rt.library
+            lib = _lib(library_id)
             m = lib.maintainer
             found = regions.find_regions(m, set(), m._near_duplicates)
             allowed = (
@@ -1300,7 +1327,7 @@ def register_maintenance_routes(
     @app.post("/api/maintenance/distill/propose")
     def distill_propose(body: DistillUnitsIn):
         with lock:
-            lib = rt.library
+            lib = _lib(body.library_id)
             m = _distill_maintainer(lib)
             unique_ids = list(dict.fromkeys(body.unit_ids))
             if len(unique_ids) < 2:
@@ -1341,7 +1368,7 @@ def register_maintenance_routes(
     @app.post("/api/maintenance/distill/apply")
     def distill_apply(body: DistillUnitsIn):
         with lock:
-            lib = rt.library
+            lib = _lib(body.library_id)
             m = _distill_maintainer(lib)
             unique_ids = list(dict.fromkeys(body.unit_ids))
             if len(unique_ids) < 2:
@@ -1360,7 +1387,7 @@ def register_maintenance_routes(
     @app.post("/api/maintenance/distill/rollback")
     def distill_rollback(body: DistillRollbackIn):
         with lock:
-            lib = rt.library
+            lib = _lib(body.library_id)
             try:
                 lib.rollback_region(body.region_id, body.reason.strip() or "rolled back via web UI")
             except ValueError as exc:

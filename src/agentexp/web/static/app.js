@@ -215,8 +215,8 @@ function shortExpandable(text, n = 240) {
   return h("span", {}, content, btn);
 }
 
-function unitLink(id) {
-  return h("a", { class: "link mono", href: "#", onclick: (e) => { e.preventDefault(); openUnit(id); } }, id);
+function unitLink(id, libraryId = null) {
+  return h("a", { class: "link mono", href: "#", onclick: (e) => { e.preventDefault(); openUnit(id, libraryId); } }, id);
 }
 
 function table(headers, rows) {
@@ -229,11 +229,20 @@ function table(headers, rows) {
 
 async function refreshStatus() {
   try {
-    const s = await api("/api/status");
+    const activeLib = $("#lib-library")?.value || $("#xp-library")?.value || "";
+    const qs = activeLib ? `?library_id=${encodeURIComponent(activeLib)}` : "";
+    const s = await api(`/api/status${qs}`);
     state.status = s;
+    if (Array.isArray(s.libraries) && s.libraries.length) {
+      state.libraries = s.libraries;
+      state.defaultLibraryId = s.default_library || s.libraries[0].id;
+      syncLibraryUI();
+    }
     const units = s.stats.units || {};
     const row = (label, value, title) => [h("dt", {}, label), h("dd", { title: title || value }, value)];
+    const libName = s.library ? s.library.name : "";
     $("#status").replaceChildren(h("dl", { class: "status" },
+      state.libraries.length > 1 ? row(t("status.libraries"), `${libName} (${state.libraries.length})`) : "",
       row(t("status.model"), [s.llm.provider, s.llm.model].filter((x, i, a) => x && a.indexOf(x) === i).join(" · ")),
       row(t("status.embedder"), s.embedder),
       row(t("status.search"), s.search || t("status.searchMissing")),
@@ -244,6 +253,274 @@ async function refreshStatus() {
         units.deferred ? badge(`${t("status.deferred")} ${units.deferred}`, "deferred") : "")));
     $("#empty-banner").classList.toggle("hidden", (units.admitted || 0) > 0);
     updateLibraryAdmitButton();
+  } catch (err) {
+    toast(err.message, true);
+  }
+}
+
+// --- multi-library registry & shared UI controls -----------------------------------------
+
+state.libraries = [];
+state.defaultLibraryId = "default";
+const COMPARE_LIBS_KEY = "agentexp.compareLibraries";
+const RETRIEVAL_LIBS_KEY = "agentexp.retrievalLibraries";
+const EVAL_LIBS_KEY = "agentexp.evalLibraries";
+state.compareLibraries = JSON.parse(localStorage.getItem(COMPARE_LIBS_KEY) || "[]");
+state.retrievalLibraries = JSON.parse(localStorage.getItem(RETRIEVAL_LIBS_KEY) || "[]");
+state.evalLibraries = JSON.parse(localStorage.getItem(EVAL_LIBS_KEY) || "[]");
+
+function libraryName(id) {
+  const found = state.libraries.find((x) => x.id === id);
+  return found ? found.name : id || "";
+}
+
+function libBadge(id, name) {
+  const text = name || libraryName(id);
+  if (!text || (state.libraries.length <= 1 && !name)) return "";
+  return badge(text, "lib-badge");
+}
+
+function selectedLibraryIds(which) {
+  const validIds = new Set(state.libraries.map((x) => x.id));
+  const raw = which === "retrieval" ? state.retrievalLibraries
+    : which === "eval" ? state.evalLibraries
+    : state.compareLibraries;
+  const filtered = (raw || []).filter((id) => validIds.has(id));
+  if (filtered.length) return filtered;
+  return state.defaultLibraryId && validIds.has(state.defaultLibraryId)
+    ? [state.defaultLibraryId]
+    : state.libraries.length ? [state.libraries[0].id] : [];
+}
+
+function setSelectedLibraryIds(which, ids) {
+  const clean = [...new Set(ids)].filter(Boolean);
+  if (!clean.length) return;
+  if (which === "retrieval") {
+    state.retrievalLibraries = clean;
+    localStorage.setItem(RETRIEVAL_LIBS_KEY, JSON.stringify(clean));
+  } else if (which === "eval") {
+    state.evalLibraries = clean;
+    localStorage.setItem(EVAL_LIBS_KEY, JSON.stringify(clean));
+  } else {
+    state.compareLibraries = clean;
+    localStorage.setItem(COMPARE_LIBS_KEY, JSON.stringify(clean));
+  }
+  renderLibraryPickers();
+}
+
+async function loadLibraries() {
+  try {
+    const data = await api("/api/libraries");
+    state.libraries = data.libraries || [];
+    state.defaultLibraryId = data.default_library || (state.libraries[0] && state.libraries[0].id) || "default";
+    syncLibraryUI();
+  } catch (err) {
+    toast(err.message, true);
+  }
+}
+
+function syncLibraryUI() {
+  fillLibrarySelects();
+  renderLibraryPickers();
+  document.querySelectorAll("[data-library-target], [data-learn-target]").forEach((el) => renderLibraryTarget(el));
+  renderSettingsLibraries();
+}
+
+function fillLibrarySelects() {
+  document.querySelectorAll("select[data-library-select]").forEach((select) => {
+    const before = select.value;
+    select.replaceChildren(...state.libraries.map((lib) => {
+      const units = (lib.stats && lib.stats.units) || {};
+      const labelText = `${lib.name} (${units.admitted || 0})`;
+      return h("option", { value: lib.id }, labelText);
+    }));
+    const wanted = [...select.options].some((o) => o.value === before) ? before : state.defaultLibraryId;
+    if (wanted) select.value = wanted;
+  });
+}
+
+function renderLibraryPicker(which, btnSel, menuSel) {
+  const btn = $(btnSel);
+  const menu = $(menuSel);
+  if (!btn || !menu) return;
+  const picked = selectedLibraryIds(which);
+  const pickedSet = new Set(picked);
+  const all = state.libraries;
+  let summary = "";
+  if (!all.length) summary = t("lib.label");
+  else if (all.length > 1 && picked.length === all.length) summary = t("lib.pickerAll", { n: all.length });
+  else if (picked.length === 1) summary = libraryName(picked[0]);
+  else summary = t("lib.pickerMulti", { first: libraryName(picked[0]), more: picked.length - 1 });
+  btn.textContent = t("lib.pickerLabel", { text: summary });
+  btn.title = t("lib.pickerHint");
+
+  const selectAllBtn = all.length > 1 ? h("button", {
+    type: "button", class: "ghost small",
+    onclick: (e) => { e.stopPropagation(); setSelectedLibraryIds(which, all.map((x) => x.id)); },
+  }, t("lib.selectAll")) : "";
+
+  menu.replaceChildren(
+    h("div", { class: "lib-pick-head" }, h("span", {}, t("lib.pickerHint")), selectAllBtn),
+    ...all.map((lib) => {
+      const checked = pickedSet.has(lib.id);
+      const sole = checked && picked.length === 1;
+      const units = (lib.stats && lib.stats.units) || {};
+      return h("label", { class: "lib-pick-item" },
+        h("input", {
+          type: "checkbox",
+          checked,
+          disabled: sole,
+          onchange: (e) => {
+            const next = new Set(selectedLibraryIds(which));
+            if (e.target.checked) next.add(lib.id);
+            else if (next.size > 1) next.delete(lib.id);
+            setSelectedLibraryIds(which, [...next]);
+          },
+        }),
+        h("div", {},
+          h("span", {}, lib.name, " ", lib.is_default ? badge(t("lib.defaultBadge"), "plain") : ""),
+          h("span", { class: "lib-meta" }, t("lib.countBadge", {
+            admitted: units.admitted || 0, candidate: units.candidate || 0,
+          }))));
+    }),
+  );
+}
+
+function renderLibraryPickers() {
+  renderLibraryPicker("compare", "#cmp-libs-btn", "#cmp-libs-menu");
+  renderLibraryPicker("retrieval", "#rt-libs-btn", "#rt-libs-menu");
+  renderLibraryPicker("eval", "#ev-libs-btn", "#ev-libs-menu");
+}
+
+function renderLibraryTarget(container, opts = {}) {
+  if (!container) return;
+  const mode = container.dataset.mode || "existing";
+  const prevSelect = container.querySelector(".lib-target-select");
+  const prevName = container.querySelector(".lib-target-name");
+  const prevPath = container.querySelector(".lib-target-path");
+  const chosenId = (prevSelect && prevSelect.value) || opts.defaultId || container.dataset.defaultId || state.defaultLibraryId;
+  const nameVal = prevName ? prevName.value : "";
+  const pathVal = prevPath ? prevPath.value : "";
+
+  const setMode = (nextMode) => {
+    container.dataset.mode = nextMode;
+    renderLibraryTarget(container, opts);
+  };
+
+  const seg = h("div", { class: "seg inline-seg" },
+    h("button", { type: "button", class: mode === "existing" ? "active" : "", onclick: () => setMode("existing") }, t("lib.targetExisting")),
+    h("button", { type: "button", class: mode === "new" ? "active" : "", onclick: () => setMode("new") }, t("lib.targetNew")));
+
+  let body;
+  if (mode === "new") {
+    body = h("div", { class: "lib-target-body" },
+      h("input", { class: "lib-target-name", value: nameVal, placeholder: t("lib.newNamePlaceholder"), maxlength: 200 }),
+      h("input", { class: "lib-target-path mono", value: pathVal, placeholder: t("lib.newPathPlaceholder"), maxlength: 1000 }));
+  } else {
+    const select = h("select", { class: "lib-target-select" },
+      ...state.libraries.map((lib) => {
+        const units = (lib.stats && lib.stats.units) || {};
+        return h("option", { value: lib.id }, `${lib.name} (${units.admitted || 0})`);
+      }));
+    if ([...select.options].some((o) => o.value === chosenId)) select.value = chosenId;
+    else if (state.defaultLibraryId) select.value = state.defaultLibraryId;
+    body = h("div", { class: "lib-target-body" }, select);
+  }
+
+  container.replaceChildren(
+    h("div", { class: "lib-target-head" }, h("span", { class: "lib-target-label" }, t("lib.targetLabel")), seg),
+    body,
+  );
+}
+
+function readLibraryTarget(container) {
+  if (!container) return { library_id: state.defaultLibraryId };
+  const mode = container.dataset.mode || "existing";
+  if (mode === "new") {
+    const nameEl = container.querySelector(".lib-target-name");
+    const pathEl = container.querySelector(".lib-target-path");
+    const name = (nameEl ? nameEl.value : "").trim();
+    if (!name) {
+      toast(t("lib.newNameRequired"), true);
+      if (nameEl) nameEl.focus();
+      return null;
+    }
+    const path = (pathEl ? pathEl.value : "").trim() || null;
+    return { new_library: { name, path } };
+  }
+  const select = container.querySelector(".lib-target-select");
+  return { library_id: (select && select.value) || state.defaultLibraryId };
+}
+
+function renderSettingsLibraries() {
+  const list = $("#st-libraries-list");
+  if (!list) return;
+  const editable = !state.settings || state.settings.editable !== false;
+  list.replaceChildren(...state.libraries.map((lib) => {
+    const units = (lib.stats && lib.stats.units) || {};
+    const actions = [];
+    if (!lib.is_default && editable) {
+      actions.push(h("button", {
+        type: "button", class: "ghost small",
+        onclick: () => setDefaultLibrary(lib),
+      }, t("lib.setDefault")));
+    }
+    if (!lib.is_default && state.libraries.length > 1 && editable) {
+      actions.push(h("button", {
+        type: "button", class: "ghost danger small",
+        onclick: () => removeRegisteredLibrary(lib),
+      }, t("lib.remove")));
+    }
+    return h("div", { class: "lib-manage-item" },
+      h("div", { class: "lib-manage-info" },
+        h("div", {}, h("strong", {}, lib.name), " ", lib.is_default ? badge(t("lib.defaultBadge"), "accent") : ""),
+        h("div", { class: "sub mono" }, lib.path),
+        h("div", { class: "sub" }, lib.error
+          ? h("span", { class: "error" }, lib.error)
+          : `${t("lib.countBadge", { admitted: units.admitted || 0, candidate: units.candidate || 0 })}${lib.embedder ? ` · ${lib.embedder}` : ""}`)),
+      h("div", { class: "lib-manage-actions" }, ...actions));
+  }));
+}
+
+async function addRegisteredLibrary() {
+  const nameEl = $("#st-lib-name");
+  const pathEl = $("#st-lib-path");
+  const note = $("#st-lib-note");
+  const name = nameEl.value.trim();
+  const path = pathEl.value.trim() || null;
+  if (!name) {
+    toast(t("lib.newNameRequired"), true);
+    nameEl.focus();
+    return;
+  }
+  const res = await busy($("#st-lib-add"), () => api("/api/libraries", { name, path }), note);
+  if (!res) return;
+  nameEl.value = "";
+  pathEl.value = "";
+  toast(t("lib.added", { name: res.name }));
+  await loadLibraries();
+  refreshStatus();
+}
+
+async function setDefaultLibrary(lib) {
+  try {
+    await api(`/api/libraries/${encodeURIComponent(lib.id)}`, { is_default: true }, "PATCH");
+    toast(t("lib.defaultSet", { name: lib.name }));
+    await loadLibraries();
+    await loadSettings();
+    refreshStatus();
+  } catch (err) {
+    toast(err.message, true);
+  }
+}
+
+async function removeRegisteredLibrary(lib) {
+  if (!confirm(t("lib.removeConfirm", { name: lib.name }))) return;
+  try {
+    await api(`/api/libraries/${encodeURIComponent(lib.id)}`, undefined, "DELETE");
+    toast(t("lib.removed", { name: lib.name }));
+    await loadLibraries();
+    refreshStatus();
   } catch (err) {
     toast(err.message, true);
   }
@@ -296,11 +573,18 @@ async function runCompare() {
   button.disabled = true;
   busyHint.textContent = t("compare.running");
   try {
+    const library_ids = selectedLibraryIds("compare");
     turn.data = await api("/api/compare", {
       task, session_id: state.session.id, project: state.session.project,
+      library_ids,
       staged: $("#cmp-staged").checked,
     });
     $("[data-learn-family]", turn.el).value = turn.data.suggested_family || "";
+    const targetEl = $("[data-learn-target]", turn.el);
+    if (targetEl) {
+      targetEl.dataset.defaultId = library_ids[0] || state.defaultLibraryId;
+      renderLibraryTarget(targetEl);
+    }
     if (!state.session.id) {
       state.session.id = turn.data.session_id;
       renderComposerProject();
@@ -458,13 +742,24 @@ async function openSession(id) {
   clearThread();
   state.session = { id: sess.id, project: sess.project };
   setCurrentProject(sess.project);
+  if (Array.isArray(sess.libraries) && sess.libraries.length) {
+    setSelectedLibraryIds("compare", sess.libraries);
+  }
   for (const stored of sess.turns) {
     const turn = addTurn({
       task: stored.task,
       data: stored.data, judgements: stored.judgements || {}, learned: stored.learned || null,
       comparison: stored.comparison || null,
     });
-    if (turn.data) $("[data-learn-family]", turn.el).value = turn.data.suggested_family || "";
+    if (turn.data) {
+      $("[data-learn-family]", turn.el).value = turn.data.suggested_family || "";
+      const targetEl = $("[data-learn-target]", turn.el);
+      if (targetEl) {
+        const firstLib = (turn.data.libraries && turn.data.libraries[0] && turn.data.libraries[0].id) || state.defaultLibraryId;
+        targetEl.dataset.defaultId = firstLib;
+        renderLibraryTarget(targetEl);
+      }
+    }
   }
   if (!sess.turns.length) $("#cmp-empty").classList.remove("hidden");
   renderComposerProject();
@@ -629,9 +924,10 @@ function renderGuidance(turn) {
   }
   $("[data-items]", box).replaceChildren(...g.items.map((item) => h("div", { class: "item" },
     h("div", {}, badge(t(`form.${item.form}`), "accent"),
+      libBadge(item.library_id, item.library_name),
       state.projects.length && item.scope ? badge(t(`scope.${item.scope}`), `scope-${item.scope}`) : "",
       item.condensed ? h("span", { class: "badge condensed", title: t("compare.condensedHint") }, t("compare.condensed")) : "",
-      unitLink(item.unit_id)),
+      unitLink(item.unit_id, item.library_id)),
     h("div", { class: "text" }, item.text),
     h("div", { class: "sub" }, `${t("col.when")}: ${item.when} · ${t("col.reliability")} ${fmt(item.reliability)}`),
     item.open_checks.length ? h("div", { class: "sub" }, `⚑ ${item.open_checks.join("; ")}`) : "")));
@@ -659,7 +955,8 @@ function renderTrace(tr, g) {
   const unitCell = (u) => h("div", {},
     h("div", { class: "unit-title" }, u.title || u.unit_id),
     h("div", { class: "sub" }, badge(t(`form.${u.form}`), "plain"),
-      u.scope ? badge(t(`scope.${u.scope}`), `scope-${u.scope}`) : "", unitLink(u.unit_id)));
+      libBadge(u.library_id, u.library_name),
+      u.scope ? badge(t(`scope.${u.scope}`), `scope-${u.scope}`) : "", unitLink(u.unit_id, u.library_id)));
   const outcomeBadge = (o) => badge(t(`retrieval.${o}`), o === "selected" ? "selected" : o === "excluded" ? "excluded" : "plain");
   const statusBadge = (s) => badge(t(`trace.check.${s}`), s === "supported" ? "good" : s === "contradicted" ? "bad" : "flag");
   const steps = [];
@@ -678,9 +975,12 @@ function renderTrace(tr, g) {
   }
 
   const q = tr.query;
-  steps.push(step(++n, t("trace.query"), q.project ? t("trace.inProject") : t("trace.noProject"),
+  const qLibs = Array.isArray(q.libraries) ? q.libraries : [];
+  steps.push(step(++n, t("trace.query"),
+    [qLibs.length ? qLibs.map((x) => x.name).join(" + ") : "", q.project ? t("trace.inProject") : t("trace.noProject")].filter(Boolean).join(" · "),
     h("dl", { class: "kv" },
       h("dt", {}, t("compare.task")), h("dd", {}, q.task),
+      qLibs.length ? [h("dt", {}, t("trace.libraries")), h("dd", {}, qLibs.map((x) => [badge(x.name, "lib-badge"), " "]))] : "",
       q.points.length ? [h("dt", {}, t("compare.points")), h("dd", {}, q.points.join(" · "))] : "",
       h("dt", {}, t("trace.scope")), h("dd", {}, q.project ? t("trace.scopeProject") : t("trace.scopeGeneral")))));
 
@@ -719,7 +1019,7 @@ function renderTrace(tr, g) {
      s.excluded.length ? h("details", { class: "raw", open: !s.selected.length },
        h("summary", {}, `${t("compare.excluded")} (${s.excluded.length})`),
        s.excluded.map((x) => h("div", { class: "item" },
-         h("div", {}, badge(t("retrieval.excluded"), "excluded"), " ", x.title, " ", unitLink(x.unit_id)),
+         h("div", {}, badge(t("retrieval.excluded"), "excluded"), " ", libBadge(x.library_id, x.library_name), " ", x.title, " ", unitLink(x.unit_id, x.library_id)),
          h("div", { class: "sub" }, x.reason)))) : "",
      s.conflicts.length ? h("div", { class: "warn" }, t("trace.conflicts"), s.conflicts.map(([x, y]) => h("div", { class: "mono" }, `${x} ⟷ ${y}`))) : ""]));
 
@@ -749,7 +1049,7 @@ function renderTrace(tr, g) {
     [strategyBlock,
      ad.items.length ? table(["#", "id", t("trace.delivered"), t("trace.chars")],
       ad.items.map((x, i) => h("tr", {},
-        h("td", { class: "num" }, i + 1), h("td", {}, unitLink(x.unit_id)),
+        h("td", { class: "num" }, i + 1), h("td", {}, libBadge(x.library_id, x.library_name), " ", unitLink(x.unit_id, x.library_id)),
         h("td", {}, x.adapted ? badge(t("trace.adapted"), "accent") : x.condensed ? badge(t("compare.condensed"), "flag") : badge(t("trace.asIs"), "plain"),
           x.repeated ? badge(t("trace.repeated"), "plain") : ""),
         h("td", { class: "num" }, x.chars))))
@@ -950,11 +1250,14 @@ async function learn(turn) {
     note.textContent = t("compare.judgeFirst");
     return;
   }
+  const target = readLibraryTarget($("[data-learn-target]", turn.el));
+  if (!target) return;
   const body = {
     compare_id: turn.data.id,
     session_id: state.session.id,
     task_family: $("[data-learn-family]", turn.el).value.trim() || null,
     maintain: $("[data-learn-admit]", turn.el).checked,
+    ...target,
   };
   const bar = progressBar();
   $("[data-learned]", turn.el).before(bar);
@@ -964,6 +1267,7 @@ async function learn(turn) {
   if (!data) return;
   turn.learned = data;
   renderLearned(turn);
+  if (target.new_library) await loadLibraries();
   refreshStatus();
 }
 
@@ -994,9 +1298,13 @@ function newSession(project) {
 
 function renderFormation(data) {
   const parts = [];
+  const libId = data.target_library ? data.target_library.id : null;
+  if (data.target_library) {
+    parts.push(h("div", { class: "sub" }, badge(t("lib.savedTo", { name: data.target_library.name }), "lib-badge")));
+  }
   parts.push(h("h4", {}, t("compare.formed")));
   parts.push(data.formed.length ? data.formed.map((u) => h("div", { class: "item" },
-    h("div", {}, tag("state", u.status), tag("form", u.form, "accent"), unitLink(u.id)),
+    h("div", {}, tag("state", u.status), tag("form", u.form, "accent"), unitLink(u.id, libId)),
     h("div", { class: "unit-title" }, u.title),
     h("div", { class: "text" }, u.text),
     h("div", { class: "sub" }, `${t("col.when")}: ${u.when}`))) : h("p", { class: "muted" }, t("compare.nothingFormed")));
@@ -1007,16 +1315,16 @@ function renderFormation(data) {
   }
   if (data.decisions && data.decisions.length) {
     parts.push(h("h4", {}, t("compare.decisions")));
-    parts.push(decisionsTable(data.decisions));
+    parts.push(decisionsTable(data.decisions, libId));
   }
   return h("div", {}, parts);
 }
 
-function decisionsTable(decisions) {
+function decisionsTable(decisions, libId = null) {
   return table([t("col.operation"), t("col.unit"), t("col.check"), t("col.reason")],
     decisions.map((d) => h("tr", {},
-      h("td", {}, tag("op", d.operation)), h("td", {}, unitLink(d.unit_id),
-        d.target_id ? [" → ", unitLink(d.target_id)] : ""),
+      h("td", {}, tag("op", d.operation)), h("td", {}, unitLink(d.unit_id, libId),
+        d.target_id ? [" → ", unitLink(d.target_id, libId)] : ""),
       h("td", {}, label("check", d.check_level)), h("td", {}, d.reason))));
 }
 
@@ -1024,6 +1332,7 @@ function decisionsTable(decisions) {
 
 async function loadExperience() {
   const params = new URLSearchParams();
+  if ($("#xp-library")?.value) params.set("library_id", $("#xp-library").value);
   if ($("#xp-project").value) params.set("project", $("#xp-project").value);
   const qs = params.toString();
   try {
@@ -1034,7 +1343,9 @@ async function loadExperience() {
   }
 }
 
-function openLibraryFiltered({ status = "", project = "", family = "" } = {}) {
+function openLibraryFiltered({ status = "", project = "", family = "", library_id = "" } = {}) {
+  if (library_id && $("#lib-library")) $("#lib-library").value = library_id;
+  else if ($("#xp-library")?.value && $("#lib-library")) $("#lib-library").value = $("#xp-library").value;
   $("#lib-status").value = status;
   $("#lib-form").value = "";
   $("#lib-project").value = project;
@@ -1240,9 +1551,12 @@ function renderExperience() {
 // wrong with each, and (folded away) the audit against declared references (survey §7.2) -------
 
 async function loadQuality() {
-  const project = $("#q-project").value || "";
+  const params = new URLSearchParams();
+  if ($("#q-library")?.value) params.set("library_id", $("#q-library").value);
+  if ($("#q-project").value) params.set("project", $("#q-project").value);
+  const qs = params.toString();
   try {
-    state.quality = await api(`/api/quality${project ? `?project=${encodeURIComponent(project)}` : ""}`);
+    state.quality = await api(qs ? `/api/quality?${qs}` : "/api/quality");
     renderQuality();
   } catch (err) {
     toast(err.message, true);
@@ -1374,9 +1688,9 @@ function renderIssueList() {
 function issueCard(x) {
   const note = h("span", { class: "muted" });
   const reviewBtn = h("button", { class: "small", type: "button",
-    onclick: (e) => reviewIssueUnit(x.id, e.currentTarget, note) }, t("quality.reviewAgain"));
+    onclick: (e) => reviewIssueUnit(x.id, e.currentTarget, note, x.library_id) }, t("quality.reviewAgain"));
   const refineBtn = h("button", { class: "small primary", type: "button",
-    onclick: () => openRefineFor(x.id, issueFeedback(x)) }, t("quality.refine"));
+    onclick: () => openRefineFor(x.id, issueFeedback(x), x.library_id) }, t("quality.refine"));
   const retireBtn = x.status === "admitted" ? h("button", { class: "small danger", type: "button",
     onclick: (e) => retireIssueUnit(x, e.currentTarget, note) }, t("quality.retire")) : "";
   return h("div", { class: `q-issue sev-${x.severity}` },
@@ -1385,19 +1699,20 @@ function issueCard(x) {
       x.score !== null ? badge(`${fmt(x.score, 1)}/5`, reviewLevel(x.score)) : badge(t("quality.unreviewed"), "plain"),
       tag("state", x.status),
       h("span", { class: "unit-title" }, x.title || short(x.text, 80)),
-      unitLink(x.id)),
+      unitLink(x.id, x.library_id)),
     h("div", { class: "muted q-issue-text" }, shortExpandable(x.text, 220)),
     h("ul", { class: "q-problems" }, x.issues.map((i) => h("li", {},
       badge(label("issue", i.kind), SEVERITY_LEVEL[i.severity]), " ", h("span", {}, issueLine(i))))),
     x.feedback ? h("div", { class: "q-feedback" }, h("strong", {}, `${t("reading.feedback")}: `), x.feedback) : "",
     h("div", { class: "actions q-issue-actions" }, note,
-      h("button", { class: "small ghost", type: "button", onclick: () => openUnit(x.id) }, t("quality.open")),
+      h("button", { class: "small ghost", type: "button", onclick: () => openUnit(x.id, x.library_id) }, t("quality.open")),
       reviewBtn, retireBtn, refineBtn));
 }
 
-async function reviewIssueUnit(id, button, note) {
+async function reviewIssueUnit(id, button, note, libraryId = null) {
+  const libId = libraryId || $("#q-library")?.value || null;
   try {
-    const r = await runAssessment({ review: "all", unit_ids: [id] }, button, null, note);
+    const r = await runAssessment({ review: "all", unit_ids: [id], library_id: libId }, button, null, note);
     if (!r) return;
     if (r.review.errors.length) toast(`${t("error.generic")}: ${r.review.errors[0]}`, true);
     else toast(t("quality.reviewedOne"));
@@ -1410,7 +1725,8 @@ async function reviewIssueUnit(id, button, note) {
 async function retireIssueUnit(x, button, note) {
   if (!confirm(t("quality.retireConfirm", { title: x.title || x.id }))) return;
   const reason = `quality: ${x.issues.map((i) => i.kind).join(", ")}`;
-  const res = await busy(button, () => api("/api/maintenance/retire/apply", { unit_ids: [x.id], reason }), note);
+  const library_id = x.library_id || $("#q-library")?.value || null;
+  const res = await busy(button, () => api("/api/maintenance/retire/apply", { unit_ids: [x.id], reason, library_id }), note);
   if (!res) return;
   toast(t("quality.retired"));
   refreshStatus();
@@ -1527,8 +1843,9 @@ function renderLibraryReviews() {
 // Review every candidate, deferred, and admitted unit without a current review (or all, with redo).
 async function reviewExperience() {
   const redo = $("#q-redo").checked;
+  const library_id = $("#q-library")?.value || null;
   try {
-    const r = await runAssessment({ review: redo ? "all" : "missing" }, $("#q-review"),
+    const r = await runAssessment({ review: redo ? "all" : "missing", library_id }, $("#q-review"),
       $("#q-review-progress"), $("#q-review-note"));
     if (!r) return;
     const errCount = r.review.errors.length;
@@ -1549,8 +1866,9 @@ const LIBRARY_PAGE = 200;
 
 async function loadLibrary(more = false) {
   const params = new URLSearchParams();
-  for (const [key, id] of [["status", "lib-status"], ["form", "lib-form"], ["project", "lib-project"], ["family", "lib-family"], ["q", "lib-q"]]) {
-    const value = $(`#${id}`).value.trim();
+  for (const [key, id] of [["library_id", "lib-library"], ["status", "lib-status"], ["form", "lib-form"], ["project", "lib-project"], ["family", "lib-family"], ["q", "lib-q"]]) {
+    const el = $(`#${id}`);
+    const value = el ? el.value.trim() : "";
     if (value) params.set(key, value);
   }
   const offset = more && state.library ? state.library.length : 0;
@@ -1587,8 +1905,8 @@ function renderLibrary() {
     h("tbody", {}, rows.map((u) => h("tr", {
       class: "clickable",
       tabindex: "0",
-      onclick: () => openUnit(u.id),
-      onkeydown: (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); openUnit(u.id); } },
+      onclick: () => openUnit(u.id, u.library_id || $("#lib-library")?.value || null),
+      onkeydown: (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); openUnit(u.id, u.library_id || $("#lib-library")?.value || null); } },
     },
       h("td", {}, tag("state", u.status)), h("td", {}, label("form", u.form)),
       h("td", { class: "text", title: u.text }, h("div", { class: "unit-title" }, u.title),
@@ -1600,7 +1918,10 @@ function renderLibrary() {
 }
 
 function _pendingCandidateCount() {
-  const units = (state.status && state.status.stats && state.status.stats.units) || {};
+  const libId = $("#lib-library")?.value || state.defaultLibraryId;
+  const libObj = state.libraries.find((x) => x.id === libId);
+  const units = (libObj && libObj.stats && libObj.stats.units)
+    || (state.status && state.status.stats && state.status.stats.units) || {};
   const includeDeferred = $("#lib-status")?.value === "deferred";
   const cands = units.candidate || 0;
   const defs = includeDeferred ? (units.deferred || 0) : 0;
@@ -1621,11 +1942,13 @@ async function admitCandidatesBatch() {
   if (n <= 0) return toast(t("library.admitEmpty"));
   if (!window.confirm(t("library.admitConfirm", { n }))) return;
   const project = $("#lib-project")?.value || null;
+  const library_id = $("#lib-library")?.value || null;
   const include_deferred = $("#lib-status")?.value === "deferred";
   btn.disabled = true;
   try {
     const res = await withProgress($("#lib-admit-progress"), (progress_id) =>
       api("/api/maintenance/admit", {
+        library_id,
         project,
         include_deferred,
         batch_size: 50,
@@ -1659,11 +1982,12 @@ async function admitCandidatesBatch() {
 
 let lastDrawerTrigger = null;
 
-async function openUnit(id) {
+async function openUnit(id, libraryId = null) {
   lastDrawerTrigger = document.activeElement instanceof HTMLElement ? document.activeElement : null;
   let d;
   try {
-    d = await api(`/api/units/${encodeURIComponent(id)}`);
+    const qs = libraryId ? `?library_id=${encodeURIComponent(libraryId)}` : "";
+    d = await api(`/api/units/${encodeURIComponent(id)}${qs}`);
   } catch (err) {
     return toast(err.message, true);
   }
@@ -1683,16 +2007,16 @@ function closeDrawer() {
   lastDrawerTrigger = null;
 }
 
-async function reviewSingleUnit(id, button) {
+async function reviewSingleUnit(id, button, libraryId = null) {
   let r;
   try {
-    r = await runAssessment({ review: "all", unit_ids: [id] }, button);
+    r = await runAssessment({ review: "all", unit_ids: [id], library_id: libraryId }, button);
   } catch (err) {
     return toast(`${t("error.generic")}: ${err.message}`, true);
   }
   if (!r) return;
   if (r.review.errors.length) toast(`${t("error.generic")}: ${r.review.errors[0]}`, true);
-  await openUnit(id);
+  await openUnit(id, libraryId);
   const review = state.drawer && state.drawer.summary ? state.drawer.summary.review : null;
   if (r.review.reviewed && review) toast(t("xp.reviewOneDone", { score: fmt(review.score, 1) }));
   if (state.tab === "experience") loadExperience();
@@ -1704,17 +2028,19 @@ function renderDrawer() {
   if (!d) return;
   const u = d.unit;
   const s = d.summary;
+  const libId = (d.library && d.library.id) || s.library_id || null;
+  const libName = (d.library && d.library.name) || s.library_name || null;
   const kv = (pairs) => h("dl", { class: "kv" }, pairs.filter(([, v]) => v !== undefined && v !== null && v !== "")
     .map(([k, v]) => [h("dt", {}, k), h("dd", {}, v)]));
-  const reviewBtn = h("button", { class: "small", type: "button", onclick: (e) => reviewSingleUnit(u.id, e.currentTarget) }, t("xp.reviewOne"));
+  const reviewBtn = h("button", { class: "small", type: "button", onclick: (e) => reviewSingleUnit(u.id, e.currentTarget, libId) }, t("xp.reviewOne"));
   $("#drawer-body").replaceChildren(
     h("h3", { class: "unit-title" }, s.title),
-    h("div", { class: "drawer-badges" }, tag("state", s.status), tag("form", s.form, "accent"), tag("origin", u.origin, "plain"), badge(`${label("misc", "check")}: ${s.check_level}`, "plain"),
+    h("div", { class: "drawer-badges" }, libBadge(libId, libName), tag("state", s.status), tag("form", s.form, "accent"), tag("origin", u.origin, "plain"), badge(`${label("misc", "check")}: ${s.check_level}`, "plain"),
       ...s.flags.map((f) => badge(f, "flag"))),
     h("div", { class: "drawer-actions" }, reviewBtn),
     h("label", { class: "drawer-project" }, t("project.scope"),
       (() => {
-        const select = h("select", { onchange: (e) => rescopeUnit(u.id, e.currentTarget) },
+        const select = h("select", { onchange: (e) => rescopeUnit(u.id, e.currentTarget, libId) },
           h("option", { value: "" }, t("project.general")),
           state.projects.map((p) => h("option", { value: p.id }, p.name)));
         select.value = u.project || "";
@@ -1757,17 +2083,17 @@ function renderDrawer() {
   );
 }
 
-async function rescopeUnit(id, select) {
+async function rescopeUnit(id, select, libraryId = null) {
   select.disabled = true;
   try {
-    await api(`/api/units/${encodeURIComponent(id)}/project`, { project: select.value || null }, "PATCH");
+    await api(`/api/units/${encodeURIComponent(id)}/project`, { project: select.value || null, library_id: libraryId }, "PATCH");
     toast(t("project.rescoped", { name: select.value ? projectName(select.value) : t("project.general") }));
   } catch (err) {
     toast(err.message, true);
   } finally {
     select.disabled = false;
   }
-  await openUnit(id);
+  await openUnit(id, libraryId);
   loadProjects();
   if (state.tab === "experience") loadExperience();
   if (state.tab === "library") loadLibrary();
@@ -1823,10 +2149,13 @@ function fileAsBase64(file) {
 async function learnDocument() {
   const kind = readingKind();
   if (kind === "directory") return learnDirectory();
+  const target = readLibraryTarget($("#rd-lib-target"));
+  if (!target) return;
   const body = {
     kind,
     maintain: $("#rd-maintain").checked,
     project: $("#rd-project").value || null,
+    ...target,
   };
   if (kind === "text") body.text = $("#rd-text").value;
   if (kind === "url") body.url = $("#rd-url").value.trim();
@@ -1849,6 +2178,11 @@ async function learnDocument() {
   if (limit) return offerReadLimit(limit);
   if (!data) return;
   state.reading = data;
+  if (target.new_library) {
+    $("#rd-lib-target").dataset.mode = "existing";
+    if (data.target_library) $("#rd-lib-target").dataset.defaultId = data.target_library.id;
+    await loadLibraries();
+  }
   renderReadingResult();
   refreshStatus();
 }
@@ -1856,12 +2190,15 @@ async function learnDocument() {
 async function learnDirectory() {
   const path = $("#rd-dir").value.trim();
   if (!path) return toast(t("reading.needDir"), true);
+  const target = readLibraryTarget($("#rd-lib-target"));
+  if (!target) return;
   const body = {
     path,
     recursive: $("#rd-recursive").checked,
     skip_existing: $("#rd-skip-existing").checked,
     maintain: $("#rd-maintain").checked,
     project: $("#rd-project").value || null,
+    ...target,
   };
   const bar = $("#rd-progress");
   const fill = bar.querySelector(".bar span");
@@ -1888,6 +2225,11 @@ async function learnDirectory() {
   }, $("#rd-note"));
   if (!data) return;
   state.reading = data;
+  if (target.new_library) {
+    $("#rd-lib-target").dataset.mode = "existing";
+    if (data.target_library) $("#rd-lib-target").dataset.defaultId = data.target_library.id;
+    await loadLibraries();
+  }
   renderReadingResult();
   refreshStatus();
 }
@@ -1911,11 +2253,11 @@ function renderReview(r, { open = false } = {}) {
 }
 
 // One learned unit: the guidance and when it applies are shown; the passages it rests on are folded.
-function renderFormedUnit(u, i) {
+function renderFormedUnit(u, i, libId = null) {
   const evidence = u.evidence || [];
   return h("div", { class: "learned" },
     h("div", { class: "learned-head" }, h("span", { class: "learned-no" }, `${i + 1}.`),
-      tag("state", u.status), tag("form", u.form, "accent"), unitLink(u.id),
+      tag("state", u.status), tag("form", u.form, "accent"), unitLink(u.id, libId),
       u.review ? badge(`${t("reading.reviewScore")} ${fmt(u.review.score, 1)}`, reviewLevel(u.review.score)) : ""),
     h("div", { class: "unit-title" }, u.title),
     h("div", { class: "text" }, u.text),
@@ -1994,8 +2336,11 @@ function renderBatchReadingOutcome(data) {
         : item.skipped
           ? t("reading.batchSkipped")
           : `${item.title || ""} · ${t("reading.passages", { n: item.passages })} · ${t("common.count", { n: item.formed })}`)))));
-  const formed = data.formed.map((u, i) => renderFormedUnit(u, i));
-  const parts = [header, fileRows, h("h4", {}, t("compare.formed")),
+  const libId = data.target_library ? data.target_library.id : null;
+  const formed = data.formed.map((u, i) => renderFormedUnit(u, i, libId));
+  const parts = [
+    data.target_library ? h("div", { class: "sub" }, badge(t("lib.savedTo", { name: data.target_library.name }), "lib-badge")) : "",
+    header, fileRows, h("h4", {}, t("compare.formed")),
     formed.length ? h("div", { class: "learned-list" }, formed) : h("p", { class: "muted" }, t("compare.nothingFormed"))];
   if (data.rejected.length) {
     parts.push(h("details", { class: "folded" },
@@ -2022,8 +2367,11 @@ function renderReadingOutcome(data) {
     h("div", { class: "sub" }, [t("reading.passages", { n: doc.passages }),
       doc.source || "", data.cost ? `${tokens(data.cost)} ${t("meta.tokens")} · ${fmt(data.cost.seconds, 1)} ${t("meta.seconds")}` : ""]
       .filter(Boolean).join(" · ")));
-  const formed = data.formed.map((u, i) => renderFormedUnit(u, i));
-  const parts = [header, h("h4", {}, t("compare.formed")),
+  const libId = data.target_library ? data.target_library.id : null;
+  const formed = data.formed.map((u, i) => renderFormedUnit(u, i, libId));
+  const parts = [
+    data.target_library ? h("div", { class: "sub" }, badge(t("lib.savedTo", { name: data.target_library.name }), "lib-badge")) : "",
+    header, h("h4", {}, t("compare.formed")),
     formed.length ? h("div", { class: "learned-list" }, formed) : h("p", { class: "muted" }, t("compare.nothingFormed"))];
   if (data.rejected.length) {
     parts.push(h("details", { class: "folded" },
@@ -2108,6 +2456,9 @@ function renderSkillCount() {
 async function learnSkills() {
   const picked = (state.skills || []).filter((s) => s.checked);
   if (!picked.length) return toast(t("skills.needSelection"), true);
+  let target = readLibraryTarget($("#sk-lib-target"));
+  if (!target) return;
+  const createdNew = Boolean(target.new_library);
   const options = {
     references: $("#sk-references").checked,
     whole: $("#sk-whole").checked,
@@ -2127,12 +2478,16 @@ async function learnSkills() {
   for (const [i, s] of picked.entries()) {
     note.textContent = t("skills.busy", { i: i + 1, n: picked.length, name: s.name });
     try {
-      const request = { ...options, files: s.files, location: s.location, folder: s.folder };
+      const request = { ...options, ...target, files: s.files, location: s.location, folder: s.folder };
       // Each skill takes an equal part of the bar, split between reading and review.
       const share = (f, stage) => (i + (stage === "review" ? 0.6 + 0.4 * f : 0.6 * f)) / picked.length;
       const data = await withProgress($("#sk-progress"),
         (id) => api("/api/skills/learn", { ...request, progress_id: id }),
         { prefix: `${i + 1}/${picked.length}`, share });
+      // If the first skill created a new library, reuse it for subsequent skills in this batch.
+      if (target.new_library && data.target_library) {
+        target = { library_id: data.target_library.id };
+      }
       state.skillResults.push({ name: s.name, data });
       s.checked = false;
     } catch (err) {
@@ -2143,6 +2498,11 @@ async function learnSkills() {
   note.textContent = "";
   state.skillsRunning = false;
   run.disabled = $("#sk-load").disabled = false;
+  if (createdNew && target.library_id) {
+    $("#sk-lib-target").dataset.mode = "existing";
+    $("#sk-lib-target").dataset.defaultId = target.library_id;
+    await loadLibraries();
+  }
   renderSkills();
   refreshStatus();
 }
@@ -2160,8 +2520,9 @@ const TRAJECTORY_BATCH = 50;
 // The library's stored episodes; selections are kept by id across filtering.
 async function loadTrajectories() {
   const query = new URLSearchParams();
-  for (const [key, id] of [["outcome", "tr-outcome"], ["project", "tr-project"], ["q", "tr-q"]]) {
-    const value = $(`#${id}`).value.trim();
+  for (const [key, id] of [["library_id", "tr-library"], ["outcome", "tr-outcome"], ["project", "tr-project"], ["q", "tr-q"]]) {
+    const el = $(`#${id}`);
+    const value = el ? el.value.trim() : "";
     if (value) query.set(key, value);
   }
   const request = (state.trajectoryRequest || 0) + 1;
@@ -2217,13 +2578,25 @@ async function formTrajectories() {
   const ids = pickedTrajectories().map((x) => x.id);
   if (!ids.length) return toast(t("formation.needSelection"), true);
   if (ids.length > TRAJECTORY_BATCH) return toast(t("formation.tooMany", { n: TRAJECTORY_BATCH }), true);
+  const target = readLibraryTarget($("#tr-lib-target"));
+  if (!target) return;
   // The list is oldest-last; form in the order the episodes happened.
-  const body = { ids: ids.reverse(), maintain: $("#tr-maintain").checked };
+  const body = {
+    ids: ids.reverse(),
+    source_library_id: $("#tr-library")?.value || null,
+    maintain: $("#tr-maintain").checked,
+    ...target,
+  };
   const data = await withProgress($("#tr-progress"), (id) =>
     busy($("#tr-run"), () => api("/api/trajectories/form", { ...body, progress_id: id }), $("#tr-note")));
   if (!data) return;
   state.formation = data;
   state.picked.clear();
+  if (target.new_library) {
+    $("#tr-lib-target").dataset.mode = "existing";
+    if (data.target_library) $("#tr-lib-target").dataset.defaultId = data.target_library.id;
+    await loadLibraries();
+  }
   renderFormationResult();
   loadTrajectories();
   refreshStatus();
@@ -2241,7 +2614,10 @@ function renderFormationResult() {
 async function runSearch() {
   const query = $("#rt-query").value.trim();
   if (!query) return $("#rt-query").focus();
-  const data = await busy($("#rt-run"), () => api("/api/search", { query, project: $("#rt-project").value || null }));
+  const library_ids = selectedLibraryIds("retrieval");
+  const data = await busy($("#rt-run"), () => api("/api/search", {
+    query, project: $("#rt-project").value || null, library_ids,
+  }));
   if (!data) return;
   state.search = data;
   renderSearch();
@@ -2257,13 +2633,13 @@ function renderSearch() {
         d.candidates.map((c, i) => h("tr", {
           class: "clickable",
           tabindex: "0",
-          onclick: () => openUnit(c.id),
-          onkeydown: (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); openUnit(c.id); } },
+          onclick: () => openUnit(c.id, c.library_id),
+          onkeydown: (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); openUnit(c.id, c.library_id); } },
         },
           h("td", { class: "num" }, i + 1),
           h("td", {}, badge(label("retrieval", outcomeKey(c.outcome)), c.outcome === "selected" ? "selected" : c.outcome === "excluded" ? "excluded" : "")),
           h("td", { class: "num" }, fmt(c.score, 4)), h("td", {}, c.source),
-          h("td", { class: "text" }, h("div", { class: "unit-title" }, c.title), short(c.text),
+          h("td", { class: "text" }, h("div", { class: "unit-title" }, libBadge(c.library_id, c.library_name), " ", c.title), short(c.text),
             h("div", { class: "sub muted" }, short(c.when, 100))),
           h("td", { class: "muted" }, c.why || "")))) : h("p", { class: "muted" }, t("retrieval.none"))),
     h("div", { class: "card" }, h("h3", {}, t("retrieval.decision")),
@@ -2313,8 +2689,9 @@ async function runEval() {
   }).filter((x) => x.task);
   if (!tasks.length) return $("#ev-tasks").focus();
   const repeats = Number($("#ev-repeats").value) || 1;
+  const library_ids = selectedLibraryIds("eval");
   const button = $("#ev-run");
-  const job = await busy(button, () => api("/api/eval", { tasks, repeats }));
+  const job = await busy(button, () => api("/api/eval", { tasks, repeats, library_ids }));
   if (!job) return;
   await pollEvalJob(job);
 }
@@ -2450,6 +2827,7 @@ function renderSettings() {
     ...recent.map((r) => h("button", { class: "chip mono", type: "button", title: r,
       onclick: () => { $("#st-db").value = r; markDirty(); } }, r.split(/[\\/]/).pop())));
   renderKeyState();
+  renderSettingsLibraries();
 }
 
 function renderKeyState() {
@@ -2552,6 +2930,7 @@ async function saveSettings(reindex) {
     $("#drawer").classList.add("hidden"); $("#drawer-scrim").classList.add("hidden");
     loadProjects();
     loadSessions();
+    loadLibraries();
     refreshStatus();
   } catch (err) {
     if (err.code === "embedder_mismatch") {
@@ -2690,6 +3069,7 @@ function rerender() {
   renderPageTitle();
   renderSuggestions();
   fillProjectSelects();
+  syncLibraryUI();
   renderHistory();
   state.turns.forEach((turn) => { applyI18n(turn.el); renderTurn(turn); });
   renderLibrary();
@@ -2739,7 +3119,7 @@ function init() {
   contrast.checked = localStorage.getItem(CONTRAST_KEY) !== "off";
   contrast.addEventListener("change", () => localStorage.setItem(CONTRAST_KEY, contrast.checked ? "on" : "off"));
   const debouncedLibrary = debounce(() => loadLibrary(), 300);
-  for (const id of ["lib-status", "lib-form", "lib-project"]) $(`#${id}`).addEventListener("change", () => loadLibrary());
+  for (const id of ["lib-library", "lib-status", "lib-form", "lib-project"]) $(`#${id}`).addEventListener("change", () => { loadLibrary(); if (id === "lib-library") refreshStatus(); });
   for (const id of ["lib-family", "lib-q"]) {
     $(`#${id}`).addEventListener("input", debouncedLibrary);
     $(`#${id}`).addEventListener("keydown", (e) => e.key === "Enter" && loadLibrary());
@@ -2747,11 +3127,32 @@ function init() {
   $("#lib-refresh").addEventListener("click", () => loadLibrary());
   $("#lib-more").addEventListener("click", () => loadLibrary(true));
   $("#lib-admit").addEventListener("click", admitCandidatesBatch);
+  $("#xp-library").addEventListener("change", () => { loadExperience(); refreshStatus(); });
   $("#xp-project").addEventListener("change", loadExperience);
   $("#xp-refresh").addEventListener("click", loadExperience);
   $("#q-review").addEventListener("click", reviewExperience);
   $("#q-refresh").addEventListener("click", loadQuality);
+  $("#q-library").addEventListener("change", loadQuality);
   $("#q-project").addEventListener("change", loadQuality);
+  for (const [btnSel, menuSel] of [["#cmp-libs-btn", "#cmp-libs-menu"], ["#rt-libs-btn", "#rt-libs-menu"], ["#ev-libs-btn", "#ev-libs-menu"]]) {
+    const btn = $(btnSel);
+    const menu = $(menuSel);
+    if (btn && menu) {
+      btn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        const opening = menu.classList.contains("hidden");
+        document.querySelectorAll(".lib-pick-menu").forEach((m) => m.classList.add("hidden"));
+        menu.classList.toggle("hidden", !opening);
+        btn.setAttribute("aria-expanded", String(opening));
+      });
+      menu.addEventListener("click", (e) => e.stopPropagation());
+    }
+  }
+  document.addEventListener("click", () => {
+    document.querySelectorAll(".lib-pick-menu").forEach((m) => m.classList.add("hidden"));
+    document.querySelectorAll(".lib-pick-btn").forEach((b) => b.setAttribute("aria-expanded", "false"));
+  });
+  $("#st-lib-add").addEventListener("click", addRegisteredLibrary);
   $("#drawer-close").addEventListener("click", closeDrawer);
   $("#drawer-scrim").addEventListener("click", closeDrawer);
   document.addEventListener("keydown", (e) => {
@@ -2760,7 +3161,7 @@ function init() {
     closeSidebar();
   });
   state.picked = new Set();
-  for (const id of ["tr-outcome", "tr-project"]) $(`#${id}`).addEventListener("change", loadTrajectories);
+  for (const id of ["tr-library", "tr-outcome", "tr-project"]) $(`#${id}`).addEventListener("change", () => { if (id === "tr-library") state.picked.clear(); loadTrajectories(); });
   $("#tr-q").addEventListener("input", debounce(loadTrajectories));
   $("#tr-refresh").addEventListener("click", loadTrajectories);
   $("#tr-unformed").addEventListener("change", renderTrajectories);
@@ -2810,6 +3211,7 @@ function init() {
   rerender();
   showTab(state.tab);
   refreshStatus();
+  loadLibraries();
   loadProjects();
   loadSessions();
   resumeEvalIfRunning();

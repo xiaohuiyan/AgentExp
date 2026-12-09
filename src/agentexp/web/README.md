@@ -98,6 +98,21 @@ to resize it between 200 and 480 px; the width is kept, and a double-click reset
 dark follow the system; below 900 px the sidebar becomes a drawer. The page and its static
 files are served with `Cache-Control: no-cache`, so an upgrade shows on the next reload.
 
+- **Multiple experience libraries.** You can register multiple independent SQLite `.db` files
+  (in *Settings* or inline when acquiring experience). Projects remain orthogonal to libraries:
+  projects organize sessions and soft-rank scope, while experience libraries provide hard
+  isolation.
+  - **Consulting (Compare & Retrieval):** pick one or more experience libraries in the composer
+    or retrieval debugger. Each selected library runs its own retriever; candidates are merged
+    (normalized by retrieval modality) into one unified selection pass, tagged with their source
+    library, and outcome/applied stats are recorded back to each source library.
+  - **Acquisition:** *Learn* (on a comparison turn), *Learn from materials* (single or directory
+    batch), *Distill from trajectories*, and *Distill from skills* all let you choose an existing
+    library or create a new `.db` library inline.
+  - **Maintenance & browsing:** *Experience overview*, *All units*, *Quality assessment*, and all
+    maintenance pages (*Deduplication*, *Conflict detection*, *Refinement*, *Merge*, *Retirement*,
+    *Distillation*) have a library selector so each library is inspected and maintained on its own.
+
 ### Projects and sessions
 
 Sessions are organized by project, as in Codex or Claude Code. A project is a name with an
@@ -337,7 +352,9 @@ The page uses only these JSON endpoints. Interactive docs are at `/api/docs`.
 
 | Method | Path | Purpose |
 |---|---|---|
-| GET | `/api/status` | provider, model, embedder, web search, mechanism id, counts, cost |
+| GET / POST | `/api/libraries` | list registered experience libraries with counts / create or attach a `.db` library |
+| PATCH / DELETE | `/api/libraries/{id}` | rename, edit description, or set default / unregister a library from the workspace |
+| GET | `/api/status` | provider, model, embedder, web search, mechanism id, counts, cost, and registered libraries (`library_id`) |
 | POST | `/api/seed` | load the example trajectories and admit what forms |
 | POST | `/api/compare` | run one shared web search and answer a task with web search only (`left`) vs. experience + web search (`right`), as a turn of a session (`session_id`, or a new one in `project`); `staged` searches by decision points and checks the right-hand answer |
 | POST | `/api/judge` | record a manual or model verdict for `left` or `right` |

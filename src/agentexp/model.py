@@ -601,6 +601,8 @@ class Session(_Record):
 
     id: str = Field(default_factory=lambda: new_id("sess"))
     project: str | None = None
+    libraries: list[str] = Field(default_factory=list)
+    """Selected experience library ids for consultation; empty uses the default library."""
     title: str = ""
     turns: list[dict[str, Any]] = Field(default_factory=list)
     created_at: datetime = Field(default_factory=utcnow)

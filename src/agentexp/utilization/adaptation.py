@@ -49,6 +49,10 @@ class GuidanceItem(BaseModel):
     display. It is not rendered to the agent: ``basis`` is."""
     basis: str | None = None
     """What the guidance rests on when that limits how far it carries (``evidence_basis``)."""
+    library_id: str | None = None
+    """Source experience library id when consulting across multiple libraries."""
+    library_name: str | None = None
+    """Display name of the source experience library, if known."""
 
 
 class StrategyStep(BaseModel):
@@ -218,6 +222,8 @@ def _item(selected: Selected) -> GuidanceItem:
         condensed=selected.condensed,
         origin_title=_document_title(unit),
         basis=evidence_basis(unit),
+        library_id=selected.library_id,
+        library_name=selected.library_name,
     )
 
 

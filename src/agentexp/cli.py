@@ -850,7 +850,12 @@ def ui(
         reading_max_units=base.reading_max_units,
         reading_max_windows=base.reading_max_windows,
         recent=base.recent,
-    ).opened()
+        libraries=base.libraries,
+        default_library=base.default_library,
+    )
+    if db:
+        settings = settings.with_db_selected(db)
+    settings = settings.opened()
     if host not in ("127.0.0.1", "localhost", "::1"):
         typer.echo(
             f"warning: serving on {host}; the UI has no authentication and can spend your "

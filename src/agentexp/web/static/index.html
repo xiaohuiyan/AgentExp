@@ -112,6 +112,10 @@
         <div class="composer" id="composer">
           <textarea id="cmp-task" rows="1" data-i18n-placeholder="compare.taskHint"></textarea>
           <div class="composer-bar">
+            <div class="lib-picker" id="cmp-libs-wrap" data-lib-picker="compare">
+              <button type="button" class="chip-btn lib-pick-btn" id="cmp-libs-btn" aria-expanded="false"></button>
+              <div class="lib-pick-menu hidden" id="cmp-libs-menu"></div>
+            </div>
             <label class="chip-btn project-pick" data-i18n-title="project.pickHint"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg><select id="cmp-project" data-project-select="none"></select></label>
             <label class="chip-btn staged-pick" data-i18n-title="compare.stagedHint"><input type="checkbox" id="cmp-staged"><span data-i18n="compare.staged"></span></label>
             <label class="chip-btn staged-pick" data-i18n-title="compare.contrastHint"><input type="checkbox" id="cmp-contrast" checked><span data-i18n="compare.contrastToggle"></span></label>
@@ -152,6 +156,7 @@
           <label class="check"><input type="checkbox" id="rd-skip-existing"> <span data-i18n="reading.skipExisting"></span></label>
         </div>
       </div>
+      <div class="lib-target" id="rd-lib-target" data-library-target="rd"></div>
       <label class="field narrow"><span data-i18n="common.project"></span>
         <select id="rd-project" data-project-select="general"></select></label>
       <div class="actions">
@@ -195,6 +200,7 @@
           <input id="sk-filter" data-i18n-placeholder="skills.filter">
         </div>
         <div id="sk-list" class="sk-list"></div>
+        <div class="lib-target" id="sk-lib-target" data-library-target="sk"></div>
         <div class="grid3">
           <label class="field"><span data-i18n="common.project"></span>
             <select id="sk-project" data-project-select="general"></select></label>
@@ -216,6 +222,7 @@
 
     <section id="tab-experience" class="view page hidden">
     <div class="xp-toolbar">
+      <select id="xp-library" data-library-select></select>
       <select id="xp-project" data-project-select="filter"></select>
       <button id="xp-refresh" data-i18n="common.refresh"></button>
     </div>
@@ -225,6 +232,7 @@
 
     <section id="tab-library" class="view page hidden">
     <div class="card filters">
+      <select id="lib-library" data-library-select></select>
       <select id="lib-status">
         <option value="" data-i18n="library.allStatus"></option>
         <option value="admitted" data-i18n="state.admitted"></option><option value="candidate" data-i18n="state.candidate"></option>
@@ -253,6 +261,7 @@
         <h3 data-i18n="formation.title"></h3>
         <p class="muted" data-i18n="formation.hint"></p>
         <div class="filters">
+          <select id="tr-library" data-library-select></select>
           <label class="check"><input type="checkbox" id="tr-unformed" checked> <span data-i18n="formation.unformed"></span></label>
           <select id="tr-outcome">
             <option value="" data-i18n="formation.allOutcomes"></option>
@@ -267,6 +276,7 @@
           <label class="check"><input type="checkbox" id="tr-all"> <span id="tr-count"></span></label>
         </div>
         <div id="tr-list" class="sk-list"></div>
+        <div class="lib-target" id="tr-lib-target" data-library-target="tr"></div>
         <div class="actions">
           <label class="check"><input type="checkbox" id="tr-maintain" checked> <span data-i18n="formation.admit"></span></label>
           <span class="muted" id="tr-note" data-busy="common.working"></span>
@@ -281,8 +291,14 @@
     <div class="card">
       <label class="field"><span data-i18n="retrieval.query"></span>
         <textarea id="rt-query" rows="2" data-i18n-placeholder="retrieval.queryHint"></textarea></label>
-      <label class="field narrow"><span data-i18n="common.project"></span>
-        <select id="rt-project" data-project-select="none"></select></label>
+      <div class="filters">
+        <div class="lib-picker" id="rt-libs-wrap" data-lib-picker="retrieval">
+          <button type="button" class="chip-btn lib-pick-btn" id="rt-libs-btn" aria-expanded="false"></button>
+          <div class="lib-pick-menu hidden" id="rt-libs-menu"></div>
+        </div>
+        <label class="field narrow"><span data-i18n="common.project"></span>
+          <select id="rt-project" data-project-select="none"></select></label>
+      </div>
       <div class="actions">
         <span class="muted" data-i18n="retrieval.hint"></span>
         <button id="rt-run" class="primary" data-i18n="retrieval.run"></button>
@@ -305,6 +321,10 @@
 训练多语言检索向量模型时，用常规的查询-段落对比学习，低资源语言的跨语言检索一直提不上去，硬加数据又会把原本很好的英语检索拉跨。训练损失和数据配比怎么调整？ || 应提出在常规查询-段落对比训练外引入反向训练方案，以英语段落作桥梁加强目标语言与英语对齐，且训练集各语言采用等量不重叠样本并以 nDCG@10 评测。
 用 CLIP 做工业品零样本/少样本异常检测，发现“正常”和“异常”提示词的文本向量离得太近，导致异常得分拉不开。不想重新训练模型，怎么在不重训的前提下锐化判定边界？ || 应提出免训练地基于正常与异常样本的文本和视觉差异构造差异向量，直接编辑 CLIP 文本嵌入以拉开语义边界（即插即用），并提及依赖反义词表或文本/视觉差异方向一致假设的局限。</textarea></label>
       <div class="actions">
+        <div class="lib-picker" id="ev-libs-wrap" data-lib-picker="eval">
+          <button type="button" class="chip-btn lib-pick-btn" id="ev-libs-btn" aria-expanded="false"></button>
+          <div class="lib-pick-menu hidden" id="ev-libs-menu"></div>
+        </div>
         <label class="field inline"><span data-i18n="eval.repeats"></span>
           <input id="ev-repeats" type="number" min="1" max="5" value="1"></label>
         <span class="muted" data-i18n="eval.hint"></span>
@@ -316,6 +336,7 @@
   </section>
     <section id="tab-quality" class="view page hidden">
     <div class="card filters q-actions">
+      <select id="q-library" data-library-select></select>
       <select id="q-project" data-project-select="filter"></select>
       <label class="check"><input type="checkbox" id="q-redo"> <span data-i18n="xp.reviewRedo"></span></label>
       <span class="muted" id="q-review-note" data-busy="xp.reviewBusy"></span>
@@ -340,6 +361,7 @@
       <div class="card">
         <p class="muted" data-i18n="maint.dedup.hint"></p>
         <div class="filters maint-controls">
+          <select id="dd-library" data-library-select></select>
           <label class="field inline"><span data-i18n="maint.dedup.threshold"></span>
             <input id="dd-threshold" type="number" min="0.3" max="1" step="0.05" value="0.85"></label>
           <select id="dd-project" data-project-select="filter"></select>
@@ -356,6 +378,7 @@
       <div class="card">
         <p class="muted" data-i18n="maint.conflicts.hint"></p>
         <div class="filters maint-controls">
+          <select id="cf-library" data-library-select></select>
           <select id="cf-project" data-project-select="filter"></select>
           <label class="check"><input type="checkbox" id="cf-llm"> <span data-i18n="maint.conflicts.useLlm"></span></label>
           <label class="field inline"><span data-i18n="maint.conflicts.maxGroups"></span>
@@ -377,6 +400,7 @@
         </div>
         <div id="rf-panel-unit">
           <div class="filters maint-controls">
+            <select id="rf-library" data-library-select></select>
             <select id="rf-project" data-project-select="filter"></select>
             <input id="rf-q" data-i18n-placeholder="library.search">
             <button id="rf-refresh" data-i18n="common.refresh"></button>
@@ -387,6 +411,7 @@
         <div id="rf-panel-auto" class="hidden">
           <p class="muted" data-i18n="maint.refine.autoHint"></p>
           <div class="actions">
+            <select id="rf-auto-library" data-library-select></select>
             <span class="muted" id="rf-auto-note"></span>
             <button id="rf-auto-preview" data-i18n="maint.refine.autoPreview"></button>
             <button id="rf-auto-apply" class="primary" data-i18n="maint.refine.autoApply"></button>
@@ -401,6 +426,7 @@
       <div class="card">
         <p class="muted" data-i18n="maint.merge.hint"></p>
         <div class="filters maint-controls">
+          <select id="mg-library" data-library-select></select>
           <select id="mg-project" data-project-select="filter"></select>
           <input id="mg-q" data-i18n-placeholder="library.search">
           <button id="mg-refresh" data-i18n="common.refresh"></button>
@@ -427,6 +453,7 @@
       <div class="card">
         <p class="muted" data-i18n="maint.retire.hint"></p>
         <div class="filters maint-controls">
+          <select id="rtm-library" data-library-select></select>
           <label class="field inline"><span data-i18n="maint.retire.below"></span>
             <input id="rtm-below" type="number" min="0" max="1" step="0.05" value="0.3"></label>
           <label class="field inline"><span data-i18n="maint.retire.minObs"></span>
@@ -444,6 +471,7 @@
       <div class="card">
         <p class="muted" data-i18n="maint.distill.hint"></p>
         <div class="filters maint-controls">
+          <select id="ds-library" data-library-select></select>
           <select id="ds-project" data-project-select="filter"></select>
           <button id="ds-refresh" data-i18n="common.refresh"></button>
         </div>
@@ -493,6 +521,18 @@
           <div class="setting-row">
             <div class="setting-label"><span data-i18n="settings.adapter"></span><small data-i18n="settings.adapterHint"></small></div>
             <div class="setting-control"><select id="st-adapter"></select></div>
+          </div>
+          <div class="setting-row">
+            <div class="setting-label"><span data-i18n="lib.manageTitle"></span><small data-i18n="lib.manageHint"></small></div>
+            <div class="setting-control">
+              <div id="st-libraries-list" class="lib-manage-list"></div>
+              <div class="lib-add-form">
+                <input id="st-lib-name" data-i18n-placeholder="lib.newNamePlaceholder">
+                <input id="st-lib-path" class="mono" data-i18n-placeholder="lib.newPathPlaceholder">
+                <button type="button" id="st-lib-add" class="small primary" data-i18n="lib.addBtn"></button>
+              </div>
+              <div class="setting-note" id="st-lib-note"></div>
+            </div>
           </div>
         </div>
 
@@ -675,6 +715,7 @@
             <label class="check"><input type="checkbox" data-learn-admit> <span data-i18n="formation.admit"></span></label>
             <button class="primary small" data-learn-btn data-i18n="compare.learnRun"></button>
           </div>
+          <div class="lib-target compact" data-learn-target></div>
           <p class="hint" data-i18n="compare.learnHint"></p>
           <p class="hint hidden" data-admit-note data-i18n="compare.modelOnly"></p>
           <div class="warn hidden" data-conflict data-i18n="compare.conflict"></div>

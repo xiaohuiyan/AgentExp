@@ -817,3 +817,26 @@ knowledge the library never saw. An agent may use both, but they stay apart:
   stops the comparison before calling the model or recording usage, never falling back to
   unsearched answers.
 
+
+## 15. Multiple experience libraries
+
+A workspace may hold multiple physical SQLite experience libraries (`agentexp.multi.LibraryManager`,
+configured as `libraries` + `default_library` in `settings.yaml`). Experience libraries are
+orthogonal to `Project`: projects group sessions and apply soft scope ranking, whereas experience
+libraries enforce hard asset isolation.
+
+- **Federated consultation.** Consulting one or more libraries runs each library's `Retriever`
+  against its own index and embedder, normalizes `raw_score` by retrieval modality weight
+  (`1.75` for hybrid lexical+vector vs. `1.0` for lexical-only), merges the candidate pool, and
+  runs one unified `Selector` (via `FederatedStoreView` routing per-unit metadata, relations, and
+  trajectories to the owning store) and `Adapter`. Source library provenance (`library_id`,
+  `library_name`) is carried on `Candidate`, `Selected`, and `GuidanceItem` for inspection and UI
+  display, while `SituatedGuidance.render()` continues to omit internal ids.
+- **Per-library attribution.** Each consulted library records its own `UsageEvent` containing only
+  the units belonging to it, and `record_outcome_multi` writes outcomes and applied sets back to
+  each library independently, preserving invariant 2.
+- **Targeted acquisition and maintenance.** Acquisition flows (comparison *Learn*, documents,
+  batch directories, skills, trajectories) target either an existing registered library or create
+  and register a new SQLite library inline. Maintenance operations (admission, deduplication,
+  conflict detection, refinement, merging, retirement, region distillation) operate strictly within
+  the selected library.
