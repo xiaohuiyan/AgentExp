@@ -502,6 +502,19 @@ async function addRegisteredLibrary() {
   refreshStatus();
 }
 
+async function scanLibraryDirectory() {
+  const note = $("#st-lib-note");
+  const res = await busy($("#st-lib-scan"), () => api("/api/libraries/scan", {}), note);
+  if (!res) return;
+  const count = (res.added || []).length;
+  const msg = count ? t("lib.scanFound", { count }) : t("lib.scanNone");
+  toast(msg);
+  if (note) note.textContent = msg;
+  await loadLibraries();
+  await loadSettings();
+  refreshStatus();
+}
+
 async function setDefaultLibrary(lib) {
   try {
     await api(`/api/libraries/${encodeURIComponent(lib.id)}`, { is_default: true }, "PATCH");
@@ -2780,6 +2793,7 @@ function fillSettings() {
   state.llmProvider = s.llm_provider;
   $("#st-emb-model").value = s.embedder_model;
   $("#st-emb-url").value = s.embedder_base_url;
+  $("#st-library-dir").value = s.library_dir || "library";
   $("#st-db").value = s.db;
   $("#st-judge").checked = s.judge_support;
   $("#st-judge-selection").checked = s.judge_selection;
@@ -2817,6 +2831,14 @@ function renderSettings() {
   $("#st-readonly").classList.toggle("hidden", editable);
   document.querySelectorAll("#tab-settings input, #tab-settings select, #st-save, #st-reset, #st-reindex-btn")
     .forEach((el) => { el.disabled = !editable; });
+  $("#st-library-dir-state").replaceChildren(
+    ...(data.library_dir_resolved
+      ? [
+          h("span", { class: "mono" }, data.library_dir_resolved),
+          " · ",
+          data.library_dir_exists ? t("settings.dirExists") : t("settings.dirNew"),
+        ]
+      : []));
   $("#st-db-state").replaceChildren(
     h("span", { class: "mono" }, data.db_resolved),
     " · ",
@@ -2872,6 +2894,7 @@ function settingsBody(reindex = false) {
   return {
     settings: {
       ...data.settings,
+      library_dir: $("#st-library-dir").value.trim() || "library",
       db: $("#st-db").value.trim(),
       llm_provider: $("#st-llm-provider").value,
       llm_model: $("#st-llm-model").value.trim(),
@@ -3153,6 +3176,7 @@ function init() {
     document.querySelectorAll(".lib-pick-btn").forEach((b) => b.setAttribute("aria-expanded", "false"));
   });
   $("#st-lib-add").addEventListener("click", addRegisteredLibrary);
+  $("#st-lib-scan").addEventListener("click", scanLibraryDirectory);
   $("#drawer-close").addEventListener("click", closeDrawer);
   $("#drawer-scrim").addEventListener("click", closeDrawer);
   document.addEventListener("keydown", (e) => {

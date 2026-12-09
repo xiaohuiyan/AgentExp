@@ -12,6 +12,7 @@ build/
 *.db-journal
 *.db-wal
 *.db-shm
+library/*.db*
 .env
 .env.*.tmp
 settings.yaml

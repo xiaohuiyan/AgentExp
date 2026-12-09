@@ -164,6 +164,25 @@ def new_library_id(name: str, existing: set[str]) -> str:
             return candidate
 
 
+def _display_path(path: Path) -> str:
+    """Format ``path`` relative to cwd in POSIX style when possible, else POSIX absolute."""
+    try:
+        return path.resolve().relative_to(Path.cwd().resolve()).as_posix()
+    except ValueError:
+        return path.as_posix()
+
+
+def discover_library_files(directory: str | Path) -> list[Path]:
+    """Return all ``*.db`` files directly inside ``directory``, sorted by filename."""
+    root = Path(directory).expanduser()
+    if not root.is_dir():
+        return []
+    return sorted(
+        (p for p in root.iterdir() if p.is_file() and p.suffix.lower() == ".db"),
+        key=lambda p: p.name.casefold(),
+    )
+
+
 def suggest_db_path(name: str, base_dir: Path, existing_paths: set[str]) -> str:
     """Suggest a Windows/POSIX-safe ``.db`` path under ``base_dir`` that does not collide."""
     raw = _SLUG_RE.sub("_", name.strip()).strip("_.")
@@ -254,6 +273,7 @@ class LibraryManager:
         if any(c.name == clean_name for c in self._configs.values()):
             raise ValueError(f"a library named {clean_name!r} already exists")
         existing_paths = {c.path for c in self._configs.values()}
+        auto_anchor: Path | None = None
         if path and path.strip():
             db_path = path.strip()
         else:
@@ -264,12 +284,15 @@ class LibraryManager:
                     anchor = Path(default_path).expanduser().resolve().parent
                 else:
                     anchor = Path.cwd()
+            auto_anchor = anchor
             db_path = (
                 ":memory:"
                 if self.default_config.path == ":memory:" and self._opener is None
                 else suggest_db_path(clean_name, anchor, existing_paths)
             )
         if db_path != ":memory:":
+            if auto_anchor is not None:
+                auto_anchor.mkdir(parents=True, exist_ok=True)
             norm_new = str(Path(db_path).expanduser().resolve()).casefold()
             for existing in self._configs.values():
                 if existing.path != ":memory:":
@@ -290,6 +313,43 @@ class LibraryManager:
         self._configs[lib_id] = cfg
         self._libraries[lib_id] = library
         return cfg, library
+
+    def discover_from_directory(self, directory: str | Path | None) -> list[LibraryConfig]:
+        """Discover unregistered ``*.db`` files in ``directory`` and add them as candidates."""
+        if not directory or not str(directory).strip():
+            return []
+        files = discover_library_files(directory)
+        if not files:
+            return []
+        existing_paths: set[str] = set()
+        for cfg in self._configs.values():
+            if cfg.path != ":memory:":
+                with suppress(OSError):
+                    existing_paths.add(str(Path(cfg.path).expanduser().resolve()).casefold())
+        existing_ids = set(self._configs)
+        existing_names = {c.name for c in self._configs.values()}
+        added: list[LibraryConfig] = []
+        for file in files:
+            try:
+                norm = str(file.resolve()).casefold()
+            except OSError:
+                continue
+            if norm in existing_paths:
+                continue
+            base_name = file.stem.strip() or "library"
+            name = base_name
+            idx = 2
+            while name in existing_names:
+                name = f"{base_name} ({idx})"
+                idx += 1
+            lib_id = new_library_id(name, existing_ids)
+            cfg = LibraryConfig(id=lib_id, name=name, path=_display_path(file))
+            self._configs[lib_id] = cfg
+            existing_paths.add(norm)
+            existing_ids.add(lib_id)
+            existing_names.add(name)
+            added.append(cfg)
+        return added
 
     def update(
         self,
