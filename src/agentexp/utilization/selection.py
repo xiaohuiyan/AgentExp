@@ -7,6 +7,7 @@ from __future__ import annotations
 import json
 import re
 from collections.abc import Sequence
+from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Literal
 
 from pydantic import BaseModel, ConfigDict
@@ -166,6 +167,7 @@ class Selector:
         scope_weights: tuple[float, float, float] = SCOPE_WEIGHTS,
         min_relevance: float = 0.0,
         reasoning_units: int | None = 1,
+        recency_weight: float = 0.01,
     ) -> None:
         """``min_relevance`` is a floor on ``Candidate.relevance`` for units found by
         matching (units reached through a relation are exempt). Ranking only compares the
@@ -184,7 +186,14 @@ class Selector:
         reasoning is the longest part of a unit and usually restates its directive, so in
         full it costs the room of the next unit, which on a task spanning several situations
         is often the one for another of them (see experiments/openended). A unit that does
-        not fit in full is condensed before it is skipped either way."""
+        not fit in full is condensed before it is skipped either way.
+
+        ``recency_weight`` adds to the ranking score in proportion to how recent a unit is
+        among the candidates (``unit_time``: the oldest gets 0, the newest the full weight),
+        so that among otherwise equal units the newer one ranks first. Small by default: it
+        breaks near-ties, not real differences in relevance, reliability, or gain. Time is
+        compared by day: units of the same day count as equally new. Exact ties go to the
+        newer unit regardless; 0 turns the term off."""
         self.store = store
         self.checker = checker or ApplicabilityChecker()
         self.max_units = max_units
@@ -196,6 +205,7 @@ class Selector:
         self.explore_every = explore_every
         self.deliver_reasoning = deliver_reasoning
         self.min_relevance = min_relevance
+        self.recency_weight = recency_weight
         self.scope_weights = scope_weights
         """Scales a unit's score by its project relative to ``context.project`` (see
         ``scope_weight``): scope ranks, it never excludes."""
@@ -213,6 +223,7 @@ class Selector:
         top = max(_match_score(c) for c in candidates) or 1.0
         w_rel, w_reliability, w_utility = self.weights
         explored = self._explore_turn()
+        recency = _recency(candidates)
         for c in candidates:
             if c.source == "match" and c.relevance < self.min_relevance:
                 excluded.append(
@@ -220,13 +231,19 @@ class Selector:
                 )
                 continue
             item = self._assess(
-                c, context, top, w_rel, w_reliability, 0.0 if explored else w_utility
+                c,
+                context,
+                top,
+                w_rel,
+                w_reliability,
+                0.0 if explored else w_utility,
+                recency=recency.get(c.unit.id, 0.0),
             )
             if isinstance(item, str):
                 excluded.append((c.unit.id, item))
             else:
                 viable.append(item)
-        viable.sort(key=lambda s: s.score, reverse=True)
+        viable.sort(key=lambda s: (s.score, _day(s.unit)), reverse=True)
 
         chosen: list[Selected] = []
         conflicts: list[tuple[str, str]] = []
@@ -369,7 +386,11 @@ class Selector:
         w_rel: float,
         w_reliability: float,
         w_utility: float,
+        *,
+        recency: float = 0.0,
     ) -> Selected | str:
+        """``recency`` is the unit's place in the candidates' time range, 0 (oldest) to 1
+        (newest); it adds ``recency_weight`` times that to the score."""
         checks = self.checker.check(c.unit, context)
         for check in checks:
             if check.status == "contradicted" and check.condition.essential:
@@ -379,6 +400,7 @@ class Selector:
         u = gain_weight(self.store, c.unit.id, context.executor)
         raw = _match_score(c)
         score = w_rel * (raw / top) + w_reliability * c.unit.reliability.mean + w_utility * u
+        score += self.recency_weight * recency
         score *= scope_weight(c.unit, context.project, self.scope_weights)
         return Selected(
             unit=c.unit,
@@ -499,6 +521,36 @@ class Selector:
             group[index] = current.model_copy(update={"requires": needed})
             index += 1
         return group, None
+
+
+def unit_time(unit: ExperienceUnit) -> datetime:
+    """When a unit's experience dates from: the publication time of the source it was learned
+    from (``source_time``, the start of the stated year or month), else when it was formed
+    here (``created_at``)."""
+    if unit.source_time:
+        parts = [int(p) for p in unit.source_time.split("-")]
+        parts += [1] * (3 - len(parts))
+        return datetime(parts[0], parts[1], parts[2], tzinfo=UTC)
+    t = unit.created_at
+    return t if t.tzinfo is not None else t.replace(tzinfo=UTC)
+
+
+def _day(unit: ExperienceUnit) -> int:
+    """The day a unit dates from (``unit_time``), as an ordinal: recency is compared by day,
+    so units formed moments apart count as equally new."""
+    return unit_time(unit).date().toordinal()
+
+
+def _recency(candidates: Sequence[Candidate]) -> dict[str, float]:
+    """Each candidate's day scaled linearly over the pool's range: 0 for the oldest, 1 for
+    the newest; empty when all date from the same day."""
+    days = {c.unit.id: _day(c.unit) for c in candidates}
+    if not days:
+        return {}
+    lo, hi = min(days.values()), max(days.values())
+    if hi <= lo:
+        return {}
+    return {uid: (d - lo) / (hi - lo) for uid, d in days.items()}
 
 
 def _match_score(c: Candidate) -> float:

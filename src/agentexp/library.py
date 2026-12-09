@@ -9,7 +9,7 @@ lib.record_outcome(g.usage_id, outcome="success", applied=[...])
 
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import nullcontext, suppress
 from dataclasses import dataclass, field
@@ -39,6 +39,7 @@ from agentexp.io.documents import (
     discover_documents,
     document_info,
     is_reading,
+    published_from_name,
     read_file,
     to_trajectory,
 )
@@ -67,6 +68,7 @@ from agentexp.model import (
     Trajectory,
     UsageEvent,
     new_id,
+    parse_source_time,
 )
 from agentexp.organization import index_unit
 from agentexp.store.base import GraphStore
@@ -791,6 +793,67 @@ class ExperienceLibrary:
             operation="rescope",
             reason=reason or f"scoped to {project or 'general'}",
         )
+
+    def backfill_source_times(
+        self, *, venues: Mapping[str, str] | None = None, dry_run: bool = False
+    ) -> list[tuple[str, str]]:
+        """Set ``source_time`` on units learned from a document before it was recorded: the
+        publication time the reading trajectory holds, else one a paper id (arXiv, ACL
+        Anthology) in the document's source path, URL or title implies. No model is asked and
+        nothing is guessed: a unit whose document gives no time keeps none.
+
+        ``venues`` maps a fragment of a source path, URL or title (case ignored) to the time
+        its documents are dated by, such as ``{"ACL26": "2026-01-05"}`` for papers kept under
+        ``papers/ACL26/``: a person's statement about a collection, so it is applied whatever
+        the unit holds, and the first fragment found wins. Without a matching venue, only a
+        unit with no ``source_time`` is set.
+
+        Each change is a versioned update with history (``source_time``), so it can be rolled
+        back; guidance is not touched. Returns ``(unit_id, source_time)`` for every unit set,
+        or with ``dry_run`` that would be."""
+        given: list[tuple[str, str]] = []
+        for fragment, time in (venues or {}).items():
+            parsed = parse_source_time(time)
+            if not fragment.strip() or parsed is None:
+                raise ValueError(f"a venue needs a name and a date: {fragment!r}={time!r}")
+            given.append((fragment.strip().casefold(), parsed))
+        documents: dict[str, tuple[str | None, list[str]]] = {}
+
+        def of_trajectory(trajectory_id: str) -> tuple[str | None, list[str]]:
+            """What the reading records: its publication time and its names."""
+            if trajectory_id not in documents:
+                trajectory = self.store.get_trajectory(trajectory_id)
+                info = (document_info(trajectory) if trajectory else None) or {}
+                names = [str(n) for n in (info.get("source"), info.get("title")) if n]
+                documents[trajectory_id] = (parse_source_time(info.get("published")), names)
+            return documents[trajectory_id]
+
+        def venue(names: list[str]) -> str | None:
+            folded = [n.replace("\\", "/").casefold() for n in names]
+            return next((t for f, t in given if any(f in n for n in folded)), None)
+
+        found: list[tuple[str, str]] = []
+        for unit in self.store.list_units():
+            if not (unit.source or "").startswith("doc:"):
+                continue
+            read = [of_trajectory(t) for t in dict.fromkeys(e.trajectory_id for e in unit.evidence)]
+            names = [n for _, ns in read for n in ns] + [unit.source.removeprefix("doc:")]
+            time = venue(names)
+            if time is None and unit.source_time is None:
+                time = next((t for t, _ in read if t), None) or published_from_name(*names)
+            if time and time != unit.source_time:
+                found.append((unit.id, time))
+        if not dry_run:
+            with self.store.transaction():
+                for unit_id, time in found:
+                    unit = self.store.get_unit(unit_id)
+                    if unit is not None:
+                        self.store.update_unit(
+                            unit.model_copy(update={"source_time": time}),
+                            operation="source_time",
+                            reason=f"publication time of the source document: {time}",
+                        )
+        return found
 
     def delete_project(self, project_id: str) -> None:
         """Remove a project: its units become general (each a rescope with history) and its

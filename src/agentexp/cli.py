@@ -17,7 +17,7 @@ from agentexp.library import ExperienceLibrary
 from agentexp.llm.base import LEXICAL, LLM, Embedder, embedder_name
 from agentexp.llm.specs import AUTO, embedder_from_spec, llm_from_spec, resolve_embedder_spec
 from agentexp.maintenance import MaintenancePolicy
-from agentexp.model import Outcome, Review, Status, Trajectory
+from agentexp.model import Outcome, Review, Status, Trajectory, parse_source_time
 from agentexp.utilization import Judge
 
 _ENV_ASSIGNMENT = re.compile(r"^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)$")
@@ -197,6 +197,13 @@ def read(
     ],
     db: Db = "agentexp.db",
     title: Annotated[str | None, typer.Option(help="Document title (single file/URL).")] = None,
+    published: Annotated[
+        str | None,
+        typer.Option(
+            help="When the document was published, YYYY[-MM[-DD]] (single file/URL); "
+            "default: from its metadata or arXiv id, else stated in the text, else unset."
+        ),
+    ] = None,
     focus: Annotated[
         str, typer.Option(help="Who the experience is for, e.g. 'a coding agent'.")
     ] = "",
@@ -297,7 +304,11 @@ def read(
         return
 
     try:
-        doc = fetch_url(document, title=title) if is_url else read_file(document, title=title)
+        doc = (
+            fetch_url(document, title=title, published=published)
+            if is_url
+            else read_file(document, title=title, published=published)
+        )
         with _open(db, llm, embedder) as lib:
             result = lib.learn_from_document(
                 doc,
@@ -589,6 +600,53 @@ def stats(db: Db = "agentexp.db") -> None:
     ) as lib:
         costs = {kind: cost.model_dump() for kind, cost in lib.costs().items()}
         _echo_json({**lib.stats(), "costs": costs})
+
+
+@app.command("backfill-source-time")
+def backfill_source_time(
+    db: Db = "agentexp.db",
+    venue: Annotated[
+        list[str] | None,
+        typer.Option(
+            "--venue",
+            help="FRAGMENT=DATE: date the documents whose source path, URL or title contains "
+            "FRAGMENT (case ignored), e.g. ACL26=2026-01-05; replaces any time they hold. "
+            "Repeatable; the first match wins.",
+        ),
+    ] = None,
+    dry_run: Annotated[
+        bool, typer.Option("--dry-run", help="Report what would be set; change nothing.")
+    ] = False,
+) -> None:
+    """Set the publication time (source_time) of units learned from documents before it was
+    recorded, from the reading trajectory or a paper id (arXiv, ACL Anthology) in the source,
+    or from --venue rules. No model is called; units whose document gives no time are left
+    unset."""
+    venues: dict[str, str] = {}
+    for rule in venue or []:
+        fragment, sep, time = rule.rpartition("=")
+        if not sep or not fragment.strip() or parse_source_time(time) is None:
+            raise typer.BadParameter(f"expected FRAGMENT=YYYY[-MM[-DD]], got {rule!r}",
+                                     param_hint="--venue")  # fmt: skip
+        venues[fragment.strip()] = time
+    with ExperienceLibrary.open(
+        db, embedder=_stored_embedder(db), register_mechanism=False
+    ) as lib:
+        found = lib.backfill_source_times(venues=venues, dry_run=dry_run)
+        pending = sum(
+            1
+            for u in lib.store.list_units()
+            if (u.source or "").startswith("doc:") and not u.source_time
+        )
+    by_time: dict[str, int] = {}
+    for _, time in found:
+        by_time[time] = by_time.get(time, 0) + 1
+    verb = "would set" if dry_run else "set"
+    typer.echo(f"{verb} source_time on {len(found)} units")
+    for time, n in sorted(by_time.items()):
+        typer.echo(f"  {time}: {n}")
+    left = pending - (len(found) if dry_run else 0)
+    typer.echo(f"{left} document units have no publication time in their source")
 
 
 @app.command()

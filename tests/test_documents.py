@@ -3,6 +3,7 @@
 import json
 
 import pytest
+from helpers import env_check_lesson
 
 from agentexp import ExperienceLibrary
 from agentexp.formation import DocumentFormer, FormationContext, form
@@ -17,6 +18,7 @@ from agentexp.io.documents import (
     to_trajectory,
 )
 from agentexp.llm.base import ScriptedLLM
+from agentexp.model import ExperienceUnit, parse_source_time
 
 ARTICLE = """# Repairing Python test failures
 
@@ -322,6 +324,145 @@ def test_every_window_gets_a_share_and_unused_room_passes_on():
     form(trajectory, [former], FormationContext())
     assert len(asked) == len(former.windows(trajectory)) > 3
     assert asked[-1] == 6 and asked[0] == -(-6 // len(asked))
+
+
+# --- publication time ------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("2024", "2024"),
+        ("2024-3", "2024-03"),
+        ("2024/03/15", "2024-03-15"),
+        ("2024年3月5日", "2024-03-05"),
+        ("2024-03-15T08:00:00Z", "2024-03-15"),
+        ("2024-02-30", None),
+        ("March 2024", None),
+        ("", None),
+    ],
+)
+def test_source_time_is_kept_as_precise_as_stated(raw, expected):
+    assert parse_source_time(raw) == expected
+
+
+def test_a_unit_refuses_a_source_time_that_is_not_a_date():
+    data = env_check_lesson("traj_1").model_dump()
+    assert ExperienceUnit.model_validate({**data, "source_time": "2023-7"}).source_time == "2023-07"
+    assert ExperienceUnit.model_validate({**data, "source_time": ""}).source_time is None
+    with pytest.raises(ValueError):
+        ExperienceUnit.model_validate({**data, "source_time": "yesterday"})
+
+
+def test_publication_time_comes_from_the_caller_metadata_or_arxiv_id():
+    assert read_text(ARTICLE).published is None
+    assert read_text(ARTICLE, published="2022-05").published == "2022-05"
+    with pytest.raises(DocumentError):
+        read_text(ARTICLE, published="soon")
+    page = (
+        '<html><head><title>T</title><meta name="citation_publication_date" content="2021/06/30">'
+        '<meta property="article:modified_time" content="2025-01-01"></head>'
+        "<body><p>Some practice worth reading.</p></body></html>"
+    )
+    assert read_html(page).published == "2021-06-30"
+    assert read_html(page, published="2020").published == "2020"  # the caller's wins
+    ld = '<script type="application/ld+json">{"datePublished": "2019-11-02"}</script><p>Hi.</p>'
+    assert read_html(ld).published == "2019-11-02"
+    assert read_html("<p>No date anywhere.</p>").published is None
+    assert read_text(ARTICLE, source="https://arxiv.org/abs/2401.01234v2").published == "2024-01"
+    assert read_bytes(ARTICLE.encode(), "2310.06770.md").published == "2023-10"
+    assert read_bytes(ARTICLE.encode(), "notes-1234.5678.md").published is None
+    assert documents.arxiv_published("https://arxiv.org/abs/hep-th/9901001") == "1999-01"
+
+
+def test_units_carry_the_documents_publication_time():
+    trajectory = to_trajectory(read_text(ARTICLE, published="2023-09-14"))
+    assert trajectory.environment["document"]["published"] == "2023-09-14"
+    llm = reader()
+    result = form(trajectory, [DocumentFormer(llm)], FormationContext())
+    assert {u.source_time for u in result.units} == {"2023-09-14"}
+    assert 'Also give "published"' not in llm.calls[0].prompt  # known: the model is not asked
+
+
+def test_a_date_stated_in_the_text_is_taken_only_if_written_there():
+    dated = ARTICLE + "\nPublished: 12 March 2024\n"
+
+    def stating(published):
+        def respond(prompt: str) -> str:
+            return json.dumps({"lessons": [LESSON], "procedures": [], "published": published})
+
+        return ScriptedLLM(respond)
+
+    llm = stating("2024-03-12")
+    result = form(to_trajectory(read_text(dated)), [DocumentFormer(llm)], FormationContext())
+    assert 'Also give "published"' in llm.calls[0].prompt
+    assert [u.source_time for u in result.units] == ["2024-03-12"]
+    guessed = form(
+        to_trajectory(read_text(ARTICLE)), [DocumentFormer(stating("2021"))], FormationContext()
+    )
+    assert [u.source_time for u in guessed.units] == [None]  # 2021 is not in the passages
+
+
+def test_paper_ids_imply_a_publication_time():
+    name = documents.published_from_name
+    assert name("papers/ACL26/Findings/2026.findings-acl.1.md") == "2026"  # year only
+    assert name("D:\\papers\\2024.acl-long.12.pdf") == "2024"
+    assert name("https://aclanthology.org/2024.emnlp-main.5.pdf") == "2024"
+    assert name("https://aclanthology.org/P19-1001/") == "2019"
+    assert name("P19-1001.pdf") == "2019"
+    assert name("notes/D18-1234 draft.md") is None  # not named by the id alone
+    assert name("2024.notes.v2.md") is None
+    assert name(None, "x", "https://arxiv.org/abs/2401.00001") == "2024-01"
+
+
+def test_backfill_dates_existing_document_units_with_history():
+    lib = ExperienceLibrary.open(":memory:", llm=reader())
+    named = read_text(ARTICLE, source="papers/ACL26/2026.findings-acl.7.md")
+    plain = read_text(ARTICLE.replace("Repairing", "Fixing"), source="notes.md")
+    units = [
+        *lib.learn_from_document(named, review=False).units,
+        *lib.learn_from_document(plain, review=False).units,
+    ]
+    for unit in units:  # as stored before source_time was recorded
+        lib.store.put_unit(unit.model_copy(update={"source_time": None}))
+    dated = {u.id for u in units if u.source == "doc:Repairing Python test failures"}
+    preview = lib.backfill_source_times(dry_run=True)
+    assert {uid for uid, _ in preview} == dated and {t for _, t in preview} == {"2026"}
+    assert all(lib.get(uid).source_time is None for uid in dated)  # a dry run changes nothing
+    assert lib.backfill_source_times() == preview
+    for unit in units:
+        stored = lib.get(unit.id)
+        assert stored.source_time == ("2026" if unit.id in dated else None)
+    uid = next(iter(dated))
+    last = lib.store.history(uid)[-1]
+    assert last.operation == "source_time" and last.version == lib.get(uid).version
+    assert lib.rollback(uid, last.version - 1).source_time is None
+    assert lib.backfill_source_times(dry_run=True) == [(uid, "2026")]
+
+
+def test_backfill_venues_date_a_collection_and_replace_what_ids_gave():
+    lib = ExperienceLibrary.open(":memory:", llm=reader())
+    acl = read_text(ARTICLE, source="D:\\papers\\ACL26\\Findings\\2026.findings-acl.7.md")
+    other = read_text(ARTICLE.replace("Repairing", "Fixing"), source="papers/EMNLP-2026/x.md")
+    acl_units = lib.learn_from_document(acl, review=False).units
+    other_units = lib.learn_from_document(other, review=False).units
+    lib.backfill_source_times()
+    assert {lib.get(u.id).source_time for u in acl_units} == {"2026"}
+    venues = {"acl26": "2026-01-05", "EMNLP-2026": "2026-05-25"}
+    found = dict(lib.backfill_source_times(venues=venues))
+    assert {found[u.id] for u in acl_units} == {"2026-01-05"}
+    assert {found[u.id] for u in other_units} == {"2026-05-25"}
+    assert lib.backfill_source_times(venues=venues) == []  # already set: nothing to do
+    with pytest.raises(ValueError):
+        lib.backfill_source_times(venues={"ACL26": "January"})
+
+
+def test_a_skill_has_no_publication_time():
+    trajectory = to_trajectory(documents.Document(title="s", text=ARTICLE, kind="skill"))
+    llm = reader()
+    result = form(trajectory, [DocumentFormer(llm)], FormationContext())
+    assert all(u.source_time is None for u in result.units)
+    assert 'Also give "published"' not in llm.calls[0].prompt
 
 
 # --- the library ------------------------------------------------------------------------------

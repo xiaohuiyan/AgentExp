@@ -257,6 +257,8 @@ class DocumentIn(Tracked):
     url: str = ""
     title: str = ""
     source: str = ""
+    published: str = ""
+    """When the document was published (YYYY[-MM[-DD]]); blank: from its metadata or text."""
     focus: str = ""
     task_family: str | None = None
     project: str | None = None
@@ -271,16 +273,23 @@ class DocumentIn(Tracked):
     def read(self) -> Document:
         title = self.title.strip() or None
         source = self.source.strip() or None
+        published = self.published.strip() or None
         if self.kind == "url":
             if not self.url.strip():
                 raise DocumentError("enter a URL")
-            return fetch_url(self.url.strip(), title=title)
+            return fetch_url(self.url.strip(), title=title, published=published)
         if self.kind == "file":
             if not self.data_base64:
                 raise DocumentError("choose a file")
             data = _unbase64(self.data_base64)
-            return read_bytes(data, self.filename or "document.txt", title=title, source=source)
-        return read_text(self.text, title=title, source=source)
+            return read_bytes(
+                data,
+                self.filename or "document.txt",
+                title=title,
+                source=source,
+                published=published,
+            )
+        return read_text(self.text, title=title, source=source, published=published)
 
 
 class DocumentBatchIn(BaseModel):
@@ -1189,6 +1198,10 @@ def create_app(
                         "title": document.title,
                         "source": document.source,
                         "kind": document.kind,
+                        "published": next(
+                            (u.source_time for u in result.units if u.source_time),
+                            document.published,
+                        ),
                         "chars": len(document.text),
                         "passages": len(reading.steps) if reading else 0,
                     },
@@ -2285,6 +2298,7 @@ def _summary(u: ExperienceUnit, review: Review | None = None) -> dict[str, Any]:
         "version": u.version,
         "formed_by": u.formed_by,
         "source": u.source,
+        "source_time": u.source_time,
         "review": review.model_dump(mode="json") if review else None,
         "updated_at": u.updated_at.isoformat(),
     }

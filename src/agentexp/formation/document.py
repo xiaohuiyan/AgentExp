@@ -14,6 +14,11 @@ reports become exclusion conditions; none are asked for where the document gives
 
 Nothing learned this way has been seen to work: the units carry no outcome label, and
 admission records that they are not yet observed in execution.
+
+Every unit carries the document's publication time as ``source_time``. When the reading
+trajectory does not record one, the model is asked for the date the passages themselves state
+(a paper's title page, an article's dateline); a date whose year is not in the passages read is
+not taken. With neither, ``source_time`` stays unset.
 """
 
 from __future__ import annotations
@@ -47,6 +52,7 @@ from agentexp.model import (
     Procedure,
     Reliability,
     Trajectory,
+    parse_source_time,
 )
 
 NOT_OBSERVED = "Learned from a document; not yet observed in execution."
@@ -77,6 +83,7 @@ class _ProcedureOut(_Item):
 class _ReadOut(BaseModel):
     lessons: list[_LessonOut] = []
     procedures: list[_ProcedureOut] = []
+    published: str = ""
 
 
 _PROMPT = """You are reading a document to learn experience for LLM agents.
@@ -115,9 +122,15 @@ For each item also give:
 - "evidence_spans": a list of the passage ranges it rests on, each [start, end] (inclusive, using
   the numbers above), for example [[2, 2], [4, 5]];
 - "quote": a short sentence or phrase copied exactly from one of those passages.
-{key_help}
+{key_help}{published_help}
 Return at most {n} items in total. If these passages contain nothing an agent could act on,
 return empty lists."""
+
+
+_PUBLISHED_HELP = """
+Also give "published": the date this document itself was published, as YYYY, YYYY-MM or
+YYYY-MM-DD, only if these passages state it (a date on the title page, a dateline, a "published"
+or "submitted" line). Leave it empty otherwise; do not infer it from cited works or events."""
 
 
 class DocumentFormer:
@@ -171,6 +184,7 @@ class DocumentFormer:
         info = trajectory.environment.get("document") or {}
         title = str(info.get("title") or trajectory.task)
         kind = "skill" if info.get("kind") == "skill" else "doc"
+        published = parse_source_time(info.get("published"))
         windows = self.windows(trajectory)
         for index, (start, end) in enumerate(windows):
             if self.progress is not None:
@@ -187,6 +201,7 @@ class DocumentFormer:
                 total=len(trajectory.steps),
                 passages=_render(trajectory, start, end),
                 key_help=CONDITION_KEY_HELP,
+                published_help="" if published or kind == "skill" else _PUBLISHED_HELP,
                 reasoning_help=REASONING_HELP,
                 n=quota,
             )
@@ -195,6 +210,8 @@ class DocumentFormer:
             if out is None:
                 result.errors.append(f"{self.name}: no valid output for passages {start}-{end}")
                 continue
+            if not published and kind != "skill":
+                published = _stated_date(out.published, trajectory, start, end)
             items: list[_LessonOut | _ProcedureOut] = [*out.lessons, *out.procedures]
             for item in items[:quota]:
                 unit = self._unit(item, trajectory, title, kind, self.language)
@@ -212,6 +229,9 @@ class DocumentFormer:
                     result.units.append(unit)
         if self.progress is not None:
             self.progress(len(windows), len(windows))
+        if published:  # found in a later window: the earlier units come from the same document
+            for unit in [*result.units, *(u for u, _ in result.rejected)]:
+                unit.source_time = published
         return result
 
     def _unit(
@@ -280,6 +300,16 @@ def scope_condition(scope: str, language: str = DEFAULT_LANGUAGE) -> Condition:
     return Condition(
         kind="task", statement=template.format(scope=scope.strip()), essential=False
     )
+
+
+def _stated_date(raw: str, trajectory: Trajectory, start: int, end: int) -> str | None:
+    """A publication date the model read in passages ``start``..``end``, taken only if its
+    year is written in them."""
+    date = parse_source_time(raw.strip()) if raw.strip() else None
+    if date is None:
+        return None
+    text = " ".join(trajectory.steps[i].observation for i in range(start, end + 1))
+    return date if date[:4] in text else None
 
 
 def _render(trajectory: Trajectory, start: int, end: int) -> str:

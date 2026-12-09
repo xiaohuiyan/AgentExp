@@ -580,6 +580,18 @@ def test_documents_are_read_from_pasted_text(reading_client):
     assert xp["admitted"]["by_source_kind"]["document"] == 1
 
 
+def test_a_document_publication_time_is_given_or_refused(reading_client):
+    lib, client = reading_client
+    data = client.post("/api/documents", json={"text": ARTICLE, "published": "2024年3月",
+                                               "review": False}).json()
+    assert data["document"]["published"] == "2024-03"
+    unit = data["formed"][0]
+    assert unit["source_time"] == "2024-03"
+    assert lib.get(unit["id"]).source_time == "2024-03"
+    bad = client.post("/api/documents", json={"text": ARTICLE, "published": "last spring"})
+    assert bad.status_code == 422
+
+
 def test_documents_are_read_from_uploaded_files_and_urls(reading_client, monkeypatch):
     import base64
 
@@ -595,7 +607,7 @@ def test_documents_are_read_from_uploaded_files_and_urls(reading_client, monkeyp
     assert xp["overview"]["total"] == 1
     assert xp["admitted"]["units"] == 0 and xp["candidate"]["units"] == 1
 
-    monkeypatch.setattr(web_app, "fetch_url", lambda url, title=None: web_app.read_text(
+    monkeypatch.setattr(web_app, "fetch_url", lambda url, title=None, published=None: web_app.read_text(
         ARTICLE, title=title, source=url))
     data = client.post("/api/documents", json={"kind": "url", "url": "https://example.org/a"}).json()
     assert data["document"]["source"] == "https://example.org/a"

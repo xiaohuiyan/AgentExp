@@ -56,7 +56,9 @@ spans (invariant 4) or that states no applicability conditions (invariant 5). Co
 benefit are left to maintenance. `DocumentFormer` also drops a unit whose verbatim quote is not
 in the passages it cites, and, for a document (not a skill), one that states no evidence scope;
 the scope is kept as a non-essential `task` condition (`scope_condition`), and reported
-limitations as exclusion conditions.
+limitations as exclusion conditions. Every unit it forms from a document carries the document's
+publication time as `source_time`: the reading trajectory's, else a date the passages state (the
+model reports it; kept only if its year is in the passages read), else none.
 
 LLM formers validate structured output; malformed output yields nothing rather than a guess.
 

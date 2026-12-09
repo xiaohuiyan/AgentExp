@@ -5,6 +5,12 @@ an episode, so a document enters the library as a *reading trajectory*: one step
 with the passage text as the observation. Experience learned from it cites passage spans like
 any other evidence, and the formation and support checks apply unchanged. What it does not
 carry is an observed outcome: nothing learned from reading has been seen to work yet.
+
+A document's publication time (``Document.published``) is kept with it and stamped on what is
+learned from it (``ExperienceUnit.source_time``). It comes from the caller, else from the
+document's own metadata (an HTML page's citation/article date tags) or a paper id (arXiv, ACL
+Anthology) in its URL or file name; the reading model may also find it stated in the text.
+Otherwise it stays unset.
 """
 
 from __future__ import annotations
@@ -19,7 +25,7 @@ from pathlib import Path
 from typing import Literal
 from urllib.parse import urlparse
 
-from agentexp.model import Step, Trajectory
+from agentexp.model import Step, Trajectory, parse_source_time
 
 DocumentKind = Literal["text", "markdown", "pdf", "html", "skill"]
 DOCUMENT_TAG = "document"
@@ -49,21 +55,120 @@ class Document:
     text: str
     source: str | None = None
     kind: DocumentKind = "text"
+    published: str | None = None
+    """When the document was published (``YYYY``, ``YYYY-MM`` or ``YYYY-MM-DD``); ``None``
+    when not known."""
+
+
+def published_time(value: str | None) -> str | None:
+    """A publication time given by a person, normalized; blank is ``None``, anything else
+    that is not a date is refused rather than dropped."""
+    if value is None or not str(value).strip():
+        return None
+    parsed = parse_source_time(value)
+    if parsed is None:
+        raise DocumentError(f"not a date (YYYY, YYYY-MM or YYYY-MM-DD): {value!r}")
+    return parsed
+
+
+_ARXIV_ID = re.compile(r"(?<![\w.])(\d{2})(\d{2})\.\d{4,5}(?:v\d+)?(?![\w])")
+_ARXIV_OLD_ID = re.compile(r"\b[a-z-]+(?:\.[A-Z]{2})?/(\d{2})(\d{2})\d{3}(?:v\d+)?\b")
+
+
+def arxiv_published(name: str | None) -> str | None:
+    """The year and month an arXiv paper was first submitted, from its id in a URL or a file
+    name (``2401.12345`` is January 2024; old-style ``hep-th/9901001`` is January 1999)."""
+    if not name:
+        return None
+    new = _ARXIV_ID.search(name) if "arxiv" in name.lower() or _is_bare_id(name) else None
+    if new:
+        year, month = 2000 + int(new.group(1)), int(new.group(2))
+        # New-style ids began in April 2007.
+        valid = 1 <= month <= 12 and (year, month) >= (2007, 4)
+        return f"{year:04d}-{month:02d}" if valid else None
+    old = _ARXIV_OLD_ID.search(name) if "arxiv" in name.lower() else None
+    if old:
+        yy, month = int(old.group(1)), int(old.group(2))
+        year = 1900 + yy if yy >= 91 else 2000 + yy
+        return f"{year:04d}-{month:02d}" if 1 <= month <= 12 else None
+    return None
+
+
+def _basename(name: str) -> str:
+    """The last part of a path or URL, with Windows or POSIX separators."""
+    return re.split(r"[\\/]", name.rstrip("/\\"))[-1]
+
+
+def _is_bare_id(name: str) -> bool:
+    """A file named by its arXiv id alone, such as ``2401.12345v2.pdf``."""
+    return bool(re.fullmatch(r"\d{4}\.\d{4,5}(?:v\d+)?(?:\.\w+)?", _basename(name)))
+
+
+# ACL Anthology ids: ``2024.acl-long.12`` (since 2020) and ``P19-1001`` (before).
+_ACL_ID = re.compile(r"(?<![\w.])(\d{4})\.[a-z][a-z0-9-]*\.\d+(?![\w-])")
+_ACL_OLD_ID = re.compile(r"(?<![\w-])[A-Z](\d{2})-\d{4}(?![\w-])")
+
+
+def anthology_published(name: str | None) -> str | None:
+    """The year of an ACL Anthology paper, from its id in a URL or a file name named by it
+    (``2026.findings-acl.1.md`` is 2026; old-style ``P19-1001`` is 2019). The id gives the year
+    alone, so no month is claimed."""
+    if not name:
+        return None
+    in_anthology = "aclanthology" in name.lower() or "aclweb.org/anthology" in name.lower()
+    # Outside an anthology URL, only a file named by the id alone (plus its extension).
+    base = re.sub(r"\.(?:pdf|md|markdown|txt|html?)$", "", _basename(name), flags=re.I)
+    m = _ACL_ID.search(name) if in_anthology else _ACL_ID.fullmatch(base)
+    if m and 2020 <= int(m.group(1)) <= 9999:
+        return m.group(1)
+    old = _ACL_OLD_ID.search(name) if in_anthology else _ACL_OLD_ID.fullmatch(base)
+    if old:
+        yy = int(old.group(1))
+        return f"{1900 + yy if yy >= 65 else 2000 + yy:04d}" if yy >= 65 or yy <= 19 else None
+    return None
+
+
+def published_from_name(*names: str | None) -> str | None:
+    """A publication time implied by a paper id (arXiv, ACL Anthology) in one of ``names``:
+    URLs, paths, file names or titles."""
+    for name in names:
+        found = arxiv_published(name) or anthology_published(name)
+        if found:
+            return found
+    return None
+
+
+def _dated(document: Document, published: str | None, *names: str | None) -> Document:
+    """Set the publication time: the one given, else what the document's own metadata said,
+    else a paper id in one of ``names``."""
+    given = published_time(published)
+    document.published = given or document.published or published_from_name(*names)
+    return document
 
 
 # --- reading ------------------------------------------------------------------------------
 
 
-def read_text(text: str, title: str | None = None, source: str | None = None) -> Document:
+def read_text(
+    text: str,
+    title: str | None = None,
+    source: str | None = None,
+    published: str | None = None,
+) -> Document:
     text = _normalize(text)
     if not text.strip():
         raise DocumentError("the document is empty")
     kind: DocumentKind = "markdown" if re.search(r"^#{1,6}\s", text, re.MULTILINE) else "text"
-    return Document(title=title or _first_line(text), text=text, source=source, kind=kind)
+    doc = Document(title=title or _first_line(text), text=text, source=source, kind=kind)
+    return _dated(doc, published, source)
 
 
 def read_bytes(
-    data: bytes, filename: str, title: str | None = None, source: str | None = None
+    data: bytes,
+    filename: str,
+    title: str | None = None,
+    source: str | None = None,
+    published: str | None = None,
 ) -> Document:
     """Read an uploaded file by its extension: ``.pdf``, ``.html``/``.htm``, else text."""
     suffix = Path(filename).suffix.lower()
@@ -76,12 +181,16 @@ def read_bytes(
         doc = read_text(decode(data), title=title, source=source)
         if not title and not re.match(r"#\s", doc.text):  # no leading heading to name it
             doc.title = Path(filename).stem
-    return doc
+    return _dated(doc, published, source, filename)
 
 
-def read_file(path: str | Path, title: str | None = None) -> Document:
+def read_file(
+    path: str | Path, title: str | None = None, published: str | None = None
+) -> Document:
     path = Path(path)
-    return read_bytes(path.read_bytes(), path.name, title=title, source=path.as_posix())
+    return read_bytes(
+        path.read_bytes(), path.name, title=title, source=path.as_posix(), published=published
+    )
 
 
 def _normalize_extensions(extensions: Sequence[str]) -> set[str]:
@@ -128,7 +237,14 @@ def discover_documents(
     return found
 
 
-def read_pdf(data: bytes, title: str | None = None, source: str | None = None) -> Document:
+def read_pdf(
+    data: bytes,
+    title: str | None = None,
+    source: str | None = None,
+    published: str | None = None,
+) -> Document:
+    """A PDF's own creation date is when the file was made, not when the work was published,
+    so it is not taken as the publication time."""
     try:
         from pypdf import PdfReader
     except ImportError as exc:
@@ -142,33 +258,42 @@ def read_pdf(data: bytes, title: str | None = None, source: str | None = None) -
     text = _normalize(_join_pdf_lines("\n\n".join(pages)))
     if not text.strip():
         raise DocumentError("the PDF has no extractable text (a scanned PDF needs OCR first)")
-    return Document(
+    doc = Document(
         title=title or (str(meta_title).strip() if meta_title else "") or _first_line(text),
         text=text,
         source=source,
         kind="pdf",
     )
+    return _dated(doc, published, source)
 
 
-def read_html(html: str, title: str | None = None, source: str | None = None) -> Document:
+def read_html(
+    html: str,
+    title: str | None = None,
+    source: str | None = None,
+    published: str | None = None,
+) -> Document:
     parser = _TextExtractor()
     parser.feed(html)
     parser.close()
     text = _normalize(parser.text())
     if not text.strip():
         raise DocumentError("the page has no readable text")
-    return Document(
+    doc = Document(
         title=title or parser.title.strip() or _first_line(text),
         text=text,
         source=source,
         kind="html",
+        published=parser.published() or _json_ld_published(html),
     )
+    return _dated(doc, published, source)
 
 
 def fetch_url(
     url: str,
     title: str | None = None,
     *,
+    published: str | None = None,
     timeout: float = 30.0,
     max_bytes: int = MAX_FETCH_BYTES,
 ) -> Document:
@@ -177,10 +302,10 @@ def fetch_url(
         _arxiv_pdf(url.strip()), timeout=timeout, max_bytes=max_bytes
     )
     if "pdf" in content_type or data[:5] == b"%PDF-":
-        return read_pdf(data, title=title, source=url)
+        return read_pdf(data, title=title, source=url, published=published)
     if "html" in content_type or b"<html" in data[:2048].lower():
-        return read_html(decode(data), title=title, source=url)
-    return read_text(decode(data), title=title, source=url)
+        return read_html(decode(data), title=title, source=url, published=published)
+    return read_text(decode(data), title=title, source=url, published=published)
 
 
 def fetch_bytes(
@@ -295,6 +420,7 @@ def to_trajectory(
                 "title": document.title,
                 "source": document.source,
                 "kind": document.kind,
+                "published": document.published,
             }
         },
         task_family=task_family,
@@ -359,6 +485,33 @@ def decode(data: bytes) -> str:
     return data.decode("utf-8", errors="replace")
 
 
+# Metadata that names a page's publication date, most specific first: scholarly citation tags
+# (Google Scholar / Highwire), Dublin Core, then article and schema.org tags. Modification
+# dates are not publication dates and are left out.
+_DATE_META = (
+    "citation_publication_date",
+    "citation_date",
+    "citation_online_date",
+    "dc.date.issued",
+    "dcterms.issued",
+    "dc.date",
+    "dcterms.date",
+    "article:published_time",
+    "og:published_time",
+    "datepublished",
+    "pubdate",
+    "publishdate",
+    "date",
+)
+
+_JSON_LD_DATE = re.compile(r'"datePublished"\s*:\s*"([^"]{4,40})"')
+
+
+def _json_ld_published(html: str) -> str | None:
+    m = _JSON_LD_DATE.search(html)
+    return parse_source_time(m.group(1)) if m else None
+
+
 class _TextExtractor(HTMLParser):
     """Visible text of a page, with headings kept as Markdown so passages know their section."""
 
@@ -372,8 +525,22 @@ class _TextExtractor(HTMLParser):
         self._skip = 0
         self._in_title = False
         self._heading: int | None = None
+        self._dates: dict[str, str] = {}
+
+    def _meta(self, attrs: dict[str, str | None]) -> None:
+        name = (attrs.get("name") or attrs.get("property") or attrs.get("itemprop") or "").lower()
+        content = attrs.get("content")
+        if name in _DATE_META and content and name not in self._dates:
+            self._dates[name] = content
+
+    def published(self) -> str | None:
+        """The publication date the page's metadata states, in the order of ``_DATE_META``."""
+        dates = (parse_source_time(self._dates[n]) for n in _DATE_META if n in self._dates)
+        return next((d for d in dates if d), None)
 
     def handle_starttag(self, tag: str, attrs: list) -> None:
+        if tag == "meta":
+            self._meta(dict(attrs))
         if tag in self._SKIP:
             self._skip += 1
         elif tag == "title":
