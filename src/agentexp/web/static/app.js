@@ -2063,6 +2063,7 @@ function renderDrawer() {
     h("h4", {}, t("drawer.meta")),
     kv([
       [t("drawer.id"), u.id], [t("drawer.version"), u.version], [t("drawer.formedBy"), u.formed_by], [t("col.family"), u.task_family],
+      [t("drawer.source"), u.source], [t("drawer.sourceTime"), u.source_time],
       [t("drawer.producers"), (u.producers || []).join(", ")], [t("drawer.mechanism"), u.mechanism_id],
       [t("drawer.lineage"), (u.lineage || []).length ? h("span", {}, u.lineage.map((id) => [unitLink(id), " "])) : ""],
     ]),
@@ -2135,6 +2136,8 @@ function readingKind() {
 function setReadingKind(kind) {
   document.querySelectorAll("#rd-kind button").forEach((b) => b.classList.toggle("active", b.dataset.kind === kind));
   document.querySelectorAll(".rd-input").forEach((el) => el.classList.toggle("hidden", el.dataset.kind !== kind));
+  // A folder's documents each have their own date, found from their metadata or text.
+  $(".rd-published").classList.toggle("hidden", kind === "directory");
 }
 
 function fileAsBase64(file) {
@@ -2156,6 +2159,7 @@ async function learnDocument() {
     maintain: $("#rd-maintain").checked,
     project: $("#rd-project").value || null,
     ...target,
+    published: $("#rd-published").value.trim(),
   };
   if (kind === "text") body.text = $("#rd-text").value;
   if (kind === "url") body.url = $("#rd-url").value.trim();
@@ -2365,7 +2369,7 @@ function renderReadingOutcome(data) {
   const header = h("div", { class: "item" },
     h("div", {}, badge(doc.kind, "accent"), `📄 ${doc.title}`),
     h("div", { class: "sub" }, [t("reading.passages", { n: doc.passages }),
-      doc.source || "", data.cost ? `${tokens(data.cost)} ${t("meta.tokens")} · ${fmt(data.cost.seconds, 1)} ${t("meta.seconds")}` : ""]
+      doc.published ? `${t("drawer.sourceTime")} ${doc.published}` : "", doc.source || "", data.cost ? `${tokens(data.cost)} ${t("meta.tokens")} · ${fmt(data.cost.seconds, 1)} ${t("meta.seconds")}` : ""]
       .filter(Boolean).join(" · ")));
   const libId = data.target_library ? data.target_library.id : null;
   const formed = data.formed.map((u, i) => renderFormedUnit(u, i, libId));

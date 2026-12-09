@@ -61,6 +61,22 @@ they are recorded as `origin="imported"`, `source="doc:<title>"`, and carry no o
 because nothing read has yet been observed to work. Their use is then measured like any
 other unit's, and the reading trajectory can be invalidated like any other source.
 
+A unit learned from a document also records when that document was published, as
+`source_time` (`YYYY`, `YYYY-MM` or `YYYY-MM-DD`, no more precise than the source states it):
+a finding's age bears on whether it still holds. The time comes from whoever supplies the
+document, else from the document's own metadata (an HTML page's citation, Dublin Core or
+article date tags; an arXiv or ACL Anthology id in its URL or file name, which gives the month
+or only the year), else from a date the passages
+themselves state, which the reading model reports and which is kept only if its year is written
+in the passages read. A PDF's file creation date is not a publication date and is not used.
+With none of these, `source_time` stays unset; it is never guessed. Skills and units formed from
+episodes here leave it unset (their time is `created_at`). Units learned before the field
+existed are dated by `backfill_source_times` (`agentexp backfill-source-time`) from what their
+reading trajectory records, without a model call; each change is a versioned `source_time`
+update with history, so it can be rolled back. A person may date a whole collection by a
+fragment of its source paths (`--venue ACL26=2026-01-05`, e.g. a conference's submission
+deadline); that statement replaces whatever time its units hold.
+
 ## 2. Lifecycle
 
 The library implements the four lifecycle functions of the survey as separate packages:
@@ -156,6 +172,8 @@ ExperienceUnit
   origin = agent_formed | human_authored | imported
   source?          where it entered when not formed from an episode here:
                    skills:<dir> | pack:<file> | doc:<title> | skill:<name>
+  source_time?     when its source document was published: YYYY | YYYY-MM | YYYY-MM-DD;
+                   none when not stated (section 1); provenance, not part of content_hash
   lineage          ids of the units it absorbed or was merged from
   producers        executor models whose trajectories it was formed from
   mechanism_id?    the learning mechanism it was formed under (section 13); none if imported

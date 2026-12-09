@@ -10,10 +10,10 @@ import hashlib
 import json
 import re
 import uuid
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 Form = Literal["trajectory", "semantic", "procedural"]
 ExperienceType = Literal["success", "failure", "comparative", "corrective"]
@@ -58,6 +58,38 @@ _FORM_OF_KIND: dict[str, Form] = {
 
 def new_id(prefix: str) -> str:
     return f"{prefix}_{uuid.uuid4().hex[:12]}"
+
+
+_SOURCE_TIME = re.compile(
+    r"(\d{4})(?:[-/.年](\d{1,2})(?:[-/.月](\d{1,2})日?|月)?)?(?:[T\s].*)?", re.DOTALL
+)
+
+
+def parse_source_time(value: str | date | None) -> str | None:
+    """A publication time as ``YYYY``, ``YYYY-MM`` or ``YYYY-MM-DD``: as precise as the source
+    states it and no more, so a paper dated only by year is not given a made-up day. Accepts
+    dates, datetimes and strings such as ``2024-03-15T08:00:00Z``, ``2024/3``, ``2024年3月5日``;
+    ``None`` when the value is empty or not a date."""
+    if value is None:
+        return None
+    if isinstance(value, date):  # datetime is a date too
+        return value.strftime("%Y-%m-%d")
+    m = _SOURCE_TIME.fullmatch(str(value).strip())
+    if not m:
+        return None
+    year, month, day = int(m.group(1)), m.group(2), m.group(3)
+    if not 1000 <= year <= 9999:
+        return None
+    if month is None:
+        return f"{year:04d}"
+    if not 1 <= int(month) <= 12:
+        return None
+    if day is None:
+        return f"{year:04d}-{int(month):02d}"
+    try:
+        return date(year, int(month), int(day)).isoformat()
+    except ValueError:
+        return None
 
 
 def utcnow() -> datetime:
@@ -411,8 +443,23 @@ class ExperienceUnit(_Record):
     ``skills:<dir>``, ``pack:<file>``, or ``doc:<title>`` / ``skill:<name>`` for experience
     learned by reading a document or a skill. A pack's claims about authorship and evidence
     come from elsewhere."""
+    source_time: str | None = None
+    """When the source the unit was learned from was published, as ``YYYY``, ``YYYY-MM`` or
+    ``YYYY-MM-DD`` (see ``parse_source_time``): a paper's or article's publication date.
+    ``None`` when the source states none, and for experience formed from episodes here, whose
+    time is ``created_at``. Provenance, not content: not part of ``content_hash``."""
     created_at: datetime = Field(default_factory=utcnow)
     updated_at: datetime = Field(default_factory=utcnow)
+
+    @field_validator("source_time", mode="before")
+    @classmethod
+    def _source_time(cls, value: Any) -> str | None:
+        if value is None or (isinstance(value, str) and not value.strip()):
+            return None
+        parsed = parse_source_time(value)
+        if parsed is None:
+            raise ValueError(f"not a date (YYYY, YYYY-MM or YYYY-MM-DD): {value!r}")
+        return parsed
 
     @model_validator(mode="before")
     @classmethod
