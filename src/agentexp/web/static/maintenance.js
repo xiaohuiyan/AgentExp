@@ -46,11 +46,15 @@ function resetMaintenanceState() {
   maintState.distillProposalIds = [];
 }
 
-function maintUnitCol(titleLabel, u) {
+function maintLib(sel) {
+  return ($(sel) && $(sel).value) || null;
+}
+
+function maintUnitCol(titleLabel, u, libId = null) {
   return h("div", { class: "pair-col" },
     h("h4", {},
       titleLabel,
-      unitLink(u.id),
+      unitLink(u.id, libId),
       tag("state", u.status),
       badge(pct(u.reliability), u.reliability >= 0.6 ? "good" : "warn"),
       u.task_family ? badge(u.task_family, "scope-general") : ""),
@@ -66,10 +70,11 @@ function maintUnitCol(titleLabel, u) {
 async function scanDedup() {
   const threshold = Number($("#dd-threshold").value) || 0.85;
   const project = $("#dd-project").value || null;
+  const library_id = maintLib("#dd-library");
   const include_candidates = $("#dd-candidates").checked;
   const require_same_conditions = $("#dd-same-cond").checked;
   const data = await busy($("#dd-scan"), () => api("/api/maintenance/dedup/scan", {
-    threshold, project, include_candidates, require_same_conditions,
+    threshold, project, library_id, include_candidates, require_same_conditions,
   }));
   if (!data) return;
   maintState.dedup = data;
@@ -79,7 +84,8 @@ async function scanDedup() {
 
 async function applyDedupPairs(pairs, btn) {
   if (!pairs.length) return;
-  const res = await busy(btn, () => api("/api/maintenance/dedup/apply", { pairs }));
+  const library_id = maintLib("#dd-library");
+  const res = await busy(btn, () => api("/api/maintenance/dedup/apply", { pairs, library_id }));
   if (!res) return;
   toast(t("maint.dedup.done", { n: res.count }));
   refreshStatus();
@@ -139,8 +145,8 @@ function renderDedup() {
           ),
         }, t("maint.dedup.applyOne"))),
       h("div", { class: "pair-grid" },
-        maintUnitCol(t("maint.dedup.survivor"), p.survivor),
-        maintUnitCol(t("maint.dedup.loser"), p.loser)));
+        maintUnitCol(t("maint.dedup.survivor"), p.survivor, maintLib("#dd-library")),
+        maintUnitCol(t("maint.dedup.loser"), p.loser, maintLib("#dd-library"))));
   });
   root.replaceChildren(head, ...cards);
 }
@@ -153,6 +159,7 @@ async function scanConflicts() {
   const use_llm = $("#cf-llm").checked;
   const max_groups = Number($("#cf-max").value) || 30;
   const project = $("#cf-project").value || null;
+  const library_id = maintLib("#cf-library");
   const progress_id = `cf_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
   const bar = $("#cf-progress");
   const fill = $(".bar span", bar);
@@ -178,7 +185,7 @@ async function scanConflicts() {
   let data;
   try {
     data = await busy($("#cf-scan"), () => api("/api/maintenance/conflicts/scan", {
-      use_llm, max_groups, project, progress_id,
+      use_llm, max_groups, project, library_id, progress_id,
     }));
   } finally {
     polling = false;
@@ -190,7 +197,8 @@ async function scanConflicts() {
 }
 
 async function resolveConflict(payload, btn) {
-  const res = await busy(btn, () => api("/api/maintenance/conflicts/resolve", payload));
+  const library_id = maintLib("#cf-library");
+  const res = await busy(btn, () => api("/api/maintenance/conflicts/resolve", { ...payload, library_id }));
   if (!res) return;
   toast(t("maint.conflicts.resolved"));
   refreshStatus();
@@ -225,8 +233,8 @@ function renderConflicts() {
           ...item.relations.map((r) => badge(r, "accent"))),
         h("span", { class: "muted" }, item.reason)),
       h("div", { class: "pair-grid" },
-        maintUnitCol("A", a),
-        maintUnitCol("B", b)),
+        maintUnitCol("A", a, maintLib("#cf-library")),
+        maintUnitCol("B", b, maintLib("#cf-library"))),
       h("div", { class: "maint-pair-actions" },
         !hasConflictRel ? h("button", {
           class: "small",
@@ -250,7 +258,7 @@ function renderConflicts() {
         }, t("maint.conflicts.retireB")),
         h("button", {
           class: "small ghost",
-          onclick: () => openRefineFor(a.id),
+          onclick: () => openRefineFor(a.id, "", maintLib("#cf-library")),
         }, `${t("maint.conflicts.goRefine")} A`)));
   });
   root.replaceChildren(summary, ...cards);
@@ -270,14 +278,17 @@ function setRefineMode(mode) {
 // Open the refinement editor on a unit, optionally with feedback for the model already filled
 // in (the quality page passes the problems it found). Units outside the admitted list (a
 // candidate, say) are fetched on their own.
-async function openRefineFor(unitId, feedback = "") {
+async function openRefineFor(unitId, feedback = "", libraryId = null) {
+  if (libraryId && $("#rf-library")) $("#rf-library").value = libraryId;
   showTab("refine");
   setRefineMode("unit");
-  if (!maintState.refineList) await loadRefineCandidates();
+  const libId = libraryId || maintLib("#rf-library");
+  await loadRefineCandidates();
   let found = (maintState.refineList && maintState.refineList.units || []).find((u) => u.id === unitId);
   if (!found) {
     try {
-      const d = await api(`/api/maintenance/refine/unit/${encodeURIComponent(unitId)}`);
+      const qs = libId ? `?library_id=${encodeURIComponent(libId)}` : "";
+      const d = await api(`/api/maintenance/refine/unit/${encodeURIComponent(unitId)}${qs}`);
       found = { ...d.unit, diagnostics: [], unreviewed_failures: [] };
     } catch (err) {
       return toast(err.message, true);
@@ -292,8 +303,10 @@ async function openRefineFor(unitId, feedback = "") {
 }
 
 async function loadRefineCandidates() {
-  const project = $("#rf-project").value || "";
-  const qs = project ? `?project=${encodeURIComponent(project)}` : "";
+  const params = new URLSearchParams();
+  if ($("#rf-library")?.value) params.set("library_id", $("#rf-library").value);
+  if ($("#rf-project").value) params.set("project", $("#rf-project").value);
+  const qs = params.toString() ? `?${params}` : "";
   try {
     maintState.refineList = await api(`/api/maintenance/refine/candidates${qs}`);
     renderRefine();
@@ -303,7 +316,8 @@ async function loadRefineCandidates() {
 }
 
 async function runRefineAuto(dryRun, btn) {
-  const res = await busy(btn, () => api("/api/maintenance/refine/auto", { dry_run: dryRun }), $("#rf-auto-note"));
+  const library_id = maintLib("#rf-auto-library");
+  const res = await busy(btn, () => api("/api/maintenance/refine/auto", { dry_run: dryRun, library_id }), $("#rf-auto-note"));
   if (!res) return;
   maintState.refineAuto = res;
   if (!dryRun) {
@@ -327,7 +341,7 @@ function renderRefineAuto() {
     t("maint.refine.autoSummary", { usage: data.reviewed_usage, n: data.decisions.length }));
   const cards = data.decisions.map((d) => h("div", { class: "maint-pair" },
     h("div", { class: "maint-pair-head" },
-      h("div", { class: "maint-row-meta" }, tag("op", d.operation, "accent"), unitLink(d.unit_id)),
+      h("div", { class: "maint-row-meta" }, tag("op", d.operation, "accent"), unitLink(d.unit_id, maintLib("#rf-auto-library"))),
       h("span", { class: "muted" }, d.reason)),
     d.before && d.after ? h("div", { class: "diff-box" },
       h("div", { class: "diff-col" },
@@ -358,7 +372,7 @@ function renderRefine() {
       return h("div", { class: `maint-row${selected ? " selected" : ""}` },
         h("div", { class: "maint-row-body" },
           h("div", { class: "maint-row-meta" },
-            unitLink(u.id),
+            unitLink(u.id, maintLib("#rf-library")),
             badge(pct(u.reliability), u.reliability >= 0.6 ? "good" : "warn"),
             u.review ? badge(`${fmt(u.review.score, 1)}/5`, reviewLevel(u.review.score)) : "",
             u.unreviewed_failures.length ? badge(t("maint.refine.failures", { n: u.unreviewed_failures.length }), "conflict") : "",
@@ -405,7 +419,7 @@ function renderRefine() {
     type: "button",
     onclick: async () => {
       const res = await busy(proposeBtn, () => api("/api/maintenance/refine/unit", {
-        unit_id: u.id, mode: "propose", feedback: fbInput.value,
+        unit_id: u.id, library_id: maintLib("#rf-library"), mode: "propose", feedback: fbInput.value,
       }));
       if (!res) return;
       maintState.refineDraft = res.proposal;
@@ -417,7 +431,7 @@ function renderRefine() {
     class: "primary", type: "button",
     onclick: async () => {
       const res = await busy(saveBtn, () => api("/api/maintenance/refine/unit", {
-        unit_id: u.id, mode: "apply",
+        unit_id: u.id, library_id: maintLib("#rf-library"), mode: "apply",
         title: titleInput.value, text: textInput.value, when: whenInput.value,
         analysis: analysisInput.value, reasoning: reasoningInput.value,
         conditions: draft.conditions, reason: reasonInput.value,
@@ -460,8 +474,10 @@ function setMergeMode(mode) {
 
 async function loadMergeUnits() {
   const project = $("#mg-project").value || "";
+  const library_id = maintLib("#mg-library");
   const q = ($("#mg-q").value || "").trim();
   const params = new URLSearchParams({ status: "admitted" });
+  if (library_id) params.set("library_id", library_id);
   if (project) params.set("project", project);
   if (q) params.set("q", q);
   try {
@@ -490,7 +506,7 @@ function renderMergeList() {
       }),
       h("div", { class: "sk-meta" },
         h("div", { class: "maint-row-meta" },
-          unitLink(u.id),
+          unitLink(u.id, maintLib("#mg-library")),
           u.task_family ? badge(u.task_family, "scope-general") : "",
           badge(pct(u.reliability), u.reliability >= 0.6 ? "good" : "warn")),
         h("div", {}, u.title || short(u.text || "", 120))));
@@ -501,7 +517,7 @@ async function previewMerge() {
   const ids = [...maintState.mergePicked];
   if (ids.length < 2) { toast(t("maint.merge.needTwo"), true); return; }
   const res = await busy($("#mg-preview"), () => api("/api/maintenance/merge/preview", {
-    unit_ids: ids, mode: maintState.mergeMode,
+    unit_ids: ids, library_id: maintLib("#mg-library"), mode: maintState.mergeMode,
   }), $("#mg-note"));
   if (!res) return;
   maintState.mergePreview = res;
@@ -520,7 +536,7 @@ function renderMergeResult() {
       ...allUnits.map((u) => h("option", { value: u.id, selected: u.id === data.survivor.id }, `${u.id} · ${u.title || short(u.text, 50)}`)));
     survivorSel.addEventListener("change", async () => {
       const res = await api("/api/maintenance/merge/preview", {
-        unit_ids: allUnits.map((u) => u.id), mode: "absorb", survivor_id: survivorSel.value,
+        unit_ids: allUnits.map((u) => u.id), library_id: maintLib("#mg-library"), mode: "absorb", survivor_id: survivorSel.value,
       });
       maintState.mergePreview = res;
       renderMergeResult();
@@ -529,7 +545,7 @@ function renderMergeResult() {
       class: "primary",
       onclick: async () => {
         const res = await busy(applyBtn, () => api("/api/maintenance/merge/apply", {
-          unit_ids: allUnits.map((u) => u.id), mode: "absorb", survivor_id: survivorSel.value,
+          unit_ids: allUnits.map((u) => u.id), library_id: maintLib("#mg-library"), mode: "absorb", survivor_id: survivorSel.value,
         }));
         if (!res) return;
         toast(t("maint.merge.done", { id: res.survivor.id, n: res.retired.length }));
@@ -560,6 +576,7 @@ function renderMergeResult() {
     onclick: async () => {
       const res = await busy(applyBtn, () => api("/api/maintenance/merge/apply", {
         unit_ids: data.sources.map((u) => u.id),
+        library_id: maintLib("#mg-library"),
         mode: "llm",
         title: titleInput.value,
         text: textInput.value,
@@ -599,10 +616,11 @@ async function scanRetire() {
   const min_observations = Number($("#rtm-obs").value);
   const protect_coverage = $("#rtm-protect").checked;
   const project = $("#rtm-project").value || null;
+  const library_id = maintLib("#rtm-library");
   const data = await busy($("#rtm-scan"), () => api("/api/maintenance/retire/scan", {
     retire_below: Number.isFinite(retire_below) ? retire_below : null,
     min_observations: Number.isFinite(min_observations) ? min_observations : null,
-    protect_coverage, project,
+    protect_coverage, project, library_id,
   }));
   if (!data) return;
   maintState.retireData = data;
@@ -612,7 +630,7 @@ async function scanRetire() {
 
 async function applyRetire(ids, btn) {
   if (!ids.length) return;
-  const res = await busy(btn, () => api("/api/maintenance/retire/apply", { unit_ids: ids }));
+  const res = await busy(btn, () => api("/api/maintenance/retire/apply", { unit_ids: ids, library_id: maintLib("#rtm-library") }));
   if (!res) return;
   toast(t("maint.retire.done", { n: res.count }));
   refreshStatus();
@@ -620,7 +638,7 @@ async function applyRetire(ids, btn) {
 }
 
 async function restoreUnit(unitId, btn) {
-  const res = await busy(btn, () => api("/api/maintenance/retire/restore", { unit_id: unitId }));
+  const res = await busy(btn, () => api("/api/maintenance/retire/restore", { unit_id: unitId, library_id: maintLib("#rtm-library") }));
   if (!res) return;
   toast(t("maint.retire.restored", { id: unitId }));
   refreshStatus();
@@ -629,7 +647,7 @@ async function restoreUnit(unitId, btn) {
 
 async function purgeUnit(unitId, btn) {
   if (!confirm(t("maint.retire.purgeConfirm", { id: unitId }))) return;
-  const res = await busy(btn, () => api("/api/maintenance/retire/purge", { unit_id: unitId }));
+  const res = await busy(btn, () => api("/api/maintenance/retire/purge", { unit_id: unitId, library_id: maintLib("#rtm-library") }));
   if (!res) return;
   toast(t("maint.retire.purged", { id: unitId }));
   refreshStatus();
@@ -711,8 +729,10 @@ function renderRetire() {
 // ============================================================================================
 
 async function loadDistillRegions() {
-  const project = $("#ds-project").value || "";
-  const qs = project ? `?project=${encodeURIComponent(project)}` : "";
+  const params = new URLSearchParams();
+  if ($("#ds-library")?.value) params.set("library_id", $("#ds-library").value);
+  if ($("#ds-project").value) params.set("project", $("#ds-project").value);
+  const qs = params.toString() ? `?${params}` : "";
   try {
     maintState.distillData = await api(`/api/maintenance/distill/regions${qs}`);
     renderDistill();
@@ -723,7 +743,7 @@ async function loadDistillRegions() {
 
 async function proposeDistill(unitIds, btn) {
   if (unitIds.length < 2) { toast(t("maint.merge.needTwo"), true); return; }
-  const res = await busy(btn, () => api("/api/maintenance/distill/propose", { unit_ids: unitIds }), $("#ds-note"));
+  const res = await busy(btn, () => api("/api/maintenance/distill/propose", { unit_ids: unitIds, library_id: maintLib("#ds-library") }), $("#ds-note"));
   if (!res) return;
   maintState.distillProposal = res;
   maintState.distillProposalIds = unitIds;
@@ -731,7 +751,7 @@ async function proposeDistill(unitIds, btn) {
 }
 
 async function applyDistill(unitIds, btn) {
-  const res = await busy(btn, () => api("/api/maintenance/distill/apply", { unit_ids: unitIds }));
+  const res = await busy(btn, () => api("/api/maintenance/distill/apply", { unit_ids: unitIds, library_id: maintLib("#ds-library") }));
   if (!res) return;
   if (res.applied) {
     toast(t("maint.distill.applied"));
@@ -746,7 +766,7 @@ async function applyDistill(unitIds, btn) {
 
 async function rollbackDistillRegion(regionId, btn) {
   if (!confirm(t("maint.distill.rollbackConfirm", { id: regionId }))) return;
-  const res = await busy(btn, () => api("/api/maintenance/distill/rollback", { region_id: regionId }));
+  const res = await busy(btn, () => api("/api/maintenance/distill/rollback", { region_id: regionId, library_id: maintLib("#ds-library") }));
   if (!res) return;
   toast(t("maint.distill.rolledBack", { id: regionId }));
   refreshStatus();
@@ -884,9 +904,12 @@ function renderMaintenance() {
 
 function initMaintenance() {
   $("#dd-scan").addEventListener("click", scanDedup);
+  $("#dd-library")?.addEventListener("change", () => { maintState.dedup = null; maintState.dedupPicked.clear(); scanDedup(); });
   $("#cf-scan").addEventListener("click", scanConflicts);
+  $("#cf-library")?.addEventListener("change", () => { maintState.conflicts = null; scanConflicts(); });
 
   document.querySelectorAll("#rf-mode button").forEach((b) => b.addEventListener("click", () => setRefineMode(b.dataset.mode)));
+  $("#rf-library")?.addEventListener("change", () => { maintState.refineSelected = null; maintState.refineDraft = null; loadRefineCandidates(); });
   $("#rf-project").addEventListener("change", loadRefineCandidates);
   $("#rf-q").addEventListener("input", debounce(renderRefine, 200));
   $("#rf-refresh").addEventListener("click", loadRefineCandidates);
@@ -894,6 +917,7 @@ function initMaintenance() {
   $("#rf-auto-apply").addEventListener("click", (e) => runRefineAuto(false, e.currentTarget));
 
   document.querySelectorAll("#mg-mode button").forEach((b) => b.addEventListener("click", () => setMergeMode(b.dataset.mode)));
+  $("#mg-library")?.addEventListener("change", () => { maintState.mergePicked.clear(); maintState.mergePreview = null; renderMergeResult(); loadMergeUnits(); });
   $("#mg-project").addEventListener("change", loadMergeUnits);
   $("#mg-q").addEventListener("input", debounce(loadMergeUnits, 250));
   $("#mg-refresh").addEventListener("click", loadMergeUnits);
@@ -901,7 +925,9 @@ function initMaintenance() {
   $("#mg-preview").addEventListener("click", previewMerge);
 
   $("#rtm-scan").addEventListener("click", scanRetire);
+  $("#rtm-library")?.addEventListener("change", () => { maintState.retireData = null; maintState.retirePicked.clear(); scanRetire(); });
 
+  $("#ds-library")?.addEventListener("change", () => { maintState.distillPicked.clear(); maintState.distillProposal = null; loadDistillRegions(); });
   $("#ds-project").addEventListener("change", loadDistillRegions);
   $("#ds-refresh").addEventListener("click", loadDistillRegions);
   $("#ds-clear").addEventListener("click", () => { maintState.distillPicked.clear(); renderDistill(); });

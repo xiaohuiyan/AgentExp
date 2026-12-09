@@ -77,6 +77,7 @@ from agentexp.model import (
     new_id,
     utcnow,
 )
+from agentexp.multi import FederatedInspection, LibraryConfig, LibraryManager
 from agentexp.search import SearchResult, WebSearch, render_sources
 from agentexp.store import UnitFacets
 from agentexp.utilization import ADAPTER_NAMES, Context, SituatedGuidance
@@ -103,6 +104,7 @@ from agentexp.web.settings import (
     config_path,
     env_path,
     key_status,
+    open_library_for_settings,
     save_keys,
     save_settings,
     temporary_keys,
@@ -128,6 +130,23 @@ def _unbase64(data: str) -> bytes:
 # --- requests ---------------------------------------------------------------------------------
 
 
+class NewLibraryIn(BaseModel):
+    name: str = Field(min_length=1, max_length=200)
+    path: str | None = Field(default=None, max_length=1000)
+    description: str = Field(default="", max_length=4000)
+    reindex: bool = False
+
+
+class LibraryPatchIn(BaseModel):
+    name: str | None = Field(default=None, min_length=1, max_length=200)
+    description: str | None = Field(default=None, max_length=4000)
+    is_default: bool | None = None
+
+
+class SeedIn(BaseModel):
+    library_id: str | None = None
+
+
 class CompareIn(BaseModel):
     task: str = Field(min_length=1)
     session_id: str | None = None
@@ -135,6 +154,8 @@ class CompareIn(BaseModel):
     A session's own project overrides ``project``."""
     project: str | None = None
     """The project the request is made in; its experience ranks first."""
+    library_ids: list[str] | None = None
+    """One or more experience library ids to consult; omitted uses the session's or default."""
     staged: bool = False
     """Name the decisions the task turns on first and search experience by them, then check
     the answer with experience against it and revise (``AnswerAgent.analyze`` and
@@ -155,18 +176,21 @@ class ProjectPatch(BaseModel):
 
 class SessionIn(BaseModel):
     project: str | None = None
+    libraries: list[str] = Field(default_factory=list)
     title: str = Field(default="", max_length=200)
 
 
 class SessionPatch(BaseModel):
     title: str | None = Field(default=None, max_length=200)
     project: str | None = None
+    libraries: list[str] | None = None
     move: bool = False
     """Set ``project`` (``None`` moves the session outside any project)."""
 
 
 class UnitProjectIn(BaseModel):
     project: str | None = None
+    library_id: str | None = None
     reason: str = ""
 
 
@@ -199,6 +223,8 @@ class LearnIn(Tracked):
     task_family: str | None = None
     """Overrides the family given with the task; the page suggests one from the supplied
     units, since experience formed without a family is never compared with its kin."""
+    library_id: str | None = None
+    new_library: NewLibraryIn | None = None
 
 
 class TrajectoryIn(BaseModel):
@@ -209,12 +235,17 @@ class TrajectoryIn(BaseModel):
     feedback: str = ""
     task_family: str | None = None
     project: str | None = None
+    library_id: str | None = None
+    new_library: NewLibraryIn | None = None
     maintain: bool = True
 
 
 class FormStoredIn(Tracked):
     ids: list[str] = Field(min_length=1, max_length=50)
     """Stored trajectories to form experience from."""
+    source_library_id: str | None = None
+    library_id: str | None = None
+    new_library: NewLibraryIn | None = None
     maintain: bool = True
 
 
@@ -229,6 +260,8 @@ class DocumentIn(Tracked):
     focus: str = ""
     task_family: str | None = None
     project: str | None = None
+    library_id: str | None = None
+    new_library: NewLibraryIn | None = None
     max_units: int | None = Field(default=None, ge=1, le=MAX_READ_UNITS)
     max_windows: int | None = Field(default=None, ge=1, le=MAX_READ_CALLS)
     """Not given: the reading limits of the settings."""
@@ -257,6 +290,8 @@ class DocumentBatchIn(BaseModel):
     focus: str = ""
     task_family: str | None = None
     project: str | None = None
+    library_id: str | None = None
+    new_library: NewLibraryIn | None = None
     max_units: int = Field(default=12, ge=1, le=30)
     max_windows: int = Field(default=20, ge=1, le=100)
     review: bool = True
@@ -297,6 +332,8 @@ class SkillLearnIn(Tracked):
     focus: str = ""
     task_family: str | None = None
     project: str | None = None
+    library_id: str | None = None
+    new_library: NewLibraryIn | None = None
     max_units: int | None = Field(default=None, ge=1, le=MAX_READ_UNITS)
     max_windows: int | None = Field(default=None, ge=1, le=MAX_READ_CALLS)
     """Not given: the reading limits of the settings."""
@@ -327,12 +364,15 @@ class SettingsIn(BaseModel):
 class MaintainIn(BaseModel):
     dry_run: bool = True
     sweep: bool = True
+    library_id: str | None = None
 
 
 class SearchIn(BaseModel):
     query: str = Field(min_length=1)
     project: str | None = None
     """The project the query is made in; its experience ranks first."""
+    library_ids: list[str] | None = None
+    library_id: str | None = None
 
 
 class EvalTaskIn(BaseModel):
@@ -344,11 +384,13 @@ class EvalTaskIn(BaseModel):
 class EvalIn(BaseModel):
     tasks: list[EvalTaskIn] = Field(min_length=1, max_length=50)
     repeats: int = Field(default=1, ge=1, le=5)
+    library_ids: list[str] | None = None
 
 
 class AssessIn(BaseModel):
     review: ReviewMode = "none"
     """Review with the model: none, units without a current review, or all (one call each)."""
+    library_id: str | None = None
     unit_ids: list[str] = Field(default_factory=list)
     """Units to review; empty for every candidate, deferred, and admitted unit."""
     reference: dict[str, Any] = Field(default_factory=dict)
@@ -390,15 +432,22 @@ def create_app(
 
     app = FastAPI(title="AgentExp", docs_url="/api/docs", openapi_url="/api/openapi.json")
     lock = threading.RLock()
+    def _open_library(db_path: str, reindex: bool) -> ExperienceLibrary:
+        if factory is not None:
+            return open_library_for_settings(db_path, rt.settings, rt.llm, reindex=reindex)
+        # Embedded / test mode: open an independent library with the same configuration.
+        return ExperienceLibrary.open(db_path, **rt.library._settings())
+
+    initial_settings = settings or UISettings.describe(library, llm, provider).model_copy(
+        update={"search_provider": search.name if search else "tavily"}
+    )
     rt = Runtime(
         library,
         llm,
         provider,
-        settings
-        or UISettings.describe(library, llm, provider).model_copy(
-            update={"search_provider": search.name if search else "tavily"}
-        ),
+        initial_settings,
         search,
+        opener=_open_library,
     )
     jobs: OrderedDict[str, dict[str, Any]] = OrderedDict()
     running: dict[str, dict[str, Any]] = {}  # progress of requests still being served
@@ -450,6 +499,126 @@ def create_app(
             raise HTTPException(404, f"no project {project}")
         return project
 
+    def persist_settings_soft() -> str | None:
+        if factory is None:
+            return None
+        try:
+            save_settings(rt.settings, config_file)
+            return None
+        except OSError as exc:
+            return f"not saved: {exc}"
+
+    def library_of(library_id: str | None = None) -> tuple[str, ExperienceLibrary, LibraryConfig]:
+        """Resolve one registered library by id (or default); call under the lock."""
+        try:
+            cfg = rt.manager.get_config(library_id)
+            lib = rt.manager.get(cfg.id)
+        except KeyError as exc:
+            raise HTTPException(404, f"no library {library_id}") from exc
+        except SettingsError as exc:
+            raise HTTPException(422, {"code": exc.code, "message": str(exc)}) from exc
+        return cfg.id, lib, cfg
+
+    def resolve_target_library(
+        library_id: str | None, new_library: NewLibraryIn | None
+    ) -> tuple[str, ExperienceLibrary, LibraryConfig]:
+        """Resolve an existing library or create and register a new one; call under the lock."""
+        if new_library is not None:
+            try:
+                cfg, lib = rt.manager.register(
+                    new_library.name,
+                    path=new_library.path,
+                    description=new_library.description,
+                    reindex=new_library.reindex,
+                )
+            except ValueError as exc:
+                raise HTTPException(422, str(exc)) from exc
+            except SettingsError as exc:
+                raise HTTPException(422, {"code": exc.code, "message": str(exc)}) from exc
+            rt.sync_settings_libraries()
+            persist_settings_soft()
+            return cfg.id, lib, cfg
+        return library_of(library_id)
+
+    def library_view(cfg: LibraryConfig) -> dict[str, Any]:
+        info: dict[str, Any] = {
+            **cfg.model_dump(),
+            "is_default": cfg.id == rt.manager.default_id,
+        }
+        try:
+            lib = rt.manager.get(cfg.id)
+            st = lib.stats()
+            info["embedder"] = embedder_name(lib.embedder)
+            info["stats"] = st
+            info["error"] = None
+        except Exception as exc:
+            info["embedder"] = None
+            info["stats"] = {"units": {}, "admitted_by_form": {}, "trajectories": 0}
+            info["error"] = str(exc)
+        return info
+
+    def _lib_summary(cfg: LibraryConfig) -> dict[str, str]:
+        return {"id": cfg.id, "name": cfg.name, "path": cfg.path}
+
+    @app.get("/api/libraries")
+    def list_libraries() -> JSONResponse:
+        with lock:
+            return respond(
+                {
+                    "default_library": rt.manager.default_id,
+                    "libraries": [library_view(c) for c in rt.manager.list_configs()],
+                }
+            )
+
+    @app.post("/api/libraries")
+    def create_library(body: NewLibraryIn) -> JSONResponse:
+        with lock:
+            try:
+                cfg, _ = rt.manager.register(
+                    body.name,
+                    path=body.path,
+                    description=body.description,
+                    reindex=body.reindex,
+                )
+            except ValueError as exc:
+                raise HTTPException(422, str(exc)) from exc
+            except SettingsError as exc:
+                raise HTTPException(422, {"code": exc.code, "message": str(exc)}) from exc
+            rt.sync_settings_libraries()
+            note = persist_settings_soft()
+            return respond({**library_view(cfg), "note": note})
+
+    @app.patch("/api/libraries/{library_id}")
+    def update_library(library_id: str, body: LibraryPatchIn) -> JSONResponse:
+        with lock:
+            try:
+                cfg = rt.manager.update(
+                    library_id,
+                    name=body.name,
+                    description=body.description,
+                    is_default=body.is_default,
+                )
+            except KeyError as exc:
+                raise HTTPException(404, f"no library {library_id}") from exc
+            except ValueError as exc:
+                raise HTTPException(422, str(exc)) from exc
+            rt.sync_settings_libraries()
+            note = persist_settings_soft()
+            return respond({**library_view(cfg), "note": note})
+
+    @app.delete("/api/libraries/{library_id}")
+    def delete_library(library_id: str, delete_file: bool = False) -> JSONResponse:
+        with lock:
+            try:
+                cfg = rt.manager.remove(library_id, delete_file=delete_file)
+            except KeyError as exc:
+                raise HTTPException(404, f"no library {library_id}") from exc
+            except ValueError as exc:
+                raise HTTPException(422, str(exc)) from exc
+            rt.sync_settings_libraries()
+            note = persist_settings_soft()
+            return respond({"deleted": cfg.id, "note": note})
+
     @app.get("/")
     def index() -> FileResponse:
         return FileResponse(STATIC / "index.html", headers=NO_CACHE)
@@ -491,10 +660,16 @@ def create_app(
             raise HTTPException(422, {"code": exc.code, "message": message}) from exc
         settings = body.settings.opened()
         with lock:
-            old = rt.library
-            rt.__init__(library, llm, settings.llm_provider, settings, searcher)
-            if old is not library:
-                old.close()
+            old_manager = rt.manager
+            rt.__init__(
+                library,
+                llm,
+                settings.llm_provider,
+                settings,
+                searcher,
+                opener=_open_library,
+            )
+            old_manager.close_all()
         saved, keys_saved, notes = None, None, []
         try:
             saved = str(save_settings(settings, config_file))
@@ -557,19 +732,23 @@ def create_app(
         )
 
     @app.get("/api/status")
-    def status() -> JSONResponse:
+    def status(library_id: str | None = None) -> JSONResponse:
         with lock:
+            _, lib, cfg = library_of(library_id)
             return respond(
                 {
                     "llm": {
                         "provider": rt.provider or getattr(rt.llm, "name", None),
                         "model": rt.agent.model,
                     },
-                    "embedder": embedder_name(rt.library.embedder),
+                    "embedder": embedder_name(lib.embedder),
                     "search": rt.search.name if rt.search else None,
-                    "mechanism": rt.library.mechanism.id,
-                    "stats": rt.library.stats(),
-                    "costs": {k: v.model_dump() for k, v in rt.library.costs().items()},
+                    "mechanism": lib.mechanism.id,
+                    "stats": lib.stats(),
+                    "costs": {k: v.model_dump() for k, v in lib.costs().items()},
+                    "library": _lib_summary(cfg),
+                    "default_library": rt.manager.default_id,
+                    "libraries": [library_view(c) for c in rt.manager.list_configs()],
                 }
             )
 
@@ -580,16 +759,24 @@ def create_app(
             return respond(running.get(progress_id) or {"stage": None, "done": 0, "total": 0})
 
     @app.post("/api/seed")
-    def load_examples() -> JSONResponse:
+    def load_examples(body: SeedIn | None = None) -> JSONResponse:
         with lock:
+            _, lib, cfg = library_of(body.library_id if body else None)
             formed = rejected = 0
             for trajectory in seed.trajectories():
-                if rt.library.store.get_trajectory(trajectory.id) is None:
-                    result = rt.library.form(trajectory)
+                if lib.store.get_trajectory(trajectory.id) is None:
+                    result = lib.form(trajectory)
                     formed += len(result.units)
                     rejected += len(result.rejected)
-            plan = rt.library.maintain()
-            return respond({"formed": formed, "rejected": rejected, **_plan(plan)})
+            plan = lib.maintain()
+            return respond(
+                {
+                    "formed": formed,
+                    "rejected": rejected,
+                    "target_library": _lib_summary(cfg),
+                    **_plan(plan),
+                }
+            )
 
     @app.post("/api/compare")
     def compare(body: CompareIn) -> JSONResponse:
@@ -599,8 +786,21 @@ def create_app(
                 if sess is None:
                     raise HTTPException(404, f"no session {body.session_id}")
                 project = sess.project
+                sess_libs = list(sess.libraries)
             else:
                 project = project_ref(body.project)
+                sess_libs = []
+            if body.library_ids is not None:
+                if not body.library_ids:
+                    raise HTTPException(422, "select at least one experience library")
+                selected_ids = list(dict.fromkeys(body.library_ids))
+            else:
+                valid_sess_libs = [
+                    lid for lid in sess_libs if lid in {c.id for c in rt.manager.list_configs()}
+                ]
+                selected_ids = valid_sess_libs or [rt.manager.default_id]
+            for lid in selected_ids:
+                library_of(lid)
             if rt.search is None:
                 raise HTTPException(
                     422,
@@ -626,22 +826,44 @@ def create_app(
         rendered_sources = render_sources(lookup.results) or None
         context = Context(project=project)
         with lock:
-            inspection = rt.library.consult_inspected(body.task, context=context, points=points)
+            fed = rt.manager.consult_inspected(
+                selected_ids, body.task, context=context, points=points
+            )
+            inspection = fed.inspection
             guidance = inspection.guidance
-            event = rt.library.store.get_usage(guidance.usage_id) if guidance.usage_id else None
-            supplied_units = [rt.library.get(i.unit_id) for i in guidance.items]
-            suggested = _common_family([u for u in supplied_units if u])
-            excluded = [
-                {"unit_id": uid, "reason": reason, "text": _text_of(rt.library, uid)}
-                for uid, reason in inspection.selection.excluded
-            ]
+            primary_lib = rt.manager.get(selected_ids[0])
+            first_usage = fed.usage_ids.get(selected_ids[0])
+            event = primary_lib.store.get_usage(first_usage) if first_usage else None
+            supplied_units = []
+            for item in guidance.items:
+                owner_id = item.library_id or selected_ids[0]
+                u = rt.manager.get(owner_id).get(item.unit_id)
+                if u is not None:
+                    supplied_units.append(u)
+            suggested = _common_family(supplied_units)
+            excluded = []
+            for uid, reason in inspection.selection.excluded:
+                owner_id, owner_name = fed.unit_libraries.get(
+                    uid, (selected_ids[0], fed.libraries[0].name)
+                )
+                excluded.append(
+                    {
+                        "unit_id": uid,
+                        "library_id": owner_id,
+                        "library_name": owner_name,
+                        "reason": reason,
+                        "text": _text_of(rt.manager.get(owner_id), uid),
+                    }
+                )
             trace = _trace(
-                rt.library,
+                primary_lib,
                 inspection,
                 context,
                 staged=body.staged,
                 analysis_cost=analysis_cost,
                 consult_cost=event.cost if event else None,
+                fed=fed,
+                manager=rt.manager,
             )
         rendered_guidance = guidance.render() or None
         with ThreadPoolExecutor(max_workers=2) as pool:
@@ -663,13 +885,27 @@ def create_app(
                 guidance.items[n - 1].unit_id for n in right.applied if n <= len(guidance.items)
             ]
         )
+        supplied_by_library: dict[str, list[str]] = {lid: [] for lid in selected_ids}
+        for item in guidance.items:
+            owner_id = item.library_id or selected_ids[0]
+            supplied_by_library.setdefault(owner_id, []).append(item.unit_id)
+        applied_by_library: dict[str, list[str]] | None = None
+        if right.applied is not None:
+            applied_by_library = {lid: [] for lid in selected_ids}
+            for n in right.applied:
+                if 1 <= n <= len(guidance.items):
+                    item = guidance.items[n - 1]
+                    owner_id = item.library_id or selected_ids[0]
+                    applied_by_library.setdefault(owner_id, []).append(item.unit_id)
         trace["answer"] = {"applied": applied, "revised": right.revised, "error": right.error}
         compare_id = new_id("cmp")
         search_view = _lookup(lookup, getattr(searcher, "name", None))
+        consulted_libs = [{"id": c.id, "name": c.name} for c in fed.libraries]
         data = {
             "id": compare_id,
             "task": body.task,
             "suggested_family": suggested,
+            "libraries": consulted_libs,
             "search": search_view,
             "left": _answer(left),
             "right": {
@@ -680,9 +916,10 @@ def create_app(
                 "points": points,
                 "revised": right.revised,
                 "applied": applied,
+                "libraries": consulted_libs,
                 "funnel": {
-                    "retrieved": len(event.retrieved) if event else 0,
-                    "selected": len(event.selected) if event else 0,
+                    "retrieved": len(inspection.selection.retrieved),
+                    "selected": len(inspection.selection.items),
                     "supplied": len(guidance.items),
                     "excluded": excluded,
                 },
@@ -696,17 +933,24 @@ def create_app(
                 sess = Session(
                     id=body.session_id or new_id("sess"),
                     project=project,
+                    libraries=selected_ids,
                     title=body.task.strip().splitlines()[0][:SESSION_TITLE_CHARS],
                 )
+            else:
+                sess.libraries = selected_ids
             sess.turns.append(
                 {
                     "id": compare_id,
                     "task": body.task,
                     "data": _finite(data),
                     "answers": answers,
+                    "library_ids": selected_ids,
                     "usage_id": guidance.usage_id,
+                    "usage_ids": fed.usage_ids,
                     "supplied": guidance.unit_ids(),
+                    "supplied_by_library": supplied_by_library,
                     "applied": applied,
+                    "applied_by_library": applied_by_library,
                     "judgements": {},
                     "verdicts": {side: {} for side in answers},
                     "learned": None,
@@ -714,7 +958,14 @@ def create_app(
                 }
             )
             save_session(sess)
-        return respond({**data, "session_id": sess.id, "project": sess.project})
+        return respond(
+            {
+                **data,
+                "session_id": sess.id,
+                "project": sess.project,
+                "library_ids": selected_ids,
+            }
+        )
 
     def record_judgement(
         s: dict[str, Any], side: str, success: bool, feedback: str, source: str
@@ -726,13 +977,24 @@ def create_app(
         verdicts = s["verdicts"].setdefault(side, {})
         verdicts[source] = success
         s["judgements"][side]["conflict"] = len(set(verdicts.values())) > 1
-        if side == "right" and s["usage_id"]:
-            applied = s.get("applied")
-            rt.library.record_outcome(
-                s["usage_id"],
-                outcome="success" if success else "failure",
-                applied=s["supplied"] if applied is None else applied,
-            )
+        if side == "right":
+            usage_ids = s.get("usage_ids")
+            if usage_ids:
+                applied_by_lib = s.get("applied_by_library")
+                if applied_by_lib is None:
+                    applied_by_lib = s.get("supplied_by_library")
+                rt.manager.record_outcome_multi(
+                    usage_ids,
+                    outcome="success" if success else "failure",
+                    applied_by_library=applied_by_lib,
+                )
+            elif s.get("usage_id"):
+                applied = s.get("applied")
+                rt.library.record_outcome(
+                    s["usage_id"],
+                    outcome="success" if success else "failure",
+                    applied=s["supplied"] if applied is None else applied,
+                )
 
     @app.post("/api/judge")
     def judge(body: JudgeIn) -> JSONResponse:
@@ -809,7 +1071,13 @@ def create_app(
             sides = [side for side in ("left", "right") if side in s["judgements"]]
             if not sides:
                 raise HTTPException(422, "judge at least one answer first")
+            target_id, target_lib, target_cfg = resolve_target_library(
+                body.library_id, body.new_library
+            )
             lookup = _lookup_of((s.get("data") or {}).get("search"))
+            usage_ids = s.get("usage_ids") or (
+                {rt.manager.default_id: s["usage_id"]} if s.get("usage_id") else {}
+            )
             for n, side in enumerate(sides):  # the right attempt is formed with the left in view
                 judged = s["judgements"][side]
                 trajectory = rt.agent.trajectory(
@@ -824,17 +1092,18 @@ def create_app(
                     project=sess.project,
                     lookup=lookup,
                 )
-                if side == "right" and s["usage_id"]:
-                    rt.library.record_outcome(s["usage_id"], trajectory=trajectory)
-                result = rt.library.form(trajectory, progress=_part(report, n, len(sides)))
+                if side == "right" and target_id in usage_ids:
+                    target_lib.record_outcome(usage_ids[target_id], trajectory=trajectory)
+                result = target_lib.form(trajectory, progress=_part(report, n, len(sides)))
                 formed += result.units
                 rejected += [{"text": u.guidance_text(), "reason": r} for u, r in result.rejected]
             if body.maintain and formed:
                 report("admit")
-            plan = rt.library.maintain(formed, sweep=False) if body.maintain and formed else None
+            plan = target_lib.maintain(formed, sweep=False) if body.maintain and formed else None
             result = _finite(
                 {
-                    "formed": [_summary(rt.library.get(u.id) or u) for u in formed],
+                    "target_library": _lib_summary(target_cfg),
+                    "formed": [_summary(target_lib.get(u.id) or u) for u in formed],
                     "rejected": rejected,
                     **(_plan(plan) if plan else {"decisions": [], "notes": []}),
                 }
@@ -853,12 +1122,14 @@ def create_app(
             project = project_ref(body.project)
             if project:
                 trajectory = trajectory.model_copy(update={"project": project})
-            result = rt.library.form(trajectory)
-            plan = rt.library.maintain(result.units, sweep=False) if body.maintain else None
+            _, target_lib, target_cfg = resolve_target_library(body.library_id, body.new_library)
+            result = target_lib.form(trajectory)
+            plan = target_lib.maintain(result.units, sweep=False) if body.maintain else None
             return respond(
                 {
                     "trajectory_id": trajectory.id,
-                    "formed": [_summary(rt.library.get(u.id) or u) for u in result.units],
+                    "target_library": _lib_summary(target_cfg),
+                    "formed": [_summary(target_lib.get(u.id) or u) for u in result.units],
                     "rejected": [
                         {"text": u.guidance_text(), "reason": r} for u, r in result.rejected
                     ],
@@ -875,8 +1146,9 @@ def create_app(
         """Form candidates from a document (and store ``whole``, a skill kept as it is)."""
         with lock:
             project = project_ref(body.project)
+            _, target_lib, target_cfg = resolve_target_library(body.library_id, body.new_library)
             try:
-                result = rt.library.learn_from_document(
+                result = target_lib.learn_from_document(
                     document,
                     project=project,
                     focus=body.focus,
@@ -901,17 +1173,18 @@ def create_app(
             if whole is not None:
                 if body.task_family:
                     whole = whole.model_copy(update={"task_family": body.task_family})
-                imported = rt.library.add_skills([whole], project=project)
+                imported = target_lib.add_skills([whole], project=project)
             formed = result.units + imported
             if body.maintain and formed:
                 report("admit")
-            plan = rt.library.maintain(formed, sweep=False) if body.maintain and formed else None
+            plan = target_lib.maintain(formed, sweep=False) if body.maintain and formed else None
             reading = result.source
-            stored = [rt.library.get(u.id) or u for u in formed]
-            reviews = reviews_of(stored)
+            stored = [target_lib.get(u.id) or u for u in formed]
+            reviews = current_reviews(target_lib.store, stored)
             return respond(
                 {
                     "trajectory_id": reading.id if reading else None,
+                    "target_library": _lib_summary(target_cfg),
                     "document": {
                         "title": document.title,
                         "source": document.source,
@@ -921,7 +1194,7 @@ def create_app(
                     },
                     "formed": [
                         _summary(u, reviews.get(u.id))
-                        | {"evidence": [_evidence(rt.library, e) for e in u.evidence]}
+                        | {"evidence": [_evidence(target_lib, e) for e in u.evidence]}
                         for u in stored
                     ],
                     "rejected": [
@@ -958,10 +1231,10 @@ def create_app(
             raise HTTPException(422, f"no matching documents found in {body.path.strip()}")
 
         with lock:
-            if rt.library.llm is None:
+            _, lib, target_cfg = resolve_target_library(body.library_id, body.new_library)
+            if lib.llm is None:
                 raise HTTPException(422, "this needs a model; configure one in Settings")
             project = project_ref(body.project)
-            lib = rt.library  # keep the library instance the job started with
             concurrency = body.max_concurrency or rt.settings.llm_max_concurrency
 
         job_id = new_id("batch")
@@ -973,6 +1246,7 @@ def create_app(
             "total": len(paths),
             "files_total": len(paths),
             "max_concurrency": concurrency,
+            "target_library": _lib_summary(target_cfg),
             "result": None,
             "error": None,
         }
@@ -1025,6 +1299,7 @@ def create_app(
                 result = _finite(
                     {
                         "directory": batch.directory,
+                        "target_library": _lib_summary(target_cfg),
                         "max_concurrency": concurrency,
                         "total_files": batch.total_files,
                         "succeeded": batch.succeeded,
@@ -1108,16 +1383,20 @@ def create_app(
 
     @app.get("/api/trajectories")
     def list_trajectories(
-        project: str | None = None, outcome: str | None = None, q: str = ""
+        project: str | None = None,
+        outcome: str | None = None,
+        q: str = "",
+        library_id: str | None = None,
     ) -> JSONResponse:
         """The episodes stored in the library, newest first, with how many units cite each.
         Readings (documents, skills) and invalidated trajectories are not episodes to form."""
         with lock:
+            _, lib, _ = library_of(library_id)
             cited: dict[str, int] = {}
-            for f in rt.library.store.unit_facets():
+            for f in lib.store.unit_facets():
                 for trajectory_id in f.evidence_trajectories:
                     cited[trajectory_id] = cited.get(trajectory_id, 0) + 1
-            summaries = rt.library.store.trajectory_summaries(
+            summaries = lib.store.trajectory_summaries(
                 projects=_project_scope(project),
                 outcome=outcome or None,
                 without_tags=_UNFORMABLE_TAGS,
@@ -1143,28 +1422,35 @@ def create_app(
     def form_stored(body: FormStoredIn) -> JSONResponse:
         """Form candidates from trajectories already in the library."""
         with tracked(body.progress_id) as report, lock:
+            src_id, src_lib, _ = library_of(body.source_library_id)
             picked: list[Trajectory] = []
             for trajectory_id in dict.fromkeys(body.ids):
-                trajectory = rt.library.store.get_trajectory(trajectory_id)
+                trajectory = src_lib.store.get_trajectory(trajectory_id)
                 if trajectory is None:
                     raise HTTPException(404, f"no trajectory {trajectory_id}")
                 if not _formable(trajectory):
                     raise HTTPException(422, f"{trajectory_id} is a reading or was invalidated")
                 picked.append(trajectory)
+            target_id, target_lib, target_cfg = resolve_target_library(
+                body.library_id if body.library_id is not None else src_id, body.new_library
+            )
             formed: list[ExperienceUnit] = []
             rejected: list[dict[str, str]] = []
             errors: list[str] = []
             for n, trajectory in enumerate(picked):
-                result = rt.library.form(trajectory, progress=_part(report, n, len(picked)))
+                if target_id != src_id and target_lib.store.get_trajectory(trajectory.id) is None:
+                    target_lib.add_trajectory(trajectory)
+                result = target_lib.form(trajectory, progress=_part(report, n, len(picked)))
                 formed += result.units
                 rejected += [{"text": u.guidance_text(), "reason": r} for u, r in result.rejected]
                 errors += result.errors
             if body.maintain and formed:
                 report("admit")
-            plan = rt.library.maintain(formed, sweep=False) if body.maintain and formed else None
+            plan = target_lib.maintain(formed, sweep=False) if body.maintain and formed else None
             return respond(
                 {
-                    "formed": [_summary(rt.library.get(u.id) or u) for u in formed],
+                    "target_library": _lib_summary(target_cfg),
+                    "formed": [_summary(target_lib.get(u.id) or u) for u in formed],
                     "rejected": rejected,
                     "errors": errors,
                     **(_plan(plan) if plan else {"decisions": [], "notes": []}),
@@ -1172,9 +1458,10 @@ def create_app(
             )
 
     @app.get("/api/trajectories/{trajectory_id}")
-    def get_trajectory(trajectory_id: str) -> JSONResponse:
+    def get_trajectory(trajectory_id: str, library_id: str | None = None) -> JSONResponse:
         with lock:
-            trajectory = rt.library.store.get_trajectory(trajectory_id)
+            _, lib, _ = library_of(library_id)
+            trajectory = lib.store.get_trajectory(trajectory_id)
         if trajectory is None:
             raise HTTPException(404, f"no trajectory {trajectory_id}")
         return respond(trajectory.model_dump(mode="json"))
@@ -1182,7 +1469,8 @@ def create_app(
     @app.post("/api/maintain")
     def maintain(body: MaintainIn) -> JSONResponse:
         with lock:
-            plan = rt.library.maintain(dry_run=body.dry_run, sweep=body.sweep)
+            _, lib, _ = library_of(body.library_id)
+            plan = lib.maintain(dry_run=body.dry_run, sweep=body.sweep)
             return respond(_plan(plan))
 
     @app.get("/api/units")
@@ -1192,12 +1480,14 @@ def create_app(
         family: str | None = None,
         q: str | None = None,
         project: str | None = None,
+        library_id: str | None = None,
         limit: int = Query(default=200, ge=1, le=1000),
         offset: int = Query(default=0, ge=0),
     ) -> JSONResponse:
         """One page of units, most recently updated first, filtered in the store."""
         with lock:
-            found, total = rt.library.store.find_units(
+            lid, lib, cfg = library_of(library_id)
+            found, total = lib.store.find_units(
                 status=status,
                 form=form,
                 task_family=family or None,
@@ -1206,10 +1496,14 @@ def create_app(
                 limit=limit,
                 offset=offset,
             )
-            reviews = reviews_of(found)
+            reviews = current_reviews(lib.store, found)
         return respond(
             {
-                "units": [_summary(u, reviews.get(u.id)) for u in found],
+                "library": _lib_summary(cfg),
+                "units": [
+                    _summary(u, reviews.get(u.id)) | {"library_id": lid, "library_name": cfg.name}
+                    for u in found
+                ],
                 "total": total,
                 "offset": offset,
                 "limit": limit,
@@ -1217,21 +1511,22 @@ def create_app(
         )
 
     @app.get("/api/units/{unit_id}")
-    def unit(unit_id: str) -> JSONResponse:
+    def unit(unit_id: str, library_id: str | None = None) -> JSONResponse:
         with lock:
-            shown = rt.tools.show(unit_id)
+            lid, lib, cfg = library_of(library_id)
+            shown = rt.tools_for(lid).show(unit_id)
             if "error" in shown:
                 raise HTTPException(404, shown["error"])
-            u = rt.library.get(unit_id)
+            u = lib.get(unit_id)
             if u is None:  # show() found it under the same lock
                 raise HTTPException(404, f"no unit {unit_id}")
-            gain = rt.library.utility_gain(unit_id)
-            utility = rt.library.utility(unit_id)
+            gain = lib.utility_gain(unit_id)
+            utility = lib.utility(unit_id)
             shown["history"] = [
                 {**h, "mechanism_id": r.mechanism_id}
-                for h, r in zip(shown["history"], rt.library.store.history(unit_id), strict=True)
+                for h, r in zip(shown["history"], lib.store.history(unit_id), strict=True)
             ]
-            keys = rt.library.store.keys(unit_id)
+            keys = lib.store.keys(unit_id)
             shown["keys"] = [{"kind": k.kind, "text": k.text} for k in keys]
             shown["gain"] = {
                 "gain": gain.gain,
@@ -1241,21 +1536,26 @@ def create_app(
                 "describe": gain.describe(),
             }
             shown["utility"] = {"mean": utility.mean, "observations": utility.observations}
-            shown["evidence"] = [_evidence(rt.library, e) for e in u.evidence]
+            shown["evidence"] = [_evidence(lib, e) for e in u.evidence]
             shown["text"] = u.guidance_text()
-            shown["summary"] = _summary(u, rt.library.review_of(unit_id))
+            shown["library"] = _lib_summary(cfg)
+            shown["summary"] = _summary(u, lib.review_of(unit_id)) | {
+                "library_id": lid,
+                "library_name": cfg.name,
+            }
             return respond(shown)
 
     overview_cache: dict[str, Any] = {}
     """The last overview served, keyed by store, store revision, and project."""
 
     @app.get("/api/experience")
-    def experience(project: str | None = None) -> JSONResponse:
+    def experience(project: str | None = None, library_id: str | None = None) -> JSONResponse:
         """The experience overview: aggregate library metrics, admitted vs. candidate
         summaries, domain (task family) and project shares, and composition breakdowns.
         Individual units are listed by /api/units."""
         with lock:
-            store = rt.library.store
+            _, lib, _ = library_of(library_id)
+            store = lib.store
             key = (id(store), store.revision(), project)
             if overview_cache.get("key") == key and overview_cache.get("store") is store:
                 return respond(overview_cache["data"])
@@ -1278,11 +1578,14 @@ def create_app(
         """Scope a unit to a project or make it general: a versioned update with history."""
         with lock:
             project = project_ref(body.project)
+            _, lib, _ = library_of(body.library_id)
             try:
-                unit = rt.library.set_project(unit_id, project, body.reason.strip())
+                unit = lib.set_project(
+                    unit_id, project, body.reason.strip(), validate_project=False
+                )
             except KeyError as exc:
                 raise HTTPException(404, f"no unit {unit_id}") from exc
-            return respond(_summary(unit, rt.library.review_of(unit_id)))
+            return respond(_summary(unit, lib.review_of(unit_id)))
 
     # --- projects and sessions ------------------------------------------------------------
 
@@ -1360,7 +1663,12 @@ def create_app(
     @app.post("/api/sessions")
     def create_session(body: SessionIn) -> JSONResponse:
         with lock:
-            sess = Session(project=project_ref(body.project), title=body.title.strip())
+            valid_libs = {c.id for c in rt.manager.list_configs()}
+            sess = Session(
+                project=project_ref(body.project),
+                libraries=[lid for lid in body.libraries if lid in valid_libs],
+                title=body.title.strip(),
+            )
             save_session(sess)
             return respond(_session_header(sess))
 
@@ -1384,6 +1692,10 @@ def create_app(
                 sess.title = body.title.strip()
             if body.move:
                 sess.project = project_ref(body.project)
+            if body.libraries is not None:
+                for lid in body.libraries:
+                    library_of(lid)
+                sess.libraries = list(dict.fromkeys(body.libraries))
             save_session(sess)
             return respond(_session_header(sess))
 
@@ -1400,20 +1712,39 @@ def create_app(
     def search_library(body: SearchIn) -> JSONResponse:
         with lock:
             context = Context(project=project_ref(body.project))
-            inspection = rt.library.inspect(body.query, context=context)
-            reviews = reviews_of([c.unit for c in inspection.candidates])
+            if body.library_ids is not None:
+                if not body.library_ids:
+                    raise HTTPException(422, "select at least one experience library")
+                selected_ids = list(dict.fromkeys(body.library_ids))
+            elif body.library_id:
+                selected_ids = [body.library_id]
+            else:
+                selected_ids = [rt.manager.default_id]
+            for lid in selected_ids:
+                library_of(lid)
+            fed = rt.manager.inspect_multi(selected_ids, body.query, context=context)
+            inspection = fed.inspection
+            reviews: dict[str, Review] = {}
+            by_lib: dict[str, list[ExperienceUnit]] = {}
+            for c in inspection.candidates:
+                by_lib.setdefault(c.library_id or selected_ids[0], []).append(c.unit)
+            for lid, lib_units in by_lib.items():
+                reviews.update(current_reviews(rt.manager.get(lid).store, lib_units))
         selection = inspection.selection
         selected = {s.unit.id: s for s in selection.items}
         excluded = dict(selection.excluded)
         return respond(
             {
                 "query": inspection.query.model_dump(mode="json"),
+                "libraries": [{"id": c.id, "name": c.name} for c in fed.libraries],
                 "decision": selection.decision,
                 "reason": selection.reason,
                 "explored": selection.explored,
                 "candidates": [
                     {
                         **_summary(c.unit, reviews.get(c.unit.id)),
+                        "library_id": c.library_id,
+                        "library_name": c.library_name,
                         "score": c.score,
                         "source": c.source,
                         "outcome": "selected" if c.unit.id in selected else "excluded"
@@ -1431,7 +1762,16 @@ def create_app(
     @app.post("/api/eval")
     def evaluate(body: EvalIn) -> JSONResponse:
         """Start a batch comparison in the background; poll ``/api/eval/{job}`` for progress.
-        It runs on a copy taken under the lock, so the page stays usable meanwhile."""
+        It runs on copies taken under the lock, so the page stays usable meanwhile."""
+        with lock:
+            if body.library_ids is not None:
+                if not body.library_ids:
+                    raise HTTPException(422, "select at least one experience library")
+                selected_ids = list(dict.fromkeys(body.library_ids))
+            else:
+                selected_ids = [rt.manager.default_id]
+            selected_configs = [library_of(lid)[2] for lid in selected_ids]
+            agent = rt.agent  # the job keeps the model it started with if settings change
         references: dict[str, str] = {}
         tasks = []
         for i, t in enumerate(body.tasks):
@@ -1444,38 +1784,60 @@ def create_app(
             "status": "running",
             "done": 0,
             "total": len(tasks) * body.repeats * 2,
+            "libraries": [{"id": c.id, "name": c.name} for c in selected_configs],
             "result": None,
             "error": None,
         }
 
-        agent = rt.agent  # the job keeps the model it started with if settings change
-
-        def run(task: EvalTask, lib: ExperienceLibrary | None) -> Trajectory:
-            guidance = lib.utilize(task.task, context=task.context) if lib is not None else None
-            answer = agent.answer(task.task, guidance.render() if guidance else None)
-            verdict, _ = agent.judge(task.task, answer.output, references[task.id])
-            outcome = "unknown" if verdict is None else "success" if verdict.success else "failure"
-            with lock:
-                job["done"] += 1
-            return agent.trajectory(task.task, answer, outcome, feedback_source="model")
-
         def work() -> None:
-            copy = None
+            fork_manager: LibraryManager | None = None
             try:
                 with lock:
-                    copy = rt.library.fork()
-                report = compare_access(run, copy, tasks, repeats=body.repeats)
-                result = _report(report, {t.id: t.task for t in tasks})
+                    forked = {lid: rt.manager.get(lid).fork() for lid in selected_ids}
+                fork_manager = LibraryManager(
+                    selected_configs, default_id=selected_ids[0], opened=forked
+                )
+
+                def run(task: EvalTask, lib: ExperienceLibrary | None) -> Trajectory:
+                    if lib is None:
+                        guidance = None
+                    elif len(selected_ids) == 1:
+                        guidance = lib.utilize(task.task, context=task.context)
+                    else:
+                        assert fork_manager is not None
+                        guidance = fork_manager.consult_inspected(
+                            selected_ids, task.task, context=task.context
+                        ).guidance
+                    answer = agent.answer(task.task, guidance.render() if guidance else None)
+                    verdict, _ = agent.judge(task.task, answer.output, references[task.id])
+                    outcome = (
+                        "unknown"
+                        if verdict is None
+                        else "success"
+                        if verdict.success
+                        else "failure"
+                    )
+                    with lock:
+                        job["done"] += 1
+                    return agent.trajectory(task.task, answer, outcome, feedback_source="model")
+
+                report = compare_access(
+                    run, fork_manager.get(selected_ids[0]), tasks, repeats=body.repeats
+                )
+                result = {
+                    **_report(report, {t.id: t.task for t in tasks}),
+                    "libraries": [{"id": c.id, "name": c.name} for c in selected_configs],
+                }
                 with lock:
                     job["result"] = result
                     job["status"] = "finished"
-            except Exception as exc:  # reported to the page; the library is untouched
+            except Exception as exc:  # reported to the page; the libraries are untouched
                 with lock:
                     job["status"] = "failed"
                     job["error"] = f"{type(exc).__name__}: {exc}"
             finally:
-                if copy is not None:
-                    copy.close()
+                if fork_manager is not None:
+                    fork_manager.close_all()
 
         with lock:
             jobs[job_id] = job
@@ -1497,33 +1859,38 @@ def create_app(
         return current_reviews(rt.library.store, units)
 
     @app.get("/api/quality")
-    def quality(project: str | None = None) -> JSONResponse:
+    def quality(project: str | None = None, library_id: str | None = None) -> JSONResponse:
         """What is known about experience quality without running anything, over every
         candidate, deferred, and admitted unit (of ``project``, if given; ``general`` for
         units without one): the stored review scores, the structural diagnostics of the
         admitted ones (without queries, so no unreachable check), and the units with issues,
         each with what is wrong with it."""
         with lock:
-            units = _in_project(rt.library.units(status=REVIEWABLE), project)
-            reviews = reviews_of(units)
+            lid, lib, cfg = library_of(library_id)
+            units = _in_project(lib.units(status=REVIEWABLE), project)
+            reviews = current_reviews(lib.store, units)
             findings = diagnose(
-                rt.library.store,
-                rt.library.embedder,
-                retriever_options=rt.library.retriever_options,
+                lib.store,
+                lib.embedder,
+                retriever_options=lib.retriever_options,
             )
             ids = {u.id for u in units}
             findings = [f for f in findings if f.unit_id in ids]
-            issues = find_issues(units, reviews, findings, rt.library.store.list_usage())
+            issues = find_issues(units, reviews, findings, lib.store.list_usage())
             return respond(
                 {
+                    "library": _lib_summary(cfg),
                     "reviews": summarize(units, reviews),
                     "criteria": [
                         {"name": n, "component": COMPONENTS[n], "survey": n in SURVEY_QUESTIONS}
                         for n in CRITERIA
                     ],
-                    "findings": _findings(rt.library, findings),
+                    "findings": _findings(lib, findings),
                     "health": health(units, reviews, issues),
-                    "issues": [_issue_view(x) for x in issues],
+                    "issues": [
+                        _issue_view(x) | {"library_id": lid, "library_name": cfg.name}
+                        for x in issues
+                    ],
                 }
             )
 
@@ -1540,19 +1907,20 @@ def create_app(
             raise HTTPException(422, f"invalid reference: {_validation_message(exc)}") from exc
         audit = bool(body.reference) or body.coherence or bool(body.queries)
         with lock:
-            if (body.review != "none" or body.judge) and rt.library.llm is None:
+            target_lid, target_lib, target_cfg = library_of(body.library_id)
+            if (body.review != "none" or body.judge) and target_lib.llm is None:
                 raise HTTPException(422, "this needs a model; configure one in Settings")
-            unknown = sorted(i for i in reference.unit_ids() if rt.library.get(i) is None)
+            unknown = sorted(i for i in reference.unit_ids() if target_lib.get(i) is None)
             if unknown:
                 raise HTTPException(422, f"invalid reference: no unit {', '.join(unknown)}")
             pool = (
-                [u for u in (rt.library.get(i) for i in body.unit_ids) if u is not None]
+                [u for u in (target_lib.get(i) for i in body.unit_ids) if u is not None]
                 if body.unit_ids
-                else rt.library.units(status=REVIEWABLE)
+                else target_lib.units(status=REVIEWABLE)
             )
             pool.sort(key=lambda u: u.created_at)
-            reviewed_now = reviews_of(pool)
-            db = rt.settings.db or ""
+            reviewed_now = current_reviews(target_lib.store, pool)
+            db = target_cfg.path or ""
         todo = (
             []
             if body.review == "none"
@@ -1581,7 +1949,8 @@ def create_app(
             try:
                 for n, unit_id in enumerate(todo, 1):
                     with lock:
-                        report = rt.library.assess([unit_id], review="all", diagnostics=False)
+                        lib_now = rt.manager.get(target_lid)
+                        report = lib_now.assess([unit_id], review="all", diagnostics=False)
                     run = report.review_run
                     if run is not None:
                         review["reviewed"] += len(run.reviewed)
@@ -1590,7 +1959,7 @@ def create_app(
                     progress("review", n, len(todo))
                 if audit:
                     with lock:
-                        copy = rt.library.fork()
+                        copy = rt.manager.get(target_lid).fork()
                         before = last_coherence.get(db)
                     try:
                         report = copy.assess(
@@ -1849,6 +2218,7 @@ def _session_header(sess: Session) -> dict[str, Any]:
     return {
         "id": sess.id,
         "project": sess.project,
+        "libraries": list(sess.libraries),
         "title": sess.title,
         "turns": len(sess.turns),
         "created_at": sess.created_at.isoformat(),
@@ -2074,6 +2444,8 @@ def _trace(
     staged: bool,
     analysis_cost: Cost,
     consult_cost: Cost | None,
+    fed: FederatedInspection | None = None,
+    manager: LibraryManager | None = None,
 ) -> dict[str, Any]:
     """One consultation step by step, for the turn's trace: the query, every retrieved
     candidate, what selection did with each and why, and what adaptation delivered. The
@@ -2083,15 +2455,31 @@ def _trace(
     chosen = {s.unit.id: s for s in selection.items}
     excluded = dict(selection.excluded)
     delivered = {i.unit_id: i for i in guidance.items}
+    unit_libs = fed.unit_libraries if fed else {}
+    consulted_libs = [{"id": c.id, "name": c.name} for c in fed.libraries] if fed else []
 
-    def unit_row(unit: ExperienceUnit) -> dict[str, Any]:
+    def unit_row(
+        unit: ExperienceUnit,
+        lib_id: str | None = None,
+        lib_name: str | None = None,
+    ) -> dict[str, Any]:
+        if lib_id is None and unit.id in unit_libs:
+            lib_id, lib_name = unit_libs[unit.id]
         return {
             "unit_id": unit.id,
+            "library_id": lib_id,
+            "library_name": lib_name,
             "title": unit.title,
             "form": unit.form,
             "scope": scope_of(unit, context.project),
             "reliability": unit.reliability.mean,
         }
+
+    def title_for(uid: str) -> str:
+        owner = unit_libs.get(uid)
+        if owner and manager is not None:
+            return _title_of(manager.get(owner[0]), uid)
+        return _title_of(library, uid)
 
     candidates = []
     for c in inspection.candidates:
@@ -2099,7 +2487,7 @@ def _trace(
         outcome = "selected" if uid in chosen else "excluded" if uid in excluded else "not_reached"
         candidates.append(
             {
-                **unit_row(c.unit),
+                **unit_row(c.unit, c.library_id, c.library_name),
                 "score": c.score,
                 "relevance": c.relevance,
                 "source": c.source,
@@ -2112,7 +2500,7 @@ def _trace(
         item = delivered.get(s.unit.id)
         selected.append(
             {
-                **unit_row(s.unit),
+                **unit_row(s.unit, s.library_id, s.library_name),
                 "score": s.score,
                 "utility": s.utility,
                 "source": s.source,
@@ -2137,6 +2525,7 @@ def _trace(
             "task": query.task,
             "points": list(query.points),
             "project": context.project,
+            "libraries": consulted_libs,
             "text": query.text(),
         },
         "retrieval": {
@@ -2154,7 +2543,13 @@ def _trace(
             "max_chars": selector.max_chars,
             "selected": selected,
             "excluded": [
-                {"unit_id": uid, "reason": reason, "title": _title_of(library, uid)}
+                {
+                    "unit_id": uid,
+                    "library_id": unit_libs.get(uid, (None, None))[0],
+                    "library_name": unit_libs.get(uid, (None, None))[1],
+                    "reason": reason,
+                    "title": title_for(uid),
+                }
                 for uid, reason in selection.excluded
             ],
             "conflicts": [list(c) for c in selection.conflicts],
@@ -2167,6 +2562,8 @@ def _trace(
             "items": [
                 {
                     "unit_id": i.unit_id,
+                    "library_id": i.library_id,
+                    "library_name": i.library_name,
                     "adapted": i.adapted,
                     "condensed": i.condensed,
                     "repeated": i.repeated,

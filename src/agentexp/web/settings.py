@@ -28,6 +28,7 @@ from agentexp.llm.base import LEXICAL, LLM, embedder_name
 from agentexp.llm.deepseek import DEEPSEEK_BASE_URL, DEFAULT_DEEPSEEK_MODEL
 from agentexp.llm.glm import DEFAULT_GLM_MODEL, GLM_CODING_BASE_URL
 from agentexp.llm.specs import AUTO
+from agentexp.multi import LibraryConfig, LibraryManager, LibraryOpener, new_library_id
 from agentexp.search import SearchError, WebSearch, search_from_spec
 from agentexp.utilization import ADAPTER_NAMES, adapter_from_name
 from agentexp.web.agent import AnswerAgent
@@ -124,6 +125,10 @@ class UISettings(BaseModel):
     """At most this many model calls to read one; a longer document is refused."""
     recent: list[str] = Field(default_factory=list)
     """Library files opened before, most recent first."""
+    libraries: list[LibraryConfig] = Field(default_factory=list)
+    """Registered experience libraries (each a physical SQLite file)."""
+    default_library: str = "default"
+    """Id of the primary/default library in ``libraries`` (holds projects and sessions)."""
 
     @field_validator("search_provider", mode="before")
     @classmethod
@@ -153,7 +158,33 @@ class UISettings(BaseModel):
             self.llm_model = defaults.get("model", "")
         if "llm_base_url" not in self.model_fields_set:
             self.llm_base_url = defaults.get("base_url", "")
+        self._sync_libraries()
         return self
+
+    def _sync_libraries(self) -> None:
+        db = self.db.strip() or "agentexp.db"
+        if not self.libraries:
+            name = _library_label(db)
+            lid = self.default_library or "default"
+            self.libraries = [LibraryConfig(id=lid, name=name, path=db)]
+            self.default_library = lid
+            return
+        by_id = {c.id: c for c in self.libraries}
+        if self.default_library not in by_id:
+            self.default_library = self.libraries[0].id
+        default_cfg = by_id[self.default_library]
+        if "db" in self.model_fields_set and db != default_cfg.path:
+            # Explicit db override (CLI --db or Settings db field): match or update default.
+            matched = next((c for c in self.libraries if c.path == db), None)
+            if matched is not None:
+                self.default_library = matched.id
+            else:
+                self.libraries = [
+                    c.model_copy(update={"path": db}) if c.id == self.default_library else c
+                    for c in self.libraries
+                ]
+        else:
+            self.db = default_cfg.path
 
     @property
     def llm_spec(self) -> str:
@@ -203,6 +234,37 @@ class UISettings(BaseModel):
         """The same settings with ``db`` first among the recent libraries."""
         recent = [self.db, *(r for r in self.recent if r != self.db)][:MAX_RECENT]
         return self.model_copy(update={"recent": recent})
+
+    def with_db_selected(self, db: str) -> UISettings:
+        """Return settings with ``db`` as the active default library (registering it if new)."""
+        clean = db.strip() or "agentexp.db"
+        for cfg in self.libraries:
+            if cfg.path == clean:
+                return self.model_copy(update={"db": clean, "default_library": cfg.id})
+        existing_ids = {c.id for c in self.libraries}
+        existing_names = {c.name for c in self.libraries}
+        base_name = _library_label(clean)
+        name = base_name
+        idx = 2
+        while name in existing_names:
+            name = f"{base_name} ({idx})"
+            idx += 1
+        lid = new_library_id(name, existing_ids)
+        new_cfg = LibraryConfig(id=lid, name=name, path=clean)
+        return self.model_copy(
+            update={
+                "db": clean,
+                "default_library": lid,
+                "libraries": [*self.libraries, new_cfg],
+            }
+        )
+
+
+def _library_label(db: str) -> str:
+    if not db or db == ":memory:":
+        return "Default"
+    stem = Path(db).stem.strip()
+    return stem or "Default"
 
 
 def _spec(provider: str, model: str, base_url: str) -> str:
@@ -258,6 +320,8 @@ def to_document(settings: UISettings) -> dict[str, Any]:
             "max_windows": settings.reading_max_windows,
         },
         "recent": list(settings.recent),
+        "default_library": settings.default_library,
+        "libraries": [c.model_dump() for c in settings.libraries],
     }
 
 
@@ -289,6 +353,8 @@ def from_document(doc: Any) -> UISettings:
         "reading_max_units": reading.get("max_units"),
         "reading_max_windows": reading.get("max_windows"),
         "recent": doc.get("recent"),
+        "default_library": doc.get("default_library"),
+        "libraries": doc.get("libraries"),
     }
     return UISettings.model_validate({k: v for k, v in pairs.items() if v is not None})
 
@@ -512,20 +578,23 @@ def build_search(settings: UISettings) -> WebSearch:
     return searcher
 
 
-def default_factory(settings: UISettings, reindex: bool = False) -> tuple[ExperienceLibrary, LLM]:
+def open_library_for_settings(
+    db: str, settings: UISettings, llm: LLM, *, reindex: bool = False
+) -> ExperienceLibrary:
+    """Open or create one SQLite ``ExperienceLibrary`` using the embedder/adapter/policy
+    settings of ``settings``."""
     from agentexp.llm.specs import embedder_from_spec, resolve_embedder_spec
     from agentexp.maintenance import MaintenancePolicy
     from agentexp.store.sqlite import SQLiteGraphStore, recorded_embedder
     from agentexp.utilization import Judge
 
-    db = settings.db.strip()
+    db = db.strip()
     if not db:
         raise SettingsError("enter a library file", "db")
     if db != ":memory:":
         parent = Path(db).expanduser().resolve().parent
         if not parent.is_dir():
             raise SettingsError(f"folder does not exist: {parent}", "db")
-    llm = build_llm(settings)
     spec = resolve_embedder_spec(settings.embedder_spec, recorded_embedder(db))
     provider, _, base_url = _parse(spec)
     missing = missing_key(EMBEDDER_KEYS, provider, base_url)
@@ -538,7 +607,7 @@ def default_factory(settings: UISettings, reindex: bool = False) -> tuple[Experi
     store = None
     try:
         store = SQLiteGraphStore(str(Path(db).expanduser()) if db != ":memory:" else db)
-        library = ExperienceLibrary(
+        return ExperienceLibrary(
             store,
             llm=llm,
             embedder=embedder,
@@ -555,6 +624,11 @@ def default_factory(settings: UISettings, reindex: bool = False) -> tuple[Experi
         if isinstance(exc, ValueError) and "reindex=True" in str(exc):
             raise SettingsError(str(exc), "embedder_mismatch") from exc
         raise SettingsError(f"library: {exc}", "db") from exc
+
+
+def default_factory(settings: UISettings, reindex: bool = False) -> tuple[ExperienceLibrary, LLM]:
+    llm = build_llm(settings)
+    library = open_library_for_settings(settings.db, settings, llm, reindex=reindex)
     return library, llm
 
 
@@ -568,11 +642,65 @@ class Runtime:
         provider: str | None,
         settings: UISettings,
         search: WebSearch | None = None,
+        manager: LibraryManager | None = None,
+        opener: LibraryOpener | None = None,
     ) -> None:
-        self.library = library
         self.llm = llm
         self.provider = provider
         self.settings = settings
         self.search = search
         self.agent = AnswerAgent(llm)
-        self.tools = ExperienceTools(library, auto_maintain=False)
+        if manager is None:
+            configs = list(settings.libraries)
+            if not configs:
+                configs = [
+                    LibraryConfig(
+                        id="default",
+                        name=_library_label(settings.db),
+                        path=settings.db or ":memory:",
+                    )
+                ]
+            default_id = (
+                settings.default_library
+                if any(c.id == settings.default_library for c in configs)
+                else configs[0].id
+            )
+            manager = LibraryManager(
+                configs,
+                default_id=default_id,
+                opened={default_id: library},
+                opener=opener,
+            )
+        self.manager = manager
+        self._tools_cache: dict[int, ExperienceTools] = {}
+
+    @property
+    def library(self) -> ExperienceLibrary:
+        return self.manager.get_default()
+
+    @property
+    def tools(self) -> ExperienceTools:
+        return self.tools_for(None)
+
+    def get_library(self, library_id: str | None = None) -> ExperienceLibrary:
+        return self.manager.get(library_id)
+
+    def tools_for(self, library_id: str | None = None) -> ExperienceTools:
+        lib = self.get_library(library_id)
+        key = id(lib)
+        cached = self._tools_cache.get(key)
+        if cached is None:
+            cached = ExperienceTools(lib, auto_maintain=False)
+            self._tools_cache[key] = cached
+        return cached
+
+    def sync_settings_libraries(self) -> UISettings:
+        """Sync ``settings.libraries``, ``default_library``, and ``db`` from ``manager``."""
+        self.settings = self.settings.model_copy(
+            update={
+                "libraries": self.manager.list_configs(),
+                "default_library": self.manager.default_id,
+                "db": self.manager.default_config.path,
+            }
+        ).opened()
+        return self.settings

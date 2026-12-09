@@ -769,7 +769,12 @@ class ExperienceLibrary:
         return next((p for p in self.store.list_projects() if p.name == ref), None)
 
     def set_project(
-        self, unit_id: str, project: str | None, reason: str = ""
+        self,
+        unit_id: str,
+        project: str | None,
+        reason: str = "",
+        *,
+        validate_project: bool = True,
     ) -> ExperienceUnit:
         """Scope a unit to a project, or make it general (``None``). A versioned update with
         history, so it can be rolled back; the guidance is not touched, so authored units may
@@ -777,7 +782,7 @@ class ExperienceLibrary:
         unit = self.store.get_unit(unit_id)
         if unit is None:
             raise KeyError(unit_id)
-        if project is not None and self.store.get_project(project) is None:
+        if validate_project and project is not None and self.store.get_project(project) is None:
             raise KeyError(project)
         if unit.project == project:
             return unit

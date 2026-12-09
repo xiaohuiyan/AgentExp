@@ -113,6 +113,10 @@ class Selected(BaseModel):
     condensed: bool = False
     """Delivered without its decision reasoning, past ``Selector.reasoning_units`` or because
     in full it did not fit the delivery budget; the stored unit keeps it."""
+    library_id: str | None = None
+    """Source experience library id when consulting across multiple libraries."""
+    library_name: str | None = None
+    """Display name of the source experience library, if known."""
 
 
 class Selection(BaseModel):
@@ -386,6 +390,8 @@ class Selector:
             utility=u,
             scope=scope_of(c.unit, context.project),
             text=self._delivered_text(c.unit),
+            library_id=c.library_id,
+            library_name=c.library_name,
         )
 
     def _delivered_text(self, unit: ExperienceUnit) -> str:
@@ -469,7 +475,15 @@ class Selector:
                     if unit is None or unit.status != "admitted":
                         return [], f"requires {rel.dst}, which is not available"
                     assessed = self._assess(
-                        Candidate(unit=unit, score=item.score), context, 1.0, *self.weights
+                        Candidate(
+                            unit=unit,
+                            score=item.score,
+                            library_id=current.library_id,
+                            library_name=current.library_name,
+                        ),
+                        context,
+                        1.0,
+                        *self.weights,
                     )
                     if isinstance(assessed, str):
                         if (unit.id, assessed) not in excluded:

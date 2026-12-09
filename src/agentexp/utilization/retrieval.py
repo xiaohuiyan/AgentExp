@@ -82,6 +82,10 @@ class Candidate:
     """Unscoped retrieval score before ``scope_weight``, so selection applies scope weighting
     once rather than compounding it."""
     _retriever_score: float | None = None
+    library_id: str | None = None
+    """Source experience library id when consulting across multiple libraries."""
+    library_name: str | None = None
+    """Display name of the source experience library, if known."""
 
 
 class Retriever:
