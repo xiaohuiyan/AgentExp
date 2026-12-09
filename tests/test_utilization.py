@@ -264,6 +264,38 @@ def test_selection_adds_required_units_and_drops_near_duplicates(store):
     )
 
 
+def test_selection_prefers_newer_units_among_equals(store):
+    from datetime import UTC, datetime
+
+    from agentexp.utilization.retrieval import Candidate
+
+    def dated(text, when, at, **kw):
+        return admit(store, lesson(text, when, created_at=at, **kw))
+
+    old = dated("Pin the version.", "dependency drift", datetime(2024, 1, 1, tzinfo=UTC))
+    new = dated("Use a lockfile.", "dependency drift", datetime(2026, 1, 1, tzinfo=UTC))
+    # A paper's publication time stands for when its findings date from.
+    paper = dated(
+        "Vendor the dependency.",
+        "dependency drift",
+        datetime(2026, 6, 1, tzinfo=UTC),
+        source_time="2023-05",
+    )
+    pool = [Candidate(unit=u, score=1.0) for u in (old, paper, new)]
+    ids = [s.unit.id for s in Selector(store).select(pool, Context()).items]
+    assert ids == [new.id, old.id, paper.id]
+
+    # Recency only breaks near-ties: a clearly better match still ranks first.
+    pool = [Candidate(unit=old, score=1.0), Candidate(unit=new, score=0.8)]
+    ids = [s.unit.id for s in Selector(store).select(pool, Context()).items]
+    assert ids == [old.id, new.id]
+
+    # Exact ties go to the newer unit even with the recency term off.
+    pool = [Candidate(unit=old, score=1.0), Candidate(unit=new, score=1.0)]
+    ids = [s.unit.id for s in Selector(store, recency_weight=0).select(pool, Context()).items]
+    assert ids == [new.id, old.id]
+
+
 def test_selection_respects_the_delivery_budget(store):
     for i in range(6):
         admit(

@@ -435,7 +435,12 @@ The four runtime questions of the survey are four steps:
    shorter, lower-ranked unit never takes the room of a higher one. Condensed text is recorded
    on the usage event as what the agent read. Ranking combines relevance,
    reliability, and observed gain (the executor's own where it rests on enough episodes,
-   otherwise over all executors); the set step removes near-duplicates (linked, or identically
+   otherwise over all executors), plus a small recency term (`recency_weight`, default 0.01):
+   a unit's time (`source_time` for experience learned from a published source, else
+   `created_at`) scaled over the candidates' range, so that among otherwise equal units the
+   newer ranks first; exact ties go to the newer unit regardless. The term breaks near-ties,
+   it does not outweigh real differences in match, reliability, or gain. The set step removes
+   near-duplicates (linked, or identically
    worded under the same conditions), keeps one unit per source document (findings of one
    paper share its setting, and a second one crowds out other aspects of the request:
    `experiments/nlp_frontier`), keeps one of two `alternative_to` units, flags
