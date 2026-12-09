@@ -196,9 +196,7 @@ def test_scope_weight_is_applied_once_not_squared(store: SQLiteGraphStore):
         ),
     )
     pool = Retriever(store, None, project="proj_a").retrieve(Query(task="inventory tests fail"))
-    sel = Selector(store, max_units=3, explore_every=0, recency_weight=0).select(
-        pool, Context(project="proj_a")
-    )
+    sel = Selector(store, max_units=3, explore_every=0).select(pool, Context(project="proj_a"))
     by_id = {s.unit.id: s.score for s in sel.items}
     # RRF ranks the two identical matches at rank 0 (1/61) and rank 1 (1/62); general is scaled
     # by 0.85 once (not 0.85**2, which would yield ~0.597).
@@ -537,7 +535,7 @@ def test_precedent_expands_steps_and_judge_keeps_promoted_reasoning(
     all_cands = Retriever(store2, EMBEDDER).retrieve(Query(task="yaml import error in container"))
     assert [c.unit.id for c in all_cands[:2]] == [u_false_pos.id, u_true_fit.id]
     judge = Judge(ScriptedLLM(['{"selected": [{"ref": "E2"}]}']), adapt=False)
-    judged_sel = Selector(store2, reasoning_units=1, judge=judge, recency_weight=0).select(
+    judged_sel = Selector(store2, reasoning_units=1, judge=judge).select(
         all_cands, Context(), Query(task="yaml import error")
     )
     assert [s.unit.id for s in judged_sel.items] == [u_true_fit.id]

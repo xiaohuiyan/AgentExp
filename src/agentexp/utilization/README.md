@@ -41,9 +41,9 @@ the condition stays open) and `Query` (the retrieval request; observed symptoms 
 - **Ranking.** `weights=(0.6, 0.2, 0.2)` over relevance, reliability, and observed gain (the
   executor's own once it rests on enough episodes), plus `recency_weight` (0.01) times the
   unit's place in the candidates' time range (`source_time` if learned from a published
-  source, else `created_at`), so among otherwise equal units the newer ranks first; exact ties
-  go to the newer unit. `scope_weights` ranks the request's
-  project first, then general units, then other projects' (applied once, without compounding
+  source, else `created_at`; compared by day), so among otherwise equal units the newer
+  ranks first; exact ties go to the newer unit. `scope_weights` ranks the request's project
+  first, then general units, then other projects' (applied once, without compounding
   retrieval's pool ordering); scope never excludes. When a `Precedent` is selected, key steps
   from its cited `step_span` are expanded (condensing back to `summary` when tight on budget).
   `min_relevance` drops weak matches (off by default). Every `explore_every`-th consultation

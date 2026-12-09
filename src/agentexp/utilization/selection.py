@@ -191,8 +191,9 @@ class Selector:
         ``recency_weight`` adds to the ranking score in proportion to how recent a unit is
         among the candidates (``unit_time``: the oldest gets 0, the newest the full weight),
         so that among otherwise equal units the newer one ranks first. Small by default: it
-        breaks near-ties, not real differences in relevance, reliability, or gain. Exact ties
-        go to the newer unit regardless; 0 turns the term off."""
+        breaks near-ties, not real differences in relevance, reliability, or gain. Time is
+        compared by day: units of the same day count as equally new. Exact ties go to the
+        newer unit regardless; 0 turns the term off."""
         self.store = store
         self.checker = checker or ApplicabilityChecker()
         self.max_units = max_units
@@ -242,7 +243,7 @@ class Selector:
                 excluded.append((c.unit.id, item))
             else:
                 viable.append(item)
-        viable.sort(key=lambda s: (s.score, unit_time(s.unit)), reverse=True)
+        viable.sort(key=lambda s: (s.score, _day(s.unit)), reverse=True)
 
         chosen: list[Selected] = []
         conflicts: list[tuple[str, str]] = []
@@ -534,16 +535,22 @@ def unit_time(unit: ExperienceUnit) -> datetime:
     return t if t.tzinfo is not None else t.replace(tzinfo=UTC)
 
 
+def _day(unit: ExperienceUnit) -> int:
+    """The day a unit dates from (``unit_time``), as an ordinal: recency is compared by day,
+    so units formed moments apart count as equally new."""
+    return unit_time(unit).date().toordinal()
+
+
 def _recency(candidates: Sequence[Candidate]) -> dict[str, float]:
-    """Each candidate's time scaled linearly over the pool's range: 0 for the oldest, 1 for
-    the newest; empty when all date from the same moment."""
-    times = {c.unit.id: unit_time(c.unit).timestamp() for c in candidates}
-    if not times:
+    """Each candidate's day scaled linearly over the pool's range: 0 for the oldest, 1 for
+    the newest; empty when all date from the same day."""
+    days = {c.unit.id: _day(c.unit) for c in candidates}
+    if not days:
         return {}
-    lo, hi = min(times.values()), max(times.values())
+    lo, hi = min(days.values()), max(days.values())
     if hi <= lo:
         return {}
-    return {uid: (t - lo) / (hi - lo) for uid, t in times.items()}
+    return {uid: (d - lo) / (hi - lo) for uid, d in days.items()}
 
 
 def _match_score(c: Candidate) -> float:
