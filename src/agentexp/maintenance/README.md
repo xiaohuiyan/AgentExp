@@ -69,8 +69,10 @@ every original condition has a stated fate, every original unit's evidence is ci
 unit, the new units pass the candidate checks and are no longer than the originals together,
 every recorded request an original was supplied for still gets a new unit, and (with a
 runner) the replacement does not do confidently worse. Procedures in a region are preserved as
-procedures rather than flattened into lessons, and retiring or merging any unit removes its
-active index keys. A replacement rolls back as a whole.
+procedures rather than flattened into lessons, `protect_authored` prevents replacing regions
+containing human-authored units, document/authored provenance is preserved without counting
+reading passages as execution observations, and retiring or merging any unit removes its active
+index keys and flags external dependents. A replacement rolls back as a whole.
 
 ## Tests
 

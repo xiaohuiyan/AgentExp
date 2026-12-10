@@ -17,6 +17,7 @@ from pydantic import BaseModel
 
 from agentexp.cost import meter
 from agentexp.formation.base import DEFAULT_LANGUAGE, ConditionOut, language_help
+from agentexp.io.documents import is_reading
 from agentexp.llm.base import LLM, Embedder, complete_json, embed
 from agentexp.maintenance import regions
 from agentexp.maintenance.checks import (
@@ -106,9 +107,9 @@ stated; "unrelated" if the failure had another cause; "unclear" otherwise. If it
 prefer narrowing the conditions (a new "when" and added conditions, and revised_goal if the
 stated goal was too broad) over rewriting the guidance;
 give revised_text (or revised_steps for a procedure whose steps were wrong) only if the guidance
-itself was wrong: the directive or description alone, without its "Why" or "How to decide" lines,
-plus revised_analysis and revised_decision_guide where those no longer hold, and revised_title
-if the title no longer names what the unit says.
+itself was wrong: the directive, description, or precedent summary alone, without its "Why" or
+"How to decide" lines, plus revised_analysis and revised_decision_guide where those no longer
+hold, and revised_title if the title no longer names what the unit says.
 Give span: the [start, end] step numbers of the failed episode that show it."""
 
 
@@ -686,12 +687,52 @@ class Maintainer:
             patch=patch,
         )
 
+    def _revision_tasks(self, original: ExperienceUnit, failed) -> list[CheckTask]:
+        """Tasks a revision is checked against: the failed episode, configured ``paired_tasks``,
+        and (up to ``region_max_tasks``) the execution tasks ``original`` was supported by or
+        previously succeeded on."""
+        tasks = [CheckTask(failed.task), *check_tasks(self.policy.paired_tasks)]
+        seen = {t.task for t in tasks if t.task}
+        cap = max(len(tasks), self.policy.region_max_tasks)
+        for e in original.evidence:
+            if len(tasks) >= cap:
+                break
+            if e.role != "supports":
+                continue
+            traj = self.store.get_trajectory(e.trajectory_id)
+            if (
+                traj is None
+                or is_reading(traj)
+                or "invalidated" in traj.tags
+                or traj.outcome != "success"
+                or not traj.task.strip()
+                or traj.task in seen
+            ):
+                continue
+            seen.add(traj.task)
+            tasks.append(CheckTask(traj.task))
+        if len(tasks) < cap:
+            for ev in reversed(self.store.list_usage()):
+                if len(tasks) >= cap:
+                    break
+                if (
+                    ev.outcome == "success"
+                    and original.id in ev.applied
+                    and ev.task.strip()
+                    and ev.task not in seen
+                ):
+                    seen.add(ev.task)
+                    tasks.append(CheckTask(ev.task))
+        return tasks
+
     def _validate_revision(
         self, original: ExperienceUnit, revised: ExperienceUnit, failed
     ) -> tuple[bool, CheckLevel, str]:
-        """A revision must still be grounded and supported by the evidence it keeps, and,
-        with a runner, must not do confidently worse than the original on the failed task and
-        the paired tasks (the uses the original was admitted for)."""
+        """A revision must actually change guidance or conditions, remain grounded and supported
+        by the evidence it keeps, and, with a runner, not regress on the failed task, configured
+        paired tasks, or the tasks the original unit succeeded on."""
+        if revised.content_hash() == original.content_hash():
+            return False, "support", "revision changes neither guidance nor conditions"
         problems = support_problems(self.store, revised)
         if problems:
             return False, "support", "; ".join(problems)
@@ -703,7 +744,7 @@ class Maintainer:
             why = judged
         if self.runner is None:
             return True, "support", why
-        tasks = [CheckTask(failed.task), *check_tasks(self.policy.paired_tasks)]
+        tasks = self._revision_tasks(original, failed)
         nothing = SituatedGuidance(decision="none", reason="not supplied")
 
         def revised_arm(t: CheckTask) -> SituatedGuidance | None:
@@ -724,7 +765,8 @@ class Maintainer:
         description = result.describe().replace("with,", "revised,").replace(
             "without", "original"
         )
-        if result.n and upper < 0:
+        strictly_worse = result.gain < 0 and not any(w and not o for w, o in result.pairs)
+        if result.n and (upper < 0 or strictly_worse):
             return False, "paired", f"{description}: worse than the original"
         return True, "paired" if result.n else "support", f"{why}; {description}"
 
@@ -1008,6 +1050,9 @@ class Maintainer:
         self.store.add_relation(
             Relation(type="merged_into", src=loser.id, dst=survivor.id, check="similarity")
         )
+        self._flag_dependents(
+            loser.id, f"review:depends_on_retired:{loser.id}", exclude={survivor.id}
+        )
 
     def _apply_refine(self, d: MaintenanceDecision) -> None:
         unit = self._unit(d.unit_id)
@@ -1018,15 +1063,17 @@ class Maintainer:
     def _reindex(self, unit: ExperienceUnit) -> None:
         """New keys, and similarity edges recomputed from them: an edge measured against the
         old text no longer says the two units are alike, and consolidation merges along it."""
-        index_unit(self.store, self.embedder, unit)
         for rel in self.store.relations(
             unit.id, types=["similar_to", "variant_of"], direction="both"
         ):
             if rel.check == "similarity":
                 self.store.remove_relation(rel.id)
         if unit.status == "admitted":
+            index_unit(self.store, self.embedder, unit)
             link_similar(self.store, unit)
             link_variants(self.store, unit)
+        else:
+            self.store.delete_keys(unit.id)
 
     def _apply_drop_evidence(self, d: MaintenanceDecision) -> None:
         unit = self._unit(d.unit_id)
@@ -1071,9 +1118,13 @@ class Maintainer:
                 unit.model_copy(update={"flags": [*unit.flags, flag]}), "flag", "none", reason
             )
 
-    def _flag_dependents(self, unit_id: str, flag: str) -> None:
+    def _flag_dependents(
+        self, unit_id: str, flag: str, *, exclude: set[str] | None = None
+    ) -> None:
         """Units built on a revised or retired unit may carry its error forward."""
         for rel in self.store.relations(unit_id, types=_DEPENDENT_TYPES, direction="in"):
+            if exclude and rel.src in exclude:
+                continue
             self._add_flag(rel.src, flag, f"depends on {unit_id}")
 
 
@@ -1120,15 +1171,38 @@ def _normal(text: str) -> str:
     return " ".join(text.lower().split())
 
 
+def _unobserved_doc(unit: ExperienceUnit) -> bool:
+    return _from_document(unit) and "not yet observed" in unit.reliability.notes
+
+
 def _absorb(target: ExperienceUnit, source: ExperienceUnit) -> ExperienceUnit:
-    """Add the source's new evidence to the target; each newly cited trajectory counts once."""
+    """Add the source's new evidence to the target; each newly cited execution trajectory counts
+    once, while reading passages of unobserved document units do not inflate reliability."""
     seen = {(e.trajectory_id, e.step_span, e.role) for e in target.evidence}
     new = [e for e in source.evidence if (e.trajectory_id, e.step_span, e.role) not in seen]
     known = {e.trajectory_id for e in target.evidence}
     fresh = {e.trajectory_id for e in new if e.role == "supports"} - known
+    alpha_gain = 0 if _unobserved_doc(source) else len(fresh)
+    notes = target.reliability.notes
+    if _unobserved_doc(target) and not _unobserved_doc(source) and (
+        fresh or source.reliability.observations > 0
+    ):
+        notes = ""
     reliability = target.reliability.model_copy(
-        update={"alpha": target.reliability.alpha + len(fresh)}
+        update={"alpha": target.reliability.alpha + alpha_gain, "notes": notes}
     )
+    merged_source = target.source
+    if target.source and source.source and target.source != source.source:
+        if target.source.startswith("doc:") and source.source.startswith("doc:"):
+            merged_source = "doc:multiple documents"
+        elif target.source.startswith("skill:") and source.source.startswith("skill:"):
+            merged_source = "skill:multiple skills"
+    domain = (
+        target.domain
+        if target.domain == source.domain
+        else (None if target.domain and source.domain else (target.domain or source.domain))
+    )
+    source_time = target.source_time if target.source_time == source.source_time else None
     carried = [i for i in [source.id, *source.lineage] if i not in target.lineage]
     producers = sorted({*target.producers, *source.producers})
     return target.model_copy(
@@ -1138,6 +1212,9 @@ def _absorb(target: ExperienceUnit, source: ExperienceUnit) -> ExperienceUnit:
             "reliability": reliability,
             "lineage": [*target.lineage, *carried],
             "producers": producers,
+            "source": merged_source,
+            "source_time": source_time,
+            "domain": domain,
             # Experience found in two projects is no longer one project's: it becomes general.
             "project": target.project if target.project == source.project else None,
         }
@@ -1187,6 +1264,8 @@ def _refined(unit: ExperienceUnit, patch: dict[str, Any]) -> ExperienceUnit:
                 ),
             }
         )
+    elif isinstance(guidance, Precedent) and patch.get("revised_text"):
+        guidance = guidance.model_copy(update={"summary": patch["revised_text"]})
     title = unit.title
     if guidance is not unit.guidance:
         title = " ".join((patch.get("revised_title") or "").split()) or (
