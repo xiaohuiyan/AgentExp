@@ -35,6 +35,7 @@ from agentexp.llm import (
     default_llm,
 )
 from agentexp.llm.anthropic import AnthropicLLM
+from agentexp.llm.base import complete, watch_calls
 from agentexp.llm.openai_compat import OpenAICompatEmbedder, OpenAICompatLLM
 
 
@@ -477,3 +478,35 @@ def test_the_cli_opens_an_existing_lexical_library_as_it_was_indexed(tmp_path, m
         assert lib.embedder is None
     with _open(str(tmp_path / "new.db")) as lib:
         assert lib.embedder is not None and lib.embedder.name.startswith("aliyun:")
+
+
+def test_watch_calls_sees_each_call_start_and_end_with_its_reasoning():
+    def create_chat(**kw):
+        msg = SimpleNamespace(content="42", reasoning_content="six times seven")
+        return SimpleNamespace(choices=[SimpleNamespace(message=msg)], usage=None)
+
+    client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create_chat)))
+    llm = OpenAICompatLLM("deepseek-reasoner", client=client)
+    seen = []
+    with watch_calls(lambda call: seen.append((call.done, call.response, call.reasoning))):
+        assert complete(llm, "6*7?") == "42"
+    assert seen == [(False, None, None), (True, "42", "six times seven")]
+    assert complete(llm, "again") == "42"  # outside the context nothing is watched
+    assert len(seen) == 2
+
+    failing = ScriptedLLM([])
+    calls = []
+    with watch_calls(calls.append), pytest.raises(LLMError):
+        complete(failing, "x")
+    assert calls[-1].done and "no response left" in calls[-1].error
+
+
+def test_anthropic_llm_keeps_thinking_apart_from_the_answer():
+    blocks = [
+        SimpleNamespace(type="thinking", thinking="weigh it"),
+        SimpleNamespace(type="text", text="answer"),
+    ]
+    response = SimpleNamespace(content=blocks, usage=None, stop_reason="end_turn")
+    client = SimpleNamespace(messages=SimpleNamespace(create=lambda **kw: response))
+    llm = AnthropicLLM(client=client, fallbacks=False)
+    assert llm.complete("q") == "answer" and llm.last_reasoning == "weigh it"

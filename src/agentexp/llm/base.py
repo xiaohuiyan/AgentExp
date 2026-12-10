@@ -7,7 +7,9 @@ import json
 import re
 import threading
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import Any, Protocol, TypeVar, cast
 
@@ -27,7 +29,8 @@ class LLM(Protocol):
     the cause (refusal, auth, network), so callers can fall back instead of crashing. A
     provider that knows what a call used sets ``last_usage = (input_tokens, output_tokens)``
     after it, for cost accounting; one that several threads call at once declares
-    ``last_usage = PerThreadUsage()``."""
+    ``last_usage = PerThreadUsage()``. A provider whose model returns its reasoning apart
+    from the answer may set ``last_reasoning`` (text) the same way, for ``watch_calls``."""
 
     name: str
 
@@ -67,16 +70,71 @@ _FENCE_START = re.compile(r"```(?:json)?\s*\{", re.IGNORECASE)
 _DECODER = json.JSONDecoder()
 
 
+@dataclass
+class ModelCall:
+    """One model call as ``watch_calls`` sees it: ``response`` and ``seconds`` are set when
+    it ends; ``reasoning`` only when the provider returns it apart from the answer."""
+
+    prompt: str
+    system: str | None
+    model: str
+    response: str | None = None
+    reasoning: str | None = None
+    error: str | None = None
+    seconds: float | None = None
+    done: bool = False
+
+
+CallWatcher = Callable[[ModelCall], None]
+_watchers: ContextVar[tuple[CallWatcher, ...]] = ContextVar("agentexp_call_watchers", default=())
+
+
+@contextmanager
+def watch_calls(watcher: CallWatcher) -> Iterator[None]:
+    """Show ``watcher`` every model call made through ``complete`` in this context, once as
+    it starts and once as it ends (the same ``ModelCall``, then ``done``), to trace a
+    consultation step by step. Calls made on other threads are not seen."""
+    token = _watchers.set((*_watchers.get(), watcher))
+    try:
+        yield
+    finally:
+        _watchers.reset(token)
+
+
+def _notify(call: ModelCall) -> None:
+    for watcher in _watchers.get():
+        watcher(call)
+
+
 def complete(llm: LLM, prompt: str, *, system: str | None = None) -> str:
     """Call the model and report the call to any open cost meter, failed calls included."""
     if hasattr(llm, "last_usage"):
         # A provider that fails mid-call must not report the last call's usage.
         cast(Any, llm).last_usage = None
+    if hasattr(llm, "last_reasoning"):
+        cast(Any, llm).last_reasoning = None
+    watched = bool(_watchers.get())
+    call = ModelCall(prompt, system, getattr(llm, "name", "")) if watched else None
+    if call is not None:
+        _notify(call)
     started = time.perf_counter()
     try:
-        return llm.complete(prompt, system=system)
+        text = llm.complete(prompt, system=system)
+        if call is not None:
+            call.response = text
+        return text
+    except Exception as exc:
+        if call is not None:
+            call.error = f"{type(exc).__name__}: {exc}"
+        raise
     finally:
-        record_llm_call(llm, time.perf_counter() - started)
+        seconds = time.perf_counter() - started
+        record_llm_call(llm, seconds)
+        if call is not None:
+            reasoning = getattr(llm, "last_reasoning", None)
+            call.reasoning = reasoning if isinstance(reasoning, str) and reasoning else None
+            call.seconds, call.done = seconds, True
+            _notify(call)
 
 
 LEXICAL = "bm25"

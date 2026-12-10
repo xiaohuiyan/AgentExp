@@ -18,6 +18,7 @@ class AnthropicLLM:
     """
 
     last_usage = PerThreadUsage()
+    last_reasoning = PerThreadUsage()
 
     def __init__(
         self,
@@ -41,6 +42,7 @@ class AnthropicLLM:
         self.max_tokens = max_tokens
         self.name = f"anthropic:{model}"
         self.last_usage = None
+        self.last_reasoning = None
 
     def complete(
         self, prompt: str, *, system: str | None = None, max_tokens: int | None = None
@@ -70,4 +72,10 @@ class AnthropicLLM:
             details = getattr(response, "stop_details", None)
             category = getattr(details, "category", None) if details else None
             raise LLMError(f"request declined by the model (category: {category})")
+        thinking = "".join(
+            getattr(block, "thinking", "") or ""
+            for block in response.content
+            if block.type == "thinking"
+        )
+        self.last_reasoning = thinking or None
         return "".join(block.text for block in response.content if block.type == "text")

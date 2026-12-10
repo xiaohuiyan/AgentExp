@@ -253,6 +253,34 @@ def test_search_inspects_without_recording_use(seeded, lib):
     assert len(lib.store.list_usage()) == before
 
 
+def test_search_streams_each_step_then_the_result(seeded, lib):
+    before = len(lib.store.list_usage())
+    response = seeded.post("/api/search/stream", json={"query": TASK, "plan": True})
+    assert response.status_code == 200
+    assert response.headers["content-type"].startswith("application/x-ndjson")
+    events = [json.loads(line) for line in response.text.splitlines() if line.strip()]
+    stages = [(e["stage"], e["status"]) for e in events if e["type"] == "stage"]
+    assert stages[:2] == [("plan", "start"), ("plan", "done")]
+    assert ("query", "done") in stages and ("retrieve", "done") in stages
+    assert stages[-1] == ("adapt", "done")
+    calls = [e for e in events if e["type"] == "model"]
+    # The planning call: its prompt as it starts, the model's reply as it ends.
+    assert calls[0]["stage"] == "plan" and calls[0]["phase"] == "start"
+    assert "decisions" in calls[0]["prompt"]
+    assert calls[1]["phase"] == "end" and calls[1]["id"] == calls[0]["id"]
+    result = events[-1]
+    assert result["type"] == "result" and result["data"]["guidance"]["rendered"]
+    shown = result["data"]["candidates"]
+    assert shown and {c["outcome"] for c in shown} <= {"selected", "excluded"}
+    assert result["data"]["retrieved"] == len(shown) + result["data"]["not_reached"]
+    assert len(lib.store.list_usage()) == before
+
+
+def test_search_stream_refuses_a_bad_request_before_streaming(seeded):
+    response = seeded.post("/api/search/stream", json={"query": TASK, "library_ids": []})
+    assert response.status_code == 422
+
+
 def test_unit_details_show_keys_evidence_and_history(seeded):
     units = seeded.get("/api/units", params={"status": "admitted"}).json()["units"]
     assert units and all(u["status"] == "admitted" for u in units)

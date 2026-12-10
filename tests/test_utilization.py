@@ -1066,6 +1066,29 @@ def test_everything_excluded_searches_once_past_the_pool(repair_trajectory):
     assert inspection.selection.searches == 2 and len(inspection.selection.items) == 1
 
 
+def test_inspect_reports_each_step_in_order(repair_trajectory):
+    lib = ExperienceLibrary(SQLiteGraphStore(":memory:"), retriever_options={"pool_size": 1})
+    store = lib.store
+    for unit in (install_procedure(repair_trajectory.id), lesson(
+        "Read the traceback.", "inventory tests fail")):
+        store.put_unit(unit.model_copy(update={"status": "admitted"}))
+        index_unit(store, None, unit)
+    seen = []
+    inspection = lib.inspect(
+        IMPORT_QUERY.task, [Step(action="pytest", error=IMPORT_QUERY.symptoms[0])],
+        Context(permissions=[]), points=[" which package provides yaml ", ""],
+        on_stage=lambda stage, data: seen.append((stage, data)),
+    )
+    stages = [stage for stage, _ in seen]
+    # Every candidate of the first pool is excluded, so the search is renewed once.
+    assert stages == [
+        "query", "retrieve", "retrieved", "select", "selected",
+        "retrieve", "retrieved", "select", "selected", "adapt", "adapted",
+    ]
+    assert seen[0][1].points == ["which package provides yaml"] == inspection.query.points
+    assert seen[5][1] == "again" and seen[-1][1] is inspection.guidance
+
+
 def test_an_episode_marks_repeats_and_revises_within_a_budget(store):
     admit(store, lesson("Check the lock file.", "ModuleNotFoundError after a merge"))
     llm = ScriptedLLM(
