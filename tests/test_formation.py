@@ -137,6 +137,7 @@ def test_reflective_former_maps_llm_lessons(repair_trajectory: Trajectory):
                 {
                     "lessons": [
                         {
+                            "goal": "Diagnose test import failures",
                             "text": "Check declared dependencies and the active environment before changing application logic.",
                             "analysis": "An import failure usually means a declared package is not installed.",
                             "decision_guide": "Editing code cannot fix a missing package; check the environment first.",
@@ -152,6 +153,7 @@ def test_reflective_former_maps_llm_lessons(repair_trajectory: Trajectory):
                             "types": ["success"],
                         },
                         {
+                            "goal": "Invalid span test",
                             "text": "A lesson that cites a step that does not exist.",
                             "when": "never",
                             "evidence_spans": [[7, 9]],
@@ -213,11 +215,15 @@ def test_contrastive_former_compares_with_an_opposite_outcome(
 def test_check_candidate_flags_ungrounded_or_unconditioned_units(repair_trajectory: Trajectory):
     trajs = {repair_trajectory.id: repair_trajectory}
     good = ExperienceUnit(
+        goal="Resolve Python import failures during testing",
         guidance=Lesson(text="x"),
         conditions=Conditions(when="import failure"),
         evidence=[EvidenceRef(trajectory_id=repair_trajectory.id, step_span=(0, 1))],
     )
     assert check_candidate(good, trajs) == []
+    no_goal = good.model_copy(update={"goal": "  "})
+    assert check_candidate(no_goal, trajs) == ["missing target goal"]
+    assert check_candidate(no_goal, trajs, require_goal=False) == []
     no_when = good.model_copy(update={"conditions": Conditions(when="  ")})
     assert any("condition" in p for p in check_candidate(no_when, trajs))
     no_evidence = good.model_copy(update={"evidence": []})
@@ -242,6 +248,7 @@ def test_check_candidate_flags_ungrounded_or_unconditioned_units(repair_trajecto
     )
     assert check_candidate(complete, trajs) == []
     derived_proc = ExperienceUnit(
+        goal="Restore dependencies",
         guidance=Procedure(name="p", steps=["a", "b"]),
         conditions=Conditions(when="import failure"),
         evidence=derived_ref,
@@ -281,6 +288,7 @@ def test_form_does_not_link_a_lesson_outside_the_procedure_span(repair_trajector
         [
             json.dumps(
                 {
+                    "goal": "Install declared project dependencies",
                     "name": "install_dependencies",
                     "description": "Install what the project declares.",
                     "steps": ["Install declared dependencies", "Rerun the tests"],

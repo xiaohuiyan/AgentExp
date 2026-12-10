@@ -163,7 +163,7 @@ def _facet_row(unit: ExperienceUnit) -> tuple[Any, ...]:
         json.dumps(evidence),
         precedent,
         unit.content_hash(),
-        f"{unit.title}\n{unit.guidance_text()}".lower(),
+        "\n".join(p for p in (unit.title, unit.goal, unit.guidance_text()) if p).lower(),
     )
 
 

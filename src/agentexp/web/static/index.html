@@ -91,6 +91,11 @@
         <p id="page-desc"></p>
       </div>
     </header>
+    <div class="lib-loading-bar hidden" id="lib-loading-bar" aria-hidden="true"><span></span></div>
+    <div class="lib-loading-pill hidden" id="lib-loading-pill" role="status" aria-live="polite">
+      <span class="lib-spinner" aria-hidden="true"></span>
+      <span id="lib-loading-text"></span>
+    </div>
 
     <div class="banner hidden" id="empty-banner">
       <span data-i18n="banner.empty"></span>
@@ -355,6 +360,7 @@
     </div>
     <div class="q-health" id="q-health"></div>
     <div class="card xp-reviews" id="q-reviews"></div>
+    <div class="card q-dist" id="q-dist"></div>
     <div class="q-part">
       <h2 data-i18n="quality.issuesTitle"></h2>
       <p class="muted" data-i18n="quality.issuesHint"></p>

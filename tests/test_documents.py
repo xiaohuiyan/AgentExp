@@ -35,6 +35,7 @@ Rerun a failing test in isolation before concluding that it is flaky.
 """
 
 LESSON = {
+    "goal": "Diagnose Python test ModuleNotFoundError failures",
     "text": "On ModuleNotFoundError in tests, read the declared dependencies before editing code.",
     "analysis": "A ModuleNotFoundError usually means a declared package is not installed.",
     "decision_guide": "Check pyproject.toml first; if the package is listed there, install dependencies instead of editing code.",
@@ -45,6 +46,7 @@ LESSON = {
     "quote": "Read the project's dependency list before changing any code.",
 }
 PROCEDURE = {
+    "goal": "Restore declared Python project dependencies",
     "name": "install_declared_dependencies",
     "steps": ["read pyproject.toml", "run pip install -e ."],
     "analysis": "Editable install restores all declared project dependencies in one step.",
@@ -503,8 +505,10 @@ def test_units_are_keyed_by_section_not_by_document_title():
     result = lib.learn_from_document(read_text(ARTICLE))
     lib.maintain(result.units, sweep=False)
     for unit in result.units:
+        goals = [k.text for k in lib.store.keys(unit.id) if k.kind == "goal"]
         tasks = [k.text for k in lib.store.keys(unit.id) if k.kind == "task"]
-        assert tasks == ["Missing dependencies"]
+        assert goals == [unit.goal, "Missing dependencies"]
+        assert tasks == []
     assert documents.passage_section(result.source, 1) == "Flaky tests"
 
 

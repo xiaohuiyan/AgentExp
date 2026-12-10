@@ -84,6 +84,7 @@ class _RefineOut(BaseModel):
     revised_text: str | None = None
     revised_steps: list[str] | None = None
     revised_title: str | None = None
+    revised_goal: str | None = None
     revised_analysis: str | None = None
     revised_decision_guide: str | None = None
     span: tuple[int, int] | None = None
@@ -91,6 +92,7 @@ class _RefineOut(BaseModel):
 
 _REFINE_PROMPT = """An agent applied this experience and the episode failed.
 
+Goal: {goal}
 Guidance: {guidance}
 Applies when: {when}
 Conditions: {conditions}
@@ -101,7 +103,8 @@ Failed episode:
 Does the failure contradict the guidance under its stated conditions? Answer "contradicts" only
 if the episode shows the guidance was wrong or applied outside a condition it should have
 stated; "unrelated" if the failure had another cause; "unclear" otherwise. If it contradicts,
-prefer narrowing the conditions (a new "when" and added conditions) over rewriting the guidance;
+prefer narrowing the conditions (a new "when" and added conditions, and revised_goal if the
+stated goal was too broad) over rewriting the guidance;
 give revised_text (or revised_steps for a procedure whose steps were wrong) only if the guidance
 itself was wrong: the directive or description alone, without its "Why" or "How to decide" lines,
 plus revised_analysis and revised_decision_guide where those no longer hold, and revised_title
@@ -640,6 +643,7 @@ class Maintainer:
         if self.llm is None or trajectory is None or protected:
             return failed
         prompt = _REFINE_PROMPT.format(
+            goal=unit.goal or "-",
             guidance=unit.guidance_text(),
             when=unit.conditions.when,
             conditions="; ".join(c.statement for c in unit.conditions.items) or "-",
@@ -662,6 +666,7 @@ class Maintainer:
             "revised_text": out.revised_text,
             "revised_steps": out.revised_steps,
             "revised_title": out.revised_title,
+            "revised_goal": out.revised_goal,
             "revised_analysis": out.revised_analysis,
             "revised_decision_guide": out.revised_decision_guide,
             "evidence": EvidenceRef(
@@ -1128,6 +1133,7 @@ def _absorb(target: ExperienceUnit, source: ExperienceUnit) -> ExperienceUnit:
     producers = sorted({*target.producers, *source.producers})
     return target.model_copy(
         update={
+            "goal": target.goal or source.goal,
             "evidence": [*target.evidence, *new],
             "reliability": reliability,
             "lineage": [*target.lineage, *carried],
@@ -1187,9 +1193,11 @@ def _refined(unit: ExperienceUnit, patch: dict[str, Any]) -> ExperienceUnit:
             # A title read off the old text follows the new one; a written one is kept.
             default_title(guidance) if title == default_title(unit.guidance) else title
         )
+    goal = " ".join((patch.get("revised_goal") or "").split()) or unit.goal
     return unit.model_copy(
         update={
             "title": title,
+            "goal": goal,
             "guidance": guidance,
             "conditions": Conditions(when=patch.get("when") or unit.conditions.when, items=items),
             "evidence": [*unit.evidence, EvidenceRef(**patch["evidence"])],

@@ -9,9 +9,9 @@ from helpers import env_check_lesson, install_procedure
 
 from agentexp import ExperienceLibrary
 from agentexp.evaluation import CRITERIA, Reviewer, current_reviews
-from agentexp.evaluation.review import COMPONENTS, SURVEY_QUESTIONS
+from agentexp.evaluation.review import COMPONENTS, SURVEY_QUESTIONS, summarize
 from agentexp.llm.base import ScriptedLLM
-from agentexp.model import Conditions, ExperienceUnit, Lesson
+from agentexp.model import Conditions, CriterionScore, ExperienceUnit, Lesson, Review
 from agentexp.store import SQLiteGraphStore
 from agentexp.store.sqlite import SCHEMA_VERSION
 
@@ -194,6 +194,82 @@ def test_reviews_are_asked_for_in_the_library_language():
         assert asked in (llm.calls[0].system or "")
 
 
+def test_summarize_score_distribution_and_stats():
+    units = [
+        ExperienceUnit(guidance=Lesson(text=f"Lesson {i}"), conditions=Conditions(when="x"))
+        for i in range(4)
+    ]
+    # Empty reviews
+    empty = summarize(units, {})
+    assert empty["reviewed"] == 0
+    assert empty["stats"] == {"min": None, "median": None, "max": None}
+    assert len(empty["distribution"]) == 8
+    assert all(b["count"] == 0 for b in empty["distribution"])
+    assert empty["criteria_distribution"] == {}
+
+    # Boundary scores: 1.0 (bin 0), 3.0 (bin 4), 4.0 (bin 6), 5.0 (bin 7)
+    scores_spec = [
+        (1.0, [1, 1, 1, 1, 1]),
+        (3.0, [3, 3, 3, 3, 3]),
+        (4.0, [4, 4, 4, 4, 4]),
+        (5.0, [5, 5, 5, 5, 5]),
+    ]
+    reviews = {}
+    for u, (sc, crit_scores) in zip(units, scores_spec, strict=True):
+        reviews[u.id] = Review(
+            unit_id=u.id,
+            unit_version=u.version,
+            content_hash=u.content_hash(),
+            score=sc,
+            criteria=[
+                CriterionScore(criterion=name, score=val)
+                for name, val in zip(CRITERIA, crit_scores, strict=True)
+            ],
+            feedback="ok",
+        )
+    summary = summarize(units, reviews)
+    assert summary["reviewed"] == 4
+    assert summary["stats"] == {"min": 1.0, "median": 3.5, "max": 5.0}
+    counts = [b["count"] for b in summary["distribution"]]
+    assert counts == [1, 0, 0, 0, 1, 0, 1, 1]
+    assert [b["level"] for b in summary["distribution"]] == [
+        "bad",
+        "bad",
+        "bad",
+        "bad",
+        "warn",
+        "warn",
+        "good",
+        "good",
+    ]
+    for name in CRITERIA:
+        assert summary["criteria_distribution"][name] == [1, 0, 1, 1, 1]
+
+
+def test_content_hash_matches_pre_rename_reasoning_key():
+    import hashlib
+
+    unit = ExperienceUnit(
+        guidance=Lesson(text="Use caching.", analysis="Avoids recomputation.", decision_guide="Skip if stale."),
+        conditions=Conditions(when="repeated reads"),
+    )
+    legacy_payload = json.dumps(
+        {
+            "guidance": {
+                "analysis": "Avoids recomputation.",
+                "kind": "lesson",
+                "reasoning": "Skip if stale.",
+                "text": "Use caching.",
+            },
+            "conditions": unit.conditions.model_dump(mode="json"),
+        },
+        sort_keys=True,
+        ensure_ascii=False,
+    )
+    expected = hashlib.sha256(legacy_payload.encode("utf-8")).hexdigest()[:16]
+    assert unit.content_hash() == expected
+
+
 def test_review_units_stops_early_and_keeps_completed_reviews(repair_trajectory):
     from agentexp.evaluation.review import review_units
 
@@ -222,3 +298,4 @@ def test_review_units_stops_early_and_keeps_completed_reviews(repair_trajectory)
     assert len(run.reviewed) == 1
     assert calls == 2
     assert len(current_reviews(lib.store, units)) == 1
+

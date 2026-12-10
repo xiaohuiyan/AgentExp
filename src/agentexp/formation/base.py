@@ -75,7 +75,7 @@ def language_help(language: str) -> str:
     if not language:
         return ""
     return (
-        f"Language: write all the experience you produce (titles, task phrases, guidance text, "
+        f"Language: write all the experience you produce (titles, goal phrases, guidance text, "
         f'analysis, decision_guide, "when", condition statements, procedure names, descriptions, '
         f"and steps) in {language_name(language)}, whatever language the source is in, including "
         "phrases these instructions give as examples (such as 'presumably because'). "
@@ -103,8 +103,15 @@ TITLE_HELP = """Give each item a "title": what it is about, like a web page's ti
 most twelve words (or about thirty Chinese characters), naming the problem or decision rather
 than repeating the whole directive. Write it in the language of the item."""
 
+GOAL_HELP = """Give each item a "goal" (required): the concise functional objective or decision
+intent this item serves, matched to its granularity (<=12 words / ~25 Chinese characters, e.g.
+"修复测试运行时的缺失第三方依赖", "降低长上下文推理的首字延迟"). State WHAT to achieve in general
+functional terms without instance-specific names or environment constraints, and do NOT repeat
+"goal" verbatim inside "when" (keep "when" for trigger state and preconditions)."""
+
 
 DECISION_GUIDE_HELP = f"""{TITLE_HELP}
+{GOAL_HELP}
 Besides the directive itself, include:
 - "analysis" (required): 1-3 sentences grounded in the evidence: what goes wrong or what is at
   stake, why (cause or mechanism), and how it shows up, so an agent can recognize the same
@@ -134,9 +141,10 @@ Spans = Annotated[list[StepSpan], BeforeValidator(_one_span_as_list)]
 
 
 class ReasonedOut(BaseModel):
-    """The title, analysis, and decision_guide fields of an LLM former's output item."""
+    """The title, target goal, analysis, and decision_guide fields of an LLM former's output."""
 
     title: str = ""
+    goal: str = ""
     analysis: str = ""
     decision_guide: str = ""
 
@@ -160,7 +168,10 @@ def existing_help(existing: Sequence[ExperienceUnit]) -> str:
     lines = ["Existing experience already retained in the library:"]
     for i, unit in enumerate(existing[:8], 1):
         first = unit.guidance_text(decision_guide=False).splitlines()[0]
-        lines.append(f"- [R{i}] ({unit.form}) when {unit.conditions.when}: {clip(first, 200)}")
+        goal_part = f" [goal: {unit.goal}]" if unit.goal else ""
+        lines.append(
+            f"- [R{i}] ({unit.form}){goal_part} when {unit.conditions.when}: {clip(first, 200)}"
+        )
     lines.append(
         "Do not restate or paraphrase experience already listed above. Only propose an item if "
         "this trajectory reveals a genuinely new problem, workflow, or an applicability caveat "
@@ -212,3 +223,18 @@ def normalize_error(error: str) -> str:
 
 def clip(text: str, n: int = 160) -> str:
     return text if len(text) <= n else text[: n - 3] + "..."
+
+
+_CODE_FENCE = re.compile(r"```.*?```", re.DOTALL)
+
+
+def fallback_goal(task: str, max_chars: int = 160) -> str:
+    """Derive a concise goal phrase from a raw trajectory task for heuristic/rule formers."""
+    cleaned = _CODE_FENCE.sub(" ", task.strip())
+    paragraphs = [p.strip() for p in re.split(r"\n\s*\n", cleaned) if p.strip()]
+    head = " ".join((paragraphs[0] if paragraphs else task).split())
+    if len(head) <= max_chars:
+        return head
+    cut = head[:max_chars]
+    space = cut.rfind(" ")
+    return (cut[:space] if space > max_chars // 2 else cut).rstrip(" ,:;，、：；")

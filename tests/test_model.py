@@ -100,3 +100,37 @@ def test_render_limits_to_a_span(repair_trajectory: Trajectory):
     text = repair_trajectory.render((3, 4))
     assert "pip install" in text and "12 passed" in text
     assert "pip show" not in text
+
+
+def test_goal_normalizes_whitespace_rejects_legacy_task_and_hashes_when_set():
+    with pytest.raises(ValidationError):
+        ExperienceUnit.model_validate(
+            {
+                "guidance": {"kind": "lesson", "text": "Inspect declared dependencies."},
+                "conditions": {"when": "import failure"},
+                "task": "legacy field",
+            }
+        )
+    empty_goal = ExperienceUnit.model_validate(
+        {
+            "guidance": {"kind": "lesson", "text": "Inspect declared dependencies."},
+            "conditions": {"when": "import failure"},
+            "goal": None,
+        }
+    )
+    assert empty_goal.goal == ""
+    plain = ExperienceUnit(
+        guidance=Lesson(text="Inspect declared dependencies."),
+        conditions=Conditions(when="import failure"),
+    )
+    assert empty_goal.content_hash() == plain.content_hash()
+
+    named = ExperienceUnit(
+        goal="  修复缺失测试依赖  ",
+        guidance=Lesson(text="Inspect declared dependencies."),
+        conditions=Conditions(when="import failure"),
+    )
+    assert named.goal == "修复缺失测试依赖"
+    assert named.content_hash() != plain.content_hash()
+    renamed_goal = named.model_copy(update={"goal": "提升测试运行速度"})
+    assert renamed_goal.content_hash() != named.content_hash()

@@ -106,14 +106,15 @@ def test_normalize_domain_and_render_with_domain_task() -> None:
     unit = ExperienceUnit(
         title="变体数量预算选择",
         domain="SE / Test Generation",
-        task="程序变体差分测试用例生成",
+        goal="程序变体差分测试用例生成",
         guidance=Lesson(text="先从少量程序变体开始验证流程。"),
         conditions=Conditions(when="规划程序变体生成预算时"),
         tags=["document"],
     )
+    assert unit.goal == "程序变体差分测试用例生成"
     store = SQLiteGraphStore(":memory:")
     keys = index_key_texts(store, unit)
-    assert ("task", "程序变体差分测试用例生成") in keys
+    assert ("goal", "程序变体差分测试用例生成") in keys
     assert any(k == "tag" and "SE / Test Generation" in v for k, v in keys)
 
     sel = Selection(

@@ -16,26 +16,29 @@ from agentexp.utilization.context import Query
 RRF_K = 60
 
 TASK_KEY_WEIGHTS: dict[KeyKind, float] = {
+    "goal": 1.2,
     "guidance": 1.15,
     "condition": 1.15,
     "symptom": 0.95,
     "tag": 0.85,
     "task": 0.6,
 }
-"""Field weights for task and decision-point queries: guidance and applicability conditions
-lead, while raw source-task keys are discounted so surface prompt wording does not crowd out
-substantive matches."""
+"""Field weights for task and decision-point queries: abstracted target ``goal`` keys, guidance,
+and applicability conditions lead, while raw source-task prompt keys are discounted so surface
+prompt wording does not crowd out substantive matches."""
 
 SYMPTOM_KEY_WEIGHTS: dict[KeyKind, float] = {
     "symptom": 1.5,
     "condition": 1.1,
     "guidance": 1.0,
+    "goal": 0.95,
     "tag": 0.85,
     "task": 0.5,
 }
 """Field weights when observed error symptoms are queried: recorded error signatures lead."""
 
 FOCUS_KEY_WEIGHTS: dict[KeyKind, float] = {
+    "goal": 1.2,
     "guidance": 1.2,
     "condition": 1.2,
     "symptom": 1.0,

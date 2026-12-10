@@ -47,6 +47,7 @@ from agentexp.model import (
     Relation,
     RelationType,
     Reliability,
+    default_title,
     utcnow,
 )
 from agentexp.organization import index_unit, link_provenance, link_similar, link_variants
@@ -85,6 +86,7 @@ class ConditionFate(BaseModel):
 class _NewUnit(BaseModel):
     form: Literal["lesson", "procedure"] = "lesson"
     title: str = ""
+    goal: str = ""
     name: str = ""
     text: str = ""
     steps: list[str] = []
@@ -128,8 +130,9 @@ Units:
 {title_help}
 
 Return JSON with:
-- "units": the new units, each {{"form": "lesson" | "procedure", "title", "text" (directive for a
-  lesson, or description for a procedure), "name", "steps", "params", "preconditions",
+- "units": the new units, each {{"form": "lesson" | "procedure", "title", "goal" (concise
+  functional objective or decision intent), "text" (directive for a lesson, or description for a
+  procedure), "name", "steps", "params", "preconditions",
   "termination", "analysis", "decision_guide", "when", "conditions":
   [{{"kind", "statement", "essential", "key", "excludes"}}]}}; keep procedures as procedures
   (with steps, params, preconditions, and termination) rather than flattening them into lessons;
@@ -297,9 +300,10 @@ def _render(units: list[ExperienceUnit]) -> str:
         conditions = "; ".join(
             f"{c.describe()}{' (essential)' if c.essential else ''}" for c in u.conditions.items
         )
+        goal_line = f"\n  goal: {u.goal}" if u.goal else ""
         lines.append(
-            f"- id {u.id}\n  guidance: {u.guidance_text()}\n  when: {u.conditions.when}\n"
-            f"  conditions: {conditions or '-'}"
+            f"- id {u.id}{goal_line}\n  guidance: {u.guidance_text()}\n"
+            f"  when: {u.conditions.when}\n  conditions: {conditions or '-'}"
         )
     return "\n".join(lines)
 
@@ -375,9 +379,16 @@ def _build(
             carrier = Lesson(
                 text=new.text, analysis=new.analysis, decision_guide=new.decision_guide
             )
+        goal = (
+            new.goal.strip()
+            or next((u.goal for u in sources if u.goal), "")
+            or new.title.strip()
+            or default_title(carrier)
+        )
         units.append(
             ExperienceUnit(
                 title=new.title,
+                goal=goal,
                 guidance=carrier,
                 conditions=Conditions(
                     when=new.when, items=[c.to_condition() for c in new.conditions]

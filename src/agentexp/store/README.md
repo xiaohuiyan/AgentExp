@@ -19,8 +19,8 @@ The protocol every backend implements:
 | Projects, sessions | `put_project`, `get_project`, `list_projects`, `delete_project`, and the same for sessions |
 | Other | `get_meta` / `set_meta`, `transaction()`, `revision()` (changes on any write, here or in another process; caches key on it), `clone(path)`, `close()` |
 
-`IndexKey` is an access point for a unit: a task description, a condition, a symptom, or the
-guidance text, with an optional vector.
+`IndexKey` is an access point for a unit: its target goal, a source task description, a
+condition, a symptom, or the guidance text, with an optional vector.
 
 ## `SQLiteGraphStore` (`sqlite.py`)
 

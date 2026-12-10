@@ -13,6 +13,7 @@ from agentexp.formation.base import (
     FormationResult,
     ReasonedOut,
     existing_help,
+    fallback_goal,
     language_help,
     modifies_environment,
     write_permission,
@@ -126,6 +127,7 @@ class ProcedureFormer:
         if any(modifies_environment(s) for s in steps):
             conditions.append(write_permission(True, self.language))
         return ExperienceUnit(
+            goal=fallback_goal(trajectory.task),
             guidance=Procedure(
                 name=trajectory.task,
                 description="按顺序完成该任务的步骤。"
@@ -165,6 +167,7 @@ class ProcedureFormer:
         return (
             ExperienceUnit(
                 title=out.title,
+                goal=out.goal.strip(),
                 guidance=Procedure(
                     name=out.name,
                     description=out.description,

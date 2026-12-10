@@ -7,6 +7,7 @@ from agentexp.formation.base import (
     FormationContext,
     FormationResult,
     clip,
+    fallback_goal,
     normalize_error,
     outcome_types,
 )
@@ -69,6 +70,7 @@ class PrecedentFormer:
             said = clip(verdict.strip(), 160)
             summary += f"反馈：{said}" if zh else f" Feedback: {said}"
         unit = ExperienceUnit(
+            goal=fallback_goal(trajectory.task),
             guidance=Precedent(trajectory_id=trajectory.id, step_span=span, summary=summary),
             conditions=Conditions(
                 when=when,

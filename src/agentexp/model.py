@@ -1,6 +1,7 @@
-"""Core records: trajectories, experience units E = <g, c, e, r>, relations, and usage events.
+"""Core records: trajectories, experience units E = <o, g, c, e, r>, relations, and usage events.
 
-Names follow the survey. An experience unit's *form* is fixed by its guidance carrier:
+Names follow the survey, with the unit's target ``goal`` separated explicitly from its
+applicability ``conditions``. An experience unit's *form* is fixed by its guidance carrier:
 a precedent is trajectory-level, a lesson semantic-level, and a procedure procedural-level.
 """
 
@@ -406,13 +407,18 @@ def default_title(guidance: Precedent | Lesson | Procedure) -> str:
 
 
 class ExperienceUnit(_Record):
-    """E = <g, c, e, r>: guidance, applicability conditions, execution evidence, reliability."""
+    """E = <o, g, c, e, r>: target goal, guidance, applicability conditions, execution evidence,
+    and reliability."""
 
     id: str = Field(default_factory=lambda: new_id("exp"))
     title: str = ""
     """What the unit is about, in a few words, like a web page's title: for people scanning a
     library. Never blank (``default_title`` fills it). It labels the unit and is not guidance:
     it is not supplied to agents, indexed, or part of ``content_hash``."""
+    goal: str = ""
+    """Functional objective or decision intent this unit serves, matched to its ``granularity``
+    (e.g. ``"程序变体差分测试用例生成"`` or ``"修复测试缺失第三方依赖"``), separated from runtime
+    applicability constraints in ``conditions``."""
     guidance: Guidance
     conditions: Conditions
     evidence: list[EvidenceRef] = Field(default_factory=list)
@@ -434,9 +440,6 @@ class ExperienceUnit(_Record):
     domain: str | None = None
     """Controlled two-level subject domain (``"<L1> / <L2>"``), classified once per source
     document when learned by reading. ``None`` when unspecified."""
-    task: str | None = None
-    """Concise functional task phrase this unit governs (e.g. ``"程序变体差分测试用例生成"``),
-    anchoring standalone comprehension and retrieval."""
     project: str | None = None
     """Id of the project the unit is scoped to; ``None`` for general experience. Scope only
     ranks: a consultation in a project prefers that project's units, then general ones,
@@ -461,6 +464,13 @@ class ExperienceUnit(_Record):
     time is ``created_at``. Provenance, not content: not part of ``content_hash``."""
     created_at: datetime = Field(default_factory=utcnow)
     updated_at: datetime = Field(default_factory=utcnow)
+
+    @field_validator("goal", mode="before")
+    @classmethod
+    def _clean_goal(cls, value: Any) -> str:
+        if value is None:
+            return ""
+        return " ".join(str(value).split())
 
     @field_validator("source_time", mode="before")
     @classmethod
@@ -491,13 +501,23 @@ class ExperienceUnit(_Record):
         return _FORM_OF_KIND[self.guidance.kind]
 
     def content_hash(self) -> str:
-        """A digest of the guidance and conditions: what a review reads, and what a rewrite
-        changes. Status, reliability, evidence, and version do not enter it."""
+        """A digest of the goal, guidance, and conditions: what a review reads, and what a rewrite
+        changes. Status, reliability, evidence, and version do not enter it.
+
+        ``decision_guide`` was renamed from ``reasoning``; serialize it under the original key
+        so reviews stored before the rename remain valid. An empty ``goal`` is omitted so reviews
+        stored before ``goal`` existed stay valid."""
+        guidance = self.guidance.model_dump(mode="json")
+        if "decision_guide" in guidance:
+            guidance["reasoning"] = guidance.pop("decision_guide")
+        data: dict[str, Any] = {
+            "guidance": guidance,
+            "conditions": self.conditions.model_dump(mode="json"),
+        }
+        if self.goal:
+            data["goal"] = self.goal
         payload = json.dumps(
-            {
-                "guidance": self.guidance.model_dump(mode="json"),
-                "conditions": self.conditions.model_dump(mode="json"),
-            },
+            data,
             sort_keys=True,
             ensure_ascii=False,
         )

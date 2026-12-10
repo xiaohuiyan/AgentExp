@@ -32,10 +32,10 @@ CI (`.github/workflows/ci.yml`) runs `ruff check` and `pytest` on Ubuntu and Win
 lifecycle packages, mapping the survey's closed loop:
 
 - `formation/` — `form(trajectory)` → **candidate** units only (precedent / lesson / procedure /
-  corrective formers; `checks.py` enforces grounding and required conditions).
-- `organization/` — index keys (task, conditions, error symptoms, guidance text) and typed
-  relations. Flat/tree/graph patterns are retrieval strategies over **one** typed property graph,
-  not separate stores.
+  corrective formers; `checks.py` enforces grounding, target `goal`, and required conditions).
+- `organization/` — index keys (goal, source task, conditions, error symptoms, guidance text)
+  and typed relations. Flat/tree/graph patterns are retrieval strategies over **one** typed
+  property graph, not separate stores.
 - `utilization/` — triggers → retrieval (hybrid lexical+vector, relation expansion) → selection
   (condition filtering against `Context`, ranking, budgets; optional LLM `Judge`) → adaptation →
   `SituatedGuidance`. `Episode` (in library.py) wraps an agent loop, `frozen` or `closed_loop`.
@@ -44,7 +44,7 @@ lifecycle packages, mapping the survey's closed loop:
 - `maintenance/` — admission, consolidation, refinement, retirement, all versioned.
 - `store/` — `GraphStore` protocol; `SQLiteGraphStore` is the default (JSON payloads, FTS5,
   numpy cosine search, nested transactions via savepoints). `":memory:"` in tests.
-- `model.py` — all pydantic v2 records: `Trajectory`, `ExperienceUnit` (`E = <guidance,
+- `model.py` — all pydantic v2 records: `Trajectory`, `ExperienceUnit` (`E = <goal, guidance,
   conditions, evidence, reliability>`), `Relation`, etc.
 - `llm/` — small `LLM` / `Embedder` protocols with Anthropic and OpenAI-compatible
   implementations, plus deterministic `ScriptedLLM` used by tests. No embedder (`"bm25"`) is
@@ -83,7 +83,7 @@ lifecycle packages, mapping the survey's closed loop:
    by unit, executor, task_family).
 3. Adaptation is ephemeral: `utilize()` never writes a unit.
 4. Evidence refs must point to existing step spans; rewritten content is `derived=True`.
-5. Candidates without applicability conditions are rejected.
+5. Newly formed candidates without a target `goal` or applicability conditions are rejected.
 6. Every maintenance update writes append-only history and can be rolled back; retirement is soft.
    The only exception is an explicit `purge()` of a retired/rejected unit, which leaves a tombstone.
 7. With `protect_authored=True`, `human_authored` units may be retired but never rewritten.

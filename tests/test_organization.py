@@ -11,7 +11,8 @@ def test_index_unit_creates_task_condition_symptom_and_guidance_keys(store, repa
     store.put_unit(fix)
     index_unit(store, EMBEDDER, fix)
     keys = {k.kind: k for k in store.keys(fix.id)}
-    assert set(keys) == {"guidance", "condition", "task", "symptom"}
+    assert set(keys) == {"goal", "guidance", "condition", "task", "symptom"}
+    assert keys["goal"].text == fix.goal
     assert keys["symptom"].text == "ModuleNotFoundError: No module named 'requests'"
     assert keys["task"].text == repair_trajectory.task
     assert all(k.vector for k in keys.values())

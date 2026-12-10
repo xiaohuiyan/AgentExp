@@ -446,3 +446,49 @@ def test_few_observations_do_not_retire(store, repair_trajectory):
     unit = admit(store, env_check_lesson(repair_trajectory.id))
     history(store, unit.id, "easy", 0, 3, 3, 3)
     assert ops(Maintainer(store, EMBEDDER, policy=RETIRE_ONLY).maintain()) == []
+
+
+def test_absorption_inherits_goal_and_refinement_can_narrow_goal(store, repair_trajectory, failed_attempt):
+    import json
+
+    from agentexp.llm import ScriptedLLM
+    from agentexp.model import UsageEvent
+
+    store.put_trajectory(repair_trajectory)
+    store.put_trajectory(failed_attempt)
+    survivor = admit(store, env_check_lesson(repair_trajectory.id))
+    assert survivor.goal == ""
+    duplicate = env_check_lesson(repair_trajectory.id).model_copy(
+        update={"goal": "Diagnose missing Python dependencies"}
+    )
+    store.put_unit(duplicate)
+    Maintainer(store, EMBEDDER).maintain([duplicate], sweep=False)
+    merged = store.get_unit(survivor.id)
+    assert merged.goal == "Diagnose missing Python dependencies"
+
+    store.put_usage(
+        UsageEvent(
+            task=failed_attempt.task,
+            supplied=[merged.id],
+            applied=[merged.id],
+            outcome="failure",
+            trajectory_id=failed_attempt.id,
+        )
+    )
+    llm = ScriptedLLM(
+        [
+            json.dumps(
+                {
+                    "verdict": "contradicts",
+                    "reason": "Too broad for vendored packages",
+                    "when": "tests fail on non-vendored declared imports",
+                    "revised_goal": "Diagnose missing non-vendored Python dependencies",
+                    "span": [0, 0],
+                }
+            )
+        ]
+    )
+    Maintainer(store, EMBEDDER, llm=llm).maintain([], sweep=False)
+    refined = store.get_unit(survivor.id)
+    assert refined.goal == "Diagnose missing non-vendored Python dependencies"
+    assert "Goal: Diagnose missing Python dependencies" in llm.calls[0].prompt

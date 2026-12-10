@@ -106,8 +106,8 @@ library. Report only relations that follow from the text; most pairs have none.
 
 - requires: the new item cannot be followed correctly unless the other is followed too.
 - required_by: the other item cannot be followed correctly unless the new item is followed too.
-- conflicts_with: following both in the same situation is contradictory.
-- alternative_to: either one handles the same situation, so one of them is enough.
+- conflicts_with: both target the same goal and situation, and following both is contradictory.
+- alternative_to: both serve the same goal in the same situation, so one of them is enough.
 - specializes: the new item handles a narrower sub-case or exception of the other item.
 - variant_of: both items address different branches or environments of the same underlying problem.
 
@@ -122,7 +122,8 @@ Return {{"relations": [{{"ref": "N1", "type": "requires", "why": "..."}}]}}."""
 
 def _described(unit: ExperienceUnit) -> str:
     text = unit.guidance_text(decision_guide=False, details=True)
-    return f"Applies when: {unit.conditions.when}\n{text}"
+    goal_line = f"Goal: {unit.goal}\n" if unit.goal else ""
+    return f"{goal_line}Applies when: {unit.conditions.when}\n{text}"
 
 
 def link_variants(
@@ -210,7 +211,11 @@ def link_judged(
         r.dst if r.src == unit.id else r.src
         for r in store.relations(unit.id, direction="both")
     }
-    query = f"{unit.conditions.when}\n{unit.guidance_text(decision_guide=False)}"
+    query = "\n".join(
+        p
+        for p in (unit.goal, unit.conditions.when, unit.guidance_text(decision_guide=False))
+        if p
+    )
     ranked = _nearest_candidates(store, embedder, query, limit=limit * 4)
     others: dict[str, ExperienceUnit] = {}
     for other_id in ranked:

@@ -26,6 +26,7 @@ from collections.abc import Callable, Iterable, Sequence
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import nullcontext
 from dataclasses import dataclass, field
+from statistics import median as _median
 from typing import Any
 
 from pydantic import BaseModel, Field
@@ -53,13 +54,13 @@ CRITERIA: dict[str, str] = {
     "were observed there, and explanations or advice it infers follow from what was observed; "
     "nothing in the evidence contradicts it, it invents no facts, numbers, or causes, and it "
     "states no inference as an observation or more strongly than the evidence shows",
-    "actionability": "it answers the decisions a task it applies to requires (what to do or "
+    "actionability": "it answers the decisions its target goal requires (what to do or "
     "check, in what order, with which inputs, and how to tell it worked) in terms an agent can "
     "act on, not as a summary of findings or a description of the source",
-    "applicability": "'when' and the conditions admit the tasks it should apply to and exclude "
-    "the rest: no wider than the setting its evidence covers, no narrower than it needs to be, "
-    "checkable by an agent before acting, and, where the evidence shows situations in which it "
-    "should not be followed, stating them as exclusion ('not when') conditions",
+    "applicability": "its goal, 'when', and conditions admit the tasks it should apply to and "
+    "exclude the rest: no wider than the setting its evidence covers, no narrower than it needs "
+    "to be, checkable by an agent before acting, and, where the evidence shows situations in "
+    "which it should not be followed, stating them as exclusion ('not when') conditions",
     "reasoning": "the analysis explains the problem and its cause; where the evidence compares "
     "alternatives or gives runtime decision criteria, the decision guide ('How to decide') or "
     "analysis gives the signals to check, why the other alternatives lose, and the trade-off. "
@@ -71,12 +72,12 @@ CRITERIA: dict[str, str] = {
 
 COMPONENTS: dict[str, str] = {
     "evidential_support": "e",
-    "actionability": "g",
-    "applicability": "c",
+    "actionability": "o, g",
+    "applicability": "o, c",
     "reasoning": "g",
-    "generality": "g, c",
+    "generality": "o, g, c",
 }
-"""Which part of E = <g, c, e, r> each criterion reads."""
+"""Which part of E = <o, g, c, e, r> each criterion reads."""
 
 SURVEY_QUESTIONS = ("evidential_support", "actionability", "applicability")
 """The criteria that read a §7.2 question; the others lie outside it."""
@@ -110,7 +111,7 @@ _USER_PROMPT = """You review the experience unit below against the cited evidenc
 </evidence>
 
 <unit form="{form}" origin="{origin}">
-{guidance}
+{goal_line}{guidance}
 When it applies: {when}
 Conditions:
 {conditions}
@@ -164,6 +165,7 @@ class Reviewer:
             evidence=_evidence(unit, trajectories) or "(none cited)",
             form=unit.form,
             origin=unit.origin.replace("_", " "),
+            goal_line=f"Goal: {unit.goal}\n" if unit.goal else "",
             guidance=unit.guidance_text(),
             when=unit.conditions.when or "(not stated)",
             conditions="\n".join(
@@ -335,32 +337,78 @@ def current_reviews(store: GraphStore, units: Iterable[ExperienceUnit]) -> dict[
     return store.latest_reviews(wanted) if wanted else {}
 
 
+_SCORE_BINS: tuple[tuple[float, float, str, str], ...] = (
+    (1.0, 1.5, "1.0–1.5", "bad"),
+    (1.5, 2.0, "1.5–2.0", "bad"),
+    (2.0, 2.5, "2.0–2.5", "bad"),
+    (2.5, 3.0, "2.5–3.0", "bad"),
+    (3.0, 3.5, "3.0–3.5", "warn"),
+    (3.5, 4.0, "3.5–4.0", "warn"),
+    (4.0, 4.5, "4.0–4.5", "good"),
+    (4.5, 5.0, "4.5–5.0", "good"),
+)
+
+
+def _score_bin_index(score: float) -> int:
+    if score < 1.0:
+        return 0
+    idx = int((score - 1.0) // 0.5)
+    return min(idx, len(_SCORE_BINS) - 1)
+
+
 def summarize(
     units: Sequence[ExperienceUnit], reviews: dict[str, Review], *, lowest: int = 3
 ) -> dict[str, Any]:
     """Review scores over ``units``: how many have a current review, the mean, how the scores
-    spread (>= 4, 3-4, below 3), the mean of each criterion, the mean per status, and the
-    lowest-scored units, which are the first ones worth rewriting."""
+    spread (>= 4, 3-4, below 3), the 0.5-point score histogram, per-criterion means and 1-5
+    distributions, the mean per status, summary stats (min/median/max), and the lowest-scored
+    units, which are the first ones worth rewriting."""
     reviewed = [(u, reviews[u.id]) for u in units if u.id in reviews]
 
     def mean(values: list[float]) -> float | None:
         return sum(values) / len(values) if values else None
 
     bands = {"good": 0, "warn": 0, "bad": 0}
+    bin_counts = [0] * len(_SCORE_BINS)
     criteria: dict[str, list[float]] = {}
+    criteria_counts: dict[str, list[int]] = {}
     by_status: dict[str, list[float]] = {}
+    all_scores: list[float] = []
     for u, review in reviewed:
+        all_scores.append(review.score)
         bands["good" if review.score >= 4 else "warn" if review.score >= 3 else "bad"] += 1
+        bin_counts[_score_bin_index(review.score)] += 1
         by_status.setdefault(u.status, []).append(review.score)
         for c in review.criteria:
             criteria.setdefault(c.criterion, []).append(c.score)
+            counts = criteria_counts.setdefault(c.criterion, [0, 0, 0, 0, 0])
+            bucket = max(1, min(5, int(round(c.score)))) - 1
+            counts[bucket] += 1
     worst = sorted(reviewed, key=lambda pair: (pair[1].score, pair[0].id))[:lowest]
+    distribution = [
+        {"min": lo, "max": hi, "label": label, "level": level, "count": bin_counts[i]}
+        for i, (lo, hi, label, level) in enumerate(_SCORE_BINS)
+    ]
+    stats = (
+        {
+            "min": round(min(all_scores), 2),
+            "median": round(float(_median(all_scores)), 2),
+            "max": round(max(all_scores), 2),
+        }
+        if all_scores
+        else {"min": None, "median": None, "max": None}
+    )
     return {
         "units": len(units),
         "reviewed": len(reviewed),
-        "score": mean([review.score for _, review in reviewed]),
+        "score": mean(all_scores),
+        "stats": stats,
         "bands": bands,
+        "distribution": distribution,
         "criteria": {name: mean(criteria[name]) for name in CRITERIA if name in criteria},
+        "criteria_distribution": {
+            name: criteria_counts[name] for name in CRITERIA if name in criteria_counts
+        },
         "by_status": {
             status: {"reviewed": len(values), "score": mean(values)}
             for status, values in by_status.items()
