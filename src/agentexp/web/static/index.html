@@ -300,12 +300,14 @@
         </div>
         <label class="field narrow"><span data-i18n="common.project"></span>
           <select id="rt-project" data-project-select="none"></select></label>
+        <label class="chip-btn staged-pick" data-i18n-title="retrieval.planHint"><input type="checkbox" id="rt-plan" checked><span data-i18n="retrieval.plan"></span></label>
       </div>
       <div class="actions">
         <span class="muted" data-i18n="retrieval.hint"></span>
         <button id="rt-run" class="primary" data-i18n="retrieval.run"></button>
       </div>
     </div>
+    <div id="rt-steps"></div>
     <div id="rt-result"></div>
   </section>
 
@@ -677,6 +679,10 @@
   <article class="turn">
     <div class="msg user">
       <div class="bubble" data-task></div>
+      <div class="msg-meta user-actions">
+        <button type="button" class="ghost small" data-copy-task data-i18n="common.copy"></button>
+        <button type="button" class="ghost small" data-edit-task data-i18n="common.edit"></button>
+      </div>
     </div>
     <div class="msg assistant">
       <div class="avatar"><svg viewBox="0 0 32 32" aria-hidden="true"><path d="M9 22l7-13 7 13M12 17h8"/></svg></div>

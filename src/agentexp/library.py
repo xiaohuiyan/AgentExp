@@ -1088,37 +1088,59 @@ class ExperienceLibrary:
         *,
         subgoal: str | None = None,
         next_action: str | None = None,
+        points: Sequence[str] = (),
+        on_stage: StageHook | None = None,
     ) -> Inspection:
         """What a consultation would retrieve, select, exclude (and why), and supply, for
         inspection and debugging. Records no usage and does not advance the exploration
-        schedule, so it ranks with observed gain as a regular turn would."""
+        schedule, so it ranks with observed gain as a regular turn would. ``points`` are the
+        decisions the task turns on, as in ``consult_inspected``; ``on_stage(stage, data)``
+        is told each step as it starts and ends (see ``StageHook``)."""
         context = context or Context()
+        note = on_stage or _quiet
         query = Query.from_history(task, history, subgoal=subgoal, next_action=next_action)
+        query.points = [p.strip() for p in points if p.strip()]
+        note("query", query)
         options = {**self.selector_options, "explore_every": 0}
-        candidates, selection = self._select(query, context, options)
+        candidates, selection = self._select(query, context, options, note)
+        note("adapt", None)
         guidance = self.adapter.adapt(selection, query, context)
+        note("adapted", guidance)
         return Inspection(
             query=query, candidates=candidates, selection=selection, guidance=guidance
         )
 
     def _select(
-        self, query: Query, context: Context, options: dict[str, Any]
+        self,
+        query: Query,
+        context: Context,
+        options: dict[str, Any],
+        note: StageHook | None = None,
     ) -> tuple[list[Candidate], Selection]:
         """Retrieve and select. When every candidate of the pool is excluded, search once
         more past it, so that something applicable ranked below can still be found."""
+        note = note or _quiet
         retriever = self._retriever(context.project)
+        note("retrieve", None)
         candidates = retriever.retrieve(query)
+        note("retrieved", candidates)
+        note("select", None)
         selection = Selector(self.store, **options).select(candidates, context, query)
+        note("selected", selection)
         if selection.decision != "renew_search":
             return candidates, selection
         retriever = self._retriever(context.project)
         retriever.exclude |= set(selection.retrieved)
         retriever.search_budget *= 2  # the units already seen count against it
+        note("retrieve", "again")
         more = retriever.retrieve(query)
+        note("retrieved", more)
         if not more:
             return candidates, selection.model_copy(update={"searches": 2})
         # The retry is the same selection turn: it does not advance exploration.
+        note("select", "again")
         again = Selector(self.store, **{**options, "explore_every": 0}).select(more, context, query)
+        note("selected", again)
         return candidates + more, again.model_copy(
             update={
                 "retrieved": selection.retrieved + again.retrieved,
@@ -1262,6 +1284,18 @@ class ExperienceLibrary:
             "consultations": self.store.usage_count(),
             "mechanism": self.mechanism.id,
         }
+
+
+StageHook = Callable[[str, Any], None]
+"""``on_stage(stage, data)`` of ``inspect``: each step as it starts, then as it ends with its
+result: ``query`` (the ``Query``), ``retrieve`` / ``retrieved`` (the candidates), ``select`` /
+``selected`` (the ``Selection``), ``adapt`` / ``adapted`` (the ``SituatedGuidance``). A
+search renewed past an all-excluded pool starts ``retrieve`` and ``select`` again with data
+``"again"``. Model calls of a step happen between its start and its end."""
+
+
+def _quiet(stage: str, data: Any) -> None:
+    return None
 
 
 @dataclass

@@ -23,6 +23,7 @@ def _client(client: Any, base_url: str | None, api_key: str | None) -> Any:
 
 class OpenAICompatLLM:
     last_usage = PerThreadUsage()
+    last_reasoning = PerThreadUsage()
 
     def __init__(
         self,
@@ -38,6 +39,7 @@ class OpenAICompatLLM:
         self.max_tokens = max_tokens
         self.name = f"openai-compat:{model}"
         self.last_usage = None
+        self.last_reasoning = None
 
     def complete(
         self, prompt: str, *, system: str | None = None, max_tokens: int | None = None
@@ -53,7 +55,11 @@ class OpenAICompatLLM:
         usage = getattr(response, "usage", None)
         if usage is not None:
             self.last_usage = (usage.prompt_tokens or 0, usage.completion_tokens or 0)
-        return response.choices[0].message.content or ""
+        message = response.choices[0].message
+        # DeepSeek, Qwen and GLM reasoning models return their reasoning apart from the answer.
+        reasoning = getattr(message, "reasoning_content", None)
+        self.last_reasoning = reasoning if isinstance(reasoning, str) and reasoning else None
+        return message.content or ""
 
 
 class OpenAICompatEmbedder:

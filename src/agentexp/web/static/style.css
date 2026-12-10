@@ -18,6 +18,7 @@
   --accent: #4f46e5;
   --accent-hover: #4338ca;
   --accent-soft: #eef0fd;
+  --selection: #b8bdf3;
   --accent-text: #4338ca;
   --good: #16794a;
   --good-soft: #e8f5ee;
@@ -53,6 +54,7 @@
     --accent: #8b85ff;
     --accent-hover: #a29dff;
     --accent-soft: #29284a;
+    --selection: #4a478f;
     --accent-text: #b4b0ff;
     --good: #5fcf94;
     --good-soft: #17301f;
@@ -80,7 +82,9 @@ code { background: var(--subtle); padding: 1px 5px; border-radius: 4px; }
 .link { color: var(--accent-text); text-decoration: none; font-size: 12px; margin-left: 4px; }
 .link:hover { text-decoration: underline; }
 .error { color: var(--bad); }
-::selection { background: var(--accent-soft); }
+::selection { background: var(--selection); }
+.msg-meta.user-actions { margin-top: 2px; }
+.msg-meta.user-actions button { font-size: 12px; padding: 2px 8px; }
 
 /* --- controls --------------------------------------------------------------------------- */
 

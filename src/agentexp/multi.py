@@ -19,7 +19,7 @@ from typing import Any
 from pydantic import BaseModel, Field
 
 from agentexp.cost import meter
-from agentexp.library import ExperienceLibrary, Inspection
+from agentexp.library import ExperienceLibrary, Inspection, StageHook, _quiet
 from agentexp.model import (
     ExperienceUnit,
     Outcome,
@@ -502,17 +502,22 @@ class LibraryManager:
         library_ids: Sequence[str] | None,
         task: str,
         context: Context | None = None,
+        *,
+        points: Sequence[str] = (),
+        on_stage: StageHook | None = None,
     ) -> FederatedInspection:
-        """Federated retrieval + selection inspection without recording usage."""
+        """Federated retrieval + selection inspection without recording usage; ``points``
+        and ``on_stage`` as in ``ExperienceLibrary.inspect``."""
         selected_ids = self._resolve_ids(library_ids)
         context = context or Context()
         configs = [self._configs[lid] for lid in selected_ids]
+        note = on_stage or _quiet
 
         if len(selected_ids) == 1:
             lid = selected_ids[0]
             cfg = configs[0]
             lib = self.get(lid)
-            insp = lib.inspect(task, context=context)
+            insp = lib.inspect(task, context=context, points=points, on_stage=on_stage)
             tagged = _tag_inspection(insp, lid, cfg.name)
             return FederatedInspection(
                 inspection=tagged,
@@ -521,14 +526,17 @@ class LibraryManager:
                 unit_libraries=_unit_map(tagged, lid, cfg.name),
             )
 
-        query = Query(task=task)
+        query = Query(task=task, points=[p.strip() for p in points if p.strip()])
+        note("query", query)
         primary = self.get(selected_ids[0])
         libs = {lid: self.get(lid) for lid in selected_ids}
         options = {**primary.selector_options, "explore_every": 0}
         candidates, selection, unit_libs = self._select_multi(
-            selected_ids, libs, query, context, options
+            selected_ids, libs, query, context, options, note
         )
+        note("adapt", None)
         guidance = primary.adapter.adapt(selection, query, context)
+        note("adapted", guidance)
         insp = Inspection(
             query=query, candidates=candidates, selection=selection, guidance=guidance
         )
@@ -606,13 +614,19 @@ class LibraryManager:
         query: Query,
         context: Context,
         options: dict[str, Any],
+        note: StageHook | None = None,
     ) -> tuple[list[Candidate], Selection, dict[str, tuple[str, str]]]:
+        note = note or _quiet
         stores = {lid: libs[lid].store for lid in selected_ids}
         primary_store = stores[selected_ids[0]]
+        note("retrieve", None)
         candidates, unit_libs = self._retrieve_pool(selected_ids, libs, query, context)
+        note("retrieved", candidates)
         unit_owner = {uid: pair[0] for uid, pair in unit_libs.items()}
         view = FederatedStoreView(primary_store, stores, unit_owner)
+        note("select", None)
         selection = Selector(view, **options).select(candidates, context, query)
+        note("selected", selection)
         if selection.decision != "renew_search":
             return candidates, selection, unit_libs
 
@@ -621,15 +635,19 @@ class LibraryManager:
             owner = unit_owner.get(uid)
             if owner:
                 exclude_by_lib.setdefault(owner, set()).add(uid)
+        note("retrieve", "again")
         more, more_libs = self._retrieve_pool(
             selected_ids, libs, query, context, exclude_by_lib=exclude_by_lib, double_budget=True
         )
+        note("retrieved", more)
         if not more:
             return candidates, selection.model_copy(update={"searches": 2}), unit_libs
         unit_libs.update(more_libs)
         unit_owner.update({uid: pair[0] for uid, pair in more_libs.items()})
         view = FederatedStoreView(primary_store, stores, unit_owner)
+        note("select", "again")
         again = Selector(view, **{**options, "explore_every": 0}).select(more, context, query)
+        note("selected", again)
         combined_selection = again.model_copy(
             update={
                 "retrieved": selection.retrieved + again.retrieved,

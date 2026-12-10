@@ -13,10 +13,11 @@ import base64
 import binascii
 import json
 import math
+import queue
 import random
 import threading
 import time
-from collections import OrderedDict
+from collections import Counter, OrderedDict
 from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
@@ -62,7 +63,7 @@ from agentexp.io.skills import (
 )
 from agentexp.io.trajectories import from_anthropic_messages, from_openai_messages
 from agentexp.library import ExperienceLibrary, Inspection
-from agentexp.llm.base import LLM, LLMError, complete, embedder_name
+from agentexp.llm.base import LLM, LLMError, ModelCall, complete, embedder_name, watch_calls
 from agentexp.maintenance.policy import MaintenancePlan
 from agentexp.model import (
     Cost,
@@ -382,6 +383,9 @@ class SearchIn(BaseModel):
     """The project the query is made in; its experience ranks first."""
     library_ids: list[str] | None = None
     library_id: str | None = None
+    plan: bool = False
+    """Ask the model first for the decisions the query turns on (``Query.points``), as a
+    staged comparison does, and search by them too."""
 
 
 class EvalTaskIn(BaseModel):
@@ -434,7 +438,7 @@ def create_app(
     serves the shared web lookup required by ``/api/compare``."""
     try:
         from fastapi import FastAPI, HTTPException, Query
-        from fastapi.responses import FileResponse, JSONResponse
+        from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
         from fastapi.staticfiles import StaticFiles
     except ImportError as exc:  # pragma: no cover - depends on the environment
         raise ImportError('The web UI needs: pip install "agentexp[ui]"') from exc
@@ -1749,55 +1753,198 @@ def create_app(
             rt.library.store.delete_session(session_id)
         return respond({"deleted": session_id})
 
-    @app.post("/api/search")
-    def search_library(body: SearchIn) -> JSONResponse:
-        with lock:
-            context = Context(project=project_ref(body.project))
-            if body.library_ids is not None:
-                if not body.library_ids:
-                    raise HTTPException(422, "select at least one experience library")
-                selected_ids = list(dict.fromkeys(body.library_ids))
-            elif body.library_id:
-                selected_ids = [body.library_id]
-            else:
-                selected_ids = [rt.manager.default_id]
-            for lid in selected_ids:
-                library_of(lid)
-            fed = rt.manager.inspect_multi(selected_ids, body.query, context=context)
-            inspection = fed.inspection
-            reviews: dict[str, Review] = {}
-            by_lib: dict[str, list[ExperienceUnit]] = {}
-            for c in inspection.candidates:
-                by_lib.setdefault(c.library_id or selected_ids[0], []).append(c.unit)
-            for lid, lib_units in by_lib.items():
-                reviews.update(current_reviews(rt.manager.get(lid).store, lib_units))
+    def search_ids(body: SearchIn) -> tuple[Context, list[str]]:
+        """The request's context and libraries; call under the lock."""
+        context = Context(project=project_ref(body.project))
+        if body.library_ids is not None:
+            if not body.library_ids:
+                raise HTTPException(422, "select at least one experience library")
+            selected_ids = list(dict.fromkeys(body.library_ids))
+        elif body.library_id:
+            selected_ids = [body.library_id]
+        else:
+            selected_ids = [rt.manager.default_id]
+        for lid in selected_ids:
+            library_of(lid)
+        return context, selected_ids
+
+    def search_view(
+        fed: FederatedInspection,
+        selected_ids: list[str],
+        manager: LibraryManager | None = None,
+    ) -> dict[str, Any]:
+        """The page's view of an inspection: candidates that reached selection (selected or
+        excluded, with why) and a count of those that did not."""
+        mgr = manager or rt.manager
+        inspection = fed.inspection
         selection = inspection.selection
         selected = {s.unit.id: s for s in selection.items}
         excluded = dict(selection.excluded)
-        return respond(
-            {
-                "query": inspection.query.model_dump(mode="json"),
-                "libraries": [{"id": c.id, "name": c.name} for c in fed.libraries],
-                "decision": selection.decision,
-                "reason": selection.reason,
-                "explored": selection.explored,
-                "candidates": [
-                    {
-                        **_summary(c.unit, reviews.get(c.unit.id)),
-                        "library_id": c.library_id,
-                        "library_name": c.library_name,
-                        "score": c.score,
-                        "source": c.source,
-                        "outcome": "selected" if c.unit.id in selected else "excluded"
-                        if c.unit.id in excluded else "not reached",
-                        "selection_score": selected[c.unit.id].score
-                        if c.unit.id in selected else None,
-                        "why": excluded.get(c.unit.id),
-                    }
-                    for c in inspection.candidates
-                ],
-                "guidance": _guidance(inspection.guidance),
-            }
+        shown = [c for c in inspection.candidates if c.unit.id in selected or c.unit.id in excluded]
+        reviews: dict[str, Review] = {}
+        by_lib: dict[str, list[ExperienceUnit]] = {}
+        for c in shown:
+            by_lib.setdefault(c.library_id or selected_ids[0], []).append(c.unit)
+        for lid, lib_units in by_lib.items():
+            reviews.update(current_reviews(mgr.get(lid).store, lib_units))
+        return {
+            "query": inspection.query.model_dump(mode="json"),
+            "libraries": [{"id": c.id, "name": c.name} for c in fed.libraries],
+            "decision": selection.decision,
+            "reason": selection.reason,
+            "explored": selection.explored,
+            "retrieved": len(inspection.candidates),
+            "not_reached": len(inspection.candidates) - len(shown),
+            "candidates": [
+                {
+                    **_summary(c.unit, reviews.get(c.unit.id)),
+                    "library_id": c.library_id,
+                    "library_name": c.library_name,
+                    "score": c.score,
+                    "source": c.source,
+                    "outcome": "selected" if c.unit.id in selected else "excluded",
+                    "selection_score": selected[c.unit.id].score
+                    if c.unit.id in selected else None,
+                    "adapted": selected[c.unit.id].adapted if c.unit.id in selected else None,
+                    "why": excluded.get(c.unit.id),
+                }
+                for c in shown
+            ],
+            "guidance": _guidance(inspection.guidance),
+        }
+
+    @app.post("/api/search")
+    def search_library(body: SearchIn) -> JSONResponse:
+        with lock:
+            context, selected_ids = search_ids(body)
+            agent = rt.agent
+            manager = rt.manager
+        points = agent.analyze(body.query)[0] if body.plan else []
+        fed = manager.inspect_multi(
+            selected_ids, body.query, context=context, points=points
+        )
+        return respond(search_view(fed, selected_ids, manager))
+
+    @app.post("/api/search/stream")
+    def search_library_stream(body: SearchIn) -> StreamingResponse:
+        """``/api/search`` step by step, as newline-delimited JSON events while it runs:
+        ``stage`` (a step starting, or done with what it found), ``model`` (a model call
+        starting with its prompt, then done with its reasoning and reply), and finally
+        ``result`` (the ``/api/search`` view) or ``error``. Records no usage."""
+        with lock:
+            context, selected_ids = search_ids(body)
+            agent = rt.agent
+            manager = rt.manager
+        events: queue.Queue[dict[str, Any] | None] = queue.Queue()
+
+        def emit(kind: str, **data: Any) -> None:
+            events.put(_finite({"type": kind, **data}))
+
+        def work() -> None:
+            current = {"stage": "plan"}
+            started: dict[str, float] = {}
+            calls: dict[int, int] = {}
+            titles: dict[str, str] = {}
+
+            def watcher(call: ModelCall) -> None:
+                if call.done:
+                    emit(
+                        "model",
+                        id=calls[id(call)],
+                        stage=current["stage"],
+                        phase="end",
+                        response=call.response,
+                        reasoning=call.reasoning,
+                        error=call.error,
+                        seconds=call.seconds,
+                    )
+                    return
+                calls[id(call)] = len(calls) + 1
+                emit(
+                    "model",
+                    id=calls[id(call)],
+                    stage=current["stage"],
+                    phase="start",
+                    model=call.model,
+                    system=call.system,
+                    prompt=call.prompt,
+                )
+
+            def begin(stage: str, **data: Any) -> None:
+                current["stage"] = stage
+                started[stage] = time.perf_counter()
+                emit("stage", stage=stage, status="start", **data)
+
+            def end(stage: str, **data: Any) -> None:
+                seconds = time.perf_counter() - started.get(stage, time.perf_counter())
+                emit("stage", stage=stage, status="done", seconds=seconds, **data)
+
+            def on_stage(stage: str, data: Any) -> None:
+                again = data == "again"
+                if stage == "query":
+                    emit("stage", stage="query", status="done", query=data.model_dump(mode="json"))
+                elif stage in ("retrieve", "select", "adapt"):
+                    begin(stage, again=again)
+                elif stage == "retrieved":
+                    for c in data:
+                        titles[c.unit.id] = c.unit.title or c.unit.guidance_text()[:80]
+                    end(
+                        "retrieve",
+                        count=len(data),
+                        sources=dict(Counter(c.source.split(" ")[0] for c in data)),
+                    )
+                elif stage == "selected":
+                    end(
+                        "select",
+                        decision=data.decision,
+                        reason=data.reason,
+                        selected=[
+                            {
+                                "id": s.unit.id,
+                                "title": titles.get(s.unit.id, s.unit.title),
+                                "adapted": s.adapted,
+                            }
+                            for s in data.items
+                        ],
+                        excluded=[
+                            {"id": uid, "title": titles.get(uid, uid), "why": why}
+                            for uid, why in data.excluded
+                        ],
+                        not_reached=max(
+                            0, len(data.retrieved) - len(data.items) - len(data.excluded)
+                        ),
+                    )
+                elif stage == "adapted":
+                    end("adapt", adapter=data.adapter, items=len(data.items))
+
+            try:
+                with watch_calls(watcher):
+                    points: list[str] = []
+                    if body.plan:
+                        begin("plan")
+                        points = agent.analyze(body.query)[0]
+                        end("plan", points=points)
+                    fed = manager.inspect_multi(
+                        selected_ids, body.query, context=context, points=points,
+                        on_stage=on_stage,
+                    )
+                    view = search_view(fed, selected_ids, manager)
+                emit("result", data=view)
+            except Exception as exc:  # reported to the page; nothing was written
+                emit("error", message=f"{type(exc).__name__}: {exc}")
+            finally:
+                events.put(None)
+
+        threading.Thread(target=work, name="search-stream", daemon=True).start()
+
+        def lines() -> Iterator[str]:
+            while (item := events.get()) is not None:
+                yield json.dumps(item, ensure_ascii=False) + "\n"
+
+        return StreamingResponse(
+            lines(),
+            media_type="application/x-ndjson",
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
         )
 
     @app.post("/api/eval")

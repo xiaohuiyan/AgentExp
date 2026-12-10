@@ -30,18 +30,55 @@ async function api(path, body, method) {
   if (raw) {
     try { data = JSON.parse(raw); } catch { /* non-JSON error page */ }
   }
-  if (!response.ok) {
-    const detail = data.detail;
-    const message = typeof detail === "string" ? detail
-      : detail && detail.message ? detail.message
-      : detail ? JSON.stringify(detail)
-      : raw.trim().slice(0, 200) || response.statusText || `HTTP ${response.status}`;
-    const error = new Error(message);
-    error.code = detail && detail.code;
-    error.detail = detail;
-    throw error;
-  }
+  if (!response.ok) throw responseError(response, raw, data);
   return data;
+}
+
+function responseError(response, raw, data) {
+  const detail = data.detail;
+  const message = typeof detail === "string" ? detail
+    : detail && detail.message ? detail.message
+    : detail ? JSON.stringify(detail)
+    : raw.trim().slice(0, 200) || response.statusText || `HTTP ${response.status}`;
+  const error = new Error(message);
+  error.code = detail && detail.code;
+  error.detail = detail;
+  return error;
+}
+
+// POST to an endpoint that answers with newline-delimited JSON events, calling ``onEvent``
+// with each as it arrives. A refused request throws like ``api``.
+async function streamApi(path, body, onEvent) {
+  const response = await fetch(path, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  if (!response.ok) {
+    const raw = await response.text();
+    let data = {};
+    try { data = JSON.parse(raw); } catch { /* non-JSON error page */ }
+    throw responseError(response, raw, data);
+  }
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  const flush = (all) => {
+    let end;
+    while ((end = buffer.indexOf("\n")) !== -1 || (all && buffer.trim())) {
+      const line = end === -1 ? buffer : buffer.slice(0, end);
+      buffer = end === -1 ? "" : buffer.slice(end + 1);
+      if (line.trim()) onEvent(JSON.parse(line));
+    }
+  };
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+    flush(false);
+  }
+  buffer += decoder.decode();
+  flush(true);
 }
 
 let toastTimer;
@@ -875,9 +912,21 @@ async function deleteProject() {
   if (state.tab === "library") loadLibrary();
 }
 
+// Put a sent message back into the composer so it can be edited and sent again.
+function editTurnTask(turn) {
+  const box = $("#cmp-task");
+  box.value = turn.task;
+  autosize();
+  box.focus();
+  box.setSelectionRange(box.value.length, box.value.length);
+  box.scrollIntoView({ block: "nearest" });
+}
+
 function renderTurn(turn) {
   const el = turn.el;
   $("[data-task]", el).textContent = turn.task;
+  $("[data-copy-task]", el).onclick = () => copyText(turn.task);
+  $("[data-edit-task]", el).onclick = () => editTurnTask(turn);
   const d = turn.data;
   $("[data-pending]", el).classList.toggle("hidden", Boolean(d || turn.error));
   if (turn.error) {
@@ -2632,12 +2681,155 @@ async function runSearch() {
   const query = $("#rt-query").value.trim();
   if (!query) return $("#rt-query").focus();
   const library_ids = selectedLibraryIds("retrieval");
-  const data = await busy($("#rt-run"), () => api("/api/search", {
-    query, project: $("#rt-project").value || null, library_ids,
-  }));
+  const body = { query, project: $("#rt-project").value || null, library_ids, plan: $("#rt-plan").checked };
+  const steps = new SearchSteps($("#rt-steps"));
+  state.search = null;
+  $("#rt-result").replaceChildren();
+  const data = await busy($("#rt-run"), async () => {
+    let result = null;
+    try {
+      await streamApi("/api/search/stream", body, (event) => {
+        if (event.type === "result") result = event.data;
+        else if (event.type === "error") throw new Error(event.message);
+        else steps.add(event);
+      });
+    } finally {
+      steps.stop();
+    }
+    return result;
+  });
   if (!data) return;
   state.search = data;
   renderSearch();
+}
+
+// The retrieval debugger's steps, built as the server reports them: each step shows its
+// elapsed time while it runs, the model calls made in it (prompt, reasoning, output) and,
+// once done, what it found. Elements are updated in place, so an opened fold stays open.
+class SearchSteps {
+  constructor(box) {
+    this.list = h("ol", { class: "trace" });
+    this.steps = {};
+    this.calls = {};
+    this.n = 0;
+    box.replaceChildren(h("div", { class: "card" }, h("h3", {}, t("retrieval.steps")), this.list));
+    this.timer = setInterval(() => this.tick(), 200);
+  }
+
+  stop() {
+    clearInterval(this.timer);
+    for (const step of Object.values(this.steps)) {
+      if (step.started && !step.done) step.time.textContent = "";
+    }
+  }
+
+  tick() {
+    const now = performance.now();
+    for (const step of Object.values(this.steps)) {
+      if (step.started && !step.done) step.time.textContent = `${((now - step.started) / 1000).toFixed(1)} s`;
+    }
+    for (const call of Object.values(this.calls)) {
+      if (!call.done) call.time.textContent = `${((now - call.started) / 1000).toFixed(1)} s`;
+    }
+  }
+
+  step(stage, again) {
+    const key = again ? `${stage}:again` : stage;
+    if (this.steps[key]) return this.steps[key];
+    const title = t(`retrieval.step.${stage}${again ? "Again" : ""}`);
+    const sum = h("span", { class: "trace-sum" });
+    const time = h("span", { class: "trace-sum" });
+    const icon = h("span", { class: "dots" }, h("i"), h("i"), h("i"));
+    const body = h("div", { class: "trace-body" });
+    const step = { sum, time, icon, body, started: performance.now(), done: false };
+    this.list.append(h("li", { class: "trace-step" }, h("details", { open: true },
+      h("summary", {}, h("span", { class: "trace-n" }, ++this.n), h("span", { class: "trace-title" }, title),
+        icon, sum, time),
+      body)));
+    this.steps[key] = step;
+    this.current = step;
+    return step;
+  }
+
+  finish(step, seconds, summary, ...content) {
+    step.done = true;
+    step.icon.remove();
+    step.sum.textContent = summary || "";
+    step.time.textContent = seconds == null ? "" : `${fmt(seconds, 1)} s`;
+    step.body.append(...content.filter(Boolean));
+  }
+
+  add(e) {
+    if (e.type === "model") return this.model(e);
+    if (e.type !== "stage") return;
+    if (e.stage === "query") {
+      const q = e.query;
+      const rows = ["task", "points", "subgoal", "next_action", "symptoms", "observations", "help"]
+        .filter((k) => (Array.isArray(q[k]) ? q[k].length : q[k]))
+        .flatMap((k) => [h("dt", {}, t(`retrieval.q.${k}`)),
+          h("dd", {}, Array.isArray(q[k]) ? h("ol", { class: "plain-list" }, q[k].map((x) => h("li", {}, x))) : q[k])]);
+      const step = this.step("query");
+      return this.finish(step, null, q.points.length ? t("retrieval.pointsN", { n: q.points.length }) : "",
+        h("dl", { class: "kv" }, rows));
+    }
+    const step = this.step(e.stage, e.again);
+    if (e.status !== "done") return;
+    if (e.stage === "plan") {
+      return this.finish(step, e.seconds,
+        e.points.length ? t("retrieval.pointsN", { n: e.points.length }) : t("retrieval.pointsNone"),
+        e.points.length ? h("ol", { class: "plain-list" }, e.points.map((p) => h("li", {}, p))) : null);
+    }
+    if (e.stage === "retrieve") {
+      const sources = Object.entries(e.sources || {}).map(([k, v]) => `${k} ${v}`).join(" · ");
+      return this.finish(step, e.seconds, t("retrieval.retrievedN", { n: e.count }),
+        sources ? h("div", { class: "sub muted" }, sources) : null);
+    }
+    if (e.stage === "select") {
+      return this.finish(step, e.seconds,
+        `${label("retrieval", e.decision)} · ${t("retrieval.selectedN", { s: e.selected.length, e: e.excluded.length })}`,
+        e.reason ? h("p", { class: "muted" }, e.reason) : null,
+        e.selected.map((x) => h("div", { class: "item" },
+          h("div", {}, badge(t("retrieval.selected"), "selected"), " ", h("span", { class: "unit-title" }, x.title)),
+          x.adapted ? h("div", { class: "sub" }, `${t("retrieval.adaptedAs")}: ${x.adapted}`) : null)),
+        e.excluded.length ? h("details", { class: "raw" },
+          h("summary", {}, `${t("retrieval.excluded")} (${e.excluded.length})`),
+          e.excluded.map((x) => h("div", { class: "item" },
+            h("div", {}, badge(t("retrieval.excluded"), "excluded"), " ", h("span", { class: "unit-title" }, x.title)),
+            h("div", { class: "sub" }, x.why)))) : null);
+    }
+    if (e.stage === "adapt") {
+      return this.finish(step, e.seconds, t("retrieval.adapter", { a: e.adapter, n: e.items }));
+    }
+  }
+
+  model(e) {
+    if (e.phase === "start") {
+      const reasoning = h("pre", { class: "block" });
+      const output = h("pre", { class: "block" }, t("retrieval.waiting"));
+      const time = h("span", { class: "tool-meta" });
+      const reasoningBox = h("div", { class: "hidden" }, h("div", { class: "sub muted" }, t("retrieval.reasoning")), reasoning);
+      const call = { reasoning, reasoningBox, output, time, started: performance.now(), done: false };
+      this.calls[e.id] = call;
+      const host = (this.current || this.step(e.stage)).body;
+      host.append(h("details", { class: "raw", open: true },
+        h("summary", {}, `${t("retrieval.model")} #${e.id} · ${e.model || ""} `, time),
+        h("details", { class: "raw" }, h("summary", {}, t("retrieval.prompt")),
+          h("pre", {}, e.system ? `[system]\n${e.system}\n\n[user]\n${e.prompt}` : e.prompt)),
+        reasoningBox,
+        h("div", { class: "sub muted" }, t("retrieval.response")), output));
+      return;
+    }
+    const call = this.calls[e.id];
+    if (!call) return;
+    call.done = true;
+    call.time.textContent = e.seconds == null ? "" : `${fmt(e.seconds, 1)} s`;
+    if (e.reasoning) {
+      call.reasoning.textContent = e.reasoning;
+      call.reasoningBox.classList.remove("hidden");
+    }
+    call.output.textContent = e.error ? `${t("error.generic")}: ${e.error}` : (e.response || "—");
+    if (e.error) call.output.classList.add("error");
+  }
 }
 
 function renderSearch() {
@@ -2646,6 +2838,7 @@ function renderSearch() {
   const outcomeKey = (v) => v.replace(/\s+/g, "_");
   $("#rt-result").replaceChildren(
     h("div", { class: "card" }, h("h3", {}, t("retrieval.candidates")),
+      d.not_reached ? h("p", { class: "muted" }, t("retrieval.notReached", { n: d.not_reached })) : "",
       d.candidates.length ? table(["#", t("col.outcome"), t("col.score"), t("col.source"), t("col.guidance"), t("col.reason")],
         d.candidates.map((c, i) => h("tr", {
           class: "clickable",
