@@ -192,3 +192,33 @@ def test_reviews_are_asked_for_in_the_library_language():
         unit = ExperienceUnit(guidance=Lesson(text="Check first."), conditions=Conditions(when="x"))
         Reviewer(llm, language=language).review(unit, lambda _: None)
         assert asked in (llm.calls[0].system or "")
+
+
+def test_review_units_stops_early_and_keeps_completed_reviews(repair_trajectory):
+    from agentexp.evaluation.review import review_units
+
+    calls = 0
+
+    def reply(_prompt: str) -> str:
+        nonlocal calls
+        calls += 1
+        return json.dumps(REVIEW)
+
+    lib = ExperienceLibrary.open(":memory:", llm=ScriptedLLM(reply))
+    lib.add_trajectory(repair_trajectory)
+    units = [
+        env_check_lesson(repair_trajectory.id).model_copy(update={"status": "admitted"})
+        for _ in range(4)
+    ]
+    for u in units:
+        lib.store.put_unit(u)
+
+    run = review_units(
+        lib.store,
+        lib.llm,
+        units,
+        should_stop=lambda: calls >= 2,
+    )
+    assert len(run.reviewed) == 1
+    assert calls == 2
+    assert len(current_reviews(lib.store, units)) == 1

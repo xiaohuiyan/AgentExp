@@ -1620,6 +1620,7 @@ async function loadQuality() {
   try {
     state.quality = await api(qs ? `/api/quality?${qs}` : "/api/quality");
     renderQuality();
+    resumeAssessIfRunning();
   } catch (err) {
     toast(err.message, true);
   }
@@ -1835,11 +1836,18 @@ function progressBar() {
     h("div", { class: "bar" }, h("span")), h("span", { class: "muted" }));
 }
 
-// Start an assessment and poll it to the end, showing its progress; returns its result.
-async function runAssessment(body, button, progress = null, note = undefined) {
-  const job = await busy(button, () => api("/api/assess", body), note);
-  if (!job) return null;
+async function pollAssessmentJob(job, { button, progress = null, note = null, stopButton = null } = {}) {
   button.disabled = true;
+  if (note) {
+    note.classList.remove("error");
+    note.textContent = t(note.dataset.busy || "common.working");
+  }
+  if (stopButton) {
+    state.assessJobId = job.id;
+    stopButton.disabled = false;
+    stopButton.textContent = t("xp.reviewStop");
+    stopButton.classList.remove("hidden");
+  }
   if (progress) progress.classList.remove("hidden");
   try {
     let current = job;
@@ -1849,15 +1857,37 @@ async function runAssessment(body, button, progress = null, note = undefined) {
         $(":scope > .muted", progress).textContent =
           t(current.stage === "review" ? "xp.reviewProgress" : "audit.progress", current);
       }
-      await new Promise((resolve) => setTimeout(resolve, 600));
+      await new Promise((resolve) => {
+        const timer = setTimeout(resolve, 600);
+        if (stopButton) state.assessWake = () => { clearTimeout(timer); resolve(); };
+      });
+      if (stopButton) state.assessWake = null;
       current = await api(`/api/assess/${encodeURIComponent(current.id)}`);
     }
     if (current.status === "failed") throw new Error(current.error);
+    if (current.status === "cancelled") {
+      return { ...(current.result || {}), cancelled: true, done: current.done, total: current.total };
+    }
     return current.result;
   } finally {
+    if (stopButton && state.assessJobId === job.id) {
+      state.assessJobId = null;
+      state.assessWake = null;
+      stopButton.disabled = false;
+      stopButton.textContent = t("xp.reviewStop");
+      stopButton.classList.add("hidden");
+    }
+    if (note) note.textContent = "";
     button.disabled = false;
     if (progress) progress.classList.add("hidden");
   }
+}
+
+// Start an assessment and poll it to the end, showing its progress; returns its result.
+async function runAssessment(body, button, progress = null, note = undefined, { stopButton = null } = {}) {
+  const job = await busy(button, () => api("/api/assess", body), note);
+  if (!job) return null;
+  return pollAssessmentJob(job, { button, progress, note, stopButton });
 }
 
 // Review scores over the whole library: coverage, the mean and how the scores spread, each
@@ -1902,22 +1932,78 @@ function renderLibraryReviews() {
   $("#q-reviews").replaceChildren(head, h("div", { class: "xp-reviews-body" }, summary, criteria, problems));
 }
 
-// Review every candidate, deferred, and admitted unit without a current review (or all, with redo).
-async function reviewExperience() {
-  const redo = $("#q-redo").checked;
-  const library_id = $("#q-library")?.value || null;
-  try {
-    const r = await runAssessment({ review: redo ? "all" : "missing", library_id }, $("#q-review"),
-      $("#q-review-progress"), $("#q-review-note"));
-    if (!r) return;
+function finishBulkAssessment(r) {
+  if (!r) return;
+  if (r.cancelled) {
+    const n = r.review ? r.review.reviewed : (r.done || 0);
+    toast(t("xp.reviewStopped", { n, total: r.total || 0 }));
+  } else {
     const errCount = r.review.errors.length;
     toast(t("xp.reviewDone", { n: r.review.reviewed, skipped: r.review.skipped }) +
       (errCount ? ` · ${t("xp.reviewFailed", { n: errCount })}` : ""), errCount > 0);
-    loadQuality();
-    state.experience = null;  // its cards show each unit's review; reloaded when next opened
+  }
+  loadQuality();
+  refreshStatus();
+  state.experience = null;  // its cards show each unit's review; reloaded when next opened
+}
+
+// Review every candidate, deferred, and admitted unit without a current review (or all, with redo).
+async function reviewExperience() {
+  if (state.assessJobId) return;
+  const redo = $("#q-redo").checked;
+  const library_id = $("#q-library")?.value || null;
+  try {
+    const r = await runAssessment(
+      { review: redo ? "all" : "missing", library_id },
+      $("#q-review"),
+      $("#q-review-progress"),
+      $("#q-review-note"),
+      { stopButton: $("#q-stop") },
+    );
+    finishBulkAssessment(r);
   } catch (err) {
     toast(`${t("error.generic")}: ${err.message}`, true);
   }
+}
+
+async function stopAssessment() {
+  const jobId = state.assessJobId;
+  if (!jobId) return;
+  const stopBtn = $("#q-stop");
+  stopBtn.disabled = true;
+  stopBtn.textContent = t("xp.reviewStopping");
+  try {
+    await api(`/api/assess/${encodeURIComponent(jobId)}/cancel`, {});
+    if (state.assessWake) state.assessWake();
+  } catch (err) {
+    stopBtn.disabled = false;
+    stopBtn.textContent = t("xp.reviewStop");
+    toast(`${t("error.generic")}: ${err.message}`, true);
+  }
+}
+
+async function resumeAssessIfRunning() {
+  if (state.assessJobId) return;
+  try {
+    const res = await api("/api/assess");
+    const active = (res && res.jobs) || [];
+    if (!active.length || state.assessJobId) return;
+    const selectedLib = $("#q-library")?.value || "";
+    const job = active.find((j) => j.library_id === selectedLib) || active[0];
+    const libSel = $("#q-library");
+    if (libSel && job.library_id && libSel.value !== job.library_id &&
+        [...libSel.options].some((o) => o.value === job.library_id)) {
+      libSel.value = job.library_id;
+    }
+    pollAssessmentJob(job, {
+      button: $("#q-review"),
+      progress: $("#q-review-progress"),
+      note: $("#q-review-note"),
+      stopButton: $("#q-stop"),
+    }).then(finishBulkAssessment).catch((err) => {
+      toast(`${t("error.generic")}: ${err.message}`, true);
+    });
+  } catch { /* ignore on initial load */ }
 }
 
 
@@ -3352,6 +3438,7 @@ function init() {
   $("#xp-project").addEventListener("change", loadExperience);
   $("#xp-refresh").addEventListener("click", loadExperience);
   $("#q-review").addEventListener("click", reviewExperience);
+  $("#q-stop").addEventListener("click", stopAssessment);
   $("#q-refresh").addEventListener("click", loadQuality);
   $("#q-library").addEventListener("change", loadQuality);
   $("#q-project").addEventListener("change", loadQuality);
@@ -3436,6 +3523,7 @@ function init() {
   loadProjects();
   loadSessions();
   resumeEvalIfRunning();
+  resumeAssessIfRunning();
 }
 
 init();

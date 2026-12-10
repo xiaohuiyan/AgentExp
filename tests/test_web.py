@@ -1202,3 +1202,70 @@ def test_batch_documents_endpoint_uses_settings_concurrency(tmp_path):
     assert all(u["review"] is not None for u in res["formed"])
     assert res["decisions"]
     assert client.get("/api/documents/batch/batch_missing").status_code == 404
+
+
+def test_running_assessment_can_be_listed_and_cancelled(repair_trajectory):
+    import json
+    import threading
+    import time
+
+    from helpers import env_check_lesson
+    from test_review import REVIEW
+
+    from agentexp.web.settings import UISettings
+
+    first_done = threading.Event()
+    second_started = threading.Event()
+    release_second = threading.Event()
+    calls = 0
+    calls_lock = threading.Lock()
+
+    def reply(_prompt: str) -> str:
+        nonlocal calls
+        with calls_lock:
+            calls += 1
+            idx = calls
+        if idx >= 2:
+            second_started.set()
+            release_second.wait(timeout=5)
+        return json.dumps(REVIEW)
+
+    llm = ScriptedLLM(reply)
+    lib = ExperienceLibrary.open(":memory:", llm=llm)
+    lib.add_trajectory(repair_trajectory)
+    units = [
+        env_check_lesson(repair_trajectory.id).model_copy(update={"status": "admitted"})
+        for _ in range(4)
+    ]
+    for u in units:
+        lib.store.put_unit(u)
+
+    app = create_app(lib, llm, settings=UISettings(db=":memory:", llm_max_concurrency=1))
+    client = TestClient(app)
+
+    html = client.get("/").text
+    assert 'id="q-stop"' in html
+
+    job = client.post("/api/assess", json={"review": "missing"}).json()
+    assert job["status"] == "running" and job["bulk"] is True and job["total"] == 4
+
+    assert second_started.wait(timeout=5)
+    first_done.set()
+
+    active = client.get("/api/assess").json()["jobs"]
+    assert [j["id"] for j in active] == [job["id"]]
+
+    cancelled = client.post(f"/api/assess/{job['id']}/cancel").json()
+    assert cancelled["status"] == "cancelled"
+    assert cancelled["result"]["review"]["reviewed"] == 1
+    assert client.get("/api/assess").json()["jobs"] == []
+
+    release_second.set()
+    time.sleep(0.1)
+
+    polled = client.get(f"/api/assess/{job['id']}").json()
+    assert polled["status"] == "cancelled"
+    assert polled["result"]["review"]["reviewed"] == 1
+    assert calls == 2  # units 3 and 4 were never started
+    assert client.get("/api/quality").json()["reviews"]["reviewed"] == 1
+    assert client.post("/api/assess/assess_missing/cancel").status_code == 404

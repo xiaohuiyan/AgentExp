@@ -420,6 +420,10 @@ class AssessIn(BaseModel):
     """Representative requests for the unreachable diagnostic."""
 
 
+class _AssessmentCancelled(Exception):
+    """Raised inside an assessment background worker when the user cancels the job."""
+
+
 # --- the app --------------------------------------------------------------------------------
 
 
@@ -463,6 +467,7 @@ def create_app(
         opener=_open_library,
     )
     jobs: OrderedDict[str, dict[str, Any]] = OrderedDict()
+    assess_cancels: dict[str, tuple[threading.Event, Callable[[], dict[str, Any]]]] = {}
     running: dict[str, dict[str, Any]] = {}  # progress of requests still being served
     running_lock = threading.Lock()  # not ``lock``, which those requests hold while working
 
@@ -2084,11 +2089,26 @@ def create_app(
 
     last_coherence: dict[str, CoherenceResult] = {}
 
+    @app.get("/api/assess")
+    def active_assessments(library_id: str | None = None) -> JSONResponse:
+        """Running library-wide assessments (newest first), so a reloaded page can reattach."""
+        with lock:
+            active = [
+                dict(j)
+                for jid, j in reversed(jobs.items())
+                if jid.startswith("assess")
+                and j["status"] == "running"
+                and j.get("bulk", False)
+                and (library_id is None or j.get("library_id") == library_id)
+            ]
+            return respond({"jobs": active})
+
     @app.post("/api/assess")
     def assess(body: AssessIn) -> JSONResponse:
-        """Start an assessment in the background; poll ``/api/assess/{job}``. Reviews are
-        given on the library, one unit at a time under the lock, and stored as records. The
-        audit against the reference and the diagnostics run on a copy. No unit changes."""
+        """Start an assessment in the background; poll ``/api/assess/{job}`` or stop it with
+        ``/api/assess/{job}/cancel``. Reviews are given on the library concurrently (up to
+        ``llm_max_concurrency``), the lock held only for store access, and stored as records.
+        The audit against the reference and the diagnostics run on a copy. No unit changes."""
         try:
             reference = QualityReference.model_validate(body.reference)
         except ValidationError as exc:
@@ -2115,37 +2135,76 @@ def create_app(
             else [u.id for u in pool if body.review == "all" or u.id not in reviewed_now]
         )
         job_id = new_id("assess")
+        cancel = threading.Event()
         job: dict[str, Any] = {
             "id": job_id,
             "status": "running",
+            "library_id": target_lid,
+            "library_name": target_cfg.name,
+            "bulk": not bool(body.unit_ids),
             "stage": "review" if todo else "audit",
             "done": 0,
             "total": len(todo),
             "result": None,
             "error": None,
         }
+        cost_holder = {"cost": Cost()}
+        review = {"reviewed": 0, "skipped": len(pool) - len(todo), "errors": []}
+        audit_holder: dict[str, Any] = {"audit": None, "findings": None}
+
+        def build_result() -> dict[str, Any]:
+            reviewed_count = review["reviewed"] or (
+                job["done"] if job["stage"] == "review" else 0
+            )
+            return {
+                "review": {
+                    "reviewed": reviewed_count,
+                    "skipped": review["skipped"],
+                    "errors": list(review["errors"]),
+                },
+                "audit": audit_holder["audit"],
+                "findings": audit_holder["findings"],
+                "queries": len(body.queries),
+                "cost": cost_holder["cost"].model_dump(),
+            }
 
         def progress(stage: str, done: int, total: int) -> None:
+            if stage != "review" and cancel.is_set():
+                raise _AssessmentCancelled
             with lock:
-                job.update(stage=stage, done=done, total=total)
+                if job["status"] == "running":
+                    job.update(stage=stage, done=done, total=total)
 
         def work() -> None:
-            cost = Cost()
-            review = {"reviewed": 0, "skipped": len(pool) - len(todo), "errors": []}
-            audited: dict[str, Any] | None = None
-            findings: list[dict[str, Any]] | None = None
             try:
-                for n, unit_id in enumerate(todo, 1):
+                if cancel.is_set():
+                    raise _AssessmentCancelled
+                if todo:
                     with lock:
                         lib_now = rt.manager.get(target_lid)
-                        report = lib_now.assess([unit_id], review="all", diagnostics=False)
+                        units = [u for u in (lib_now.get(i) for i in todo) if u is not None]
+                        workers = rt.settings.llm_max_concurrency
+                    # The lock guards only store access; review calls run concurrently.
+                    report = lib_now.assess(
+                        units,
+                        review="all",
+                        diagnostics=False,
+                        progress=progress,
+                        max_concurrency=workers,
+                        store_lock=lock,
+                        should_stop=cancel.is_set,
+                    )
                     run = report.review_run
-                    if run is not None:
-                        review["reviewed"] += len(run.reviewed)
-                        review["errors"] += run.errors
-                    cost = cost + report.cost
-                    progress("review", n, len(todo))
+                    with lock:
+                        if run is not None:
+                            review["reviewed"] += len(run.reviewed)
+                            review["errors"] += run.errors
+                        cost_holder["cost"] = cost_holder["cost"] + report.cost
+                    if cancel.is_set():
+                        raise _AssessmentCancelled
                 if audit:
+                    if cancel.is_set():
+                        raise _AssessmentCancelled
                     with lock:
                         copy = rt.manager.get(target_lid).fork()
                         before = last_coherence.get(db)
@@ -2161,13 +2220,16 @@ def create_app(
                             queries=body.queries,
                             progress=progress,
                         )
-                        cost = cost + report.cost
+                        with lock:
+                            cost_holder["cost"] = cost_holder["cost"] + report.cost
+                        if cancel.is_set():
+                            raise _AssessmentCancelled
                         result = report.audit
                         if result is not None and result.coherence is not None:
                             with lock:
                                 last_coherence[db] = result.coherence
                         if result is not None:
-                            audited = {
+                            audit_holder["audit"] = {
                                 **_audit_view(result, copy),
                                 "options": {
                                     "judge": body.judge,
@@ -2176,27 +2238,29 @@ def create_app(
                                     "declared_groups": reference.coherence is not None,
                                 },
                             }
-                        findings = _findings(copy, report.findings)
+                        audit_holder["findings"] = _findings(copy, report.findings)
                     finally:
                         copy.close()
                 with lock:
-                    job["result"] = {
-                        "review": review,
-                        "audit": audited,
-                        "findings": findings,
-                        "queries": len(body.queries),
-                        "cost": cost.model_dump(),
-                    }
-                    job["status"] = "finished"
+                    if job["status"] == "running":
+                        job["result"] = build_result()
+                        job["status"] = "finished"
+            except _AssessmentCancelled:
+                with lock:
+                    job["result"] = build_result()
+                    job["status"] = "cancelled"
             except Exception as exc:  # reported to the page; no unit is changed
                 with lock:
-                    job["status"] = "failed"
-                    job["error"] = f"{type(exc).__name__}: {exc}"
+                    if job["status"] != "cancelled":
+                        job["status"] = "failed"
+                        job["error"] = f"{type(exc).__name__}: {exc}"
 
         with lock:
             jobs[job_id] = job
+            assess_cancels[job_id] = (cancel, build_result)
             while len(jobs) > MAX_JOBS:
-                jobs.popitem(last=False)
+                evicted_id, _ = jobs.popitem(last=False)
+                assess_cancels.pop(evicted_id, None)
             snapshot = dict(job)
         threading.Thread(target=work, name=job_id, daemon=True).start()
         return respond(snapshot)
@@ -2207,6 +2271,24 @@ def create_app(
             job = jobs.get(job_id)
             if job is None or not job_id.startswith("assess"):
                 raise HTTPException(404, f"no assessment {job_id}")
+            return respond(dict(job))
+
+    @app.post("/api/assess/{job_id}/cancel")
+    def cancel_assess_job(job_id: str) -> JSONResponse:
+        """Stop a running assessment; reviews already stored are kept."""
+        with lock:
+            job = jobs.get(job_id)
+            if job is None or not job_id.startswith("assess"):
+                raise HTTPException(404, f"no assessment {job_id}")
+            entry = assess_cancels.get(job_id)
+            if entry is not None:
+                ev, builder = entry
+                ev.set()
+                if job["status"] == "running":
+                    job["result"] = builder()
+                    job["status"] = "cancelled"
+            elif job["status"] == "running":
+                job["status"] = "cancelled"
             return respond(dict(job))
 
     register_maintenance_routes(app, rt, lock, tracked, respond)

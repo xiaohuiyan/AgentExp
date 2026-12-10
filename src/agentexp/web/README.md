@@ -214,7 +214,8 @@ stored in the library, so they survive a reload and can be judged and learned fr
      how the review scores spread (≥4 / 3-4 / <3, per status), each criterion's mean, and how
      many units have each kind of issue (a click filters the list). *Review unscored
      experience* reviews every candidate, deferred, and admitted unit without a current
-     review (one model call each), or all of them again with *Re-review scored units*. Reviews
+     review (one model call each), or all of them again with *Re-review scored units*; *Stop
+     assessment* cancels a running run while keeping reviews already stored. Reviews
      are stored as their own records and change no unit.
    - *Low-quality experience and its problems*: every unit with an issue, most severe first,
      filterable by severity, kind, status, and text. Each card lists its problems (low review
@@ -379,8 +380,9 @@ The page uses only these JSON endpoints. Interactive docs are at `/api/docs`.
 | GET | `/api/units/{id}` | unit detail: history, relations, keys, usage, evidence |
 | GET | `/api/experience` | aggregate overview (`project`) from the store's unit facets (no unit or trajectory parsed); cached until the store's `revision()` changes |
 | GET | `/api/quality` | over every candidate, deferred, and admitted unit (`project`: an id or `general`): stored review scores, the criteria, long and case-bound findings, `health` (units, reviewed, healthy, unchecked, with issues by severity and kind), and `issues` (each unit with issues, its review, and each problem) |
-| POST | `/api/assess` | start an assessment (`review`: `none`/`missing`/`all`, `unit_ids`; `reference`, `coherence`, `judge`, `aces`, `max_groups`; `queries`); returns a job |
-| GET | `/api/assess/{job}` | progress (`stage`, `done` / `total`) and, when finished, the review counts, the audit with rates and the units it names, and the findings |
+| GET / POST | `/api/assess` | list running library-wide assessments / start an assessment (`review`: `none`/`missing`/`all`, `unit_ids`; `reference`, `coherence`, `judge`, `aces`, `max_groups`; `queries`); returns a job |
+| GET | `/api/assess/{job}` | progress (`stage`, `done` / `total`) and, when finished or cancelled, the review counts, the audit with rates and the units it names, and the findings |
+| POST | `/api/assess/{job}/cancel` | stop a running assessment; reviews already stored are kept |
 | POST | `/api/search` | retrieval and selection trace without recording usage |
 | POST | `/api/eval` | start a batch with/without comparison on a fork; returns a job |
 | GET | `/api/eval/{job}` | progress (`done` / `total`) and, when finished, the report |
