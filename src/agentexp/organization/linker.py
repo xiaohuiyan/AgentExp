@@ -44,7 +44,7 @@ def link_similar(
     """``similar_to`` links to admitted units of the same form whose guidance nearly matches,
     using guidance vectors when available and content-word sequence similarity otherwise."""
     vector = _guidance_vector(store, unit.id)
-    text = unit.guidance_text(reasoning=False)
+    text = unit.guidance_text(decision_guide=False)
     # Similarity is symmetric: an edge either way already links the pair.
     existing = {
         r.dst if r.src == unit.id else r.src
@@ -68,7 +68,7 @@ def link_similar(
                 continue
             similarity = float(np.dot(vector, other_vector))
         else:
-            similarity = lexical_similarity(text, other.guidance_text(reasoning=False))
+            similarity = lexical_similarity(text, other.guidance_text(decision_guide=False))
         if similarity >= threshold:
             rel = Relation(
                 type="similar_to",
@@ -121,7 +121,7 @@ Return {{"relations": [{{"ref": "N1", "type": "requires", "why": "..."}}]}}."""
 
 
 def _described(unit: ExperienceUnit) -> str:
-    text = unit.guidance_text(reasoning=False, details=True)
+    text = unit.guidance_text(decision_guide=False, details=True)
     return f"Applies when: {unit.conditions.when}\n{text}"
 
 
@@ -153,7 +153,7 @@ def link_variants(
     }
     own_symptoms = _symptom_norms(store, unit.id)
     own_cond_sig = _condition_items_sig(unit)
-    own_text = unit.guidance_text(reasoning=False)
+    own_text = unit.guidance_text(decision_guide=False)
     search_text = "\n".join([unit.conditions.when, *own_symptoms])
     added: list[Relation] = []
     for other_id, _ in store.search_lexical(search_text, limit=limit * 3):
@@ -169,7 +169,7 @@ def link_variants(
         ):
             continue
         other_cond_sig = _condition_items_sig(other)
-        g_sim = lexical_similarity(own_text, other.guidance_text(reasoning=False))
+        g_sim = lexical_similarity(own_text, other.guidance_text(decision_guide=False))
         # Near-duplicates with identical conditions belong to ``similar_to``, not ``variant_of``.
         if g_sim >= duplicate_threshold and own_cond_sig == other_cond_sig:
             continue
@@ -210,7 +210,7 @@ def link_judged(
         r.dst if r.src == unit.id else r.src
         for r in store.relations(unit.id, direction="both")
     }
-    query = f"{unit.conditions.when}\n{unit.guidance_text(reasoning=False)}"
+    query = f"{unit.conditions.when}\n{unit.guidance_text(decision_guide=False)}"
     ranked = _nearest_candidates(store, embedder, query, limit=limit * 4)
     others: dict[str, ExperienceUnit] = {}
     for other_id in ranked:

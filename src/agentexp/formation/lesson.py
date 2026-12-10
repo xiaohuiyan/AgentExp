@@ -9,8 +9,8 @@ from pydantic import BaseModel
 
 from agentexp.formation.base import (
     CONDITION_KEY_HELP,
+    DECISION_GUIDE_HELP,
     DEFAULT_LANGUAGE,
-    REASONING_HELP,
     ConditionOut,
     FormationContext,
     FormationResult,
@@ -39,15 +39,17 @@ _RULES = """Each lesson must:
 - state when it applies, scoped no wider than the evidence supports (one success does not show
   that every similar failure has the same cause);
 - cite the supporting step spans [start, end] (0-based, inclusive).
-{reasoning_help}
+{decision_guide_help}
 {key_help}
 Return at most {n} lessons, one per distinct problem. If nothing reusable can be learned, return
 an empty list."""
 
 
 def _rules(n: int, language: str) -> str:
-    """The lesson rules, requiring both analysis and decision reasoning."""
-    rules = _RULES.format(key_help=CONDITION_KEY_HELP, reasoning_help=REASONING_HELP, n=n)
+    """The lesson rules, requiring analysis and optional grounded decision_guide."""
+    rules = _RULES.format(
+        key_help=CONDITION_KEY_HELP, decision_guide_help=DECISION_GUIDE_HELP, n=n
+    )
     return f"{rules}\n\n{language_help(language)}"
 
 
@@ -91,7 +93,7 @@ def _lesson_unit(
 ) -> ExperienceUnit:
     return ExperienceUnit(
         title=out.title,
-        guidance=Lesson(text=out.text, analysis=out.analysis, reasoning=out.reasoning),
+        guidance=Lesson(text=out.text, analysis=out.analysis, decision_guide=out.decision_guide),
         conditions=Conditions(when=out.when, items=[c.to_condition() for c in out.conditions]),
         evidence=evidence,
         reliability=Reliability(label_source=trajectory.label_source()),

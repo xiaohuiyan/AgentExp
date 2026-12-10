@@ -106,14 +106,15 @@ class Selected(BaseModel):
     scope: Scope = "general"
     """The unit's project relative to the request's: its own, general, or another's."""
     text: str = ""
-    """The guidance as it is delivered (see ``Selector.deliver_reasoning``); empty means the
+    """The guidance as it is delivered (see ``Selector.deliver_decision_guide``); empty means the
     unit's full guidance text."""
     reminder: str | None = None
     requires: list[str] = []
     """The units it depends on; they are supplied with it or it is not supplied."""
     condensed: bool = False
-    """Delivered without its decision reasoning, past ``Selector.reasoning_units`` or because
-    in full it did not fit the delivery budget; the stored unit keeps it."""
+    """Delivered without its decision guide ("How to decide"), past
+    ``Selector.decision_guide_units`` or because in full it did not fit the delivery budget;
+    the stored unit keeps it."""
     library_id: str | None = None
     """Source experience library id when consulting across multiple libraries."""
     library_name: str | None = None
@@ -163,10 +164,10 @@ class Selector:
         add_required: bool = True,
         judge: Judge | None = None,
         explore_every: int = 10,
-        deliver_reasoning: bool = True,
+        deliver_decision_guide: bool = True,
         scope_weights: tuple[float, float, float] = SCOPE_WEIGHTS,
         min_relevance: float = 0.0,
-        reasoning_units: int | None = 1,
+        decision_guide_units: int | None = 1,
         recency_weight: float = 0.01,
     ) -> None:
         """``min_relevance`` is a floor on ``Candidate.relevance`` for units found by
@@ -175,18 +176,15 @@ class Selector:
         still supplied. Off by default: the right value depends on the embedder and on how
         long requests are.
 
-        ``deliver_reasoning=False`` leaves a unit's decision reasoning ("How to decide") out
+        ``deliver_decision_guide=False`` leaves a unit's decision guide ("How to decide") out
         of what the agent reads; it stays stored, for maintenance and review. On by default:
         a threshold or branch stated only there is lost without it, and leaving it out saves
         no delivery budget, which fills up with further, usually less relevant units (see
         design.md and experiments/reasoning).
 
-        ``reasoning_units`` is how many supplied units, in rank order, carry their decision
-        reasoning; the rest are delivered condensed, without it (``None``: all of them). The
-        reasoning is the longest part of a unit and usually restates its directive, so in
-        full it costs the room of the next unit, which on a task spanning several situations
-        is often the one for another of them (see experiments/openended). A unit that does
-        not fit in full is condensed before it is skipped either way.
+        ``decision_guide_units`` is how many supplied units, in rank order, carry their decision
+        guide; the rest are delivered condensed, without it (``None``: all of them). A unit that
+        does not fit in full is condensed before it is skipped either way.
 
         ``recency_weight`` adds to the ranking score in proportion to how recent a unit is
         among the candidates (``unit_time``: the oldest gets 0, the newest the full weight),
@@ -198,12 +196,12 @@ class Selector:
         self.checker = checker or ApplicabilityChecker()
         self.max_units = max_units
         self.max_chars = max_chars
-        self.reasoning_units = reasoning_units
+        self.decision_guide_units = decision_guide_units
         self.weights = weights
         self.add_required = add_required
         self.judge = judge
         self.explore_every = explore_every
-        self.deliver_reasoning = deliver_reasoning
+        self.deliver_decision_guide = deliver_decision_guide
         self.min_relevance = min_relevance
         self.recency_weight = recency_weight
         self.scope_weights = scope_weights
@@ -270,14 +268,17 @@ class Selector:
                 excluded.append((item.unit.id, f"conflicts with {clash}"))
                 continue
             if not judging:
-                if self.reasoning_units is not None and len(chosen) >= self.reasoning_units:
+                if (
+                    self.decision_guide_units is not None
+                    and len(chosen) >= self.decision_guide_units
+                ):
                     group = [_condensed(s) for s in group]
                 size = _size(group)
                 if chosen and chars + size > self.max_chars and len(chosen) + len(group) <= (
                     self.max_units
                 ):
                     # Rank first: a unit that does not fit in full goes in without its decision
-                    # reasoning (or expanded precedent steps) before a shorter, lower-ranked
+                    # guide (or expanded precedent steps) before a shorter, lower-ranked
                     # unit takes its room.
                     group = [_condensed(s, drop_precedent_steps=True) for s in group]
                     size = _size(group)
@@ -352,13 +353,13 @@ class Selector:
             for s in selection.items
             if s.unit.id not in placed
         ]
-        # Apply post-judge reasoning condensation in the judge's final rank order for unadapted
-        # items, so an item promoted to #1 after an earlier candidate was rejected keeps its
-        # decision reasoning.
+        # Apply post-judge decision-guide condensation in the judge's final rank order for
+        # unadapted items, so an item promoted to #1 after an earlier candidate was rejected
+        # keeps its decision guide.
         final_items: list[Selected] = []
         chars = 0
         for idx, item in enumerate(items):
-            if self.reasoning_units is not None and idx >= self.reasoning_units:
+            if self.decision_guide_units is not None and idx >= self.decision_guide_units:
                 item = _condensed(item)
             size = len(item.adapted or item.text or item.unit.guidance_text())
             if final_items and chars + size > self.max_chars and item.adapted is None:
@@ -419,7 +420,7 @@ class Selector:
     def _delivered_text(self, unit: ExperienceUnit) -> str:
         if isinstance(unit.guidance, Precedent):
             return _precedent_text(self.store, unit.guidance)
-        return unit.guidance_text(reasoning=self.deliver_reasoning, details=True)
+        return unit.guidance_text(decision_guide=self.deliver_decision_guide, details=True)
 
     def _explore_turn(self) -> bool:
         if self.explore_every <= 0:
@@ -604,15 +605,15 @@ def _precedent_text(store: GraphStore, precedent: Precedent, max_steps: int = 6)
 
 
 def _condensed(item: Selected, *, drop_precedent_steps: bool = False) -> Selected:
-    """The item without its decision reasoning, as ``deliver_reasoning=False`` delivers it.
-    The directive, the analysis, and a procedure's details stay: the reasoning is the part a
-    directive usually restates (design.md section 7). Precedents hold no decision reasoning and
-    condense to their summary only when ``drop_precedent_steps`` is set for budget fitting."""
+    """The item without its decision guide ("How to decide"), as ``deliver_decision_guide=False``
+    delivers it. The directive, the analysis, and a procedure's details stay. Precedents hold no
+    decision guide and condense to their summary only when ``drop_precedent_steps`` is set for
+    budget fitting."""
     if item.adapted is not None:
         return item
     if isinstance(item.unit.guidance, Precedent) and not drop_precedent_steps:
         return item
-    text = item.unit.guidance_text(reasoning=False, details=True)
+    text = item.unit.guidance_text(decision_guide=False, details=True)
     if len(text) >= len(item.text or item.unit.guidance_text()):
         return item
     return item.model_copy(update={"text": text, "condensed": True})
@@ -622,7 +623,7 @@ def _advice(unit: ExperienceUnit) -> tuple:
     """What makes two units say the same thing: the guidance's words in order (ignoring case
     and punctuation), under the same conditions and in the same project. Anything looser would
     treat "A before B" and "B before A", or a negation, as the same advice."""
-    text = unit.guidance_text(reasoning=False, details=True)
+    text = unit.guidance_text(decision_guide=False, details=True)
     conditions = sorted(c.describe() for c in unit.conditions.items)
     return (
         tuple(re.findall(r"\w+", text.lower())),

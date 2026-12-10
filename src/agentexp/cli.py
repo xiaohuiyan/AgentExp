@@ -212,6 +212,23 @@ def read(
     max_windows: Annotated[
         int, typer.Option(help="At most this many model calls to read; longer is refused.")
     ] = 20,
+    window_chars: Annotated[
+        int, typer.Option(help="Approximate character budget per reading window.")
+    ] = 25_000,
+    strip_backmatter: Annotated[
+        bool,
+        typer.Option(
+            "--strip-backmatter/--keep-backmatter",
+            help="Strip trailing References/Bibliography and Appendix sections before reading.",
+        ),
+    ] = True,
+    anchor_context: Annotated[
+        bool,
+        typer.Option(
+            "--anchor-context/--no-anchor-context",
+            help="Include read-only paper outline, abstract, and method overview in every window.",
+        ),
+    ] = True,
     project: ProjectRef = None,
     review: Annotated[
         bool,
@@ -270,6 +287,10 @@ def read(
                     focus=focus,
                     task_family=family,
                     max_units=max_units,
+                    max_windows=max_windows,
+                    window_chars=window_chars,
+                    strip_backmatter=strip_backmatter,
+                    anchor_context=anchor_context,
                     review=review,
                     maintain=run_maintain,
                     skip_existing=skip_existing,
@@ -316,6 +337,9 @@ def read(
                 task_family=family,
                 max_units=max_units,
                 max_windows=max_windows,
+                window_chars=window_chars,
+                strip_backmatter=strip_backmatter,
+                anchor_context=anchor_context,
                 review=review,
                 project=_project(lib, project),
             )

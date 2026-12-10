@@ -158,9 +158,9 @@ ExperienceUnit
   types ⊆ {success, failure, comparative, corrective}
   granularity = task | subtask | step
   guidance  (g): Precedent(trajectory_id, step_span, summary)
-               | Lesson(text, analysis, reasoning)
+               | Lesson(text, analysis, decision_guide)
                | Procedure(name, steps, params, preconditions, termination, code?,
-                           analysis, reasoning)
+                           analysis, decision_guide)
   conditions (c): Conditions(when, items: [Condition(kind, statement, essential, key?,
                                                      excludes)])
                   kind = task | environment | tool | permission | executor
@@ -218,7 +218,7 @@ attached to a unit; they play the role of the survey's access-point layer withou
 separate nodes. A unit learned from a document is keyed by the sections of the passages it
 cites, not by the reading trajectory's task (`Read: <title>`): that task is shared by
 everything learned from the document and would file every unit under any mention of its title.
-Two parts of a unit are delivered but not keyed: its decision reasoning, whose general words
+Two parts of a unit are delivered but not keyed: its decision guide (`decision_guide`), whose general words
 (alternatives, trade-off) would match unrelated requests, and its exclusion conditions, which
 name exactly the requests the unit should not reach. Source task prompts longer than 240
 characters (or containing fenced code blocks) are compacted to their opening paragraph for the
@@ -337,18 +337,17 @@ another language than the library's need an embedder.
 A directive alone ("run X before Y") helps only a task that looks like the one it came from.
 What transfers is the understanding behind it, so lessons and procedures carry two optional
 fields beside the directive: `analysis`, the problem behind it (what goes wrong, why, and how
-it shows up, in general terms), and `reasoning`, the decision process (the signals to check,
-the alternatives the evidence shows and why they lose, and the trade-off). When the guidance
-should not be followed at all is no part of the reasoning: it is an exclusion condition, which
-selection can check and the index leaves out. Both are
+it shows up, in general terms), and `decision_guide`, the execution-time decision criteria (observable
+signals or checks to tell which case applies or verify the outcome, if-then branch choices and
+trade-offs when alternatives exist, and calibration notes; legacy serialized `"reasoning"` aliases
+into `decision_guide`). When the guidance should not be followed at all is no part of `decision_guide`:
+it is an exclusion condition, which selection can check and the index leaves out. Both are
 grounded in the same evidence as the directive, and LLM-backed formers ask for one complete unit
-per problem rather than one per observation. Which of the two a former asks for depends on what
-its evidence can show. One run shows the path it took, not the alternatives to it, so formers
-that read a single trajectory (reflective, corrective, procedure) ask for the analysis only and
-drop any reasoning the model gives unasked. Formers that compare runs (contrastive,
-generalizing), read a document that argues its choices, or consolidate a region ask for both.
-The review's `reasoning` criterion follows the same line: no decision reasoning is no fault on
-single-run evidence, reasoning the evidence cannot support is. `guidance_text()` renders them as `Why:` and
+per problem rather than one per observation. `analysis` is required for LLM-derived lessons and
+procedures, while `decision_guide` is optional and left empty (`""`) for single-path rules where the
+evidence offers no extra signals, checks, or alternative trade-offs.
+The review's `reasoning` criterion follows the same line: an omitted `decision_guide` is no fault on
+single-path evidence, claims the evidence cannot support are. `guidance_text()` renders them as `Why:` and
 `How to decide:` lines after the directive, so retrieval, selection budgets, support checks, and
 adaptation see them like the rest of the guidance. Consolidation carries them into the merged
 unit; refinement that revises a directive keeps them unless it replaces them.
@@ -376,9 +375,15 @@ quote is not in the passages it cites is dropped. A result holds in the setting 
 document (not from a skill) also states its scope, the models, languages, tasks or data its
 evidence comes from, and an item without one is dropped. The scope becomes a non-essential,
 unkeyed `task` condition ("the setting resembles the one the evidence comes from: ..."), which
-selection leaves unresolved and the agent sees as a check before following the unit. Limitations
-and failure cases the document reports become exclusion conditions; the model is told not to add
-exclusions the document does not give. Each candidate that passes the formation
+selection leaves unresolved and the agent sees as a check before following the unit. Forward
+prerequisites the method depends on and limitations or failure cases the document reports become
+unkeyed conditions (`key=None`: the document schema omits `key` so open-domain reading does not
+invent uncheckable keys, while code fills `key=None` to keep the unified `Condition` shape); the
+model is told not to add exclusions the document does not give, not to invert negative cases the
+guidance handles into exclusions, and not to lock multi-branch advice to one branch. For
+documents, `decision_guide` is optional (1–2 concise sentences of runtime signals, verification
+checks, or if-then trade-offs strictly grounded in `evidence_spans`, or `""` for single-path rules).
+Each candidate that passes the formation
 checks is then reviewed after it is stored (on by default, `review=False` turns it off): the
 model's review of section 12, whose calls count as evaluation cost, not formation. A document that would take more than
 `max_windows` model calls (20 by default; raised with the CLI's `--max-windows` or the UI's
@@ -422,10 +427,11 @@ The four runtime questions of the survey are four steps:
    followed: its key names the situation, so the check is inverted (the situation holding
    contradicts it), and it is rendered as "not when ...". A procedure is delivered with its
    preconditions, parameters, and completion criterion, which are not index keys. The decision
-   reasoning is delivered with the rest of the guidance for the first `reasoning_units`
-   supplied units in rank order (1 by default; `None` for all); the rest are delivered
-   condensed, with directive and analysis, and `deliver_reasoning=False` leaves it out of all
-   (it stays stored). A comparison on a fictional on-call handbook (`experiments/reasoning`)
+   guide (`decision_guide`, rendered as `How to decide:`) is delivered with the rest of the
+   guidance for the first `decision_guide_units` supplied units in rank order (1 by default;
+   `None` for all); the rest are delivered condensed, with directive and analysis, and
+   `deliver_decision_guide=False` leaves it out of all (it stays stored). A comparison on a
+   fictional on-call handbook (`experiments/reasoning`)
    found it redundant where the directive states the thresholds and branches, needed where
    only the reasoning does, and found that leaving it out of every unit saves no budget: the
    freed room fills with further, less relevant units. On tasks spanning several situations
@@ -472,7 +478,7 @@ The four runtime questions of the survey are four steps:
 
    Matching says what a request is about, not whether a unit holds for it, and most
    conditions are prose that `Context` cannot settle. An optional `Judge` therefore reads the
-   pool (sized by `max_units`, with full decision reasoning preserved until after the judge
+   pool (sized by `max_units`, with full decision guide preserved until after the judge
    chooses) against the request in one model call: it keeps only the
    units whose conditions hold, possibly none, up to its own `limit`, skips a unit whose
    basis is one paper's findings unless the request is in that paper's setting, keeps the chosen set

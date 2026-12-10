@@ -43,10 +43,14 @@ class GuidanceItem(BaseModel):
     scope: Literal["project", "general", "other"] = "general"
     """The unit's project relative to the request's (see ``scope_of``)."""
     condensed: bool = False
-    """Supplied without its decision reasoning (see ``Selected.condensed``)."""
+    """Supplied without its decision guide ("How to decide"; see ``Selected.condensed``)."""
     origin_title: str | None = None
     """Clean document or paper title when the unit was learned from reading (``doc:...``), for
     display. It is not rendered to the agent: ``basis`` is."""
+    domain: str | None = None
+    """Controlled two-level subject domain when known."""
+    task: str | None = None
+    """Concise functional task phrase this item governs when known."""
     basis: str | None = None
     """What the guidance rests on when that limits how far it carries (``evidence_basis``)."""
     library_id: str | None = None
@@ -149,7 +153,11 @@ class SituatedGuidance(BaseModel):
                     "semantic": "lesson",
                     "procedural": "procedure",
                 }
-                lines.append(f"[{n}] {label[item.form]} (reliability {item.reliability:.2f})")
+                scope_parts = [p for p in (item.domain, item.task) if p]
+                scope_tag = f" [{' · '.join(scope_parts)}]" if scope_parts else ""
+                lines.append(
+                    f"[{n}] {label[item.form]}{scope_tag} (reliability {item.reliability:.2f})"
+                )
                 if item.basis:
                     lines.append(f"    Basis: {item.basis}")
                 lines.extend(f"    {line}" for line in item.text.splitlines())
@@ -221,6 +229,8 @@ def _item(selected: Selected) -> GuidanceItem:
         scope=selected.scope,
         condensed=selected.condensed,
         origin_title=_document_title(unit),
+        domain=unit.domain,
+        task=unit.task,
         basis=evidence_basis(unit),
         library_id=selected.library_id,
         library_name=selected.library_name,

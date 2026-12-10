@@ -23,7 +23,7 @@ INSTALL_PROCEDURE = json.dumps(
         "steps": ["Check that {module} is declared", "pip install -r requirements.txt", "Rerun"],
         "params": {"module": "the missing module"},
         "analysis": "A declared dependency is missing from the active environment, causing import errors.",
-        "reasoning": "Verify the module is declared before installing so ad-hoc packages are not added unnecessarily.",
+        "decision_guide": "Verify the module is declared before installing so ad-hoc packages are not added unnecessarily.",
         "when": "ModuleNotFoundError for a declared dependency",
         "conditions": [
             {

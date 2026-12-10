@@ -92,7 +92,7 @@ class _NewUnit(BaseModel):
     preconditions: list[str] = []
     termination: str | None = None
     analysis: str = ""
-    reasoning: str = ""
+    decision_guide: str = ""
     when: str
     conditions: list[ConditionOut] = []
 
@@ -117,7 +117,7 @@ _PROMPT = """These experience units of one task family overlap. Restate them as 
 usually one unit with the shared guidance, plus a unit for each exception or recovery that does
 not hold in general. Keep every prerequisite, parameter, and recovery step that changes what
 the agent does; do not drop a case because it is rare. Where the originals explain why
-(analysis) or how to decide (reasoning), carry that explanation into the new unit, merged and
+(analysis) or how to decide (decision_guide), carry that explanation into the new unit, merged and
 without repetition; do not add explanation the originals do not give.
 
 Units:
@@ -130,7 +130,7 @@ Units:
 Return JSON with:
 - "units": the new units, each {{"form": "lesson" | "procedure", "title", "text" (directive for a
   lesson, or description for a procedure), "name", "steps", "params", "preconditions",
-  "termination", "analysis", "reasoning", "when", "conditions":
+  "termination", "analysis", "decision_guide", "when", "conditions":
   [{{"kind", "statement", "essential", "key", "excludes"}}]}}; keep procedures as procedures
   (with steps, params, preconditions, and termination) rather than flattening them into lessons;
 - "conditions": for EVERY condition of EVERY original unit, {{"source": unit id, "statement":
@@ -369,10 +369,12 @@ def _build(
                 preconditions=new.preconditions,
                 termination=new.termination,
                 analysis=new.analysis,
-                reasoning=new.reasoning,
+                decision_guide=new.decision_guide,
             )
         else:
-            carrier = Lesson(text=new.text, analysis=new.analysis, reasoning=new.reasoning)
+            carrier = Lesson(
+                text=new.text, analysis=new.analysis, decision_guide=new.decision_guide
+            )
         units.append(
             ExperienceUnit(
                 title=new.title,

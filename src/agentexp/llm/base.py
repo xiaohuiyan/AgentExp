@@ -111,6 +111,8 @@ def complete(llm: LLM, prompt: str, *, system: str | None = None) -> str:
     if hasattr(llm, "last_usage"):
         # A provider that fails mid-call must not report the last call's usage.
         cast(Any, llm).last_usage = None
+    if hasattr(llm, "last_usage_details"):
+        cast(Any, llm).last_usage_details = None
     if hasattr(llm, "last_reasoning"):
         cast(Any, llm).last_reasoning = None
     watched = bool(_watchers.get())
@@ -165,14 +167,24 @@ def complete_json(
 ) -> T | None:
     """Ask for a JSON object matching ``schema``, retrying with the validation error.
 
+    When ``system`` is supplied, the JSON schema is appended to ``system`` so the static
+    instructions and schema stay together in the prefix (friendly to automatic prefix caching)
+    while ``prompt`` carries only the dynamic payload.
+
     Returns ``None`` if the response is still invalid after ``retries``."""
-    request = (
-        f"{prompt}\n\nRespond with only a JSON object that matches this JSON schema:\n"
+    schema_block = (
+        "Respond with only a JSON object that matches this JSON schema:\n"
         f"{json.dumps(schema.model_json_schema(), separators=(',', ':'))}"
     )
+    if system is not None:
+        effective_system: str | None = f"{system}\n\n{schema_block}"
+        request = prompt
+    else:
+        effective_system = None
+        request = f"{prompt}\n\n{schema_block}"
     current = request
     for attempt in range(retries + 1):
-        text = complete(llm, current, system=system)
+        text = complete(llm, current, system=effective_system)
         try:
             return schema.model_validate(json.loads(_extract_json(text)))
         except (ValueError, ValidationError) as exc:

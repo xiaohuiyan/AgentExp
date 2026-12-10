@@ -336,6 +336,75 @@ def _arxiv_pdf(url: str) -> str:
 
 _HEADING = re.compile(r"^(#{1,6})\s+(.*\S)\s*$")
 
+# Headings that mark back matter (references, bibliography, appendices, supplementary
+# material) in academic papers. Matches both Markdown headings ("## References",
+# "## A Dataset Details", "## Appendix A") and standalone plain-text PDF section headings.
+# Intentionally preserves "Limitations" and other pre-reference sections (administrative
+# boilerplate like Acknowledgments/Ethics/Broader Impact is filtered separately below).
+_BACK_MATTER_MD = re.compile(
+    r"^#{1,6}\s+"
+    r"(?:"
+    r"(?:\d+(?:\.\d+)*\.?\s+)?"
+    r"(?:references|bibliography|works\s+cited|参考文献)\b"
+    r"|(?:(?:[A-Z]\.?\s+|\d+(?:\.\d+)*\.?\s+)?)?"
+    r"(?:appendi(?:x|ces)|supplementary\s+materials?|附录)\b"
+    r")",
+    re.IGNORECASE,
+)
+_BACK_MATTER_PLAIN = re.compile(
+    r"^(?:\d+(?:\.\d+)*\.?\s+)?"
+    r"(?:references|bibliography|works\s+cited|参考文献"
+    r"|appendi(?:x|ces)(?:\s+[A-Z0-9][^\n]{0,60})?"
+    r"|supplementary\s+materials?"
+    r"|附录(?:\s*[A-Z0-9一二三四五六七八九十][^\n]{0,40})?)"
+    r"\s*$",
+    re.IGNORECASE,
+)
+
+
+_BOILERPLATE_SECTION = re.compile(
+    r"\b(?:acknowledg\w*|ethic(?:s|al)?\s+(?:statement|considerations?|concerns?|impact)|"
+    r"broader\s+impact|use\s+of\s+ai(?:\s+assistants?)?)\b",
+    re.IGNORECASE,
+)
+
+
+def strip_back_matter(
+    text: str, *, min_keep_ratio: float = 0.25, min_keep_chars: int = 4_000
+) -> str:
+    """Remove trailing references/bibliography and appendix sections from a paper.
+
+    Finds the earliest References/Bibliography or Appendix heading (Markdown or standalone
+    plain-text line) and drops everything from that heading onward, preserving earlier
+    sections such as Limitations. If cutting would remove almost the
+    whole document (leaving fewer than both ``min_keep_ratio`` of the text and
+    ``min_keep_chars``), the original text is returned unchanged to avoid false positives on
+    short notes or outlines.
+    """
+    if not text or not text.strip():
+        return text
+    total_len = len(text)
+    min_offset = min(total_len * min_keep_ratio, float(min_keep_chars))
+    cut_pos: int | None = None
+    offset = 0
+    for line in text.splitlines(keepends=True):
+        stripped = line.strip()
+        if (
+            stripped
+            and offset >= min_offset
+            and (
+                _BACK_MATTER_MD.match(stripped)
+                or (len(stripped) <= 80 and _BACK_MATTER_PLAIN.match(stripped))
+            )
+        ):
+            cut_pos = offset
+            break
+        offset += len(line)
+    if cut_pos is None:
+        return text
+    kept = text[:cut_pos].rstrip()
+    return kept if kept else text
+
 
 def segment(text: str, max_chars: int = 1200) -> list[tuple[str, str]]:
     """Split a document into passages of at most about ``max_chars`` characters, each with
@@ -401,10 +470,31 @@ def to_trajectory(
     task_family: str | None = None,
     project: str | None = None,
     max_chars: int = 1200,
+    strip_backmatter: bool = True,
+    strip_boilerplate: bool = True,
 ) -> Trajectory:
     """The reading trajectory: one step per passage. Its outcome is unknown, since reading
-    shows what the author reports, not what happens when an agent acts on it."""
-    passages = segment(document.text, max_chars=max_chars)
+    shows what the author reports, not what happens when an agent acts on it.
+
+    With ``strip_backmatter=True`` (default for non-skill documents), trailing References /
+    Bibliography and Appendix sections are stripped before segmenting so model windows focus
+    on the paper's main body and limitations. With ``strip_boilerplate=True``, zero-yield
+    administrative sections (Acknowledgments, Ethics Statement, Broader Impact, Use of AI) are
+    also dropped while preserving Limitations and Related Work."""
+    body = (
+        strip_back_matter(document.text)
+        if strip_backmatter and document.kind != "skill"
+        else document.text
+    )
+    passages = segment(body, max_chars=max_chars)
+    if strip_boilerplate and document.kind != "skill":
+        filtered = [
+            (path, passage)
+            for path, passage in passages
+            if not _BOILERPLATE_SECTION.search(path.split(" > ")[-1])
+        ]
+        if filtered:
+            passages = filtered
     if not passages:
         raise DocumentError("the document is empty")
     steps = [
@@ -465,10 +555,17 @@ def _normalize(text: str) -> str:
 
 
 def _join_pdf_lines(text: str) -> str:
-    """PDF extraction breaks lines mid-sentence; join them, keeping blank-line paragraphs and
-    de-hyphenating words split across lines."""
+    """PDF extraction breaks lines mid-sentence; join them, keeping blank-line paragraphs,
+    preserving standalone back-matter heading lines so ``strip_back_matter`` can find them,
+    and de-hyphenating words split across lines."""
     text = re.sub(r"(\w)-\n(\w)", r"\1\2", text)
-    return re.sub(r"(?<!\n)\n(?!\n)", " ", text)
+    marked = [
+        f"\n{stripped}\n"
+        if (stripped := line.strip()) and len(stripped) <= 80 and _BACK_MATTER_PLAIN.match(stripped)
+        else line
+        for line in text.splitlines()
+    ]
+    return re.sub(r"(?<!\n)\n(?!\n)", " ", "\n".join(marked))
 
 
 def _first_line(text: str) -> str:

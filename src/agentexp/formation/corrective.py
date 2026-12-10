@@ -9,8 +9,8 @@ from dataclasses import dataclass
 
 from agentexp.formation.base import (
     CONDITION_KEY_HELP,
+    DECISION_GUIDE_HELP,
     DEFAULT_LANGUAGE,
-    REASONING_HELP,
     ConditionOut,
     FormationContext,
     FormationResult,
@@ -160,7 +160,7 @@ class CorrectiveFormer:
         )
         derived = False
         analysis = ""
-        reasoning = ""
+        decision_guide = ""
         title = ""
         confirm = steps[repair.confirm_step].action
         if self.llm is not None:
@@ -174,8 +174,8 @@ class CorrectiveFormer:
                 f"Change that resolved it (step {repair.fix_step}): {fixing}\n"
                 f"Confirmation (step {repair.confirm_step}): {confirm}\n\n"
                 + existing_help(context.existing)
-                + f"{REASONING_HELP} Here the analysis explains why the error occurred and why "
-                "the change resolved it.\n\n"
+                + f"{DECISION_GUIDE_HELP} Here the analysis explains why the error occurred "
+                "and why the change resolved it.\n\n"
                 f"{CONDITION_KEY_HELP}\n\n{language_help(self.language)}"
             )
             out = complete_json(self.llm, prompt, _CorrectionOut)
@@ -184,12 +184,12 @@ class CorrectiveFormer:
                     return failure, None
                 title, text, when = out.title, out.text, out.when
                 analysis = out.analysis
-                reasoning = out.reasoning
+                decision_guide = out.decision_guide
                 conditions = [c.to_condition() for c in out.conditions]
                 derived = True
         fix = ExperienceUnit(
             title=title,
-            guidance=Lesson(text=text, analysis=analysis, reasoning=reasoning),
+            guidance=Lesson(text=text, analysis=analysis, decision_guide=decision_guide),
             conditions=Conditions(when=when, items=conditions),
             evidence=[
                 EvidenceRef(

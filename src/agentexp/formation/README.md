@@ -55,8 +55,12 @@ linked. Relations are kept only between candidates that passed.
 spans (invariant 4) or that states no applicability conditions (invariant 5). Correctness and
 benefit are left to maintenance. `DocumentFormer` also drops a unit whose verbatim quote is not
 in the passages it cites, and, for a document (not a skill), one that states no evidence scope;
-the scope is kept as a non-essential `task` condition (`scope_condition`), and reported
-limitations as exclusion conditions. Every unit it forms from a document carries the document's
+the scope is kept as a non-essential `task` condition (`scope_condition`), and forward
+prerequisites and reported limitations are kept as unkeyed conditions (`key=None`, omitting `key`
+from the model schema for documents so open-domain papers never invent uncheckable keys). Both
+documents and trajectory formers populate `decision_guide` (rendered as `How to decide:`) only
+when the evidence supports runtime signals, verification checks, or if-then trade-offs, leaving
+it `""` for single-path rules. Every unit it forms from a document carries the document's
 publication time as `source_time`: the reading trajectory's, else a date the passages state (the
 model reports it; kept only if its year is in the passages read), else none.
 

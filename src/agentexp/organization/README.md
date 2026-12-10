@@ -27,7 +27,7 @@ only. `index_unit(store, embedder, unit)` computes and stores the keys.
 
 A unit learned from a document is keyed by the sections of the passages it cites, not by the
 reading trajectory's task (`Read: <title>`), which every unit from that document shares. A
-unit's decision reasoning and exclusion conditions are delivered but never keyed.
+unit's decision guide (`How to decide`) and exclusion conditions are delivered but never keyed.
 
 ## Relations (`linker.py`)
 

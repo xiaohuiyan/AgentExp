@@ -18,7 +18,11 @@ DEFAULT_DEEPSEEK_MODEL = "deepseek-chat"
 
 
 class DeepSeekLLM(OpenAICompatLLM):
-    """OpenAI-compatible client targeting the DeepSeek API."""
+    """OpenAI-compatible client targeting the DeepSeek API.
+
+    Defaults ``max_tokens`` to 16384 so thinking models (where reasoning tokens share the
+    completion budget with the final JSON) are not truncated mid-response.
+    """
 
     def __init__(
         self,
@@ -27,7 +31,7 @@ class DeepSeekLLM(OpenAICompatLLM):
         api_key: str | None = None,
         base_url: str | None = None,
         client: Any = None,
-        max_tokens: int = 4096,
+        max_tokens: int = 16384,
     ) -> None:
         model = model or os.getenv("DEEPSEEK_MODEL") or DEFAULT_DEEPSEEK_MODEL
         resolved_base_url = base_url or os.getenv("DEEPSEEK_BASE_URL") or DEEPSEEK_BASE_URL

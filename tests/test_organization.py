@@ -55,7 +55,7 @@ def test_link_similar_connects_near_duplicates_only(store, repair_trajectory):
     assert link_similar(store, a) == []  # b -> a already links the pair
 
 
-def test_decision_reasoning_and_exclusions_are_delivered_but_not_keyed(store):
+def test_decision_guide_and_exclusions_are_delivered_but_not_keyed(store):
     from agentexp.model import Condition
     from agentexp.organization import index_keys
 
@@ -63,7 +63,7 @@ def test_decision_reasoning_and_exclusions_are_delivered_but_not_keyed(store):
         guidance=Lesson(
             text="Install the declared dependencies.",
             analysis="The package is declared but missing.",
-            reasoning="Weigh the trade-off between alternatives.",
+            decision_guide="Weigh the trade-off between alternatives.",
         ),
         conditions=Conditions(
             when="ModuleNotFoundError",

@@ -191,4 +191,4 @@ def test_reviews_are_asked_for_in_the_library_language():
         llm = ScriptedLLM(["{}", "{}"])
         unit = ExperienceUnit(guidance=Lesson(text="Check first."), conditions=Conditions(when="x"))
         Reviewer(llm, language=language).review(unit, lambda _: None)
-        assert asked in llm.calls[0].prompt
+        assert asked in (llm.calls[0].system or "")

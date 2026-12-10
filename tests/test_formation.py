@@ -54,22 +54,22 @@ def test_corrective_former_links_failure_to_observed_fix(repair_trajectory: Traj
     assert "<value>" in fix.conditions.when  # error specifics are normalized
 
 
-def test_corrective_former_with_a_model_asks_for_analysis_and_reasoning(
+def test_corrective_former_with_a_model_asks_for_analysis_and_decision_guide(
     repair_trajectory: Trajectory,
 ):
     reply = {
         "text": "On ModuleNotFoundError, install the declared dependencies and rerun.",
         "when": "a Python import fails for a declared package",
         "analysis": "The package is declared but not installed in the active environment.",
-        "reasoning": "Check requirements.txt before editing code; installing declared packages fixes missing imports directly.",
+        "decision_guide": "Check requirements.txt before editing code; installing declared packages fixes missing imports directly.",
     }
     llm = ScriptedLLM(lambda prompt: json.dumps(reply))
     result = CorrectiveFormer(llm).form(repair_trajectory, FormationContext())
     [fix] = [u for u in result.units if u.form == "semantic"]
     assert fix.guidance.analysis.startswith("The package is declared")
-    assert fix.guidance.reasoning.startswith("Check requirements.txt")
+    assert fix.guidance.decision_guide.startswith("Check requirements.txt")
     prompt = llm.calls[0].prompt
-    assert '"analysis"' in prompt and '"reasoning": how to decide' in prompt
+    assert '"analysis"' in prompt and '"decision_guide"' in prompt
 
 
 def test_corrective_former_needs_an_error(repair_trajectory: Trajectory):
@@ -104,7 +104,7 @@ def test_procedure_former_uses_llm_to_parameterize(repair_trajectory: Trajectory
                     "preconditions": ["the module is declared in requirements.txt"],
                     "termination": "the import check passes",
                     "analysis": "A declared dependency is missing from the active environment.",
-                    "reasoning": "Confirm the module is declared before installing so you avoid ad-hoc installs.",
+                    "decision_guide": "Confirm the module is declared before installing so you avoid ad-hoc installs.",
                     "when": "tests fail at import time with a missing declared module",
                     "conditions": [
                         {
@@ -125,9 +125,9 @@ def test_procedure_former_uses_llm_to_parameterize(repair_trajectory: Trajectory
     assert unit.conditions.items[0].key == "permission:write_env"
     assert unit.evidence[0].step_span == (0, 4)
     assert unit.evidence[0].derived  # parameterized content is derived, not observed
-    assert '"reasoning": how to decide' in llm.calls[0].prompt
+    assert '"decision_guide"' in llm.calls[0].prompt
     assert unit.guidance.analysis.startswith("A declared dependency")
-    assert unit.guidance.reasoning.startswith("Confirm the module")
+    assert unit.guidance.decision_guide.startswith("Confirm the module")
 
 
 def test_reflective_former_maps_llm_lessons(repair_trajectory: Trajectory):
@@ -139,7 +139,7 @@ def test_reflective_former_maps_llm_lessons(repair_trajectory: Trajectory):
                         {
                             "text": "Check declared dependencies and the active environment before changing application logic.",
                             "analysis": "An import failure usually means a declared package is not installed.",
-                            "reasoning": "Editing code cannot fix a missing package; check the environment first.",
+                            "decision_guide": "Editing code cannot fix a missing package; check the environment first.",
                             "when": "tests fail during import in a comparable setup",
                             "conditions": [
                                 {
@@ -165,12 +165,12 @@ def test_reflective_former_maps_llm_lessons(repair_trajectory: Trajectory):
     [unit] = result.units
     assert unit.guidance.text.startswith("Check declared dependencies")
     assert unit.guidance.analysis.startswith("An import failure")
-    assert unit.guidance.reasoning.startswith("Editing code cannot fix")
+    assert unit.guidance.decision_guide.startswith("Editing code cannot fix")
     assert unit.guidance_text().splitlines()[1:] == [
         "Why: An import failure usually means a declared package is not installed.",
         "How to decide: Editing code cannot fix a missing package; check the environment first.",
     ]
-    assert '"analysis"' in llm.calls[0].prompt and '"reasoning": how to decide' in llm.calls[0].prompt
+    assert '"analysis"' in llm.calls[0].prompt and '"decision_guide"' in llm.calls[0].prompt
     assert unit.evidence == [
         EvidenceRef(trajectory_id=repair_trajectory.id, step_span=(0, 2), derived=True)
     ]
@@ -189,7 +189,7 @@ def test_contrastive_former_compares_with_an_opposite_outcome(
                         {
                             "text": "Check the environment before changing application code when imports fail.",
                             "when": "imports fail in a comparable setup",
-                            "reasoning": "The failed run edited code and still failed; check the environment first.",
+                            "decision_guide": "The failed run edited code and still failed; check the environment first.",
                             "evidence": [
                                 {"trajectory": "A", "span": [0, 3]},
                                 {"trajectory": " b", "span": [0, 2]},  # as models write it
@@ -203,9 +203,9 @@ def test_contrastive_former_compares_with_an_opposite_outcome(
     ctx = FormationContext(history=[failed_attempt])
     [unit] = ContrastiveLessonFormer(llm=llm).form(repair_trajectory, ctx).units
     assert unit.types == ["comparative"]
-    # Comparing runs can show the alternatives, so decision reasoning is asked for and kept.
-    assert unit.guidance.reasoning.startswith("The failed run edited code")
-    assert '"reasoning": how to decide' in llm.calls[0].prompt
+    # Comparing runs can show the alternatives, so decision_guide is asked for and kept.
+    assert unit.guidance.decision_guide.startswith("The failed run edited code")
+    assert '"decision_guide"' in llm.calls[0].prompt
     assert {e.trajectory_id for e in unit.evidence} == {repair_trajectory.id, failed_attempt.id}
     assert ContrastiveLessonFormer(llm=llm).form(repair_trajectory, FormationContext()).units == []
 
@@ -227,17 +227,18 @@ def test_check_candidate_flags_ungrounded_or_unconditioned_units(repair_trajecto
     authored = no_evidence.model_copy(update={"origin": "human_authored"})
     assert check_candidate(authored, trajs) == []
 
-    # LLM-derived lessons and procedures must include both analysis (why) and reasoning (how to decide).
+    # LLM-derived lessons and procedures must include analysis (why); decision_guide is optional.
     derived_ref = [EvidenceRef(trajectory_id=repair_trajectory.id, step_span=(0, 1), derived=True)]
-    missing_both = good.model_copy(update={"evidence": derived_ref})
-    problems = check_candidate(missing_both, trajs)
-    assert any("analysis" in p for p in problems) and any("reasoning" in p for p in problems)
-    only_analysis = missing_both.model_copy(
+    missing_analysis = good.model_copy(update={"evidence": derived_ref})
+    assert check_candidate(missing_analysis, trajs) == ["missing analysis (why)"]
+    only_analysis = missing_analysis.model_copy(
         update={"guidance": Lesson(text="x", analysis="Why it fails.")}
     )
-    assert check_candidate(only_analysis, trajs) == ["missing reasoning (how to decide)"]
-    complete = missing_both.model_copy(
-        update={"guidance": Lesson(text="x", analysis="Why it fails.", reasoning="How to decide.")}
+    assert check_candidate(only_analysis, trajs) == []
+    complete = missing_analysis.model_copy(
+        update={
+            "guidance": Lesson(text="x", analysis="Why it fails.", decision_guide="How to decide.")
+        }
     )
     assert check_candidate(complete, trajs) == []
     derived_proc = ExperienceUnit(
@@ -245,7 +246,7 @@ def test_check_candidate_flags_ungrounded_or_unconditioned_units(repair_trajecto
         conditions=Conditions(when="import failure"),
         evidence=derived_ref,
     )
-    assert len(check_candidate(derived_proc, trajs)) == 2
+    assert check_candidate(derived_proc, trajs) == ["missing analysis (why)"]
     # Heuristic (non-derived) and precedent units are not blocked.
     heuristic_proc = derived_proc.model_copy(
         update={"evidence": [EvidenceRef(trajectory_id=repair_trajectory.id, step_span=(0, 1))]}
@@ -284,7 +285,7 @@ def test_form_does_not_link_a_lesson_outside_the_procedure_span(repair_trajector
                     "description": "Install what the project declares.",
                     "steps": ["Install declared dependencies", "Rerun the tests"],
                     "analysis": "Declared dependencies are missing from the active environment.",
-                    "reasoning": "Install declared dependencies before changing code when imports fail.",
+                    "decision_guide": "Install declared dependencies before changing code when imports fail.",
                     "when": "declared dependencies are missing",
                     "conditions": [{"kind": "task", "statement": "a Python project"}],
                     "evidence_span": [3, 4],
@@ -401,7 +402,20 @@ def test_guidance_without_analysis_renders_as_before():
     old = ExperienceUnit.model_validate(
         {"guidance": {"kind": "lesson", "text": "Pin it."}, "conditions": {"when": "w"}}
     )
-    assert old.guidance.reasoning == ""
+    assert old.guidance.decision_guide == ""
+    # Legacy JSON with "reasoning" deserializes cleanly into decision_guide.
+    legacy_lesson = ExperienceUnit.model_validate(
+        {
+            "guidance": {"kind": "lesson", "text": "Pin it.", "reasoning": "Check lockfile."},
+            "conditions": {"when": "w"},
+        }
+    )
+    assert legacy_lesson.guidance.decision_guide == "Check lockfile."
+    assert "How to decide: Check lockfile." in legacy_lesson.guidance_text()
+    legacy_proc = Procedure.model_validate(
+        {"kind": "procedure", "name": "ship", "steps": ["a"], "reasoning": "Verify checksum."}
+    )
+    assert legacy_proc.decision_guide == "Verify checksum."
     procedure = Procedure(name="ship", description="d", steps=["a"], analysis="Because.")
     unit = ExperienceUnit(guidance=procedure, conditions=Conditions(when="w"))
     assert unit.guidance_text() == "ship\nd\nWhy: Because.\n1. a"
