@@ -741,6 +741,8 @@ pre.block, .output pre {
 .q-part h2 { margin: 0 0 4px; font-size: 16px; font-weight: 650; }
 .q-part p { margin: 0; font-size: 13px; max-width: 80ch; }
 .q-actions #q-review-note { margin-left: auto; }
+.q-actions #q-stop { border-color: var(--bad); }
+.q-actions #q-stop:hover:not(:disabled) { background: var(--bad-soft); }
 .stat .value.lv-good { color: var(--good); }
 .stat .value.lv-warn { color: var(--warn); }
 .stat .value.lv-bad { color: var(--bad); }

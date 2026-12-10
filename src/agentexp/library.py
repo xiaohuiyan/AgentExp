@@ -716,6 +716,9 @@ class ExperienceLibrary:
         max_groups: int | None = None,
         before_coherence: CoherenceResult | None = None,
         progress: quality.Progress | None = None,
+        max_concurrency: int = 1,
+        store_lock: Any | None = None,
+        should_stop: Callable[[], bool] | None = None,
     ) -> quality.QualityReport:
         """Read experience quality three ways, reported side by side and never combined (see
         ``agentexp.evaluation.quality``): the model's review of each unit, the structural
@@ -726,7 +729,11 @@ class ExperienceLibrary:
         else is written: no unit, status, or reliability changes. ``queries``, a
         representative set of requests, enables the unreachable check; ``coherence`` checks
         candidate pairs when the reference declares no groups; ``judge`` lets the model
-        settle open audit items and ``aces`` adds the ACES rubric to actionability."""
+        settle open audit items and ``aces`` adds the ACES rubric to actionability.
+        ``max_concurrency`` bounds concurrent review calls; ``store_lock`` serializes the
+        store access around them (see ``quality.assess``)."""
+        if max_concurrency < 1:
+            raise ValueError("max_concurrency must be at least 1")
         if isinstance(reference, dict):
             reference = QualityReference.model_validate(reference)
         report = quality.assess(
@@ -747,8 +754,12 @@ class ExperienceLibrary:
             before_coherence=before_coherence,
             progress=progress,
             language=self.language,
+            max_concurrency=max_concurrency,
+            store_lock=store_lock,
+            should_stop=should_stop,
         )
-        self._spend("evaluation", report.cost)
+        with store_lock if store_lock is not None else nullcontext():
+            self._spend("evaluation", report.cost)
         return report
 
     def review_of(self, unit_id: str) -> Review | None:

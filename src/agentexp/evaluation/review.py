@@ -216,6 +216,7 @@ def review_units(
     language: str = DEFAULT_LANGUAGE,
     max_concurrency: int = 1,
     store_lock: Any | None = None,
+    should_stop: Callable[[], bool] | None = None,
 ) -> ReviewRun:
     """Review ``units`` and store each review as soon as it is given, so an interrupted run
     keeps what it did. Units with a current review are skipped unless ``redo``. A unit whose
@@ -260,12 +261,16 @@ def review_units(
 
         with meter() as metered:
             for done, unit in enumerate(todo):
+                if should_stop is not None and should_stop():
+                    break
                 try:
                     review = reviewer.review(unit, lookup)
                 except Exception as exc:  # a provider error costs this unit's review, not the run's
                     review, failure = None, f"{type(exc).__name__}: {exc}"
                 else:
                     failure = "no valid review"
+                if should_stop is not None and should_stop():
+                    break
                 store_result(unit, review, failure)
                 if progress is not None:
                     progress(done + 1, len(todo))
@@ -288,6 +293,8 @@ def review_units(
         return trajectories.get(trajectory_id)
 
     def review_one(unit: ExperienceUnit) -> tuple[ExperienceUnit, Review | None, Cost, str | None]:
+        if should_stop is not None and should_stop():
+            return unit, None, Cost(), None
         with meter() as metered:
             try:
                 rev = reviewer.review(unit, mem_lookup)
@@ -297,11 +304,20 @@ def review_units(
 
     total_cost = Cost()
     done = 0
+    cancelled_pending = False
     with ThreadPoolExecutor(max_workers=min(workers, len(todo))) as pool:
         futures = [pool.submit(review_one, unit) for unit in todo]
         for fut in as_completed(futures):
+            if fut.cancelled():
+                continue
             unit, review, cost, err = fut.result()
             total_cost = total_cost + cost
+            if should_stop is not None and should_stop():
+                if not cancelled_pending:
+                    cancelled_pending = True
+                    for pending in futures:
+                        pending.cancel()
+                continue
             if err is not None:
                 run.errors.append(err)
             else:

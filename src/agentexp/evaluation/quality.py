@@ -16,6 +16,7 @@ unit; the only thing it writes is review records.
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
@@ -77,6 +78,9 @@ def assess(
     before_coherence: CoherenceResult | None = None,
     progress: Progress | None = None,
     language: str = DEFAULT_LANGUAGE,
+    max_concurrency: int = 1,
+    store_lock: Any | None = None,
+    should_stop: Callable[[], bool] | None = None,
 ) -> QualityReport:
     """Assess ``units`` (by default every unit in ``status``, itself defaulting to candidate,
     deferred, and admitted).
@@ -86,22 +90,29 @@ def assess(
     unreachable check. ``reference`` is audited question by question; ``coherence`` also
     checks candidate pairs found in the library when the reference declares no groups.
     ``judge`` lets the model settle audit items the deterministic checks leave open, and
-    ``aces`` adds the ACES rubric to actionability; both need ``llm``."""
+    ``aces`` adds the ACES rubric to actionability; both need ``llm``.
+
+    ``max_concurrency`` bounds concurrent review calls. ``store_lock`` (if given) guards the
+    store reads and writes of choosing and reviewing units, never a model call; the
+    diagnostics and the audit run unguarded, so a caller sharing the store across threads
+    passes ``diagnostics=False`` and no reference, or runs them on a fork."""
+    guard = store_lock if store_lock is not None else nullcontext()
     if (review != "none" or judge) and llm is None:
         raise ValueError("reviewing and judging need an LLM")
     if reference is not None:
         unknown = sorted(i for i in reference.unit_ids() if store.get_unit(i) is None)
         if unknown:
             raise ValueError(f"the reference names no such unit: {', '.join(unknown)}")
-    if units is None:
-        pool = store.list_units(status=REVIEWABLE if status is None else status)
-        pool.sort(key=lambda u: u.created_at)
-    else:
-        pool = [
-            u
-            for u in (store.get_unit(x) if isinstance(x, str) else x for x in units)
-            if u is not None
-        ]
+    with guard:
+        if units is None:
+            pool = store.list_units(status=REVIEWABLE if status is None else status)
+            pool.sort(key=lambda u: u.created_at)
+        else:
+            pool = [
+                u
+                for u in (store.get_unit(x) if isinstance(x, str) else x for x in units)
+                if u is not None
+            ]
     report = QualityReport(units=pool)
     with meter() as metered:
         if review != "none":
@@ -113,8 +124,12 @@ def assess(
                 redo=review == "all",
                 language=language,
                 progress=(lambda d, t: progress("review", d, t)) if progress else None,
+                max_concurrency=max_concurrency,
+                store_lock=store_lock,
+                should_stop=should_stop,
             )
-        report.reviews = current_reviews(store, pool)
+        with guard:
+            report.reviews = current_reviews(store, pool)
         if diagnostics:
             report.findings = diagnose(
                 store, embedder, queries=queries, retriever_options=retriever_options
