@@ -115,6 +115,10 @@ class GraphStore(Protocol):
 
     def history(self, unit_id: str) -> list[HistoryRecord]: ...
 
+    def unit_counts(self) -> tuple[dict[str, int], dict[str, int]]:
+        """Counts of units by status, and counts of admitted units by form."""
+        ...
+
     def unit_facets(
         self,
         *,

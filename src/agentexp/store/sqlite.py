@@ -66,6 +66,7 @@ CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT);
 CREATE TABLE IF NOT EXISTS units (
     id TEXT PRIMARY KEY, status TEXT, form TEXT, origin TEXT, version INTEGER, data TEXT NOT NULL
 );
+CREATE INDEX IF NOT EXISTS units_status_form ON units (status, form);
 CREATE TABLE IF NOT EXISTS trajectories (id TEXT PRIMARY KEY, data TEXT NOT NULL, tags TEXT);
 CREATE TABLE IF NOT EXISTS relations (
     id TEXT PRIMARY KEY, type TEXT, src TEXT, dst TEXT, data TEXT NOT NULL
@@ -625,6 +626,20 @@ class SQLiteGraphStore:
                 f"SELECT data FROM units {where} ORDER BY rowid", params
             ).fetchall()
         return [ExperienceUnit.model_validate_json(r[0]) for r in rows]
+
+    def unit_counts(self) -> tuple[dict[str, int], dict[str, int]]:
+        """Counts of units by status, and counts of admitted units by form."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT status, form, COUNT(*) FROM units GROUP BY status, form"
+            ).fetchall()
+        by_status: dict[str, int] = {}
+        by_form: dict[str, int] = {}
+        for status, form, count in rows:
+            by_status[status] = by_status.get(status, 0) + count
+            if status == "admitted":
+                by_form[form] = by_form.get(form, 0) + count
+        return by_status, by_form
 
     def unit_facets(
         self,

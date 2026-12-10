@@ -1254,13 +1254,7 @@ class ExperienceLibrary:
         return self.store.list_units(status=status, form=form)
 
     def stats(self) -> dict[str, Any]:
-        units = self.store.unit_facets()
-        by_status: dict[str, int] = {}
-        by_form: dict[str, int] = {}
-        for u in units:
-            by_status[u.status] = by_status.get(u.status, 0) + 1
-            if u.status == "admitted":
-                by_form[u.form] = by_form.get(u.form, 0) + 1
+        by_status, by_form = self.store.unit_counts()
         return {
             "units": by_status,
             "admitted_by_form": by_form,

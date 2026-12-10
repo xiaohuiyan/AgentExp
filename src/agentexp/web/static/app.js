@@ -3239,7 +3239,6 @@ function init() {
   rerender();
   showTab(state.tab);
   refreshStatus();
-  loadLibraries();
   loadProjects();
   loadSessions();
   resumeEvalIfRunning();
