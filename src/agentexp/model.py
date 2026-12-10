@@ -13,7 +13,7 @@ import uuid
 from datetime import UTC, date, datetime
 from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import AliasChoices, BaseModel, ConfigDict, Field, field_validator, model_validator
 
 Form = Literal["trajectory", "semantic", "procedural"]
 ExperienceType = Literal["success", "failure", "comparative", "corrective"]
@@ -238,17 +238,22 @@ class _Reasoned(_Record):
     analysis: str = ""
     """The problem behind the guidance: what goes wrong, why (cause or mechanism), and how it
     shows up, stated generally enough to recognize it in a differently described task."""
-    reasoning: str = ""
-    """How to decide at the points where the choice matters: the signals to check, the
-    alternatives the evidence shows and why they lose, and the trade-off. When the guidance
-    should not be followed at all is an applicability condition (``excludes``), not this."""
+    decision_guide: str = Field(
+        default="",
+        validation_alias=AliasChoices("decision_guide", "reasoning"),
+    )
+    """Execution-time decision criteria ("How to decide"): observable signals or checks to judge
+    which case applies or verify the outcome, if-then branch choices and trade-offs when
+    alternatives exist, and calibration notes. Empty when the evidence gives a single
+    unconditional path with no extra signals or trade-offs; when the guidance should not be
+    followed at all is an applicability condition (``excludes``), not this."""
 
-    def _reasoned_lines(self, reasoning: bool = True) -> list[str]:
+    def _reasoned_lines(self, decision_guide: bool = True) -> list[str]:
         lines = []
         if self.analysis.strip():
             lines.append(f"Why: {self.analysis.strip()}")
-        if reasoning and self.reasoning.strip():
-            lines.append(f"How to decide: {self.reasoning.strip()}")
+        if decision_guide and self.decision_guide.strip():
+            lines.append(f"How to decide: {self.decision_guide.strip()}")
         return lines
 
 
@@ -368,7 +373,7 @@ class Review(_Record):
     rubric: int = 3
     """Rubric version. 1 is the rubric before it was aligned with the survey's §7.2 questions;
     its ``faithfulness`` scores are kept under ``evidential_support``. 3 moves "when not to
-    follow it" from ``reasoning`` to ``applicability`` (exclusion conditions)."""
+    follow it" from ``decision_guide`` to ``applicability`` (exclusion conditions)."""
     score: float = Field(ge=1.0, le=5.0)
     """The mean of the criterion scores."""
     criteria: list[CriterionScore] = Field(default_factory=list)
@@ -426,6 +431,12 @@ class ExperienceUnit(_Record):
     """The learning mechanism (see ``agentexp.mechanism``) it was formed under; ``None`` for
     imported and authored units."""
     task_family: str | None = None
+    domain: str | None = None
+    """Controlled two-level subject domain (``"<L1> / <L2>"``), classified once per source
+    document when learned by reading. ``None`` when unspecified."""
+    task: str | None = None
+    """Concise functional task phrase this unit governs (e.g. ``"程序变体差分测试用例生成"``),
+    anchoring standalone comprehension and retrieval."""
     project: str | None = None
     """Id of the project the unit is scoped to; ``None`` for general experience. Scope only
     ranks: a consultation in a project prefers that project's units, then general ones,
@@ -492,21 +503,21 @@ class ExperienceUnit(_Record):
         )
         return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
 
-    def guidance_text(self, *, reasoning: bool = True, details: bool = False) -> str:
-        """The guidance as text. ``reasoning=False`` leaves out the decision reasoning, as the
-        index keys do: its general words (alternatives, trade-off) would match unrelated
-        requests. ``details=True`` is what the agent reads: it adds what a procedure needs in
-        order to be followed (preconditions, parameters, when it is done), which would only
-        dilute the keys."""
+    def guidance_text(self, *, decision_guide: bool = True, details: bool = False) -> str:
+        """The guidance as text. ``decision_guide=False`` leaves out the execution decision guide
+        ("How to decide"), as the index keys do: its general words (alternatives, trade-off)
+        would match unrelated requests. ``details=True`` is what the agent reads: it adds what a
+        procedure needs in order to be followed (preconditions, parameters, when it is done),
+        which would only dilute the keys."""
         g = self.guidance
         if isinstance(g, Lesson):
-            return "\n".join([g.text, *g._reasoned_lines(reasoning)])
+            return "\n".join([g.text, *g._reasoned_lines(decision_guide)])
         if isinstance(g, Precedent):
             return g.summary
         parts = [g.name.replace("_", " ")]
         if g.description:
             parts.append(g.description)
-        parts.extend(g._reasoned_lines(reasoning))
+        parts.extend(g._reasoned_lines(decision_guide))
         parts.extend(f"{i + 1}. {s}" for i, s in enumerate(g.steps))
         if not g.steps and g.body:
             parts.append(g.body)
@@ -544,7 +555,9 @@ class Cost(_Record):
 
     llm_calls: int = 0
     input_tokens: int = 0
+    cached_input_tokens: int = 0
     output_tokens: int = 0
+    reasoning_tokens: int = 0
     unmetered_calls: int = 0
     llm_seconds: float = 0.0
     embed_calls: int = 0

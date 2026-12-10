@@ -383,7 +383,11 @@ class ExperienceLibrary:
         task_family: str | None = None,
         max_units: int = 12,
         max_windows: int = 20,
-        window_chars: int = 12_000,
+        window_chars: int = 25_000,
+        strip_backmatter: bool = True,
+        strip_boilerplate: bool = True,
+        anchor_context: bool = True,
+        section_aware: bool = True,
         review: bool = True,
         project: str | None = None,
         progress: quality.Progress | None = None,
@@ -403,7 +407,13 @@ class ExperienceLibrary:
         truncated; raise it to read a long one whole."""
         if self.llm is None:
             raise ValueError("learning from a document needs an LLM")
-        trajectory = to_trajectory(document, task_family=task_family, project=project)
+        trajectory = to_trajectory(
+            document,
+            task_family=task_family,
+            project=project,
+            strip_backmatter=strip_backmatter,
+            strip_boilerplate=strip_boilerplate,
+        )
         former = DocumentFormer(
             self.llm,
             focus=focus,
@@ -411,6 +421,8 @@ class ExperienceLibrary:
             max_units=max_units,
             window_chars=window_chars,
             progress=partial(progress, "read") if progress else None,
+            anchor_context=anchor_context,
+            section_aware=section_aware,
         )
         windows = len(former.windows(trajectory))
         if windows > max_windows:
@@ -438,7 +450,11 @@ class ExperienceLibrary:
         task_family: str | None = None,
         max_units: int = 12,
         max_windows: int = 20,
-        window_chars: int = 12_000,
+        window_chars: int = 25_000,
+        strip_backmatter: bool = True,
+        strip_boilerplate: bool = True,
+        anchor_context: bool = True,
+        section_aware: bool = True,
         review: bool = True,
         maintain: bool = True,
         skip_existing: bool = False,
@@ -504,13 +520,21 @@ class ExperienceLibrary:
         ]:
             try:
                 doc = read_file(path)
-                trajectory = to_trajectory(doc, task_family=task_family, project=project)
+                trajectory = to_trajectory(
+                    doc,
+                    task_family=task_family,
+                    project=project,
+                    strip_backmatter=strip_backmatter,
+                    strip_boilerplate=strip_boilerplate,
+                )
                 former = DocumentFormer(
                     llm,
                     focus=focus,
                     language=self.language,
                     max_units=max_units,
                     window_chars=window_chars,
+                    anchor_context=anchor_context,
+                    section_aware=section_aware,
                 )
                 windows = len(former.windows(trajectory))
                 if windows > max_windows:
@@ -616,7 +640,11 @@ class ExperienceLibrary:
         task_family: str | None = None,
         max_units: int = 12,
         max_windows: int = 20,
-        window_chars: int = 12_000,
+        window_chars: int = 25_000,
+        strip_backmatter: bool = True,
+        strip_boilerplate: bool = True,
+        anchor_context: bool = True,
+        section_aware: bool = True,
         review: bool = True,
         maintain: bool = True,
         skip_existing: bool = False,
@@ -636,6 +664,10 @@ class ExperienceLibrary:
             max_units=max_units,
             max_windows=max_windows,
             window_chars=window_chars,
+            strip_backmatter=strip_backmatter,
+            strip_boilerplate=strip_boilerplate,
+            anchor_context=anchor_context,
+            section_aware=section_aware,
             review=review,
             maintain=maintain,
             skip_existing=skip_existing,

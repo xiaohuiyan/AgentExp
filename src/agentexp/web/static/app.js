@@ -2125,6 +2125,7 @@ function renderDrawer() {
     h("h4", {}, t("drawer.meta")),
     kv([
       [t("drawer.id"), u.id], [t("drawer.version"), u.version], [t("drawer.formedBy"), u.formed_by], [t("col.family"), u.task_family],
+      [t("drawer.domain"), u.domain], [t("drawer.task"), u.task],
       [t("drawer.source"), u.source], [t("drawer.sourceTime"), u.source_time],
       [t("drawer.producers"), (u.producers || []).join(", ")], [t("drawer.mechanism"), u.mechanism_id],
       [t("drawer.lineage"), (u.lineage || []).length ? h("span", {}, u.lineage.map((id) => [unitLink(id), " "])) : ""],

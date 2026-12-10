@@ -515,7 +515,7 @@ READ = {
     "lessons": [{
         "text": "On ModuleNotFoundError, read the declared dependencies before editing code.",
         "analysis": "A ModuleNotFoundError usually indicates a declared package is not installed.",
-        "reasoning": "Check declared dependencies before editing code because code changes cannot fix missing installs.",
+        "decision_guide": "Check declared dependencies before editing code because code changes cannot fix missing installs.",
         "when": "A Python test run fails with ModuleNotFoundError",
         "scope": "Python projects",
         "evidence_spans": [[0, 0]],
@@ -582,7 +582,7 @@ def test_reading_limits_are_raised_from_the_page_and_saved(tmp_path, monkeypatch
 
 def test_reading_uses_the_limits_of_the_settings(reading_client):
     lib, client = reading_client
-    longer = "\n\n".join("word " * 200 for _ in range(300))  # more windows than the default 20
+    longer = "\n\n".join("word " * 200 for _ in range(600))  # more windows than the default 20
     refused = client.post("/api/documents", json={"text": longer})
     assert refused.status_code == 422 and refused.json()["detail"]["limit"] == 20
     # an embedded app has read-only settings

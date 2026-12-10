@@ -490,7 +490,7 @@ def test_bm25_dedup_paraphrased_when_and_procedure_refinement_and_region():
     assert new_units[0].guidance.params == {"target": "branch or remote"}
 
 
-def test_precedent_expands_steps_and_judge_keeps_promoted_reasoning(
+def test_precedent_expands_steps_and_judge_keeps_promoted_decision_guide(
     store: SQLiteGraphStore, repair_trajectory: Trajectory
 ):
     store.put_trajectory(repair_trajectory)
@@ -512,7 +512,7 @@ def test_precedent_expands_steps_and_judge_keeps_promoted_reasoning(
             guidance=Lesson(
                 text="Restart the container daemon.",
                 analysis="Daemon hung.",
-                reasoning="Only when systemd socket is dead.",
+                decision_guide="Only when systemd socket is dead.",
             ),
             conditions=Conditions(when="yaml import error in container"),
         ),
@@ -523,7 +523,7 @@ def test_precedent_expands_steps_and_judge_keeps_promoted_reasoning(
             guidance=Lesson(
                 text="Install declared PyYAML dependency.",
                 analysis="Missing package.",
-                reasoning="Check requirements.txt vs pip list before touching code.",
+                decision_guide="Check requirements.txt vs pip list before touching code.",
             ),
             conditions=Conditions(when="yaml import error"),
         ),
@@ -535,7 +535,7 @@ def test_precedent_expands_steps_and_judge_keeps_promoted_reasoning(
     all_cands = Retriever(store2, EMBEDDER).retrieve(Query(task="yaml import error in container"))
     assert [c.unit.id for c in all_cands[:2]] == [u_false_pos.id, u_true_fit.id]
     judge = Judge(ScriptedLLM(['{"selected": [{"ref": "E2"}]}']), adapt=False)
-    judged_sel = Selector(store2, reasoning_units=1, judge=judge).select(
+    judged_sel = Selector(store2, decision_guide_units=1, judge=judge).select(
         all_cands, Context(), Query(task="yaml import error")
     )
     assert [s.unit.id for s in judged_sel.items] == [u_true_fit.id]

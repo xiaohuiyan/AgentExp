@@ -37,7 +37,7 @@ def _scripted_reply(prompt: str) -> str:
                 "title": "Refined guidance title",
                 "text": "Always check pyproject.toml before installing missing packages.",
                 "analysis": "Avoids installing wrong PyPI package names.",
-                "reasoning": "Check declared dependencies first.",
+                "decision_guide": "Check declared dependencies first.",
                 "when": "When pytest raises ModuleNotFoundError in a Python project",
                 "conditions": [
                     {
@@ -57,7 +57,7 @@ def _scripted_reply(prompt: str) -> str:
                 "title": "Unified dependency install rule",
                 "text": "Read pyproject.toml and run pip install -e . to install declared dependencies.",
                 "analysis": "Installs exact versions declared by the project.",
-                "reasoning": "Prefer editable install over ad-hoc pip install.",
+                "decision_guide": "Prefer editable install over ad-hoc pip install.",
                 "when": "When tests fail with ModuleNotFoundError",
                 "conditions": [],
                 "summary": "Combined both dependency installation lessons into one rule",
@@ -77,7 +77,7 @@ def _scripted_reply(prompt: str) -> str:
                         "title": "Distilled pytest dependency rule",
                         "text": "Install declared project dependencies with pip install -e .",
                         "analysis": "Covers missing test imports.",
-                        "reasoning": "Check pyproject.toml first.",
+                        "decision_guide": "Check pyproject.toml first.",
                         "when": "When pytest fails with ModuleNotFoundError",
                         "conditions": [],
                     }
@@ -336,7 +336,7 @@ def test_merge_absorb_and_llm(client, lib):
             "text": p["text"],
             "when": p["when"],
             "analysis": p["analysis"],
-            "reasoning": p["reasoning"],
+            "decision_guide": p["decision_guide"],
             "conditions": p["conditions"],
         },
     ).json()

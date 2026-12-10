@@ -38,10 +38,10 @@ def compact_task_key(task: str, max_chars: int = MAX_TASK_KEY_CHARS) -> str:
 
 def index_key_texts(store: GraphStore, unit: ExperienceUnit) -> list[tuple[KeyKind, str]]:
     """``(kind, text)`` pairs for ``unit`` before embedding."""
-    # Decision reasoning and excluded situations are delivered but not keyed: the first is
-    # written in general words that match unrelated requests, the second names exactly the
-    # requests the unit should not reach.
-    texts: list[tuple[KeyKind, str]] = [("guidance", unit.guidance_text(reasoning=False))]
+    # Decision guides ("How to decide") and excluded situations are delivered but not keyed:
+    # the first uses general trade-off words that match unrelated requests, the second names
+    # exactly the requests the unit should not reach.
+    texts: list[tuple[KeyKind, str]] = [("guidance", unit.guidance_text(decision_guide=False))]
     condition = "; ".join(
         [unit.conditions.when] + [c.statement for c in unit.conditions.items if not c.excludes]
     )
@@ -53,6 +53,8 @@ def index_key_texts(store: GraphStore, unit: ExperienceUnit) -> list[tuple[KeyKi
     if isinstance(unit.guidance, Precedent):
         cited.insert(0, (unit.guidance.trajectory_id, unit.guidance.step_span))
     tasks: list[str] = []
+    if unit.task and unit.task.strip():
+        tasks.append(unit.task.strip())
     symptoms: list[str] = []
     for trajectory_id, span in cited:
         trajectory = store.get_trajectory(trajectory_id)
@@ -79,6 +81,8 @@ def index_key_texts(store: GraphStore, unit: ExperienceUnit) -> list[tuple[KeyKi
     for s in symptoms:
         texts.append(("symptom", s))
     tags = [t for t in unit.tags if ":" not in t]
+    if unit.domain and unit.domain.strip():
+        tags.append(unit.domain.strip())
     if tags:
         texts.append(("tag", " ".join(tags)))
     return texts

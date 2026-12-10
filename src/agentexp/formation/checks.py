@@ -1,6 +1,6 @@
 """Formation checks: a candidate must cite trajectory segments that exist, state when it
-applies, and (for LLM-derived lessons and procedures) include both analysis and decision
-reasoning. Correctness and benefit are left to maintenance."""
+applies, and (for LLM-derived lessons and procedures) include analysis (why). Correctness and
+benefit are left to maintenance."""
 
 from __future__ import annotations
 
@@ -23,11 +23,9 @@ def check_candidate(unit: ExperienceUnit, trajectories: Mapping[str, Trajectory]
         isinstance(unit.guidance, (Lesson, Procedure))
         and unit.formed_by != "region_consolidation"
         and any(e.derived for e in unit.evidence)
+        and not unit.guidance.analysis.strip()
     ):
-        if not unit.guidance.analysis.strip():
-            problems.append("missing analysis (why)")
-        if not unit.guidance.reasoning.strip():
-            problems.append("missing reasoning (how to decide)")
+        problems.append("missing analysis (why)")
     refs = [(e.trajectory_id, e.step_span) for e in unit.evidence]
     if isinstance(unit.guidance, Precedent):
         refs.append((unit.guidance.trajectory_id, unit.guidance.step_span))

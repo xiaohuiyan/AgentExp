@@ -6,8 +6,8 @@ from collections.abc import Callable
 
 from agentexp.formation.base import (
     CONDITION_KEY_HELP,
+    DECISION_GUIDE_HELP,
     DEFAULT_LANGUAGE,
-    REASONING_HELP,
     ConditionOut,
     FormationContext,
     FormationResult,
@@ -56,8 +56,8 @@ range (0-based, inclusive) that the procedure is drawn from. If the trajectory c
 reusable multi-step workflow (or existing experience already covers it), return {{"name": "",
 "steps": []}}.
 
-{existing}{reasoning_help} For a procedure, the analysis says what the workflow is for and what goes
-wrong without it.
+{existing}{decision_guide_help} For a procedure, the analysis says what the workflow is for and
+what goes wrong without it.
 
 {key_help}"""
 
@@ -154,7 +154,7 @@ class ProcedureFormer:
             trajectory=trajectory.render(),
             existing=existing_help(context.existing),
             key_help=CONDITION_KEY_HELP,
-            reasoning_help=REASONING_HELP,
+            decision_guide_help=DECISION_GUIDE_HELP,
         )
         prompt += f"\n\n{language_help(self.language)}"
         out = complete_json(self.llm, prompt, _ProcedureOut)
@@ -173,7 +173,7 @@ class ProcedureFormer:
                     preconditions=out.preconditions,
                     termination=out.termination,
                     analysis=out.analysis,
-                    reasoning=out.reasoning,
+                    decision_guide=out.decision_guide,
                 ),
                 conditions=Conditions(
                     when=out.when, items=[c.to_condition() for c in out.conditions]

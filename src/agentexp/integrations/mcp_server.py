@@ -272,7 +272,7 @@ class ExperienceTools:
         steps: list[str] | None = None,
         name: str | None = None,
         analysis: str = "",
-        reasoning: str = "",
+        decision_guide: str = "",
         not_when: list[str] | None = None,
         title: str = "",
     ) -> dict[str, Any]:
@@ -282,10 +282,10 @@ class ExperienceTools:
                 description=guidance,
                 steps=steps or [],
                 analysis=analysis,
-                reasoning=reasoning,
+                decision_guide=decision_guide,
             )
             if form == "procedure"
-            else Lesson(text=guidance, analysis=analysis, reasoning=reasoning)
+            else Lesson(text=guidance, analysis=analysis, decision_guide=decision_guide)
         )
         if step_span and len(step_span) != 2:
             return {"error": "step_span must be [first step, last step]"}
@@ -457,9 +457,10 @@ def create_server(
         name="exp_propose",
         description="Propose one piece of experience. Cite the trajectory (and step span) it "
         "comes from; candidates without evidence are rejected. Give the analysis (what goes "
-        "wrong and why) and, where your evidence compares alternatives, the reasoning (how to "
-        "decide between them), so the experience transfers to differently described tasks. "
-        "List situations in which it should not be followed in not_when.",
+        "wrong and why) and, where your evidence shows signals, checks, or alternative "
+        "trade-offs, the decision_guide (how to decide and verify at execution time), so the "
+        "experience transfers to differently described tasks. List situations in which it "
+        "should not be followed in not_when.",
     )
     def exp_propose(
         guidance: str,
@@ -470,7 +471,7 @@ def create_server(
         steps: list[str] | None = None,
         name: str | None = None,
         analysis: str = "",
-        reasoning: str = "",
+        decision_guide: str = "",
         not_when: list[str] | None = None,
         title: str = "",
     ) -> dict[str, Any]:
@@ -483,7 +484,7 @@ def create_server(
             steps,
             name,
             analysis,
-            reasoning,
+            decision_guide,
             not_when,
             title,
         )

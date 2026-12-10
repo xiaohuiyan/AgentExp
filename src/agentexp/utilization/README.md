@@ -51,12 +51,12 @@ the condition stays open) and `Query` (the retrieval request; observed symptoms 
 - **Set construction.** Drops near-duplicates, all but one unit per source document (`doc:`), and one of two `alternative_to` units, flags
   `conflicts_with`, and supplies a unit only together with the units it `requires`.
 - **Budget.** At most `max_units` units (5) and `max_chars` characters (4000).
-- **Decision reasoning.** The first `reasoning_units` supplied units, in rank order (1 by
-  default; `None` for all), carry their decision reasoning ("How to decide"); the rest are
-  delivered *condensed*, with directive and analysis but without the reasoning. A unit that
+- **Decision guide.** The first `decision_guide_units` supplied units, in rank order (1 by
+  default; `None` for all), carry their decision guide ("How to decide"); the rest are
+  delivered *condensed*, with directive and analysis but without the decision guide. A unit that
   does not fit the budget in full is condensed before it is skipped, so a shorter,
-  lower-ranked unit never takes the room of a higher one. `deliver_reasoning=False` leaves
-  the reasoning out of every unit. The stored unit always keeps it. See design.md §7 and
+  lower-ranked unit never takes the room of a higher one. `deliver_decision_guide=False` leaves
+  the decision guide out of every unit. The stored unit always keeps it. See design.md §7 and
   `experiments/reasoning`, `experiments/openended` for the measurements behind the default.
 
 Condensed or adapted items are marked on `GuidanceItem` (`condensed`, `adapted`), and the text
@@ -65,14 +65,14 @@ the agent read is recorded on the usage event (`supplied_text`).
 ```python
 lib = ExperienceLibrary.open(
     "exp.db",
-    selector_options={"max_units": 8, "max_chars": 6000, "reasoning_units": 2},
+    selector_options={"max_units": 8, "max_chars": 6000, "decision_guide_units": 2},
 )
 ```
 
 ## Judge
 
 `Judge(llm, limit=..., max_chars=800)` reads the pooled candidates (with full decision
-reasoning preserved until after the judge chooses) against the request, keeps those whose
+guide preserved until after the judge chooses) against the request, keeps those whose
 conditions hold (possibly none), keeps the set free of contradictions, and restates each one.
 Each candidate shows its basis (`evidence_basis`); one paper's findings are kept only when the
 request is in that paper's setting, and restating never moves a unit to another subject. The

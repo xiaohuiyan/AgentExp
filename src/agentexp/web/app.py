@@ -2466,6 +2466,8 @@ def _summary(u: ExperienceUnit, review: Review | None = None) -> dict[str, Any]:
         "when": u.conditions.when,
         "conditions": [c.model_dump() for c in u.conditions.items],
         "task_family": u.task_family,
+        "domain": u.domain,
+        "task": u.task,
         "project": u.project,
         "reliability": u.reliability.mean,
         "check_level": u.reliability.check_level,

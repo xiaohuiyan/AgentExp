@@ -756,13 +756,13 @@ def test_the_current_focus_outranks_the_task_every_step_shares(store):
     assert task_only[0] == task_unit.id
 
 
-def test_decision_reasoning_is_delivered_unless_turned_off(store, repair_trajectory):
+def test_decision_guide_is_delivered_unless_turned_off(store, repair_trajectory):
     store.put_trajectory(repair_trajectory)
     lesson = env_check_lesson(repair_trajectory.id)
     lesson = lesson.model_copy(
         update={
             "guidance": lesson.guidance.model_copy(
-                update={"analysis": "The package is missing.", "reasoning": "Weigh it up."}
+                update={"analysis": "The package is missing.", "decision_guide": "Weigh it up."}
             )
         }
     )
@@ -776,23 +776,23 @@ def test_decision_reasoning_is_delivered_unless_turned_off(store, repair_traject
 
     text, _ = delivered()
     assert "Why: The package is missing." in text and "How to decide: Weigh it up." in text
-    text, item = delivered(deliver_reasoning=False)
+    text, item = delivered(deliver_decision_guide=False)
     assert "Why: The package is missing." in text and "How to decide" not in text
     assert len(item.text) < len(unit.guidance_text())  # the budget counts what is delivered
-    assert store.get_unit(unit.id).guidance.reasoning == "Weigh it up."
+    assert store.get_unit(unit.id).guidance.decision_guide == "Weigh it up."
 
 
-def _reasoned(store, text: str, when: str, reasoning: str) -> ExperienceUnit:
+def _guided(store, text: str, when: str, decision_guide: str) -> ExperienceUnit:
     unit = ExperienceUnit(
-        guidance=Lesson(text=text, analysis="It breaks.", reasoning=reasoning),
+        guidance=Lesson(text=text, analysis="It breaks.", decision_guide=decision_guide),
         conditions=Conditions(when=when),
     )
     return admit(store, unit)
 
 
-def test_only_the_top_units_carry_their_decision_reasoning(store):
-    first = _reasoned(store, "Pin the yaml version.", "yaml import fails", "Weigh pinning.")
-    second = _reasoned(store, "Check the yaml lock file.", "yaml lock file", "Weigh locking.")
+def test_only_the_top_units_carry_their_decision_guide(store):
+    first = _guided(store, "Pin the yaml version.", "yaml import fails", "Weigh pinning.")
+    second = _guided(store, "Check the yaml lock file.", "yaml lock file", "Weigh locking.")
     query = Query(task="yaml import fails", subgoal="yaml lock file")
     pool = Retriever(store, EMBEDDER).retrieve(query)
 
@@ -805,30 +805,30 @@ def test_only_the_top_units_carry_their_decision_reasoning(store):
     assert "How to decide" in items[top.id].text and not items[top.id].condensed
     assert "How to decide" not in items[other.id].text and items[other.id].condensed
     assert "Why: It breaks." in items[other.id].text  # the analysis stays
-    assert all("How to decide" in s.text for s in supplied(reasoning_units=None).values())
-    assert store.get_unit(other.id).guidance.reasoning  # the stored unit keeps it
+    assert all("How to decide" in s.text for s in supplied(decision_guide_units=None).values())
+    assert store.get_unit(other.id).guidance.decision_guide  # the stored unit keeps it
 
 
 def test_a_unit_that_does_not_fit_is_condensed_before_a_lower_one_takes_its_room(store):
-    long_reasoning = "Weigh it: " + "the trade-off matters here. " * 20
-    top = _reasoned(store, "Pin the yaml version.", "yaml import fails", "Weigh pinning.")
-    middle = _reasoned(store, "Check the yaml lock file.", "yaml import fails", long_reasoning)
+    long_guide = "Weigh it: " + "the trade-off matters here. " * 20
+    top = _guided(store, "Pin the yaml version.", "yaml import fails", "Weigh pinning.")
+    middle = _guided(store, "Check the yaml lock file.", "yaml import fails", long_guide)
     low = admit(store, lesson("Read the yaml docs.", "yaml"))
     pool = Retriever(store, EMBEDDER).retrieve(Query(task="yaml import fails"))
     ranked = [c.unit.id for c in pool]
     assert ranked.index(middle.id) < ranked.index(low.id)
     room = len(top.guidance_text(details=True)) + len(
-        middle.guidance_text(reasoning=False, details=True)
+        middle.guidance_text(decision_guide=False, details=True)
     )
-    selection = Selector(store, max_chars=room, reasoning_units=None).select(pool, Context())
+    selection = Selector(store, max_chars=room, decision_guide_units=None).select(pool, Context())
     items = {s.unit.id: s for s in selection.items}
     assert middle.id in items and items[middle.id].condensed
     assert low.id not in items
 
 
 def test_condensed_text_is_recorded_as_what_the_agent_read(store):
-    _reasoned(store, "Pin the yaml version.", "yaml import fails", "Weigh pinning.")
-    second = _reasoned(store, "Check the yaml lock file.", "yaml import fails", "Weigh locking.")
+    _guided(store, "Pin the yaml version.", "yaml import fails", "Weigh pinning.")
+    second = _guided(store, "Check the yaml lock file.", "yaml import fails", "Weigh locking.")
     lib = ExperienceLibrary(store)
     guidance = lib.utilize("yaml import fails")
     event = store.get_usage(guidance.usage_id)

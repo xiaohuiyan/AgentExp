@@ -176,7 +176,7 @@ def test_read_learns_from_a_document(tmp_path, monkeypatch):
     lesson = {
         "text": "Read the declared dependencies before editing code.",
         "analysis": "A ModuleNotFoundError usually means a declared package is not installed.",
-        "reasoning": "Editing code cannot fix a missing package, so check declared dependencies first.",
+        "decision_guide": "Editing code cannot fix a missing package, so check declared dependencies first.",
         "when": "Tests fail with ModuleNotFoundError",
         "scope": "Python projects",
         "evidence_spans": [[0, 0]],
@@ -273,7 +273,7 @@ def test_read_directory_batch_cli(tmp_path, monkeypatch):
     lesson = {
         "text": "Check declared dependencies before editing code.",
         "analysis": "A ModuleNotFoundError usually means a declared package is not installed.",
-        "reasoning": "Editing code cannot fix a missing package, so inspect declared dependencies first.",
+        "decision_guide": "Editing code cannot fix a missing package, so inspect declared dependencies first.",
         "when": "A test fails with ModuleNotFoundError",
         "conditions": [{"kind": "task", "statement": "Python tests"}],
         "scope": "Python projects",

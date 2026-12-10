@@ -49,7 +49,7 @@ def infer_applied_units(
         elif isinstance(g, Precedent):
             directive = g.summary
         else:
-            directive = unit.guidance_text(reasoning=False)
+            directive = unit.guidance_text(decision_guide=False)
 
         words = set(content_words(directive))
         distinctive = words - task_words

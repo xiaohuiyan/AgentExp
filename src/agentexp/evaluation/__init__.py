@@ -4,6 +4,15 @@
 Experience quality is read three ways and reported side by side by ``assess`` (``quality.py``):
 the model's review, the structural diagnostics, and the audit against declared references."""
 
+from agentexp.evaluation.atomicity import (
+    ATOMICITY_RUBRIC,
+    AtomicityEvaluator,
+    AtomicityReview,
+    AtomicityRun,
+    detect_dangling_markers,
+    evaluate_atomicity_units,
+    summarize_atomicity,
+)
 from agentexp.evaluation.diagnostics import Finding, diagnose
 from agentexp.evaluation.downstream import (
     FIXED_REPOSITORY,
@@ -111,6 +120,13 @@ from agentexp.evaluation.unit_quality import (
 )
 
 __all__ = [
+    "ATOMICITY_RUBRIC",
+    "AtomicityEvaluator",
+    "AtomicityReview",
+    "AtomicityRun",
+    "detect_dangling_markers",
+    "evaluate_atomicity_units",
+    "summarize_atomicity",
     "COMPONENTS",
     "CRITERIA",
     "REVIEWABLE",

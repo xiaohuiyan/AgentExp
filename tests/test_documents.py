@@ -37,7 +37,7 @@ Rerun a failing test in isolation before concluding that it is flaky.
 LESSON = {
     "text": "On ModuleNotFoundError in tests, read the declared dependencies before editing code.",
     "analysis": "A ModuleNotFoundError usually means a declared package is not installed.",
-    "reasoning": "Editing code cannot fix a missing package, so inspect declared dependencies first.",
+    "decision_guide": "Check pyproject.toml first; if the package is listed there, install dependencies instead of editing code.",
     "when": "A Python test run fails with ModuleNotFoundError",
     "conditions": [{"kind": "task", "statement": "Python project with declared dependencies"}],
     "scope": "Python projects that declare dependencies in pyproject.toml",
@@ -48,7 +48,7 @@ PROCEDURE = {
     "name": "install_declared_dependencies",
     "steps": ["read pyproject.toml", "run pip install -e ."],
     "analysis": "Editable install restores all declared project dependencies in one step.",
-    "reasoning": "Installing declared dependencies together avoids missing transitive packages compared to ad-hoc installs.",
+    "decision_guide": "Use editable install when transitive packages are missing; rerun tests to verify.",
     "when": "Declared dependencies are missing from the environment",
     "conditions": [
         {"kind": "permission", "statement": "may install", "key": "permission:write_env"}
@@ -200,22 +200,38 @@ def test_former_cites_passages_and_quotes_them():
         assert "not yet observed" in unit.reliability.notes
 
 
-def test_items_carry_analysis_and_reasoning_and_are_deduplicated_by_directive():
-    reasoned = {
+def test_items_carry_analysis_and_optional_decision_guide_for_documents():
+    guided = {
         **LESSON,
         "analysis": "A ModuleNotFoundError usually means a declared package is not installed.",
-        "reasoning": "Editing code cannot fix a missing package, so check dependencies first.",
+        "decision_guide": "Check pyproject.toml first; if declared, install before editing code.",
     }
-    reworded = {**reasoned, "analysis": "The same problem, explained differently."}
-    llm = reader([reasoned, reworded], [{**PROCEDURE, "analysis": "Installs everything."}])
+    reworded = {**guided, "analysis": "The same problem, explained differently."}
+    single_path_proc = {**PROCEDURE, "analysis": "Installs everything.", "decision_guide": ""}
+    llm = reader([guided, reworded], [single_path_proc])
     trajectory = to_trajectory(read_text(ARTICLE))
     result = form(trajectory, [DocumentFormer(llm)], FormationContext())
     lesson, procedure = result.units
-    assert lesson.guidance.analysis == reasoned["analysis"]
-    assert "How to decide: Editing code" in lesson.guidance_text()
+    assert lesson.guidance.analysis == guided["analysis"]
+    assert lesson.guidance.decision_guide == guided["decision_guide"]
+    assert f"How to decide: {guided['decision_guide']}" in lesson.guidance_text()
     assert procedure.guidance.analysis == "Installs everything."
-    prompt = llm.calls[0].prompt
-    assert '"analysis"' in prompt and "one item per problem" in prompt
+    assert procedure.guidance.decision_guide == ""
+    assert "How to decide:" not in procedure.guidance_text()
+    system = llm.calls[0].system or ""
+    assert '"analysis"' in system and '"decision_guide"' in system
+    schema_json = system.split("JSON schema:")[1]
+    assert '"decision_guide":' in schema_json
+    assert '"reasoning":' not in schema_json
+
+    # Skills also use decision_guide in their schema and render it as "How to decide:".
+    skill_traj = to_trajectory(read_text(ARTICLE))
+    skill_traj.environment["document"]["kind"] = "skill"
+    skill_llm = reader([guided], [])
+    skill_res = form(skill_traj, [DocumentFormer(skill_llm)], FormationContext())
+    assert len(skill_res.units) == 1
+    assert skill_res.units[0].guidance.decision_guide == guided["decision_guide"]
+    assert "How to decide: Check pyproject.toml" in skill_res.units[0].guidance_text()
 
 
 def test_items_state_the_scope_of_their_evidence_and_reported_limitations():
@@ -238,8 +254,8 @@ def test_items_state_the_scope_of_their_evidence_and_reported_limitations():
         "Python projects that declare dependencies in pyproject.toml"
     )
     assert not scope.essential and scope.key is None and not scope.excludes
-    prompt = llm.calls[0].prompt
-    assert '"scope"' in prompt and "limitation" in prompt
+    system = llm.calls[0].system or ""
+    assert '"scope"' in system and "limitation" in system
     zh = form(trajectory, [DocumentFormer(reader([LESSON], []))], FormationContext()).units
     assert zh[0].conditions.items[-1].statement.startswith("任务场景接近证据来源：")
 
@@ -381,7 +397,7 @@ def test_units_carry_the_documents_publication_time():
     llm = reader()
     result = form(trajectory, [DocumentFormer(llm)], FormationContext())
     assert {u.source_time for u in result.units} == {"2023-09-14"}
-    assert 'Also give "published"' not in llm.calls[0].prompt  # known: the model is not asked
+    assert 'Also give "published"' not in (llm.calls[0].system or "")  # known: the model is not asked
 
 
 def test_a_date_stated_in_the_text_is_taken_only_if_written_there():
@@ -395,7 +411,7 @@ def test_a_date_stated_in_the_text_is_taken_only_if_written_there():
 
     llm = stating("2024-03-12")
     result = form(to_trajectory(read_text(dated)), [DocumentFormer(llm)], FormationContext())
-    assert 'Also give "published"' in llm.calls[0].prompt
+    assert 'Also give "published"' in (llm.calls[0].system or "")
     assert [u.source_time for u in result.units] == ["2024-03-12"]
     guessed = form(
         to_trajectory(read_text(ARTICLE)), [DocumentFormer(stating("2021"))], FormationContext()
@@ -462,7 +478,7 @@ def test_a_skill_has_no_publication_time():
     llm = reader()
     result = form(trajectory, [DocumentFormer(llm)], FormationContext())
     assert all(u.source_time is None for u in result.units)
-    assert 'Also give "published"' not in llm.calls[0].prompt
+    assert 'Also give "published"' not in (llm.calls[0].system or "")
 
 
 # --- the library ------------------------------------------------------------------------------
@@ -523,7 +539,7 @@ def test_learning_needs_a_model_and_a_bounded_document():
     with pytest.raises(ValueError, match="needs an LLM"):
         ExperienceLibrary.open(":memory:").learn_from_document(read_text(ARTICLE))
     lib = ExperienceLibrary.open(":memory:", llm=reader())
-    long = read_text("\n\n".join("word " * 200 for _ in range(400)), title="Huge")
+    long = read_text("\n\n".join("word " * 200 for _ in range(700)), title="Huge")
     with pytest.raises(DocumentError, match="model calls") as refused:
         lib.learn_from_document(long)
     needed = int(str(refused.value).split("needs ")[1].split()[0])
@@ -547,10 +563,12 @@ def test_each_candidate_is_reviewed_with_scores_and_feedback():
         assert "add when not to do it" in review.feedback
         stored = lib.get(unit.id)  # advisory: the unit is as formed
         assert stored.status == "candidate" and stored.version == unit.version
-    prompts = [c.prompt for c in llm.calls if c.prompt.startswith("You review")]
-    assert len(prompts) == 2
-    assert "Read the project's dependency list" in prompts[0]  # the cited passage
-    assert "evidential_support" in prompts[0] and "feedback" in prompts[0]
+    review_calls = [c for c in llm.calls if c.prompt.startswith("You review")]
+    assert len(review_calls) == 2
+    assert "Read the project's dependency list" in review_calls[0].prompt  # the cited passage
+    assert "evidential_support" in (review_calls[0].system or "") and "feedback" in (
+        review_calls[0].system or ""
+    )
 
 
 def test_rejected_candidates_are_not_reviewed():
@@ -756,3 +774,212 @@ def test_openai_compat_last_usage_is_thread_local():
         f2 = pool.submit(run, "B")
         assert f1.result() == 100
         assert f2.result() == 250
+
+
+def test_strip_back_matter_removes_references_and_appendix_but_keeps_limitations():
+    paper = (
+        "# Paper Title\n\n"
+        "## 1 Introduction\n\n"
+        + ("We study agent experience extraction in detail. " * 20)
+        + "\n\n## Limitations\n\nOur method assumes English papers.\n\n"
+        "## References\n\n[1] Doe et al., 2024.\n\n"
+        "## A Additional Prompts\n\nLong appendix content.\n"
+    )
+    cleaned = documents.strip_back_matter(paper)
+    assert "Limitations" in cleaned
+    assert "Our method assumes English papers." in cleaned
+    assert "References" not in cleaned
+    assert "Long appendix content." not in cleaned
+
+    # Skills keep their sections untouched even if a reference file heading matches.
+    skill_doc = documents.Document(title="s", text=paper, kind="skill")
+    assert any("Long appendix content" in s.observation for s in to_trajectory(skill_doc).steps)
+    # Regular paper strips backmatter by default, and keeps it when strip_backmatter=False.
+    paper_doc = read_text(paper)
+    assert not any("Long appendix content" in s.observation for s in to_trajectory(paper_doc).steps)
+    assert any(
+        "Long appendix content" in s.observation
+        for s in to_trajectory(paper_doc, strip_backmatter=False).steps
+    )
+
+
+def test_document_former_uses_identical_static_system_prompt_across_windows():
+    text = "# Long\n\n" + "\n\n".join(
+        f"## Section {i}\n\nParagraph {i}: " + ("actionable detail " * 80) for i in range(6)
+    )
+    llm = ScriptedLLM(lambda _p: json.dumps({"lessons": [], "procedures": []}))
+    traj = to_trajectory(read_text(text, published="2025"))
+    form(traj, [DocumentFormer(llm, window_chars=2000)], FormationContext())
+    assert len(llm.calls) >= 2
+    assert llm.calls[0].system is not None
+    assert all(call.system == llm.calls[0].system for call in llm.calls)
+    assert "<passages>" in llm.calls[0].prompt
+    assert "JSON schema" in llm.calls[0].system
+
+
+def test_deepseek_default_max_tokens_and_usage_details():
+    from types import SimpleNamespace
+
+    from agentexp.cost import meter
+    from agentexp.llm.base import complete
+    from agentexp.llm.deepseek import DeepSeekLLM
+
+    class FakeCompletions:
+        def create(self, **kwargs):
+            return SimpleNamespace(
+                choices=[SimpleNamespace(message=SimpleNamespace(content='{"ok": true}'))],
+                usage=SimpleNamespace(
+                    prompt_tokens=1000,
+                    completion_tokens=400,
+                    prompt_tokens_details=SimpleNamespace(cached_tokens=700),
+                    completion_tokens_details=SimpleNamespace(reasoning_tokens=320),
+                ),
+            )
+
+    client = SimpleNamespace(chat=SimpleNamespace(completions=FakeCompletions()))
+    llm = DeepSeekLLM(client=client)
+    assert llm.max_tokens == 16384
+    with meter() as metered:
+        complete(llm, "hello", system="sys")
+    assert metered.cost.input_tokens == 1000
+    assert metered.cost.cached_input_tokens == 700
+    assert metered.cost.output_tokens == 400
+    assert metered.cost.reasoning_tokens == 320
+
+
+def test_anchor_context_is_shared_across_windows_and_enforces_current_window_grounding():
+    from agentexp.formation.document import build_anchor_context
+
+    paper = (
+        "# Paper Title\n\n"
+        "## Abstract\n\nWe introduce FooMethod, an iterative refinement algorithm for agents.\n\n"
+        "## 1 Introduction\n\n" + ("Intro motivation sentence. " * 60) + "\n\n"
+        "## 2 Method\n\nFooMethod computes a calibration score before routing each query. "
+        + ("Method detail sentence. " * 60)
+        + "\n\n## 3 Experiments\n\n"
+        + ("Experiment ablation result showing +5.2 gain on benchmark X. " * 60)
+    )
+    traj = to_trajectory(read_text(paper, published="2025"))
+    anchor = build_anchor_context(traj)
+    assert "Outline:" in anchor
+    assert "Abstract" in anchor and "FooMethod" in anchor
+    assert "[0]" in anchor
+
+    # Multi-window run: later window cites both anchor [0] and current window span -> accepted;
+    # citing ONLY anchor [0] from a later window -> rejected as not grounded in current window.
+    wins = DocumentFormer(None, window_chars=2500).windows(traj)
+    assert len(wins) >= 2
+    calls = []
+
+    def respond(prompt: str) -> str:
+        calls.append(prompt)
+        if len(calls) < len(wins):
+            return json.dumps({"lessons": [], "procedures": []})
+        last_idx = len(traj.steps) - 1
+        return json.dumps(
+            {
+                "lessons": [
+                    {
+                        **LESSON,
+                        "text": "Apply FooMethod calibration before routing.",
+                        "evidence_spans": [[0, 0], [last_idx, last_idx]],
+                        "quote": "Experiment ablation result showing +5.2 gain",
+                    },
+                    {
+                        **LESSON,
+                        "text": "Pure abstract restatement from a later window.",
+                        "evidence_spans": [[0, 0]],
+                        "quote": "We introduce FooMethod",
+                    },
+                ],
+                "procedures": [],
+            }
+        )
+
+    llm = ScriptedLLM(respond)
+    res = form(traj, [DocumentFormer(llm, window_chars=2500)], FormationContext())
+    assert len(llm.calls) >= 2
+    assert "<document_context>" in llm.calls[0].prompt
+    assert "<document_context>" in llm.calls[1].prompt
+    # Same prefix before Passages across windows of the same paper (prefix-cacheable!)
+    p0_prefix = llm.calls[0].prompt.split("Passages ")[0]
+    p1_prefix = llm.calls[1].prompt.split("Passages ")[0]
+    assert p0_prefix == p1_prefix
+    assert len(res.units) == 1
+    assert any("current window" in reason for _, reason in res.rejected)
+
+
+def test_strip_boilerplate_keeps_related_work_and_limitations():
+    paper = (
+        "# Paper\n\n"
+        "## 1 Introduction\n\n" + ("Intro body text. " * 30) + "\n\n"
+        "## 2 Related Work\n\nPrior work studied X.\n\n"
+        "## Limitations\n\nFails on non-English text.\n\n"
+        "## Ethics Statement\n\nNo human subjects were involved.\n\n"
+        "## Acknowledgments\n\nFunded by Grant 123.\n\n"
+        "## References\n\n[1] Smith 2024.\n"
+    )
+    traj = to_trajectory(read_text(paper, published="2025"))
+    joined = "\n".join(s.observation for s in traj.steps)
+    assert "Prior work studied X." in joined
+    assert "Fails on non-English text." in joined
+    assert "No human subjects" not in joined
+    assert "Funded by Grant 123" not in joined
+    assert "Smith 2024" not in joined
+
+
+def test_document_conditions_omit_key_from_schema_and_fill_none():
+    trajectory = to_trajectory(read_text(ARTICLE, published="2025"))
+    # Even if the model still includes a stray "key" field, document conditions always get key=None.
+    stray = {
+        **LESSON,
+        "conditions": [
+            {
+                "kind": "environment",
+                "statement": "requires an offline index",
+                "essential": True,
+                "key": "environment:offline_index",
+                "excludes": False,
+            },
+            {
+                "kind": "task",
+                "statement": "fails on zero-overlap queries",
+                "essential": True,
+                "key": "fact:zero_overlap",
+                "excludes": True,
+            },
+        ],
+    }
+    llm = reader([stray], [PROCEDURE])
+    result = form(trajectory, [DocumentFormer(llm, language="en")], FormationContext())
+    assert not result.rejected and len(result.units) == 2
+    for unit in result.units:
+        assert all(c.key is None for c in unit.conditions.items)
+    system = llm.calls[0].system or ""
+    schema_json = system.split("JSON schema:")[1]
+    assert '"key":' not in schema_json
+    assert "prerequisites" in system
+
+    # Skills keep the keyed ConditionOut schema so tool/permission keys still pass through.
+    skill_traj = to_trajectory(read_text(ARTICLE))
+    skill_traj.environment["document"]["kind"] = "skill"
+    skill_llm = reader([], [PROCEDURE])
+    skill_res = form(skill_traj, [DocumentFormer(skill_llm, language="en")], FormationContext())
+    assert len(skill_res.units) == 1
+    assert skill_res.units[0].conditions.items[0].key == "permission:write_env"
+    assert '"key":{"anyOf"' in (skill_llm.calls[0].system or "")
+
+
+def test_pdf_line_joining_preserves_back_matter_heading_for_stripping():
+    raw_pdf_text = (
+        "1 Introduction\n"
+        + ("We study calibrated search decisions across benchmarks.\n" * 40)
+        + "7 Limitations\nOur method assumes access to output logits.\n"
+        "References\nDoe et al. 2024. Some cited paper.\n"
+        "Appendix A\nExtra hyperparameter tables.\n"
+    )
+    joined = documents._normalize(documents._join_pdf_lines(raw_pdf_text))
+    cleaned = documents.strip_back_matter(joined)
+    assert "Limitations" in cleaned and "output logits" in cleaned
+    assert "Some cited paper" not in cleaned
+    assert "Extra hyperparameter tables" not in cleaned

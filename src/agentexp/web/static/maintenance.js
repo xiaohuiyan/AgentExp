@@ -400,7 +400,7 @@ function renderRefine() {
     text: u.text || "",
     when: u.when || "",
     analysis: u.analysis || "",
-    reasoning: u.reasoning || "",
+    decision_guide: u.decision_guide || "",
     conditions: u.conditions || [],
     summary: "",
   };
@@ -412,7 +412,7 @@ function renderRefine() {
   const textInput = h("textarea", { rows: "4" }, draft.text || "");
   const whenInput = h("input", { value: draft.when || "" });
   const analysisInput = h("textarea", { rows: "2" }, draft.analysis || "");
-  const reasoningInput = h("textarea", { rows: "2" }, draft.reasoning || "");
+  const decisionGuideInput = h("textarea", { rows: "2" }, draft.decision_guide || "");
   const reasonInput = h("input", { value: draft.summary || "" });
 
   const proposeBtn = h("button", {
@@ -433,7 +433,7 @@ function renderRefine() {
       const res = await busy(saveBtn, () => api("/api/maintenance/refine/unit", {
         unit_id: u.id, library_id: maintLib("#rf-library"), mode: "apply",
         title: titleInput.value, text: textInput.value, when: whenInput.value,
-        analysis: analysisInput.value, reasoning: reasoningInput.value,
+        analysis: analysisInput.value, decision_guide: decisionGuideInput.value,
         conditions: draft.conditions, reason: reasonInput.value,
       }));
       if (!res) return;
@@ -456,7 +456,7 @@ function renderRefine() {
     h("label", { class: "field" }, h("span", {}, t("maint.refine.when")), whenInput),
     h("div", { class: "pair-grid" },
       h("label", { class: "field" }, h("span", {}, t("maint.refine.analysis")), analysisInput),
-      h("label", { class: "field" }, h("span", {}, t("maint.refine.reasoning")), reasoningInput)),
+      h("label", { class: "field" }, h("span", {}, t("maint.refine.decisionGuide")), decisionGuideInput)),
     h("label", { class: "field" }, h("span", {}, t("maint.refine.reason")), reasonInput),
     h("div", { class: "actions" }, saveBtn)));
 }
@@ -570,7 +570,7 @@ function renderMergeResult() {
   const textInput = h("textarea", { rows: "4" }, p.text || "");
   const whenInput = h("input", { value: p.when || "" });
   const analysisInput = h("textarea", { rows: "2" }, p.analysis || "");
-  const reasoningInput = h("textarea", { rows: "2" }, p.reasoning || "");
+  const decisionGuideInput = h("textarea", { rows: "2" }, p.decision_guide || "");
   const applyBtn = h("button", {
     class: "primary",
     onclick: async () => {
@@ -582,7 +582,7 @@ function renderMergeResult() {
         text: textInput.value,
         when: whenInput.value,
         analysis: analysisInput.value,
-        reasoning: reasoningInput.value,
+        decision_guide: decisionGuideInput.value,
         conditions: p.conditions || [],
         reason: p.summary || "",
       }));
@@ -603,7 +603,7 @@ function renderMergeResult() {
     h("label", { class: "field" }, h("span", {}, t("maint.refine.when")), whenInput),
     h("div", { class: "pair-grid" },
       h("label", { class: "field" }, h("span", {}, t("maint.refine.analysis")), analysisInput),
-      h("label", { class: "field" }, h("span", {}, t("maint.refine.reasoning")), reasoningInput)),
+      h("label", { class: "field" }, h("span", {}, t("maint.refine.decisionGuide")), decisionGuideInput)),
     h("div", { class: "actions" }, applyBtn)));
 }
 

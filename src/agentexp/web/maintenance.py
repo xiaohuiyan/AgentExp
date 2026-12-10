@@ -14,7 +14,7 @@ from difflib import SequenceMatcher
 from typing import Any, Literal
 
 import numpy as np
-from pydantic import BaseModel, Field
+from pydantic import AliasChoices, BaseModel, Field
 
 from agentexp.evaluation.diagnostics import diagnose
 from agentexp.evaluation.repo_quality import candidate_groups, evaluate_coherence
@@ -94,7 +94,9 @@ class RefineUnitIn(BaseModel):
     title: str | None = None
     text: str | None = None
     analysis: str | None = None
-    reasoning: str | None = None
+    decision_guide: str | None = Field(
+        default=None, validation_alias=AliasChoices("decision_guide", "reasoning")
+    )
     when: str | None = None
     conditions: list[dict[str, Any]] | None = None
     reason: str = ""
@@ -116,7 +118,9 @@ class MergeApplyIn(BaseModel):
     title: str = ""
     text: str = ""
     analysis: str = ""
-    reasoning: str = ""
+    decision_guide: str = Field(
+        default="", validation_alias=AliasChoices("decision_guide", "reasoning")
+    )
     when: str = ""
     conditions: list[dict[str, Any]] = Field(default_factory=list)
     reason: str = ""
@@ -170,7 +174,7 @@ class _ManualRefineOut(BaseModel):
     title: str = ""
     text: str
     analysis: str = ""
-    reasoning: str = ""
+    decision_guide: str = ""
     when: str
     conditions: list[ConditionOut] = Field(default_factory=list)
     summary: str = ""
@@ -180,7 +184,7 @@ class _LLMMergeOut(BaseModel):
     title: str = ""
     text: str
     analysis: str = ""
-    reasoning: str = ""
+    decision_guide: str = ""
     when: str
     conditions: list[ConditionOut] = Field(default_factory=list)
     summary: str = ""
@@ -193,7 +197,7 @@ Current unit:
 Title: {title}
 Guidance: {text}
 Analysis: {analysis}
-Reasoning: {reasoning}
+Decision guide: {decision_guide}
 Applies when: {when}
 Conditions: {conditions}
 Flags / Diagnostics: {flags}
@@ -205,7 +209,7 @@ Return JSON with:
 - "title": concise title
 - "text": the refined directive (actionable, without "Why"/"How to decide" prefixes)
 - "analysis": why this works or fails (keep or improve from original)
-- "reasoning": how to decide when applying (keep or improve from original)
+- "decision_guide": how to decide and verify when applying (keep or improve; "" if none)
 - "when": clear applicability statement
 - "conditions": list of {{"kind", "statement", "essential", "key", "excludes"}}
 - "summary": brief explanation of what was refined"""
@@ -222,7 +226,7 @@ Return JSON with:
 - "title": concise unified title
 - "text": the merged directive (actionable, concise)
 - "analysis": combined explanation of why (no repetition)
-- "reasoning": combined decision guidance (no repetition)
+- "decision_guide": combined execution decision criteria (signals, branches, checks; "" if none)
 - "when": unified applicability statement
 - "conditions": list of {{"kind", "statement", "essential", "key", "excludes"}}
 - "summary": brief note on how the units were combined"""
@@ -247,7 +251,9 @@ def _unit_brief(u: ExperienceUnit, review=None) -> dict[str, Any]:
         "origin": u.origin,
         "text": u.guidance_text(),
         "analysis": getattr(u.guidance, "analysis", "") if isinstance(u.guidance, Lesson) else "",
-        "reasoning": getattr(u.guidance, "reasoning", "") if isinstance(u.guidance, Lesson) else "",
+        "decision_guide": (
+            getattr(u.guidance, "decision_guide", "") if isinstance(u.guidance, Lesson) else ""
+        ),
         "when": u.conditions.when,
         "conditions": [c.model_dump() for c in u.conditions.items],
         "task_family": u.task_family,
@@ -844,9 +850,11 @@ def register_maintenance_routes(
                     raise HTTPException(422, "LLM refinement needs a configured model")
                 prompt = _MANUAL_REFINE_PROMPT.format(
                     title=u.title or "-",
-                    text=u.guidance_text(reasoning=False, details=True),
+                    text=u.guidance_text(decision_guide=False, details=True),
                     analysis=u.guidance.analysis if isinstance(u.guidance, Lesson) else "",
-                    reasoning=u.guidance.reasoning if isinstance(u.guidance, Lesson) else "",
+                    decision_guide=(
+                        u.guidance.decision_guide if isinstance(u.guidance, Lesson) else ""
+                    ),
                     when=u.conditions.when,
                     conditions="; ".join(c.describe() for c in u.conditions.items) or "-",
                     flags=", ".join(u.flags) or "-",
@@ -867,7 +875,7 @@ def register_maintenance_routes(
                             "title": out.title.strip() or u.title,
                             "text": out.text.strip(),
                             "analysis": out.analysis.strip(),
-                            "reasoning": out.reasoning.strip(),
+                            "decision_guide": out.decision_guide.strip(),
                             "when": out.when.strip() or u.conditions.when,
                             "conditions": [c.to_condition().model_dump() for c in out.conditions],
                             "summary": out.summary.strip(),
@@ -889,10 +897,10 @@ def register_maintenance_routes(
                             if body.analysis is not None
                             else guidance.analysis
                         ),
-                        "reasoning": (
-                            body.reasoning.strip()
-                            if body.reasoning is not None
-                            else guidance.reasoning
+                        "decision_guide": (
+                            body.decision_guide.strip()
+                            if body.decision_guide is not None
+                            else guidance.decision_guide
                         ),
                     }
                 )
@@ -900,7 +908,7 @@ def register_maintenance_routes(
                 guidance = Lesson(
                     text=new_text,
                     analysis=(body.analysis or "").strip(),
-                    reasoning=(body.reasoning or "").strip(),
+                    decision_guide=(body.decision_guide or "").strip(),
                 )
             title = (body.title or "").strip() or default_title(guidance)
             when = (body.when or "").strip() or u.conditions.when
@@ -979,7 +987,7 @@ def register_maintenance_routes(
                 f"[{u.id}] Title: {u.title or '-'}\n"
                 f"When: {u.conditions.when}\n"
                 f"Conditions: {'; '.join(c.describe() for c in u.conditions.items) or '-'}\n"
-                f"Guidance: {u.guidance_text(reasoning=True, details=True)}"
+                f"Guidance: {u.guidance_text(decision_guide=True, details=True)}"
                 for u in units
             )
             prompt = _LLM_MERGE_PROMPT.format(units=rendered) + f"\n\n{language_help(lib.language)}"
@@ -997,7 +1005,7 @@ def register_maintenance_routes(
                         "title": out.title.strip(),
                         "text": out.text.strip(),
                         "analysis": out.analysis.strip(),
-                        "reasoning": out.reasoning.strip(),
+                        "decision_guide": out.decision_guide.strip(),
                         "when": out.when.strip() or units[0].conditions.when,
                         "conditions": [c.to_condition().model_dump() for c in out.conditions],
                         "summary": out.summary.strip(),
@@ -1075,7 +1083,7 @@ def register_maintenance_routes(
             guidance = Lesson(
                 text=body.text.strip(),
                 analysis=body.analysis.strip(),
-                reasoning=body.reasoning.strip(),
+                decision_guide=body.decision_guide.strip(),
             )
             new_unit = ExperienceUnit(
                 title=body.title.strip() or default_title(guidance),
@@ -1344,7 +1352,10 @@ def register_maintenance_routes(
                             "title": u.get("title", ""),
                             "text": (u.get("guidance") or {}).get("text", ""),
                             "analysis": (u.get("guidance") or {}).get("analysis", ""),
-                            "reasoning": (u.get("guidance") or {}).get("reasoning", ""),
+                            "decision_guide": (
+                                (u.get("guidance") or {}).get("decision_guide", "")
+                                or (u.get("guidance") or {}).get("reasoning", "")
+                            ),
                             "when": (u.get("conditions") or {}).get("when", ""),
                             "conditions": (u.get("conditions") or {}).get("items", []),
                         }

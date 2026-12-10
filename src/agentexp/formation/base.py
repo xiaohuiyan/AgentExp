@@ -75,9 +75,9 @@ def language_help(language: str) -> str:
     if not language:
         return ""
     return (
-        f"Language: write all the experience you produce (titles, guidance text, analysis, "
-        f'reasoning, "when", condition statements, procedure names, descriptions, and steps) '
-        f"in {language_name(language)}, whatever language the source is in, including set "
+        f"Language: write all the experience you produce (titles, task phrases, guidance text, "
+        f'analysis, decision_guide, "when", condition statements, procedure names, descriptions, '
+        f"and steps) in {language_name(language)}, whatever language the source is in, including "
         "phrases these instructions give as examples (such as 'presumably because'). "
         "Keep as they are: code, commands, file paths, identifiers, error messages, JSON field "
         "names and fixed values, condition keys, quotes copied from the source, and any "
@@ -86,7 +86,7 @@ def language_help(language: str) -> str:
 
 CONDITION_KEY_HELP = (
     "Give a checkable condition a key: tool:<name>, permission:<name> "
-    "(for example permission:write_env or permission:network), fact:<name>, or "
+    "(for example permission:write_env or permission:network), fact:<name>, "
     "or executor:<model>. Mark a condition essential only if the guidance is "
     "wrong or unsafe without it. Where the evidence shows a situation in which the guidance "
     "should not be followed, state it as a condition with \"excludes\": true, naming the "
@@ -104,20 +104,21 @@ most twelve words (or about thirty Chinese characters), naming the problem or de
 than repeating the whole directive. Write it in the language of the item."""
 
 
-REASONING_HELP = f"""{TITLE_HELP}
-Besides the directive itself, every item MUST include both:
-- "analysis": the problem behind it, in two to four sentences: what goes wrong or what is at
-  stake, why (the cause or mechanism), and how it shows up, so an agent can recognize the same
-  problem in a task described differently. State it in general terms, not this case's values.
-- "reasoning": how to decide at the points where the choice matters, in two to four sentences:
-  the signals to check, the alternatives or pitfalls and why this choice is better, and the
-  trade-off. When the directive should not be followed at all is not reasoning: give it as a
-  condition with "excludes": true.
-Both fields are required and must rest on the evidence given here. Where the evidence implies a
-cause without stating it, say so ("presumably because ..."); do not invent facts, alternatives,
-or numbers it does not support. If the evidence cannot support both "analysis" and "reasoning",
-omit the item rather than leaving either field empty."""
-"""For LLM formers: both analysis (why) and decision reasoning (how to decide) are required."""
+DECISION_GUIDE_HELP = f"""{TITLE_HELP}
+Besides the directive itself, include:
+- "analysis" (required): 1-3 sentences grounded in the evidence: what goes wrong or what is at
+  stake, why (cause or mechanism), and how it shows up, so an agent can recognize the same
+  problem in a task described differently. State it in general terms, not this case's values;
+  mark inferred causes as tentative and never invent facts, alternatives, or numbers.
+- "decision_guide" (optional, "" if none): 1-2 concise sentences of execution-time criteria
+  grounded in the evidence: observable signals or checks to tell which case applies or verify
+  the outcome, if-then branch choices/trade-offs when alternatives exist, and concrete criteria
+  or thresholds (note if requiring calibration). Never repeat the directive or "analysis", and
+  never invent unsupported alternatives; leave "" for a single-path rule with no extra signals
+  or trade-offs. When the directive should not be followed at all is not a decision_guide: give
+  it as a condition with "excludes": true."""
+"""For LLM formers: analysis (why) is required; decision_guide (how to decide) is optional and
+grounded in the evidence."""
 
 
 def _one_span_as_list(value: Any) -> Any:
@@ -133,11 +134,11 @@ Spans = Annotated[list[StepSpan], BeforeValidator(_one_span_as_list)]
 
 
 class ReasonedOut(BaseModel):
-    """The title, analysis, and reasoning fields of an LLM former's output item."""
+    """The title, analysis, and decision_guide fields of an LLM former's output item."""
 
     title: str = ""
     analysis: str = ""
-    reasoning: str = ""
+    decision_guide: str = ""
 
 
 class ConditionOut(BaseModel):
@@ -158,7 +159,7 @@ def existing_help(existing: Sequence[ExperienceUnit]) -> str:
         return ""
     lines = ["Existing experience already retained in the library:"]
     for i, unit in enumerate(existing[:8], 1):
-        first = unit.guidance_text(reasoning=False).splitlines()[0]
+        first = unit.guidance_text(decision_guide=False).splitlines()[0]
         lines.append(f"- [R{i}] ({unit.form}) when {unit.conditions.when}: {clip(first, 200)}")
     lines.append(
         "Do not restate or paraphrase experience already listed above. Only propose an item if "

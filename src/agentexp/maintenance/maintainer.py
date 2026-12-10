@@ -85,7 +85,7 @@ class _RefineOut(BaseModel):
     revised_steps: list[str] | None = None
     revised_title: str | None = None
     revised_analysis: str | None = None
-    revised_reasoning: str | None = None
+    revised_decision_guide: str | None = None
     span: tuple[int, int] | None = None
 
 
@@ -104,8 +104,8 @@ stated; "unrelated" if the failure had another cause; "unclear" otherwise. If it
 prefer narrowing the conditions (a new "when" and added conditions) over rewriting the guidance;
 give revised_text (or revised_steps for a procedure whose steps were wrong) only if the guidance
 itself was wrong: the directive or description alone, without its "Why" or "How to decide" lines,
-plus revised_analysis and revised_reasoning where those no longer hold, and revised_title if the
-title no longer names what the unit says.
+plus revised_analysis and revised_decision_guide where those no longer hold, and revised_title
+if the title no longer names what the unit says.
 Give span: the [start, end] step numbers of the failed episode that show it."""
 
 
@@ -503,7 +503,7 @@ class Maintainer:
         unit: ExperienceUnit,
         prefetched_vectors: dict[str, np.ndarray] | None = None,
     ) -> ExperienceUnit | None:
-        text = unit.guidance_text(reasoning=False)
+        text = unit.guidance_text(decision_guide=False)
         if self.embedder is not None:
             full_text = unit.guidance_text()
             if prefetched_vectors is not None and full_text in prefetched_vectors:
@@ -524,7 +524,7 @@ class Maintainer:
                 other_vector = self._guidance_vector(other_id)
                 sim = float(vector @ other_vector) if other_vector is not None else 0.0
             else:
-                sim = lexical_similarity(text, other.guidance_text(reasoning=False))
+                sim = lexical_similarity(text, other.guidance_text(decision_guide=False))
             if sim >= self.policy.duplicate_threshold:
                 return other
         return None
@@ -543,7 +543,7 @@ class Maintainer:
         if ua is None or ub is None or ua.form != ub.form:
             return False
         sim = lexical_similarity(
-            ua.guidance_text(reasoning=False), ub.guidance_text(reasoning=False)
+            ua.guidance_text(decision_guide=False), ub.guidance_text(decision_guide=False)
         )
         return sim >= self.policy.duplicate_threshold
 
@@ -663,7 +663,7 @@ class Maintainer:
             "revised_steps": out.revised_steps,
             "revised_title": out.revised_title,
             "revised_analysis": out.revised_analysis,
-            "revised_reasoning": out.revised_reasoning,
+            "revised_decision_guide": out.revised_decision_guide,
             "evidence": EvidenceRef(
                 trajectory_id=trajectory.id, step_span=span, role="contradicts"
             ).model_dump(mode="json"),
@@ -1154,12 +1154,16 @@ def _refined(unit: ExperienceUnit, patch: dict[str, Any]) -> ExperienceUnit:
     items = list(unit.conditions.items) + [Condition(**c) for c in patch.get("add_conditions", [])]
     guidance = unit.guidance
     if patch.get("revised_text") and isinstance(guidance, Lesson):
-        # The analysis and reasoning are kept unless the revision replaces them too.
+        # The analysis and decision_guide are kept unless the revision replaces them too.
         guidance = guidance.model_copy(
             update={
                 "text": patch["revised_text"],
                 "analysis": patch.get("revised_analysis") or guidance.analysis,
-                "reasoning": patch.get("revised_reasoning") or guidance.reasoning,
+                "decision_guide": (
+                    patch.get("revised_decision_guide")
+                    or patch.get("revised_reasoning")
+                    or guidance.decision_guide
+                ),
             }
         )
     elif isinstance(guidance, Procedure) and (
@@ -1170,7 +1174,11 @@ def _refined(unit: ExperienceUnit, patch: dict[str, Any]) -> ExperienceUnit:
                 "steps": patch.get("revised_steps") or guidance.steps,
                 "description": patch.get("revised_text") or guidance.description,
                 "analysis": patch.get("revised_analysis") or guidance.analysis,
-                "reasoning": patch.get("revised_reasoning") or guidance.reasoning,
+                "decision_guide": (
+                    patch.get("revised_decision_guide")
+                    or patch.get("revised_reasoning")
+                    or guidance.decision_guide
+                ),
             }
         )
     title = unit.title

@@ -21,8 +21,33 @@ def _client(client: Any, base_url: str | None, api_key: str | None) -> Any:
     return openai.OpenAI(base_url=base_url, api_key=api_key)
 
 
+def _extract_usage_details(usage: Any) -> dict[str, int]:
+    """Read cache-hit and reasoning token counts across OpenAI-compatible providers."""
+    prompt_details = getattr(usage, "prompt_tokens_details", None)
+    completion_details = getattr(usage, "completion_tokens_details", None)
+    cached = (
+        (getattr(prompt_details, "cached_tokens", None) if prompt_details is not None else None)
+        or getattr(usage, "prompt_cache_hit_tokens", None)
+        or getattr(usage, "cache_read_input_tokens", None)
+        or getattr(usage, "cached_tokens", None)
+        or 0
+    )
+    reasoning = (
+        (
+            getattr(completion_details, "reasoning_tokens", None)
+            if completion_details is not None
+            else None
+        )
+        or getattr(usage, "completion_thinking_tokens", None)
+        or getattr(usage, "reasoning_tokens", None)
+        or 0
+    )
+    return {"cached_input_tokens": int(cached), "reasoning_tokens": int(reasoning)}
+
+
 class OpenAICompatLLM:
     last_usage = PerThreadUsage()
+    last_usage_details = PerThreadUsage()
     last_reasoning = PerThreadUsage()
 
     def __init__(
@@ -39,6 +64,7 @@ class OpenAICompatLLM:
         self.max_tokens = max_tokens
         self.name = f"openai-compat:{model}"
         self.last_usage = None
+        self.last_usage_details = None
         self.last_reasoning = None
 
     def complete(
@@ -55,6 +81,7 @@ class OpenAICompatLLM:
         usage = getattr(response, "usage", None)
         if usage is not None:
             self.last_usage = (usage.prompt_tokens or 0, usage.completion_tokens or 0)
+            self.last_usage_details = _extract_usage_details(usage)
         message = response.choices[0].message
         # DeepSeek, Qwen and GLM reasoning models return their reasoning apart from the answer.
         reasoning = getattr(message, "reasoning_content", None)

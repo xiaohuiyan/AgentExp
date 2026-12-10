@@ -64,6 +64,7 @@ def _record(**amounts: float) -> None:
 
 def record_llm_call(llm: Any, seconds: float) -> None:
     usage = getattr(llm, "last_usage", None)
+    details = getattr(llm, "last_usage_details", None) or {}
     if usage is None:
         _record(llm_calls=1, unmetered_calls=1, llm_seconds=seconds)
     else:
@@ -71,7 +72,9 @@ def record_llm_call(llm: Any, seconds: float) -> None:
         _record(
             llm_calls=1,
             input_tokens=int(input_tokens),
+            cached_input_tokens=int(details.get("cached_input_tokens", 0) or 0),
             output_tokens=int(output_tokens),
+            reasoning_tokens=int(details.get("reasoning_tokens", 0) or 0),
             llm_seconds=seconds,
         )
 
