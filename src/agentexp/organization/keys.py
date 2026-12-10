@@ -1,9 +1,9 @@
 """Index keys: the access points through which later requests find a unit.
 
 A unit filed only under the task it was learned in is missed by a new task that has the same
-problem under a different description, so each unit is keyed several ways: by its guidance,
-by its applicability conditions, by the tasks behind its evidence, and by the symptoms
-(error signatures) observable before the remedy is known.
+problem under a different description, so each unit is keyed several ways: by its target goal,
+by its guidance, by its applicability conditions, by the source tasks behind its evidence, and
+by the symptoms (error signatures) observable before the remedy is known.
 """
 
 from __future__ import annotations
@@ -52,9 +52,10 @@ def index_key_texts(store: GraphStore, unit: ExperienceUnit) -> list[tuple[KeyKi
     ]
     if isinstance(unit.guidance, Precedent):
         cited.insert(0, (unit.guidance.trajectory_id, unit.guidance.step_span))
+    goals: list[str] = []
+    if unit.goal and unit.goal.strip():
+        goals.append(unit.goal.strip())
     tasks: list[str] = []
-    if unit.task and unit.task.strip():
-        tasks.append(unit.task.strip())
     symptoms: list[str] = []
     for trajectory_id, span in cited:
         trajectory = store.get_trajectory(trajectory_id)
@@ -64,11 +65,11 @@ def index_key_texts(store: GraphStore, unit: ExperienceUnit) -> list[tuple[KeyKi
         if is_reading(trajectory):
             # A reading trajectory's task ("Read: <title>") is shared by everything learned
             # from the document, so it would file every unit under every mention of the title.
-            # The sections of the cited passages say what this unit is about.
+            # The sections of the cited passages anchor the high-signal goal scope instead.
             for index in range(start, min(end, len(trajectory.steps) - 1) + 1):
                 section = passage_section(trajectory, index)
-                if section and section not in tasks:
-                    tasks.append(section)
+                if section and section not in goals:
+                    goals.append(section)
             continue
         compact = compact_task_key(trajectory.task)
         if compact and compact not in tasks:
@@ -76,6 +77,8 @@ def index_key_texts(store: GraphStore, unit: ExperienceUnit) -> list[tuple[KeyKi
         for index, error in trajectory.errors():
             if start <= index <= end and error not in symptoms:
                 symptoms.append(error)
+    for g in goals:
+        texts.append(("goal", g))
     for t in tasks:
         texts.append(("task", t))
     for s in symptoms:

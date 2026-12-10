@@ -17,9 +17,10 @@ A unit filed only under the task it was learned in is missed by a new task with 
 problem under another description, so `index_keys(store, embedder, unit)` keys each unit
 several ways:
 
+- its target `goal` (plus cited passage sections when learned from a document);
 - its guidance text;
 - its applicability conditions;
-- the tasks behind its evidence (compacted via `compact_task_key` when a source prompt exceeds 240 characters or contains code fences);
+- the source tasks behind its evidence (compacted via `compact_task_key` when a source prompt exceeds 240 characters or contains code fences);
 - the symptoms (normalized error signatures) observable before the remedy is known.
 
 Without an embedder (`"bm25"`, a library's default) keys carry no vectors and are matched by BM25

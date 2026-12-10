@@ -12,7 +12,7 @@ maintenance.
 | Step | Module | What it does |
 |---|---|---|
 | Triggering | `triggers.py` | When to consult. `default_trigger()` is `AnyTrigger` of `TaskStartTrigger`, `ErrorTrigger`, `LoopTrigger`, `BeforeIrreversibleTrigger`, and `ManualTrigger`. |
-| Retrieval | `retrieval.py` | `Retriever` builds a candidate pool: field-routed BM25 (FTS5) over index keys (`symptom` boosted on error queries, `guidance`/`condition` prioritized over `task`), plus vector matching when an embedder is set, fused by reciprocal rank, then expanded along `fixed_by`, `requires`, `implemented_by`, `alternative_to`. A high rank reflects only the matcher. |
+| Retrieval | `retrieval.py` | `Retriever` builds a candidate pool: field-routed BM25 (FTS5) over index keys (`symptom` boosted on error queries, `goal`/`guidance`/`condition` prioritized over raw source `task`), plus vector matching when an embedder is set, fused by reciprocal rank, then expanded along `fixed_by`, `requires`, `implemented_by`, `alternative_to`. A high rank reflects only the matcher. |
 | Selection | `selection.py` | `Selector` checks applicability against `Context`, ranks, builds the set, and stops at the delivery budget. Optional `Judge` (`judge.py`) decides fit in one model call. |
 | Adaptation | `adaptation.py` | `Adapter`s turn the selected set into `SituatedGuidance`: `StrategySynthesis` (default with an LLM), `DirectUse` (default without an LLM), `ContextualGrounding`, `GuidanceSpecialization`, `ProceduralReconfiguration`, `FeedbackRevision` (`adapter_from_name` resolves built-ins by name). |
 | Usage | `usage.py` | Utility from usage events: `utility()` (success rate when applied) and `utility_gain()` (stratified by `(task_family, error_triggered)`, and restricted to retrieved/considered counterfactuals when `task_family` is unset). |
@@ -72,10 +72,11 @@ lib = ExperienceLibrary.open(
 ## Judge
 
 `Judge(llm, limit=..., max_chars=800)` reads the pooled candidates (with full decision
-guide preserved until after the judge chooses) against the request, keeps those whose
-conditions hold (possibly none), keeps the set free of contradictions, and restates each one.
+guide preserved until after the judge chooses) against the request, checks each candidate's
+target `goal` and conditions, keeps those whose goal aligns and conditions hold (possibly none),
+keeps the set free of contradictions, and restates each one.
 Each candidate shows its basis (`evidence_basis`); one paper's findings are kept only when the
-request is in that paper's setting, and restating never moves a unit to another subject. The
+request is in that paper's setting, and restating never moves a unit to another goal or subject. The
 web UI turns the judge on by default (`judge_selection`).
 A rewrite may only remove, bind to entities the request names, and reorder; an over-long
 rewrite is discarded, not truncated. A failed or malformed call supplies nothing.

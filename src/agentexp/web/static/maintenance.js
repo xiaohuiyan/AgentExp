@@ -397,6 +397,7 @@ function renderRefine() {
   editorEl.classList.remove("hidden");
   const draft = maintState.refineDraft || {
     title: u.title || "",
+    goal: u.goal || "",
     text: u.text || "",
     when: u.when || "",
     analysis: u.analysis || "",
@@ -409,6 +410,7 @@ function renderRefine() {
     maintState.refineFeedback || "");
   fbInput.addEventListener("input", () => { maintState.refineFeedback = fbInput.value; });
   const titleInput = h("input", { value: draft.title || "" });
+  const goalInput = h("input", { value: draft.goal || "" });
   const textInput = h("textarea", { rows: "4" }, draft.text || "");
   const whenInput = h("input", { value: draft.when || "" });
   const analysisInput = h("textarea", { rows: "2" }, draft.analysis || "");
@@ -432,7 +434,7 @@ function renderRefine() {
     onclick: async () => {
       const res = await busy(saveBtn, () => api("/api/maintenance/refine/unit", {
         unit_id: u.id, library_id: maintLib("#rf-library"), mode: "apply",
-        title: titleInput.value, text: textInput.value, when: whenInput.value,
+        title: titleInput.value, goal: goalInput.value, text: textInput.value, when: whenInput.value,
         analysis: analysisInput.value, decision_guide: decisionGuideInput.value,
         conditions: draft.conditions, reason: reasonInput.value,
       }));
@@ -452,6 +454,7 @@ function renderRefine() {
     h("div", { class: "actions", style: "margin-bottom:12px" }, proposeBtn),
     draft.summary ? h("p", { class: "muted" }, draft.summary) : "",
     h("label", { class: "field" }, h("span", {}, t("maint.refine.title")), titleInput),
+    h("label", { class: "field" }, h("span", {}, t("maint.refine.goal")), goalInput),
     h("label", { class: "field" }, h("span", {}, t("maint.refine.text")), textInput),
     h("label", { class: "field" }, h("span", {}, t("maint.refine.when")), whenInput),
     h("div", { class: "pair-grid" },
@@ -567,6 +570,7 @@ function renderMergeResult() {
   // LLM synthesis preview with editable fields
   const p = data.proposal;
   const titleInput = h("input", { value: p.title || "" });
+  const goalInput = h("input", { value: p.goal || "" });
   const textInput = h("textarea", { rows: "4" }, p.text || "");
   const whenInput = h("input", { value: p.when || "" });
   const analysisInput = h("textarea", { rows: "2" }, p.analysis || "");
@@ -579,6 +583,7 @@ function renderMergeResult() {
         library_id: maintLib("#mg-library"),
         mode: "llm",
         title: titleInput.value,
+        goal: goalInput.value,
         text: textInput.value,
         when: whenInput.value,
         analysis: analysisInput.value,
@@ -599,6 +604,7 @@ function renderMergeResult() {
   root.replaceChildren(h("div", { class: "card" },
     p.summary ? h("p", { class: "muted" }, p.summary) : "",
     h("label", { class: "field" }, h("span", {}, t("maint.refine.title")), titleInput),
+    h("label", { class: "field" }, h("span", {}, t("maint.refine.goal")), goalInput),
     h("label", { class: "field" }, h("span", {}, t("maint.refine.text")), textInput),
     h("label", { class: "field" }, h("span", {}, t("maint.refine.when")), whenInput),
     h("div", { class: "pair-grid" },
@@ -903,13 +909,25 @@ function renderMaintenance() {
 }
 
 function initMaintenance() {
+  const onMaintLibChange = (selectId, containers, fn) => {
+    const sel = $(selectId);
+    sel?.addEventListener("change", () => {
+      const els = containers.map((s) => $(s)).filter(Boolean);
+      if (typeof withLibraryLoading === "function") {
+        withLibraryLoading(sel.value, { select: sel, containers: els }, fn);
+      } else {
+        fn();
+      }
+    });
+  };
+
   $("#dd-scan").addEventListener("click", scanDedup);
-  $("#dd-library")?.addEventListener("change", () => { maintState.dedup = null; maintState.dedupPicked.clear(); scanDedup(); });
+  onMaintLibChange("#dd-library", ["#dd-result"], () => { maintState.dedup = null; maintState.dedupPicked.clear(); return scanDedup(); });
   $("#cf-scan").addEventListener("click", scanConflicts);
-  $("#cf-library")?.addEventListener("change", () => { maintState.conflicts = null; scanConflicts(); });
+  onMaintLibChange("#cf-library", ["#cf-result"], () => { maintState.conflicts = null; return scanConflicts(); });
 
   document.querySelectorAll("#rf-mode button").forEach((b) => b.addEventListener("click", () => setRefineMode(b.dataset.mode)));
-  $("#rf-library")?.addEventListener("change", () => { maintState.refineSelected = null; maintState.refineDraft = null; loadRefineCandidates(); });
+  onMaintLibChange("#rf-library", ["#rf-list"], () => { maintState.refineSelected = null; maintState.refineDraft = null; return loadRefineCandidates(); });
   $("#rf-project").addEventListener("change", loadRefineCandidates);
   $("#rf-q").addEventListener("input", debounce(renderRefine, 200));
   $("#rf-refresh").addEventListener("click", loadRefineCandidates);
@@ -917,7 +935,7 @@ function initMaintenance() {
   $("#rf-auto-apply").addEventListener("click", (e) => runRefineAuto(false, e.currentTarget));
 
   document.querySelectorAll("#mg-mode button").forEach((b) => b.addEventListener("click", () => setMergeMode(b.dataset.mode)));
-  $("#mg-library")?.addEventListener("change", () => { maintState.mergePicked.clear(); maintState.mergePreview = null; renderMergeResult(); loadMergeUnits(); });
+  onMaintLibChange("#mg-library", ["#mg-list", "#mg-result"], () => { maintState.mergePicked.clear(); maintState.mergePreview = null; renderMergeResult(); return loadMergeUnits(); });
   $("#mg-project").addEventListener("change", loadMergeUnits);
   $("#mg-q").addEventListener("input", debounce(loadMergeUnits, 250));
   $("#mg-refresh").addEventListener("click", loadMergeUnits);
@@ -925,9 +943,9 @@ function initMaintenance() {
   $("#mg-preview").addEventListener("click", previewMerge);
 
   $("#rtm-scan").addEventListener("click", scanRetire);
-  $("#rtm-library")?.addEventListener("change", () => { maintState.retireData = null; maintState.retirePicked.clear(); scanRetire(); });
+  onMaintLibChange("#rtm-library", ["#rtm-result"], () => { maintState.retireData = null; maintState.retirePicked.clear(); return scanRetire(); });
 
-  $("#ds-library")?.addEventListener("change", () => { maintState.distillPicked.clear(); maintState.distillProposal = null; loadDistillRegions(); });
+  onMaintLibChange("#ds-library", ["#ds-candidates", "#ds-list"], () => { maintState.distillPicked.clear(); maintState.distillProposal = null; return loadDistillRegions(); });
   $("#ds-project").addEventListener("change", loadDistillRegions);
   $("#ds-refresh").addEventListener("click", loadDistillRegions);
   $("#ds-clear").addEventListener("click", () => { maintState.distillPicked.clear(); renderDistill(); });

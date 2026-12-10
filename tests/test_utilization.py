@@ -1126,3 +1126,43 @@ def test_maintenance_asks_how_an_admitted_unit_relates_to_others(store, repair_t
     lib.maintain([new], sweep=False)
     [relation] = store.relations(new.id, types=["requires"])
     assert relation.dst == old.id and relation.check == "llm_judged"
+
+
+def test_goal_keys_outrank_noisy_source_task_keys_and_reach_the_judge(store):
+    from agentexp.model import EvidenceRef, Step, Trajectory
+
+    noisy_traj = Trajectory(
+        task="Reduce first-token latency in streaming inference while refactoring billing handler",
+        steps=[Step(action="edit", observation="ok")],
+        outcome="success",
+    )
+    store.put_trajectory(noisy_traj)
+    # Distractor only mentions latency inside its raw source trajectory task prompt ("task" key).
+    distractor = admit(
+        store,
+        ExperienceUnit(
+            goal="Refactor billing webhook handler",
+            guidance=Lesson(text="Split webhook signature verification into middleware."),
+            conditions=Conditions(when="refactoring billing routes"),
+            evidence=[EvidenceRef(trajectory_id=noisy_traj.id, step_span=(0, 0))],
+        ),
+    )
+    # Target unit governs the actual goal directly ("goal" key).
+    target = admit(
+        store,
+        ExperienceUnit(
+            goal="Reduce first-token latency in streaming inference",
+            guidance=Lesson(text="Enable prefix KV-cache reuse across shared system prompts."),
+            conditions=Conditions(when="serving multi-turn requests"),
+        ),
+    )
+    query = Query(task="Reduce first-token latency in streaming inference")
+    ranked = Retriever(store, EMBEDDER).retrieve(query)
+    ids = [c.unit.id for c in ranked]
+    assert ids.index(target.id) < ids.index(distractor.id)
+
+    llm = ScriptedLLM([_reply({"ref": "E1", "guidance": "Reuse prefix KV cache."})])
+    judge = Judge(llm, limit=1)
+    selected = Selector(store, judge=judge, max_units=4).select(ranked, Context(), query)
+    assert [s.unit.id for s in selected.items] == [target.id]
+    assert "Goal: Reduce first-token latency in streaming inference" in llm.calls[0].prompt

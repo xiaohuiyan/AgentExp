@@ -26,13 +26,13 @@ from agentexp.model import (
     UsageEvent,
 )
 
-KeyKind = Literal["task", "condition", "symptom", "guidance", "tag"]
+KeyKind = Literal["goal", "task", "condition", "symptom", "guidance", "tag"]
 Direction = Literal["out", "in", "both"]
 
 
 class IndexKey(BaseModel):
-    """An access point for a unit: a task description, an applicability condition, an observable
-    symptom such as an error signature, or the guidance text itself."""
+    """An access point for a unit: its target goal, a source task description, an applicability
+    condition, an observable symptom such as an error signature, or the guidance text itself."""
 
     kind: KeyKind
     text: str

@@ -174,6 +174,7 @@ def test_read_learns_from_a_document(tmp_path, monkeypatch):
 
     assert runner.invoke(app, ["read", "x.md", "--db", str(tmp_path / "x.db")]).exit_code != 0
     lesson = {
+        "goal": "Diagnose missing test dependencies",
         "text": "Read the declared dependencies before editing code.",
         "analysis": "A ModuleNotFoundError usually means a declared package is not installed.",
         "decision_guide": "Editing code cannot fix a missing package, so check declared dependencies first.",
@@ -271,6 +272,7 @@ def test_read_directory_batch_cli(tmp_path, monkeypatch):
     from agentexp.llm.base import ScriptedLLM
 
     lesson = {
+        "goal": "Diagnose missing test dependencies",
         "text": "Check declared dependencies before editing code.",
         "analysis": "A ModuleNotFoundError usually means a declared package is not installed.",
         "decision_guide": "Editing code cannot fix a missing package, so inspect declared dependencies first.",

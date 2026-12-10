@@ -139,10 +139,10 @@ class _DocConditionOut(BaseModel):
 
 
 class _LessonOut(BaseModel):
-    """Lesson schema ordered so ``title`` and ``task`` anchor ``text`` autoregressively."""
+    """Lesson schema ordered so ``title`` and ``goal`` anchor ``text`` autoregressively."""
 
     title: str = ""
-    task: str = ""
+    goal: str = ""
     text: str
     analysis: str = ""
     decision_guide: str = ""
@@ -156,10 +156,10 @@ class _LessonOut(BaseModel):
 
 
 class _ProcedureOut(BaseModel):
-    """Procedure schema ordered so ``title`` and ``task`` anchor ``steps`` autoregressively."""
+    """Procedure schema ordered so ``title`` and ``goal`` anchor ``steps`` autoregressively."""
 
     title: str = ""
-    task: str = ""
+    goal: str = ""
     name: str
     description: str = ""
     steps: list[str]
@@ -199,9 +199,9 @@ class _SkillReadOut(BaseModel):
 
 _DOC_ANALYSIS_BLOCK = """- "title": concise, self-contained problem/decision title (<=12 words /
   ~30 Chinese chars; no undefined symbols or "this method").
-- "task": concise functional task phrase this item governs (<=10 words / ~20 Chinese chars, e.g.
-  "程序变体差分测试用例生成", "联邦微调 LoRA 参数聚合"), written BEFORE "text"/"steps" to anchor
-  its context.
+- "goal": concise functional objective or decision intent this item serves, matched to its
+  granularity (<=12 words / ~25 Chinese chars, e.g. "程序变体差分测试用例生成"), written BEFORE
+  "text"/"steps" to anchor context; do NOT repeat it verbatim in "when".
 - "analysis": 1-3 sentences grounded strictly in "evidence_spans": what goes wrong or is at
   stake, why, and the empirical result/comparison shown. Name compared approaches functionally
   using only facts in "evidence_spans"; never write "in the table", "in the figure", "this
@@ -251,7 +251,7 @@ split one problem across items or emit it as both a lesson and a procedure):
   always describe the task and mechanism in plain functional terms.
 - procedures: an ordered, self-contained workflow in "steps" with preconditions and termination
   when stated.
-- Self-containment rule for ALL fields ("title", "task", "text", "steps", "analysis",
+- Self-containment rule for ALL fields ("title", "goal", "text", "steps", "analysis",
   "decision_guide", "when", "conditions"): replace or define inline every paper-coined
   acronym/metric (e.g., IMR, JFR, PUT, DPP, T1/T2/T3) and every parameter/math symbol (e.g.,
   write "number of program variants k" / "程序变体数量 k", never bare "k" or "h"). Standard
@@ -261,8 +261,8 @@ split one problem across items or emit it as both a lesson and a procedure):
 
 For each item provide:
 {analysis_block}
-- "when": the concrete, self-contained task and decision situation where an agent should consult
-  this item (no "this method" or undefined acronyms/symbols).
+- "when": the concrete, self-contained trigger situation and precondition boundary where an agent
+  should consult this item (do not merely repeat "goal"; no "this method" or undefined symbols).
 - "scope": concise setting supported by "evidence_spans" (models, tasks/datasets, data
   conditions, compared baselines; omit incidental hyperparameters), or the authors' stated
   setting if non-empirical.
@@ -483,6 +483,7 @@ class DocumentFormer:
             application = "procedure_reuse"
         return ExperienceUnit(
             title=item.title,
+            goal=item.goal.strip(),
             guidance=guidance,
             conditions=Conditions(
                 when=item.when,
@@ -506,7 +507,6 @@ class DocumentFormer:
             source=f"{kind}:{title}",
             formed_by=self.name,
             task_family=trajectory.task_family,
-            task=item.task.strip() or None,
             tags=["document", "skill"] if kind == "skill" else ["document"],
         )
 

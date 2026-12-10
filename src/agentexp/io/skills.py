@@ -67,11 +67,23 @@ class SkillBundle:
         return sorted(p for p in self.files if p != SKILL_FILE)
 
 
+_SENTENCE_SPLIT = re.compile(r"[。！？；]|[.!?;](?=\s|$)")
+
+
+def _skill_goal(name: str, description: str) -> str:
+    if description:
+        first = _SENTENCE_SPLIT.split(description.strip().splitlines()[0], maxsplit=1)[0].strip()
+        if first:
+            return first[:120]
+    return f"Apply the {name.replace('_', ' ')} workflow"
+
+
 def skill_unit(bundle: SkillBundle) -> ExperienceUnit:
     """The whole skill as one authored procedure."""
     description, body = bundle.description, bundle.body
     steps = [m.group(1) for line in body.splitlines() if (m := _STEP.match(line))]
     return ExperienceUnit(
+        goal=_skill_goal(bundle.name, description),
         guidance=Procedure(name=bundle.name, description=description, steps=steps, body=body),
         conditions=Conditions(when=description or f"Tasks that call for the {bundle.name} skill"),
         origin="human_authored",

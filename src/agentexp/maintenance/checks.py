@@ -29,12 +29,20 @@ Runner = Callable[[str, SituatedGuidance | None], Trajectory]
 
 
 def support_problems(store: GraphStore, unit: ExperienceUnit) -> list[str]:
-    """Formation checks against the trajectories in the store."""
+    """Formation checks against the trajectories in the store. Legacy stored units, pack
+    imports, and hand-constructed units without ``formed_by`` are allowed an empty ``goal``."""
     ids = {e.trajectory_id for e in unit.evidence}
     if isinstance(unit.guidance, Precedent):
         ids.add(unit.guidance.trajectory_id)
     known = {i: t for i in ids if (t := store.get_trajectory(i)) is not None}
-    return check_candidate(unit.model_copy(update={"status": "candidate"}), known)
+    require_goal = bool(
+        unit.status == "candidate"
+        and unit.formed_by
+        and not (unit.source or "").startswith("pack:")
+    )
+    return check_candidate(
+        unit.model_copy(update={"status": "candidate"}), known, require_goal=require_goal
+    )
 
 
 class _Verdict(BaseModel):
@@ -54,10 +62,11 @@ def judge_support(
         trajectory = store.get_trajectory(ref.trajectory_id)
         if trajectory is not None:
             segments.append(f"({ref.role})\n{trajectory.render(ref.step_span)}")
+    goal_line = f"Goal: {unit.goal}\n" if unit.goal else ""
     prompt = (
-        "Do these trajectory segments support the guidance under its stated conditions? "
+        "Do these trajectory segments support the guidance under its stated goal and conditions? "
         "Judge support only, not whether following it would help.\n\n"
-        f"Guidance: {unit.guidance_text()}\nApplies when: {unit.conditions.when}\n\n"
+        f"{goal_line}Guidance: {unit.guidance_text()}\nApplies when: {unit.conditions.when}\n\n"
         + "\n\n".join(segments)
     )
     try:

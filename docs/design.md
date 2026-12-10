@@ -17,12 +17,15 @@ grounding in trajectories, retention beyond the source episode, and behavioral r
 Correctness and benefit are *not* requirements; they are properties that the library checks
 and records.
 
-An **experience unit** is described along four dimensions, `E_i = <g_i, c_i, e_i, r_i>`:
+An **experience unit** is described along five dimensions, `E_i = <o_i, g_i, c_i, e_i, r_i>`
+(extending the survey's `<g, c, e, r>` by separating the unit's target objective `o` from its
+applicability constraints `c`):
 
 | Dimension | Field | Meaning |
-|---|---|---|
+|---|---|---|---|
+| target goal `o` | `goal` | Functional objective or decision intent the unit serves, matched to its `granularity`. |
 | guidance `g` | `guidance` | What the unit tells the agent to do, avoid, check, or consult. |
-| applicability conditions `c` | `conditions` | Task, environment, tool, permission, and executor assumptions under which it applies. |
+| applicability conditions `c` | `conditions` | Runtime trigger state, environment, tool, permission, and executor assumptions under which it applies (and exclusions). |
 | execution evidence `e` | `evidence` | Pointers to the trajectory segments that support it, and to counterexamples. |
 | reliability evaluation `r` | `reliability` | How strong that support is and how uncertain it remains. |
 
@@ -114,8 +117,9 @@ These follow from the survey's responsibility boundaries. Tests enforce them.
 4. **Grounding is checked at formation.** Every evidence reference must point to a step span
    that exists in the cited trajectory. Content produced by rewriting is marked `derived=True`;
    it is not itself an observed result.
-5. **Conditions are required.** A candidate without applicability conditions is rejected by the
-   formation check; over-generalization is the most common formation error.
+5. **Target goal and conditions are required.** A newly formed candidate without a target
+   `goal` or without applicability `conditions` is rejected by the formation check; headless or
+   over-generalized guidance is the most common formation error.
 6. **Every update is versioned.** Maintenance writes an append-only history record with the
    operation, the check level that justified it, and the previous version, so any update can be
    rolled back. The one exception is an explicit `purge` of a retired or rejected unit
@@ -155,6 +159,7 @@ can be compared with the attempt it followed. A label found wrong later is corre
 ExperienceUnit
   id, form = trajectory | semantic | procedural
   title            what the unit is about, as a web page's title
+  goal     (o)     functional objective or decision intent it serves, matched to granularity
   types ⊆ {success, failure, comparative, corrective}
   granularity = task | subtask | step
   guidance  (g): Precedent(trajectory_id, step_span, summary)
@@ -174,6 +179,7 @@ ExperienceUnit
                    skills:<dir> | pack:<file> | doc:<title> | skill:<name>
   source_time?     when its source document was published: YYYY | YYYY-MM | YYYY-MM-DD;
                    none when not stated (section 1); provenance, not part of content_hash
+  domain?          controlled two-level subject domain ("<L1> / <L2>") when learned by reading
   lineage          ids of the units it absorbed or was merged from
   producers        executor models whose trajectories it was formed from
   mechanism_id?    the learning mechanism it was formed under (section 13); none if imported
@@ -212,13 +218,15 @@ verdicts, what was learned) so it can be judged and learned from after a reload.
 
 ## 4. Organization: one typed property graph
 
-Node kinds: `experience` and `trajectory`. Access points — task descriptions, condition
-descriptions, observed symptoms (error signatures), and guidance text — are *index keys*
-attached to a unit; they play the role of the survey's access-point layer without being
-separate nodes. A unit learned from a document is keyed by the sections of the passages it
-cites, not by the reading trajectory's task (`Read: <title>`): that task is shared by
-everything learned from the document and would file every unit under any mention of its title.
-Two parts of a unit are delivered but not keyed: its decision guide (`decision_guide`), whose general words
+Node kinds: `experience` and `trajectory`. Access points — target `goal` phrases, source task
+descriptions, condition descriptions, observed symptoms (error signatures), and guidance text —
+are *index keys* attached to a unit; they play the role of the survey's access-point layer
+without being separate nodes. Abstracted target goals (and cited passage sections for a unit
+learned from a document) enter high-weight `goal` keys, whereas raw source trajectory prompts
+enter lower-weight `task` keys so surface prompt wording does not crowd out substantive goal and
+condition matches. A unit learned from a document is never keyed by the reading trajectory's
+task (`Read: <title>`): that task is shared by everything learned from the document and would
+file every unit under any mention of its title. Two parts of a unit are delivered but not keyed: its decision guide (`decision_guide`), whose general words
 (alternatives, trade-off) would match unrelated requests, and its exclusion conditions, which
 name exactly the requests the unit should not reach. Source task prompts longer than 240
 characters (or containing fenced code blocks) are compacted to their opening paragraph for the
@@ -317,7 +325,11 @@ span the lesson cites lies within a span the procedure was drawn from. A lesson 
 run (contrastive, generalizing) is not linked, nor are units learned from a document, which
 name each problem once, as a lesson or as a procedure.
 
-Every unit has a `title`: a few words naming its problem or decision, for people scanning a
+Every unit also carries a concise functional `goal` (what objective or decision intent it
+serves, matched to its `granularity`), asked of LLM formers right after `title` to anchor the
+directive autoregressively, derived from the source task or repair action by rule formers, and
+distilled from front-matter descriptions for imported skills. Every unit has a `title`: a few
+words naming its problem or decision, for people scanning a
 library. LLM-backed formers ask for one, `exp_propose` accepts one, and a unit given none (rule
 formers, imports, units stored before titles) takes `default_title`: a procedure's name, or the
 first sentence of a lesson or precedent summary, clipped. It labels the unit and is no part of
@@ -405,8 +417,9 @@ The four runtime questions of the survey are four steps:
 2. **Selection** — retrieval builds a candidate pool from a `Query` (task, subgoal, observed
    symptoms, available tools and permissions, executor) by field-routed hybrid lexical and
    vector search over index keys (`SYMPTOM_KEY_WEIGHTS` boosting `symptom` keys on observed
-   errors, `FOCUS_KEY_WEIGHTS` and `TASK_KEY_WEIGHTS` prioritizing `guidance` and `condition`
-   over raw `task` keys), then expands along typed relations under a *search* budget. The task is
+   errors, `FOCUS_KEY_WEIGHTS` and `TASK_KEY_WEIGHTS` prioritizing `goal`, `guidance`, and
+   `condition` keys over raw source `task` keys), then expands along typed relations under a
+   *search* budget. The task is
    shared by every consultation of an episode, so when the query has a focus (subgoal,
    symptoms, or the action the agent is about to take, `next_action`, so a pitfall is found by
    what the agent is about to do) the focus decides and the task counts at `context_weight`
@@ -479,13 +492,14 @@ The four runtime questions of the survey are four steps:
    Matching says what a request is about, not whether a unit holds for it, and most
    conditions are prose that `Context` cannot settle. An optional `Judge` therefore reads the
    pool (sized by `max_units`, with full decision guide preserved until after the judge
-   chooses) against the request in one model call: it keeps only the
-   units whose conditions hold, possibly none, up to its own `limit`, skips a unit whose
+   chooses) against the request in one model call: it checks each unit's target `goal` and
+   `conditions`, keeping only units whose objective aligns and whose conditions hold, possibly
+   none, up to its own `limit`, skips a unit whose
    basis is one paper's findings unless the request is in that paper's setting, keeps the chosen set
    free of contradictions, and restates each kept unit for the request (up to `max_chars`, 800
-   by default; see adaptation). Binding fills a reference and never changes what a unit is
-   about: a finding about another subject (a toxicity classifier's transfer restated as
-   instruction tuning's) is a unit that does not hold, to be skipped, not restated. A
+   by default; see adaptation). Binding fills a reference and never changes a unit's `goal` or
+   what it is about: a finding about another goal or subject (a toxicity classifier's transfer
+   restated as instruction tuning's) is a unit that does not hold, to be skipped, not restated. A
    kept unit brings its `requires` dependencies as stored. **A failed judge supplies
    nothing**: unjudged guidance is the copy-paste reuse the judge exists to prevent.
 3. **Adaptation** — `Adapter.adapt(selection, query, context) -> SituatedGuidance`. Built-ins:

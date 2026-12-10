@@ -49,8 +49,8 @@ class GuidanceItem(BaseModel):
     display. It is not rendered to the agent: ``basis`` is."""
     domain: str | None = None
     """Controlled two-level subject domain when known."""
-    task: str | None = None
-    """Concise functional task phrase this item governs when known."""
+    goal: str = ""
+    """Concise functional goal or decision intent this item serves when known."""
     basis: str | None = None
     """What the guidance rests on when that limits how far it carries (``evidence_basis``)."""
     library_id: str | None = None
@@ -153,7 +153,7 @@ class SituatedGuidance(BaseModel):
                     "semantic": "lesson",
                     "procedural": "procedure",
                 }
-                scope_parts = [p for p in (item.domain, item.task) if p]
+                scope_parts = [p for p in (item.domain, item.goal) if p]
                 scope_tag = f" [{' · '.join(scope_parts)}]" if scope_parts else ""
                 lines.append(
                     f"[{n}] {label[item.form]}{scope_tag} (reliability {item.reliability:.2f})"
@@ -230,7 +230,7 @@ def _item(selected: Selected) -> GuidanceItem:
         condensed=selected.condensed,
         origin_title=_document_title(unit),
         domain=unit.domain,
-        task=unit.task,
+        goal=unit.goal,
         basis=evidence_basis(unit),
         library_id=selected.library_id,
         library_name=selected.library_name,
@@ -293,7 +293,9 @@ class _LLMAdapter:
         if not extra and all(i.judged and i.adapted for i in base.items):
             return base
         listing = "\n\n".join(
-            f"unit_id: {i.unit_id}\nform: {i.form}\napplies when: {i.when}\nguidance:\n{i.text}"
+            f"unit_id: {i.unit_id}\nform: {i.form}\n"
+            + (f"goal: {i.goal}\n" if i.goal else "")
+            + f"applies when: {i.when}\nguidance:\n{i.text}"
             for i in base.items
         )
         tools = context.tools if context.tools is not None else "unknown"
@@ -405,9 +407,10 @@ _STRATEGY_RULES = (
     "tactical steps, decision branches, and fallback contingencies needed to adapt on the fly, "
     "including bridging gaps between stored experience and what is happening now.\n"
     "Rules:\n"
-    "1. Applicability filter: check each item's `Applies when` condition against the current "
-    "task first. Ignore any item (`E1`, `E2`, ...) whose domain, task type, or precondition "
-    "does not hold here—never force-fit unrelated items into steps or contingencies.\n"
+    "1. Applicability filter: check each item's `Goal` and `Applies when` condition against the "
+    "current task first. Ignore any item (`E1`, `E2`, ...) whose domain, target goal, or "
+    "precondition does not hold here—never force-fit unrelated items into steps or "
+    "contingencies.\n"
     "2. Breadth and anti-narrowing: when the task asks for open-ended design, troubleshooting, "
     "or methodological advice, build a complete end-to-end framework via `context` (covering "
     "upstream input/retrieval quality control such as source authority, freshness, and "
@@ -502,10 +505,10 @@ class StrategySynthesis:
         env = ", ".join(f"{k}={v}" for k, v in context.environment.items()) or "-"
         entries: list[str] = []
         for n, item in enumerate(base.items, 1):
-            parts = [
-                f"[E{n}] {item.form} (reliability {item.reliability:.2f})",
-                f"Applies when: {item.when}",
-            ]
+            parts = [f"[E{n}] {item.form} (reliability {item.reliability:.2f})"]
+            if item.goal:
+                parts.append(f"Goal: {item.goal}")
+            parts.append(f"Applies when: {item.when}")
             if item.basis:
                 parts.append(f"Basis: {item.basis}")
             if item.open_checks:

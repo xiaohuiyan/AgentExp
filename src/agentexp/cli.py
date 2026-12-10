@@ -400,6 +400,15 @@ def assess(
     aces: Annotated[
         bool, typer.Option("--aces", help="Add the ACES rubric to actionability (with --judge).")
     ] = False,
+    concurrency: Annotated[
+        int | None,
+        typer.Option(
+            "--concurrency",
+            min=1,
+            help="Max concurrent review requests "
+            "(defaults to llm.max_concurrency in settings.yaml, else 4).",
+        ),
+    ] = None,
     llm: LlmSpec = None,
     embedder: EmbedderSpec = AUTO,
 ) -> None:
@@ -408,6 +417,7 @@ def assess(
     from pydantic import ValidationError
 
     from agentexp.evaluation import COMPONENTS, QualityReference
+    from agentexp.web.settings import DEFAULT_LLM_CONCURRENCY, load_settings
 
     if (review != "none" or judge) and not llm:
         raise typer.BadParameter(
@@ -419,6 +429,9 @@ def assess(
             declared = QualityReference.model_validate_json(reference.read_text(encoding="utf-8"))
         except (OSError, ValidationError) as exc:
             raise typer.BadParameter(str(exc), param_hint="--reference") from exc
+    if concurrency is None:
+        saved = load_settings()
+        concurrency = saved.llm_max_concurrency if saved else DEFAULT_LLM_CONCURRENCY
     try:
         with _open(db, llm, embedder, register_mechanism=False) as lib:
             report = lib.assess(
@@ -430,6 +443,7 @@ def assess(
                 coherence=coherence,
                 judge=judge,
                 aces=aces,
+                max_concurrency=concurrency,
                 progress=lambda stage, done, total: typer.echo(
                     f"[{stage} {done}/{total}]", err=True
                 ),

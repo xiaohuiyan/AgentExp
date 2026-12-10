@@ -18,6 +18,7 @@ READ_ONLY = Context(permissions=["read_env"], executor="claude-sonnet-5-5")
 
 INSTALL_PROCEDURE = json.dumps(
     {
+        "goal": "Restore declared Python dependencies",
         "name": "restore_missing_dependency",
         "description": "Install declared dependencies after ModuleNotFoundError.",
         "steps": ["Check that {module} is declared", "pip install -r requirements.txt", "Rerun"],

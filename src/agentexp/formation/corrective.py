@@ -15,6 +15,7 @@ from agentexp.formation.base import (
     FormationContext,
     FormationResult,
     ReasonedOut,
+    clip,
     existing_help,
     language_help,
     modifies_environment,
@@ -110,7 +111,13 @@ class CorrectiveFormer:
         ]
         reliability = Reliability(label_source=trajectory.label_source())
         zh = self.language == "zh"
+        short_failed = clip(failed, 80)
         failure = ExperienceUnit(
+            goal=(
+                f"运行 `{short_failed}` 并排查执行失败"
+                if zh
+                else f"Run `{short_failed}` and diagnose execution failure"
+            ),
             guidance=Precedent(
                 trajectory_id=trajectory.id,
                 step_span=(repair.error_step, repair.error_step),
@@ -162,6 +169,11 @@ class CorrectiveFormer:
         analysis = ""
         decision_guide = ""
         title = ""
+        goal = (
+            f"修复 `{short_failed}` 的执行错误"
+            if zh
+            else f"Resolve execution failure of `{short_failed}`"
+        )
         confirm = steps[repair.confirm_step].action
         if self.llm is not None:
             prompt = (
@@ -182,13 +194,14 @@ class CorrectiveFormer:
             if out is not None:
                 if not out.text.strip():
                     return failure, None
-                title, text, when = out.title, out.text, out.when
+                title, goal, text, when = out.title, out.goal.strip(), out.text, out.when
                 analysis = out.analysis
                 decision_guide = out.decision_guide
                 conditions = [c.to_condition() for c in out.conditions]
                 derived = True
         fix = ExperienceUnit(
             title=title,
+            goal=goal,
             guidance=Lesson(text=text, analysis=analysis, decision_guide=decision_guide),
             conditions=Conditions(when=when, items=conditions),
             evidence=[

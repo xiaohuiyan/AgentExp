@@ -15,6 +15,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel
 
+from agentexp.formation.base import fallback_goal
 from agentexp.integrations.attribution import infer_applied_units, resolve_applied_refs
 from agentexp.library import ExperienceLibrary
 from agentexp.model import (
@@ -275,6 +276,7 @@ class ExperienceTools:
         decision_guide: str = "",
         not_when: list[str] | None = None,
         title: str = "",
+        goal: str = "",
     ) -> dict[str, Any]:
         carrier = (
             Procedure(
@@ -299,8 +301,10 @@ class ExperienceTools:
             if trajectory_id
             else []
         )
+        resolved_goal = goal.strip() or title.strip() or fallback_goal(when)
         unit = ExperienceUnit(
             title=title,
+            goal=resolved_goal,
             guidance=carrier,
             conditions=Conditions(
                 when=when,
@@ -455,12 +459,13 @@ def create_server(
 
     @server.tool(
         name="exp_propose",
-        description="Propose one piece of experience. Cite the trajectory (and step span) it "
-        "comes from; candidates without evidence are rejected. Give the analysis (what goes "
-        "wrong and why) and, where your evidence shows signals, checks, or alternative "
-        "trade-offs, the decision_guide (how to decide and verify at execution time), so the "
-        "experience transfers to differently described tasks. List situations in which it "
-        "should not be followed in not_when.",
+        description="Propose one piece of experience. State its target goal (what objective or "
+        "decision intent it serves) and cite the trajectory (and step span) it comes from; "
+        "candidates without evidence are rejected. Give the analysis (what goes wrong and why) "
+        "and, where your evidence shows signals, checks, or alternative trade-offs, the "
+        "decision_guide (how to decide and verify at execution time), so the experience transfers "
+        "to differently described tasks. List situations in which it should not be followed in "
+        "not_when.",
     )
     def exp_propose(
         guidance: str,
@@ -474,6 +479,7 @@ def create_server(
         decision_guide: str = "",
         not_when: list[str] | None = None,
         title: str = "",
+        goal: str = "",
     ) -> dict[str, Any]:
         return tools.propose(
             guidance,
@@ -487,6 +493,7 @@ def create_server(
             decision_guide,
             not_when,
             title,
+            goal,
         )
 
     @server.tool(

@@ -92,6 +92,7 @@ class RefineUnitIn(BaseModel):
     mode: Literal["propose", "apply"] = "propose"
     feedback: str = ""
     title: str | None = None
+    goal: str | None = None
     text: str | None = None
     analysis: str | None = None
     decision_guide: str | None = Field(
@@ -116,6 +117,7 @@ class MergeApplyIn(BaseModel):
     survivor_id: str | None = None
     # For mode="llm", the previewed/edited merged unit fields:
     title: str = ""
+    goal: str = ""
     text: str = ""
     analysis: str = ""
     decision_guide: str = Field(
@@ -172,6 +174,7 @@ class AdmitBatchIn(BaseModel):
 
 class _ManualRefineOut(BaseModel):
     title: str = ""
+    goal: str = ""
     text: str
     analysis: str = ""
     decision_guide: str = ""
@@ -182,6 +185,7 @@ class _ManualRefineOut(BaseModel):
 
 class _LLMMergeOut(BaseModel):
     title: str = ""
+    goal: str = ""
     text: str
     analysis: str = ""
     decision_guide: str = ""
@@ -195,6 +199,7 @@ more generalizable, and properly scoped with conditions.
 
 Current unit:
 Title: {title}
+Goal: {goal}
 Guidance: {text}
 Analysis: {analysis}
 Decision guide: {decision_guide}
@@ -207,6 +212,7 @@ User instructions / feedback:
 
 Return JSON with:
 - "title": concise title
+- "goal": concise functional objective or decision intent
 - "text": the refined directive (actionable, without "Why"/"How to decide" prefixes)
 - "analysis": why this works or fails (keep or improve from original)
 - "decision_guide": how to decide and verify when applying (keep or improve; "" if none)
@@ -224,6 +230,7 @@ Source units:
 
 Return JSON with:
 - "title": concise unified title
+- "goal": concise unified functional objective or decision intent
 - "text": the merged directive (actionable, concise)
 - "analysis": combined explanation of why (no repetition)
 - "decision_guide": combined execution decision criteria (signals, branches, checks; "" if none)
@@ -246,6 +253,7 @@ def _unit_brief(u: ExperienceUnit, review=None) -> dict[str, Any]:
     return {
         "id": u.id,
         "title": u.title,
+        "goal": u.goal,
         "form": u.form,
         "status": u.status,
         "origin": u.origin,
@@ -850,6 +858,7 @@ def register_maintenance_routes(
                     raise HTTPException(422, "LLM refinement needs a configured model")
                 prompt = _MANUAL_REFINE_PROMPT.format(
                     title=u.title or "-",
+                    goal=u.goal or "-",
                     text=u.guidance_text(decision_guide=False, details=True),
                     analysis=u.guidance.analysis if isinstance(u.guidance, Lesson) else "",
                     decision_guide=(
@@ -873,6 +882,7 @@ def register_maintenance_routes(
                         "before": _unit_brief(u),
                         "proposal": {
                             "title": out.title.strip() or u.title,
+                            "goal": out.goal.strip() or u.goal,
                             "text": out.text.strip(),
                             "analysis": out.analysis.strip(),
                             "decision_guide": out.decision_guide.strip(),
@@ -911,6 +921,7 @@ def register_maintenance_routes(
                     decision_guide=(body.decision_guide or "").strip(),
                 )
             title = (body.title or "").strip() or default_title(guidance)
+            goal = body.goal.strip() if body.goal is not None else u.goal
             when = (body.when or "").strip() or u.conditions.when
             cond_items = (
                 _parse_conditions(body.conditions)
@@ -922,6 +933,7 @@ def register_maintenance_routes(
             updated = u.model_copy(
                 update={
                     "title": title,
+                    "goal": goal,
                     "guidance": guidance,
                     "conditions": Conditions(when=when, items=cond_items),
                     "flags": kept_flags,
@@ -984,7 +996,7 @@ def register_maintenance_routes(
             if llm is None:
                 raise HTTPException(422, "LLM merge needs a configured model")
             rendered = "\n\n".join(
-                f"[{u.id}] Title: {u.title or '-'}\n"
+                f"[{u.id}] Title: {u.title or '-'} | Goal: {u.goal or '-'}\n"
                 f"When: {u.conditions.when}\n"
                 f"Conditions: {'; '.join(c.describe() for c in u.conditions.items) or '-'}\n"
                 f"Guidance: {u.guidance_text(decision_guide=True, details=True)}"
@@ -1003,6 +1015,7 @@ def register_maintenance_routes(
                     "sources": [_unit_brief(u) for u in units],
                     "proposal": {
                         "title": out.title.strip(),
+                        "goal": out.goal.strip() or next((u.goal for u in units if u.goal), ""),
                         "text": out.text.strip(),
                         "analysis": out.analysis.strip(),
                         "decision_guide": out.decision_guide.strip(),
@@ -1085,8 +1098,15 @@ def register_maintenance_routes(
                 analysis=body.analysis.strip(),
                 decision_guide=body.decision_guide.strip(),
             )
+            merged_goal = (
+                body.goal.strip()
+                or next((u.goal for u in units if u.goal), "")
+                or body.title.strip()
+                or default_title(guidance)
+            )
             new_unit = ExperienceUnit(
                 title=body.title.strip() or default_title(guidance),
+                goal=merged_goal,
                 guidance=guidance,
                 conditions=Conditions(
                     when=body.when.strip() or units[0].conditions.when,

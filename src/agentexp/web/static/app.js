@@ -311,6 +311,44 @@ function libraryName(id) {
   return found ? found.name : id || "";
 }
 
+state.libraryLoadingCount = 0;
+
+async function withLibraryLoading(libId, { select = null, containers = [] } = {}, work) {
+  const bar = $("#lib-loading-bar");
+  const pill = $("#lib-loading-pill");
+  const textEl = $("#lib-loading-text");
+  const name = libId ? libraryName(libId) : "";
+  const msg = name ? t("lib.loading", { name }) : t("lib.loadingGeneric");
+
+  state.libraryLoadingCount += 1;
+  if (textEl) textEl.textContent = msg;
+  if (bar) bar.classList.remove("hidden");
+  if (pill) pill.classList.remove("hidden");
+
+  const targets = [select, ...containers].filter(Boolean);
+  for (const el of targets) {
+    el._libLoadCount = (el._libLoadCount || 0) + 1;
+    if (el === select) el.setAttribute("aria-busy", "true");
+    else el.classList.add("view-loading");
+  }
+  try {
+    return await work();
+  } finally {
+    for (const el of targets) {
+      el._libLoadCount = Math.max(0, (el._libLoadCount || 1) - 1);
+      if (el._libLoadCount === 0) {
+        if (el === select) el.removeAttribute("aria-busy");
+        else el.classList.remove("view-loading");
+      }
+    }
+    state.libraryLoadingCount = Math.max(0, state.libraryLoadingCount - 1);
+    if (state.libraryLoadingCount === 0) {
+      if (bar) bar.classList.add("hidden");
+      if (pill) pill.classList.add("hidden");
+    }
+  }
+}
+
 function libBadge(id, name) {
   const text = name || libraryName(id);
   if (!text || (state.libraries.length <= 1 && !name)) return "";
@@ -553,15 +591,17 @@ async function scanLibraryDirectory() {
 }
 
 async function setDefaultLibrary(lib) {
-  try {
-    await api(`/api/libraries/${encodeURIComponent(lib.id)}`, { is_default: true }, "PATCH");
-    toast(t("lib.defaultSet", { name: lib.name }));
-    await loadLibraries();
-    await loadSettings();
-    refreshStatus();
-  } catch (err) {
-    toast(err.message, true);
-  }
+  await withLibraryLoading(lib.id, { containers: [$("#st-libraries-list")] }, async () => {
+    try {
+      await api(`/api/libraries/${encodeURIComponent(lib.id)}`, { is_default: true }, "PATCH");
+      toast(t("lib.defaultSet", { name: lib.name }));
+      await loadLibraries();
+      await loadSettings();
+      await refreshStatus();
+    } catch (err) {
+      toast(err.message, true);
+    }
+  });
 }
 
 async function removeRegisteredLibrary(lib) {
@@ -1393,16 +1433,24 @@ function decisionsTable(decisions, libId = null) {
 // --- experience overview (aggregate metrics only) ------------------------------------------
 
 async function loadExperience() {
+  const libSel = $("#xp-library");
+  const libId = libSel?.value || "";
   const params = new URLSearchParams();
-  if ($("#xp-library")?.value) params.set("library_id", $("#xp-library").value);
+  if (libId) params.set("library_id", libId);
   if ($("#xp-project").value) params.set("project", $("#xp-project").value);
   const qs = params.toString();
-  try {
-    state.experience = await api(qs ? `/api/experience?${qs}` : "/api/experience");
-    renderExperience();
-  } catch (err) {
-    toast(err.message, true);
-  }
+  const request = (state.experienceRequest || 0) + 1;
+  state.experienceRequest = request;
+  await withLibraryLoading(libId, { select: libSel, containers: [$("#xp-overview"), $("#xp-dashboard")] }, async () => {
+    try {
+      const data = await api(qs ? `/api/experience?${qs}` : "/api/experience");
+      if (request !== state.experienceRequest) return;
+      state.experience = data;
+      renderExperience();
+    } catch (err) {
+      if (request === state.experienceRequest) toast(err.message, true);
+    }
+  });
 }
 
 function openLibraryFiltered({ status = "", project = "", family = "", library_id = "" } = {}) {
@@ -1613,22 +1661,31 @@ function renderExperience() {
 // wrong with each, and (folded away) the audit against declared references (survey §7.2) -------
 
 async function loadQuality() {
+  const libSel = $("#q-library");
+  const libId = libSel?.value || "";
   const params = new URLSearchParams();
-  if ($("#q-library")?.value) params.set("library_id", $("#q-library").value);
+  if (libId) params.set("library_id", libId);
   if ($("#q-project").value) params.set("project", $("#q-project").value);
   const qs = params.toString();
-  try {
-    state.quality = await api(qs ? `/api/quality?${qs}` : "/api/quality");
-    renderQuality();
-    resumeAssessIfRunning();
-  } catch (err) {
-    toast(err.message, true);
-  }
+  const request = (state.qualityRequest || 0) + 1;
+  state.qualityRequest = request;
+  await withLibraryLoading(libId, { select: libSel, containers: [$("#q-health"), $("#q-reviews"), $("#q-dist"), $("#q-issues")] }, async () => {
+    try {
+      const data = await api(qs ? `/api/quality?${qs}` : "/api/quality");
+      if (request !== state.qualityRequest) return;
+      state.quality = data;
+      renderQuality();
+      resumeAssessIfRunning();
+    } catch (err) {
+      if (request === state.qualityRequest) toast(err.message, true);
+    }
+  });
 }
 
 function renderQuality() {
   renderHealth();
   renderLibraryReviews();
+  renderScoreDistribution();
   renderIssues();
 }
 
@@ -1932,6 +1989,114 @@ function renderLibraryReviews() {
   $("#q-reviews").replaceChildren(head, h("div", { class: "xp-reviews-body" }, summary, criteria, problems));
 }
 
+// Score distribution chart: 0.5-point histogram of overall review scores (with mean marker)
+// alongside per-criterion 1–5 stacked score distributions.
+function renderScoreDistribution() {
+  const box = $("#q-dist");
+  if (!box) return;
+  if (!state.quality) return box.replaceChildren();
+  const r = state.quality.reviews;
+  const stats = r.stats || {};
+  const subtitle = r.reviewed && r.score !== null && stats.median !== undefined && stats.median !== null
+    ? t("quality.distStats", {
+      n: r.reviewed,
+      mean: fmt(r.score, 2),
+      median: fmt(stats.median, 2),
+      min: fmt(stats.min, 2),
+      max: fmt(stats.max, 2),
+    })
+    : "";
+  const head = h("div", { class: "xp-reviews-head" },
+    h("h3", {}, t("quality.distTitle")),
+    subtitle ? h("span", { class: "muted mono q-dist-stats" }, subtitle) : "");
+
+  const bins = Array.isArray(r.distribution) ? r.distribution : [];
+  if (!r.reviewed || !bins.length) {
+    return box.replaceChildren(head, h("div", { class: "muted" }, t("quality.distNone")));
+  }
+
+  const maxCount = Math.max(1, ...bins.map((b) => b.count));
+  const yMid = maxCount >= 2 ? Math.round(maxCount / 2) : null;
+  const meanPct = r.score !== null ? Math.max(0, Math.min(100, ((r.score - 1) / 4) * 100)) : null;
+  const meanAlign = meanPct !== null ? (meanPct < 14 ? "left" : meanPct > 86 ? "right" : "center") : "center";
+
+  const histLegend = h("div", { class: "q-dist-legend" },
+    ["bad", "warn", "good"].map((lv) => h("span", { class: "q-legend-item" },
+      h("i", { class: `q-swatch lv-${lv}` }), t(`xp.band.${lv}`))),
+    meanPct !== null ? h("span", { class: "q-legend-item" },
+      h("i", { class: "q-swatch q-swatch-mean" }), t("quality.distMean", { score: fmt(r.score, 2) })) : "");
+
+  const yTicks = h("div", { class: "q-hist-yaxis", "aria-hidden": "true" },
+    h("span", {}, String(maxCount)),
+    yMid !== null ? h("span", {}, String(yMid)) : h("span", {}),
+    h("span", {}, "0"));
+
+  const bars = h("div", { class: "q-hist-bars" },
+    bins.map((b) => {
+      const ratio = b.count / r.reviewed;
+      const heightPct = b.count ? Math.max(3, (b.count / maxCount) * 100) : 0;
+      const tip = t("quality.distBinTip", { range: b.label, n: b.count, share: pct(ratio) });
+      return h("div", { class: `q-hist-col${b.count ? "" : " is-zero"}`, title: tip },
+        h("div", { class: "q-hist-bar-wrap" },
+          h("div", { class: `q-hist-bar lv-${b.level}`, style: `height:${heightPct}%` },
+            b.count ? h("span", { class: "q-hist-val" }, String(b.count)) : "")),
+        h("div", { class: "q-hist-x" }, b.label),
+        h("div", { class: "q-hist-pct muted" }, b.count ? pct(ratio) : "–"));
+    }));
+
+  const meanLine = meanPct !== null
+    ? h("div", { class: `q-hist-mean align-${meanAlign}`, style: `left:${meanPct}%`, title: t("quality.distMean", { score: fmt(r.score, 2) }) },
+      h("span", { class: "q-hist-mean-tag" }, fmt(r.score, 2)))
+    : "";
+
+  const histPanel = h("div", { class: "q-hist-panel" },
+    h("div", { class: "q-dist-subhead" },
+      h("span", { class: "label" }, t("quality.distOverall")),
+      histLegend),
+    h("div", { class: "q-hist-frame" },
+      yTicks,
+      h("div", { class: "q-hist-plot" },
+        h("div", { class: "q-hist-grid", "aria-hidden": "true" },
+          h("span", {}), h("span", {}), h("span", {})),
+        meanLine,
+        bars)));
+
+  const critEntries = Object.entries(r.criteria_distribution || {});
+  const critLegend = h("div", { class: "q-dist-legend" },
+    [1, 2, 3, 4, 5].map((s) => h("span", { class: "q-legend-item" },
+      h("i", { class: `q-swatch s-${s}` }), t("quality.distScorePt", { s }))));
+
+  const critPanel = h("div", { class: "q-crit-dist-panel" },
+    h("div", { class: "q-dist-subhead" },
+      h("span", { class: "label" }, t("quality.distCriteria")),
+      critLegend),
+    critEntries.length
+      ? h("div", { class: "q-crit-dist-list" }, critEntries.map(([name, counts]) => {
+        const total = counts.reduce((a, b) => a + b, 0) || 1;
+        const avg = r.criteria && r.criteria[name] !== undefined ? r.criteria[name] : null;
+        return h("div", { class: "q-crit-dist-row" },
+          h("div", { class: "q-crit-dist-top" },
+            h("span", { class: "q-crit-dist-name" }, label("review", name)),
+            avg !== null ? h("span", { class: `mono q-crit-dist-avg lv-${reviewLevel(avg)}` }, fmt(avg, 1)) : ""),
+          h("div", { class: "q-crit-stack" }, counts.map((cnt, idx) => {
+            if (!cnt) return "";
+            const score = idx + 1;
+            const shareNum = (cnt / total) * 100;
+            const tip = t("quality.distCritTip", {
+              criterion: label("review", name),
+              score,
+              n: cnt,
+              share: pct(cnt / total),
+            });
+            return h("span", { class: `q-crit-seg s-${score}`, style: `width:${shareNum}%`, title: tip },
+              shareNum >= 11 ? String(cnt) : "");
+          })));
+      }))
+      : h("div", { class: "muted" }, t("common.none")));
+
+  box.replaceChildren(head, h("div", { class: "q-dist-body" }, histPanel, critPanel));
+}
+
 function finishBulkAssessment(r) {
   if (!r) return;
   if (r.cancelled) {
@@ -2013,6 +2178,8 @@ async function resumeAssessIfRunning() {
 const LIBRARY_PAGE = 200;
 
 async function loadLibrary(more = false) {
+  const libSel = $("#lib-library");
+  const libId = libSel?.value || "";
   const params = new URLSearchParams();
   for (const [key, id] of [["library_id", "lib-library"], ["status", "lib-status"], ["form", "lib-form"], ["project", "lib-project"], ["family", "lib-family"], ["q", "lib-q"]]) {
     const el = $(`#${id}`);
@@ -2022,13 +2189,25 @@ async function loadLibrary(more = false) {
   const offset = more && state.library ? state.library.length : 0;
   params.set("limit", String(LIBRARY_PAGE));
   params.set("offset", String(offset));
-  try {
-    const page = await api(`/api/units?${params}`);
-    state.library = offset ? state.library.concat(page.units) : page.units;
-    state.libraryTotal = page.total;
-    renderLibrary();
-  } catch (err) {
-    toast(err.message, true);
+  const request = (state.libraryRequest || 0) + 1;
+  state.libraryRequest = request;
+  const run = async () => {
+    try {
+      const page = await api(`/api/units?${params}`);
+      if (request !== state.libraryRequest) return;
+      state.library = offset ? state.library.concat(page.units) : page.units;
+      state.libraryTotal = page.total;
+      renderLibrary();
+    } catch (err) {
+      if (request === state.libraryRequest) toast(err.message, true);
+    }
+  };
+  if (more) {
+    const moreBtn = $("#lib-more");
+    if (moreBtn) await busy(moreBtn, run);
+    else await run();
+  } else {
+    await withLibraryLoading(libId, { select: libSel, containers: [$("#tab-library .table-scroll")] }, run);
   }
 }
 
@@ -2211,7 +2390,7 @@ function renderDrawer() {
     h("h4", {}, t("drawer.meta")),
     kv([
       [t("drawer.id"), u.id], [t("drawer.version"), u.version], [t("drawer.formedBy"), u.formed_by], [t("col.family"), u.task_family],
-      [t("drawer.domain"), u.domain], [t("drawer.task"), u.task],
+      [t("drawer.domain"), u.domain], [t("drawer.goal"), u.goal],
       [t("drawer.source"), u.source], [t("drawer.sourceTime"), u.source_time],
       [t("drawer.producers"), (u.producers || []).join(", ")], [t("drawer.mechanism"), u.mechanism_id],
       [t("drawer.lineage"), (u.lineage || []).length ? h("span", {}, u.lineage.map((id) => [unitLink(id), " "])) : ""],
@@ -2672,6 +2851,8 @@ const TRAJECTORY_BATCH = 50;
 
 // The library's stored episodes; selections are kept by id across filtering.
 async function loadTrajectories() {
+  const libSel = $("#tr-library");
+  const libId = libSel?.value || "";
   const query = new URLSearchParams();
   for (const [key, id] of [["library_id", "tr-library"], ["outcome", "tr-outcome"], ["project", "tr-project"], ["q", "tr-q"]]) {
     const el = $(`#${id}`);
@@ -2680,14 +2861,17 @@ async function loadTrajectories() {
   }
   const request = (state.trajectoryRequest || 0) + 1;
   state.trajectoryRequest = request;
-  try {
-    const data = await api(`/api/trajectories?${query}`);
-    if (request !== state.trajectoryRequest) return;
-    state.trajectories = data.trajectories;
-  } catch (err) {
-    return toast(`${t("error.generic")}: ${err.message}`, true);
-  }
-  renderTrajectories();
+  await withLibraryLoading(libId, { select: libSel, containers: [$("#tr-list")] }, async () => {
+    try {
+      const data = await api(`/api/trajectories?${query}`);
+      if (request !== state.trajectoryRequest) return;
+      state.trajectories = data.trajectories;
+    } catch (err) {
+      if (request === state.trajectoryRequest) toast(`${t("error.generic")}: ${err.message}`, true);
+      return;
+    }
+    renderTrajectories();
+  });
 }
 
 function shownTrajectories() {

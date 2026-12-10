@@ -513,6 +513,7 @@ When tests fail with ModuleNotFoundError, read the declared dependencies before 
 """
 READ = {
     "lessons": [{
+        "goal": "Diagnose test ModuleNotFoundError failures",
         "text": "On ModuleNotFoundError, read the declared dependencies before editing code.",
         "analysis": "A ModuleNotFoundError usually indicates a declared package is not installed.",
         "decision_guide": "Check declared dependencies before editing code because code changes cannot fix missing installs.",
@@ -661,6 +662,9 @@ def test_existing_experience_is_reviewed_from_the_page(reading_client):
     reviews = quality["reviews"]
     assert reviews["units"] == 1 and reviews["reviewed"] == 1 and reviews["score"] == 4.0
     assert reviews["bands"] == {"good": 1, "warn": 0, "bad": 0}
+    assert reviews["stats"] == {"min": 4.0, "median": 4.0, "max": 4.0}
+    assert [b["count"] for b in reviews["distribution"]] == [0, 0, 0, 0, 0, 0, 1, 0]
+    assert all(counts == [0, 0, 0, 1, 0] for counts in reviews["criteria_distribution"].values())
     assert len(reviews["criteria"]) == 5 and reviews["lowest"][0]["feedback"]
     assert [c["survey"] for c in quality["criteria"]] == [True, True, True, False, False]
     assert client.get(f"/api/units/{unit.id}").json()["summary"]["review"]["score"] == 4.0
@@ -1269,3 +1273,4 @@ def test_running_assessment_can_be_listed_and_cancelled(repair_trajectory):
     assert calls == 2  # units 3 and 4 were never started
     assert client.get("/api/quality").json()["reviews"]["reviewed"] == 1
     assert client.post("/api/assess/assess_missing/cancel").status_code == 404
+

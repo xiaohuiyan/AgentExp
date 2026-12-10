@@ -171,8 +171,8 @@ class AtomicityEvaluator:
         header_lines = []
         if unit.domain:
             header_lines.append(f"Domain: {unit.domain}")
-        if unit.task:
-            header_lines.append(f"Task: {unit.task}")
+        if unit.goal:
+            header_lines.append(f"Goal: {unit.goal}")
         header = ("\n".join(header_lines) + "\n") if header_lines else ""
         prompt = _USER_PROMPT.format(
             form=unit.form,

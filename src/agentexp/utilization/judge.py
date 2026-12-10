@@ -43,10 +43,11 @@ Executor: {executor}
 {candidates}
 
 ## Rules
-1. Check each candidate's conditions against the current request. Skip it when they do not \
-hold, when it does not bear on the request, or when the request asks for a different approach. \
-A candidate whose basis is one paper's findings holds in that paper's setting (its models, \
-tasks, scale): skip it unless the request is in that setting, however close the topic. \
+1. Check each candidate's Goal and conditions against the current request. Skip it when its \
+Goal serves a different objective or optimizes a conflicting trade-off, when its conditions do \
+not hold, when it does not bear on the request, or when the request asks for a different \
+approach. A candidate whose basis is one paper's findings holds in that paper's setting (its \
+models, tasks, scale): skip it unless the request is in that setting, however close the topic. \
 Choosing none is a valid answer.
 2. Choose at most {limit}, most important first. The chosen items are used together and must \
 not contradict each other; when two conflict, keep the one that fits the request better.
@@ -54,11 +55,11 @@ not contradict each other; when two conflict, keep the one that fits the request
 remove parts that do not bear on it, replace abstract references with entities, files, tools, \
 or values the request already names, and reorder. Do not add sources, tools, commands, steps, \
 parameters, entities, numbers, or conclusions that neither the item nor the request contains. \
-Binding fills a reference; it never changes what the item is about: keep its own models, tasks, \
-data, and setting. An item that holds only for another subject fails rule 1; skip it rather than \
-restate it for this request. Keep the item's checks and limits. Conditions are for judging \
-fit; do not copy them into the rewrite, and do not mention experience, candidates, or \
-reference labels.
+Binding fills a reference; it never changes what the item is about or its Goal: keep its own \
+models, tasks, data, and setting. An item that holds only for another goal or subject fails \
+rule 1; skip it rather than restate it for this request. Keep the item's checks and limits. \
+Conditions are for judging fit; do not copy them into the rewrite, and do not mention \
+experience, candidates, or reference labels.
 4. If a chosen candidate has a reminder, restate it for the request as one line of at most \
 {max_reminder} characters; otherwise leave reminder empty.
 
@@ -151,10 +152,10 @@ class Judge:
 
 def _candidate(n: int, item: Selected) -> str:
     unit = item.unit
-    lines = [
-        f"[E{n}] {_LABEL[unit.form]} (reliability {unit.reliability.mean:.2f})",
-        f"Applies when: {unit.conditions.when}",
-    ]
+    lines = [f"[E{n}] {_LABEL[unit.form]} (reliability {unit.reliability.mean:.2f})"]
+    if unit.goal:
+        lines.append(f"Goal: {unit.goal}")
+    lines.append(f"Applies when: {unit.conditions.when}")
     lines += [f"- {check.condition.describe()} ({_STATUS[check.status]})" for check in item.checks]
     basis = evidence_basis(unit)
     if basis:

@@ -1,6 +1,6 @@
-"""Formation checks: a candidate must cite trajectory segments that exist, state when it
-applies, and (for LLM-derived lessons and procedures) include analysis (why). Correctness and
-benefit are left to maintenance."""
+"""Formation checks: a candidate must cite trajectory segments that exist, state its target
+goal and when it applies, and (for LLM-derived lessons and procedures) include analysis (why).
+Correctness and benefit are left to maintenance."""
 
 from __future__ import annotations
 
@@ -9,11 +9,18 @@ from collections.abc import Mapping
 from agentexp.model import ExperienceUnit, Lesson, Precedent, Procedure, Trajectory
 
 
-def check_candidate(unit: ExperienceUnit, trajectories: Mapping[str, Trajectory]) -> list[str]:
+def check_candidate(
+    unit: ExperienceUnit,
+    trajectories: Mapping[str, Trajectory],
+    *,
+    require_goal: bool = True,
+) -> list[str]:
     """Problems that disqualify a candidate; empty when it passes."""
     problems: list[str] = []
     if unit.status != "candidate":
         problems.append(f"formation must produce candidates, got status {unit.status!r}")
+    if require_goal and not unit.goal.strip():
+        problems.append("missing target goal")
     if not unit.conditions.when.strip():
         problems.append("missing applicability conditions")
     # Authored skills are grounded in their authors' practice, which is rarely recorded.

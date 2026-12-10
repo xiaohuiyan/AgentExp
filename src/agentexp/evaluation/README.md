@@ -20,8 +20,9 @@ them:
 | Audit | `intrinsic.py`, `unit_quality.py`, `repo_quality.py`, `models.py` | The seven §7.2 / Table 17 questions (correctness, evidential support, actionability, applicability; coverage, validity, coherence), each only against a `QualityReference` declared beforehand. A question without a reference is not audited, and the report says so. |
 
 Assessing changes no unit. The only records it writes are `Review`s, kept apart from the units
-and keyed by a hash of the unit's guidance and conditions, so a review stops applying once a
-rewrite changes what it read (`current_reviews`). Admission, retrieval, and maintenance never
+and keyed by a hash of the unit's goal (when set), guidance, and conditions, so a review stops
+applying once a rewrite changes what it read (`current_reviews`). Admission, retrieval, and
+maintenance never
 consult reviews. An `unreachable` unit is a reason to check its index keys, not to retire it.
 
 **Issues** (`issues.py`): `find_issues(units, reviews, findings, usage)` gathers, per unit, what
