@@ -505,3 +505,235 @@ def test_quality_lists_units_with_issues_and_refine_opens_any_unit(client, lib):
     brief = client.get(f"/api/maintenance/refine/unit/{candidate.id}").json()["unit"]
     assert brief["id"] == candidate.id and brief["status"] == "candidate"
     assert client.get("/api/maintenance/refine/unit/exp_nope").status_code == 404
+
+
+def test_refine_preserves_procedure_and_precedent_and_skips_indexing_candidates(client, lib):
+    from agentexp.model import Precedent, Procedure
+
+    traj = lib.add_trajectory(
+        Trajectory(
+            task="Fix missing dependency",
+            steps=[Step(action="pip install -e .", observation="ok")],
+            outcome="success",
+        )
+    )
+    proc = lib.store.put_unit(
+        ExperienceUnit(
+            goal="Install project dependencies",
+            guidance=Procedure(
+                name="install_editable",
+                description="Install package in editable mode.",
+                steps=["inspect pyproject.toml", "pip install -e ."],
+                params={"pkg": "package root"},
+                analysis="Editable install wires local package metadata.",
+                decision_guide="Run inside active virtualenv.",
+            ),
+            conditions=Conditions(when="When pytest raises ModuleNotFoundError"),
+            evidence=[EvidenceRef(trajectory_id=traj.id, step_span=(0, 0))],
+            status="admitted",
+        ),
+        operation="insert",
+    )
+    index_unit(lib.store, lib.embedder, proc)
+
+    brief = client.get(f"/api/maintenance/refine/unit/{proc.id}").json()["unit"]
+    assert brief["directive"] == "Install package in editable mode."
+    assert brief["steps"] == ["inspect pyproject.toml", "pip install -e ."]
+    assert brief["analysis"] == "Editable install wires local package metadata."
+    assert brief["decision_guide"] == "Run inside active virtualenv."
+
+    res_proc = client.post(
+        "/api/maintenance/refine/unit",
+        json={
+            "unit_id": proc.id,
+            "mode": "apply",
+            "text": "Install declared dependencies in editable mode.",
+            "steps": ["read pyproject.toml", "uv pip install -e .", "pytest -q"],
+        },
+    )
+    assert res_proc.status_code == 200
+    updated_proc = lib.get(proc.id)
+    assert isinstance(updated_proc.guidance, Procedure)
+    assert updated_proc.guidance.name == "install_editable"
+    assert updated_proc.guidance.params == {"pkg": "package root"}
+    assert updated_proc.guidance.steps == ["read pyproject.toml", "uv pip install -e .", "pytest -q"]
+    assert updated_proc.guidance.analysis == "Editable install wires local package metadata."
+
+    prec = lib.store.put_unit(
+        ExperienceUnit(
+            goal="Recover from missing import",
+            guidance=Precedent(
+                trajectory_id=traj.id,
+                step_span=(0, 0),
+                summary="Original precedent summary.",
+            ),
+            conditions=Conditions(when="When similar import errors occur"),
+            evidence=[EvidenceRef(trajectory_id=traj.id, step_span=(0, 0))],
+            status="admitted",
+        ),
+        operation="insert",
+    )
+    index_unit(lib.store, lib.embedder, prec)
+    res_prec = client.post(
+        "/api/maintenance/refine/unit",
+        json={"unit_id": prec.id, "mode": "apply", "text": "Refined precedent summary."},
+    )
+    assert res_prec.status_code == 200
+    updated_prec = lib.get(prec.id)
+    assert isinstance(updated_prec.guidance, Precedent)
+    assert updated_prec.guidance.trajectory_id == traj.id
+    assert updated_prec.guidance.summary == "Refined precedent summary."
+
+    cand = _add_unit(lib, text="Draft candidate note.", status="candidate")
+    assert lib.store.keys(cand.id) == []
+    res_cand = client.post(
+        "/api/maintenance/refine/unit",
+        json={"unit_id": cand.id, "mode": "apply", "text": "Refined candidate note."},
+    )
+    assert res_cand.status_code == 200
+    assert lib.get(cand.id).status == "candidate"
+    assert lib.store.keys(cand.id) == []
+
+    bad_when = client.post(
+        "/api/maintenance/refine/unit",
+        json={"unit_id": cand.id, "mode": "apply", "text": "Valid text", "when": "   "},
+    )
+    assert bad_when.status_code == 422
+
+
+def test_llm_merge_preserves_procedures_cleans_retired_keys_and_keeps_doc_provenance(client, lib):
+    from agentexp.formation.document import NOT_OBSERVED
+    from agentexp.model import Procedure
+    from agentexp.utilization.selection import evidence_basis
+
+    traj = lib.add_trajectory(
+        Trajectory(
+            task="Deploy web service",
+            steps=[Step(action="deploy", observation="ok")],
+            outcome="success",
+        )
+    )
+    p1 = lib.store.put_unit(
+        ExperienceUnit(
+            goal="Deploy service safely",
+            guidance=Procedure(
+                name="deploy_v1",
+                description="Deploy service.",
+                steps=["run migrations", "push release"],
+                params={"env": "target environment"},
+            ),
+            conditions=Conditions(when="When deploying web service"),
+            evidence=[EvidenceRef(trajectory_id=traj.id, step_span=(0, 0))],
+            status="admitted",
+        ),
+        operation="insert",
+    )
+    p2 = lib.store.put_unit(
+        ExperienceUnit(
+            goal="Deploy service safely",
+            guidance=Procedure(
+                name="deploy_v2",
+                description="Deploy and verify service.",
+                steps=["run migrations", "push release", "check health"],
+            ),
+            conditions=Conditions(when="When deploying web service"),
+            evidence=[EvidenceRef(trajectory_id=traj.id, step_span=(0, 0))],
+            status="admitted",
+        ),
+        operation="insert",
+    )
+    dep = _add_unit(lib, text="Post-deploy smoke check.")
+    lib.store.add_relation(Relation(type="requires", src=dep.id, dst=p1.id))
+    index_unit(lib.store, lib.embedder, p1)
+    index_unit(lib.store, lib.embedder, p2)
+    assert lib.store.keys(p1.id) and lib.store.keys(p2.id)
+
+    merged_proc = client.post(
+        "/api/maintenance/merge/apply",
+        json={
+            "unit_ids": [p1.id, p2.id],
+            "mode": "llm",
+            "title": "Unified deploy procedure",
+            "text": "Run migrations, push release, and verify health.",
+            "steps": ["run migrations", "push release", "verify health"],
+            "when": "When deploying web service",
+            "analysis": "Prevents schema drift during deploys.",
+        },
+    )
+    assert merged_proc.status_code == 200
+    survivor = lib.get(merged_proc.json()["survivor"]["id"])
+    assert isinstance(survivor.guidance, Procedure)
+    assert survivor.guidance.steps == ["run migrations", "push release", "verify health"]
+    assert survivor.guidance.params == {"env": "target environment"}
+    assert lib.store.keys(p1.id) == [] and lib.store.keys(p2.id) == []
+    assert f"review:depends_on_retired:{p1.id}" in lib.get(dep.id).flags
+
+    # Document units merged via LLM keep imported provenance and alpha=1.0 (not observed).
+    read_a = lib.add_trajectory(
+        Trajectory(
+            task="Read Paper A",
+            steps=[Step(action="read", observation="passage A")],
+            outcome="unknown",
+            tags=["reading", "doc"],
+        )
+    )
+    read_b = lib.add_trajectory(
+        Trajectory(
+            task="Read Paper B",
+            steps=[Step(action="read", observation="passage B")],
+            outcome="unknown",
+            tags=["reading", "doc"],
+        )
+    )
+    d1 = lib.store.put_unit(
+        ExperienceUnit(
+            goal="Calibrate retrieval thresholds",
+            guidance=Lesson(text="Use development-set calibration.", analysis="Paper A result."),
+            conditions=Conditions(when="When tuning retrieval thresholds"),
+            evidence=[EvidenceRef(trajectory_id=read_a.id, step_span=(0, 0), derived=True)],
+            reliability=Reliability(alpha=1.0, beta=1.0, notes=NOT_OBSERVED),
+            origin="imported",
+            source="doc:Paper A",
+            domain="IR / Retrieval",
+            source_time="2026-01",
+            tags=["document"],
+            status="admitted",
+        ),
+        operation="insert",
+    )
+    d2 = lib.store.put_unit(
+        ExperienceUnit(
+            goal="Calibrate retrieval thresholds",
+            guidance=Lesson(text="Calibrate cutoffs on held-out queries.", analysis="Paper B result."),
+            conditions=Conditions(when="When tuning retrieval thresholds"),
+            evidence=[EvidenceRef(trajectory_id=read_b.id, step_span=(0, 0), derived=True)],
+            reliability=Reliability(alpha=1.0, beta=1.0, notes=NOT_OBSERVED),
+            origin="imported",
+            source="doc:Paper B",
+            domain="IR / Retrieval",
+            source_time="2026-01",
+            tags=["document"],
+            status="admitted",
+        ),
+        operation="insert",
+    )
+    merged_doc = client.post(
+        "/api/maintenance/merge/apply",
+        json={
+            "unit_ids": [d1.id, d2.id],
+            "mode": "llm",
+            "title": "Calibrate retrieval cutoffs",
+            "text": "Calibrate retrieval cutoffs on a held-out development set.",
+            "analysis": "Reported across two studies.",
+            "when": "When tuning retrieval thresholds",
+        },
+    )
+    assert merged_doc.status_code == 200
+    doc_survivor = lib.get(merged_doc.json()["survivor"]["id"])
+    assert doc_survivor.origin == "imported"
+    assert doc_survivor.source == "doc:multiple documents"
+    assert doc_survivor.reliability.alpha == 1.0
+    assert "not yet observed" in doc_survivor.reliability.notes
+    assert doc_survivor.domain == "IR / Retrieval"
+    assert doc_survivor.source_time == "2026-01"
+    assert "not yet observed in execution" in (evidence_basis(doc_survivor) or "")

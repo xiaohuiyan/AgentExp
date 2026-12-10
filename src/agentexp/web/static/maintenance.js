@@ -398,7 +398,8 @@ function renderRefine() {
   const draft = maintState.refineDraft || {
     title: u.title || "",
     goal: u.goal || "",
-    text: u.text || "",
+    text: u.directive ?? u.text ?? "",
+    steps: Array.isArray(u.steps) ? u.steps : null,
     when: u.when || "",
     analysis: u.analysis || "",
     decision_guide: u.decision_guide || "",
@@ -412,6 +413,8 @@ function renderRefine() {
   const titleInput = h("input", { value: draft.title || "" });
   const goalInput = h("input", { value: draft.goal || "" });
   const textInput = h("textarea", { rows: "4" }, draft.text || "");
+  const isProc = u.form === "procedure" || Array.isArray(draft.steps);
+  const stepsInput = isProc ? h("textarea", { rows: "4" }, (draft.steps || []).join("\n")) : null;
   const whenInput = h("input", { value: draft.when || "" });
   const analysisInput = h("textarea", { rows: "2" }, draft.analysis || "");
   const decisionGuideInput = h("textarea", { rows: "2" }, draft.decision_guide || "");
@@ -432,12 +435,16 @@ function renderRefine() {
   const saveBtn = h("button", {
     class: "primary", type: "button",
     onclick: async () => {
-      const res = await busy(saveBtn, () => api("/api/maintenance/refine/unit", {
+      const payload = {
         unit_id: u.id, library_id: maintLib("#rf-library"), mode: "apply",
         title: titleInput.value, goal: goalInput.value, text: textInput.value, when: whenInput.value,
         analysis: analysisInput.value, decision_guide: decisionGuideInput.value,
         conditions: draft.conditions, reason: reasonInput.value,
-      }));
+      };
+      if (stepsInput) {
+        payload.steps = stepsInput.value.split("\n").map((s) => s.trim()).filter(Boolean);
+      }
+      const res = await busy(saveBtn, () => api("/api/maintenance/refine/unit", payload));
       if (!res) return;
       toast(t("maint.refine.saved", { version: res.unit.version }));
       maintState.refineSelected = null;
@@ -456,10 +463,11 @@ function renderRefine() {
     h("label", { class: "field" }, h("span", {}, t("maint.refine.title")), titleInput),
     h("label", { class: "field" }, h("span", {}, t("maint.refine.goal")), goalInput),
     h("label", { class: "field" }, h("span", {}, t("maint.refine.text")), textInput),
+    stepsInput ? h("label", { class: "field" }, h("span", {}, t("maint.refine.steps")), stepsInput) : "",
     h("label", { class: "field" }, h("span", {}, t("maint.refine.when")), whenInput),
-    h("div", { class: "pair-grid" },
+    u.form !== "precedent" ? h("div", { class: "pair-grid" },
       h("label", { class: "field" }, h("span", {}, t("maint.refine.analysis")), analysisInput),
-      h("label", { class: "field" }, h("span", {}, t("maint.refine.decisionGuide")), decisionGuideInput)),
+      h("label", { class: "field" }, h("span", {}, t("maint.refine.decisionGuide")), decisionGuideInput)) : "",
     h("label", { class: "field" }, h("span", {}, t("maint.refine.reason")), reasonInput),
     h("div", { class: "actions" }, saveBtn)));
 }
@@ -572,16 +580,20 @@ function renderMergeResult() {
   const titleInput = h("input", { value: p.title || "" });
   const goalInput = h("input", { value: p.goal || "" });
   const textInput = h("textarea", { rows: "4" }, p.text || "");
+  const isProc = p.form === "procedure" || (Array.isArray(p.steps) && p.steps.length > 0);
+  const stepsInput = isProc ? h("textarea", { rows: "4" }, (p.steps || []).join("\n")) : null;
   const whenInput = h("input", { value: p.when || "" });
   const analysisInput = h("textarea", { rows: "2" }, p.analysis || "");
   const decisionGuideInput = h("textarea", { rows: "2" }, p.decision_guide || "");
   const applyBtn = h("button", {
     class: "primary",
     onclick: async () => {
-      const res = await busy(applyBtn, () => api("/api/maintenance/merge/apply", {
+      const payload = {
         unit_ids: data.sources.map((u) => u.id),
         library_id: maintLib("#mg-library"),
         mode: "llm",
+        form: isProc ? "procedure" : "lesson",
+        name: p.name || "",
         title: titleInput.value,
         goal: goalInput.value,
         text: textInput.value,
@@ -590,7 +602,11 @@ function renderMergeResult() {
         decision_guide: decisionGuideInput.value,
         conditions: p.conditions || [],
         reason: p.summary || "",
-      }));
+      };
+      if (stepsInput) {
+        payload.steps = stepsInput.value.split("\n").map((s) => s.trim()).filter(Boolean);
+      }
+      const res = await busy(applyBtn, () => api("/api/maintenance/merge/apply", payload));
       if (!res) return;
       toast(t("maint.merge.done", { id: res.survivor.id, n: res.retired.length }));
       maintState.mergePicked.clear();
@@ -606,6 +622,7 @@ function renderMergeResult() {
     h("label", { class: "field" }, h("span", {}, t("maint.refine.title")), titleInput),
     h("label", { class: "field" }, h("span", {}, t("maint.refine.goal")), goalInput),
     h("label", { class: "field" }, h("span", {}, t("maint.refine.text")), textInput),
+    stepsInput ? h("label", { class: "field" }, h("span", {}, t("maint.refine.steps")), stepsInput) : "",
     h("label", { class: "field" }, h("span", {}, t("maint.refine.when")), whenInput),
     h("div", { class: "pair-grid" },
       h("label", { class: "field" }, h("span", {}, t("maint.refine.analysis")), analysisInput),

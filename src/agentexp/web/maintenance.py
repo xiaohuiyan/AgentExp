@@ -16,12 +16,14 @@ from typing import Any, Literal
 import numpy as np
 from pydantic import AliasChoices, BaseModel, Field
 
+from agentexp.cost import meter
 from agentexp.evaluation.diagnostics import diagnose
 from agentexp.evaluation.repo_quality import candidate_groups, evaluate_coherence
 from agentexp.evaluation.review import current_reviews
 from agentexp.formation.base import ConditionOut, language_help
 from agentexp.llm.base import LLMError, complete_json, embed
 from agentexp.maintenance import regions
+from agentexp.maintenance.checks import support_problems
 from agentexp.maintenance.maintainer import (
     Maintainer,
     _absorb,
@@ -36,11 +38,12 @@ from agentexp.model import (
     EvidenceRef,
     ExperienceUnit,
     Lesson,
+    Precedent,
+    Procedure,
     Relation,
-    Reliability,
     default_title,
 )
-from agentexp.organization import index_unit, link_provenance, link_similar
+from agentexp.organization import index_unit, link_provenance, link_similar, link_variants
 from agentexp.text import content_words
 
 # --- Request schemas ------------------------------------------------------------------
@@ -94,6 +97,7 @@ class RefineUnitIn(BaseModel):
     title: str | None = None
     goal: str | None = None
     text: str | None = None
+    steps: list[str] | None = None
     analysis: str | None = None
     decision_guide: str | None = Field(
         default=None, validation_alias=AliasChoices("decision_guide", "reasoning")
@@ -116,9 +120,12 @@ class MergeApplyIn(BaseModel):
     mode: Literal["absorb", "llm"] = "absorb"
     survivor_id: str | None = None
     # For mode="llm", the previewed/edited merged unit fields:
+    form: Literal["lesson", "procedure"] | None = None
     title: str = ""
     goal: str = ""
+    name: str = ""
     text: str = ""
+    steps: list[str] = Field(default_factory=list)
     analysis: str = ""
     decision_guide: str = Field(
         default="", validation_alias=AliasChoices("decision_guide", "reasoning")
@@ -176,6 +183,7 @@ class _ManualRefineOut(BaseModel):
     title: str = ""
     goal: str = ""
     text: str
+    steps: list[str] | None = None
     analysis: str = ""
     decision_guide: str = ""
     when: str
@@ -186,7 +194,9 @@ class _ManualRefineOut(BaseModel):
 class _LLMMergeOut(BaseModel):
     title: str = ""
     goal: str = ""
+    name: str = ""
     text: str
+    steps: list[str] = Field(default_factory=list)
     analysis: str = ""
     decision_guide: str = ""
     when: str
@@ -198,9 +208,11 @@ _MANUAL_REFINE_PROMPT = """Refine the following experience unit to make it clear
 more generalizable, and properly scoped with conditions.
 
 Current unit:
+Form: {form}
 Title: {title}
 Goal: {goal}
 Guidance: {text}
+Steps: {steps}
 Analysis: {analysis}
 Decision guide: {decision_guide}
 Applies when: {when}
@@ -213,8 +225,9 @@ User instructions / feedback:
 Return JSON with:
 - "title": concise title
 - "goal": concise functional objective or decision intent
-- "text": the refined directive (actionable, without "Why"/"How to decide" prefixes)
-- "analysis": why this works or fails (keep or improve from original)
+- "text": refined directive, procedure description, or precedent summary (no "Why"/"How to decide")
+- "steps": list of refined ordered steps when Form is "procedure", else null
+- "analysis": why this works or fails (keep or improve from original; "" for precedents)
 - "decision_guide": how to decide and verify when applying (keep or improve; "" if none)
 - "when": clear applicability statement
 - "conditions": list of {{"kind", "statement", "essential", "key", "excludes"}}
@@ -225,13 +238,16 @@ _LLM_MERGE_PROMPT = """Merge the following related experience units into a singl
 non-redundant experience unit. Preserve every essential condition, parameter, and nuance from
 the source units without losing actionable detail.
 
+Target form: {form}
 Source units:
 {units}
 
 Return JSON with:
 - "title": concise unified title
 - "goal": concise unified functional objective or decision intent
-- "text": the merged directive (actionable, concise)
+- "name": concise snake_case procedure name when Target form is "procedure", else ""
+- "text": the merged directive (or procedure description when Target form is "procedure")
+- "steps": unified ordered step list when Target form is "procedure", else []
 - "analysis": combined explanation of why (no repetition)
 - "decision_guide": combined execution decision criteria (signals, branches, checks; "" if none)
 - "when": unified applicability statement
@@ -249,7 +265,17 @@ def _in_project(units: list[ExperienceUnit], project: str | None) -> list[Experi
     return [u for u in units if u.project == wanted]
 
 
+def _directive_of(u: ExperienceUnit) -> str:
+    g = u.guidance
+    if isinstance(g, Lesson):
+        return g.text
+    if isinstance(g, Procedure):
+        return g.description or g.name.replace("_", " ")
+    return g.summary
+
+
 def _unit_brief(u: ExperienceUnit, review=None) -> dict[str, Any]:
+    reasoned = isinstance(u.guidance, (Lesson, Procedure))
     return {
         "id": u.id,
         "title": u.title,
@@ -258,10 +284,10 @@ def _unit_brief(u: ExperienceUnit, review=None) -> dict[str, Any]:
         "status": u.status,
         "origin": u.origin,
         "text": u.guidance_text(),
-        "analysis": getattr(u.guidance, "analysis", "") if isinstance(u.guidance, Lesson) else "",
-        "decision_guide": (
-            getattr(u.guidance, "decision_guide", "") if isinstance(u.guidance, Lesson) else ""
-        ),
+        "directive": _directive_of(u),
+        "steps": list(u.guidance.steps) if isinstance(u.guidance, Procedure) else None,
+        "analysis": u.guidance.analysis if reasoned else "",
+        "decision_guide": u.guidance.decision_guide if reasoned else "",
         "when": u.conditions.when,
         "conditions": [c.model_dump() for c in u.conditions.items],
         "task_family": u.task_family,
@@ -500,32 +526,36 @@ def register_maintenance_routes(
             pairs: list[dict[str, Any]] = []
 
             # (a) Candidate / deferred vs admitted -> absorb: the most similar admitted unit
-            found, mode = _similar_pairs(m, candidates, admitted, body.threshold, triangle=False)
-            best: dict[int, tuple[int, float]] = {}
-            for i, j, sim in found:  # highest first, so the first passing target is the best
-                if i in best:
-                    continue
-                if body.require_same_conditions and not _same_conditions(
-                    candidates[i], admitted[j]
-                ):
-                    continue
-                best[i] = (j, sim)
-            for i in sorted(best):
-                cand, (j, sim) = candidates[i], best[i]
-                pairs.append(
-                    {
-                        "operation": "absorb",
-                        "similarity": round(sim, 4),
-                        "same_conditions": _same_conditions(cand, admitted[j]),
-                        "loser": _unit_brief(cand),
-                        "survivor": _unit_brief(admitted[j]),
-                    }
+            with meter() as metered:
+                found, mode = _similar_pairs(
+                    m, candidates, admitted, body.threshold, triangle=False
                 )
+                best: dict[int, tuple[int, float]] = {}
+                for i, j, sim in found:  # highest first, so the first passing target is the best
+                    if i in best:
+                        continue
+                    if body.require_same_conditions and not _same_conditions(
+                        candidates[i], admitted[j]
+                    ):
+                        continue
+                    best[i] = (j, sim)
+                for i in sorted(best):
+                    cand, (j, sim) = candidates[i], best[i]
+                    pairs.append(
+                        {
+                            "operation": "absorb",
+                            "similarity": round(sim, 4),
+                            "same_conditions": _same_conditions(cand, admitted[j]),
+                            "loser": _unit_brief(cand),
+                            "survivor": _unit_brief(admitted[j]),
+                        }
+                    )
 
-            # (b) Admitted vs admitted -> merge
-            found, merge_mode = _similar_pairs(
-                m, admitted, admitted, body.threshold, triangle=True
-            )
+                # (b) Admitted vs admitted -> merge
+                found, merge_mode = _similar_pairs(
+                    m, admitted, admitted, body.threshold, triangle=True
+                )
+            lib._spend("maintenance", metered.cost)
             mode = merge_mode if admitted else mode
             for i, j, sim in found:
                 a, b = admitted[i], admitted[j]
@@ -596,7 +626,9 @@ def register_maintenance_routes(
                 touched.add(loser.id)
             plan = MaintenancePlan(decisions=decisions)
             if decisions:
-                plan = m.apply(plan)
+                with meter() as metered:
+                    plan = m.apply(plan)
+                lib._spend("maintenance", metered.cost)
             return respond(
                 {
                     "applied": plan.applied,
@@ -633,12 +665,14 @@ def register_maintenance_routes(
                 report("conflicts", done, len(groups))
 
             report("conflicts", 0, len(groups))
-            result = evaluate_coherence(
-                lib.store,
-                groups=groups,
-                llm=llm if body.use_llm else None,
-                progress=tick,
-            )
+            with meter() as metered:
+                result = evaluate_coherence(
+                    lib.store,
+                    groups=groups,
+                    llm=llm if body.use_llm else None,
+                    progress=tick,
+                )
+            lib._spend("evaluation", metered.cost)
 
             items: list[dict[str, Any]] = []
             for v in result.verdicts:
@@ -802,27 +836,29 @@ def register_maintenance_routes(
             lib = _lib(body.library_id)
             m = lib.maintainer
             plan = MaintenancePlan()
-            m._review_failures(plan)
-            for d in plan.decisions:
-                d.stage = "refinement"
+            with meter() as metered:
+                m._review_failures(plan)
+                for d in plan.decisions:
+                    d.stage = "refinement"
 
-            previews = []
-            for d in plan.decisions:
-                orig = lib.get(d.unit_id)
-                entry: dict[str, Any] = {
-                    "operation": d.operation,
-                    "unit_id": d.unit_id,
-                    "check_level": d.check_level,
-                    "reason": d.reason,
-                    "before": _unit_brief(orig) if orig else None,
-                    "after": None,
-                }
-                if d.operation == "refine" and orig is not None and d.patch:
-                    entry["after"] = _unit_brief(_refined(orig, d.patch))
-                previews.append(entry)
+                previews = []
+                for d in plan.decisions:
+                    orig = lib.get(d.unit_id)
+                    entry: dict[str, Any] = {
+                        "operation": d.operation,
+                        "unit_id": d.unit_id,
+                        "check_level": d.check_level,
+                        "reason": d.reason,
+                        "before": _unit_brief(orig) if orig else None,
+                        "after": None,
+                    }
+                    if d.operation == "refine" and orig is not None and d.patch:
+                        entry["after"] = _unit_brief(_refined(orig, d.patch))
+                    previews.append(entry)
 
-            if not body.dry_run and (plan.decisions or plan.reviewed_usage):
-                plan = m.apply(plan)
+                if not body.dry_run and (plan.decisions or plan.reviewed_usage):
+                    plan = m.apply(plan)
+            lib._spend("maintenance", metered.cost)
 
             return respond(
                 {
@@ -856,14 +892,20 @@ def register_maintenance_routes(
                 llm = lib.llm or rt.llm
                 if llm is None:
                     raise HTTPException(422, "LLM refinement needs a configured model")
+                reasoned = isinstance(u.guidance, (Lesson, Procedure))
+                steps_str = (
+                    "; ".join(u.guidance.steps)
+                    if isinstance(u.guidance, Procedure) and u.guidance.steps
+                    else "-"
+                )
                 prompt = _MANUAL_REFINE_PROMPT.format(
+                    form=u.form,
                     title=u.title or "-",
                     goal=u.goal or "-",
-                    text=u.guidance_text(decision_guide=False, details=True),
-                    analysis=u.guidance.analysis if isinstance(u.guidance, Lesson) else "",
-                    decision_guide=(
-                        u.guidance.decision_guide if isinstance(u.guidance, Lesson) else ""
-                    ),
+                    text=_directive_of(u),
+                    steps=steps_str,
+                    analysis=u.guidance.analysis if reasoned else "",
+                    decision_guide=u.guidance.decision_guide if reasoned else "",
                     when=u.conditions.when,
                     conditions="; ".join(c.describe() for c in u.conditions.items) or "-",
                     flags=", ".join(u.flags) or "-",
@@ -872,11 +914,19 @@ def register_maintenance_routes(
                 )
                 prompt += f"\n\n{language_help(lib.language)}"
                 try:
-                    out = complete_json(llm, prompt, _ManualRefineOut)
+                    with meter() as metered:
+                        out = complete_json(llm, prompt, _ManualRefineOut)
+                    lib._spend("maintenance", metered.cost)
                 except LLMError as exc:
                     raise HTTPException(502, f"LLM call failed: {exc}") from exc
                 if out is None or not out.text.strip():
                     raise HTTPException(502, "the model gave no usable refinement")
+                prop_steps = (
+                    [s.strip() for s in (out.steps or []) if s and s.strip()]
+                    or list(u.guidance.steps)
+                    if isinstance(u.guidance, Procedure)
+                    else None
+                )
                 return respond(
                     {
                         "before": _unit_brief(u),
@@ -884,6 +934,7 @@ def register_maintenance_routes(
                             "title": out.title.strip() or u.title,
                             "goal": out.goal.strip() or u.goal,
                             "text": out.text.strip(),
+                            "steps": prop_steps,
                             "analysis": out.analysis.strip(),
                             "decision_guide": out.decision_guide.strip(),
                             "when": out.when.strip() or u.conditions.when,
@@ -897,6 +948,8 @@ def register_maintenance_routes(
             new_text = (body.text or "").strip()
             if not new_text:
                 raise HTTPException(422, "refined guidance text cannot be empty")
+            if body.when is not None and not body.when.strip():
+                raise HTTPException(422, "applicability condition (when) cannot be empty")
             guidance = u.guidance
             if isinstance(guidance, Lesson):
                 guidance = guidance.model_copy(
@@ -914,15 +967,35 @@ def register_maintenance_routes(
                         ),
                     }
                 )
-            else:
-                guidance = Lesson(
-                    text=new_text,
-                    analysis=(body.analysis or "").strip(),
-                    decision_guide=(body.decision_guide or "").strip(),
+            elif isinstance(guidance, Procedure):
+                steps = (
+                    [s.strip() for s in body.steps if s and s.strip()]
+                    if body.steps is not None
+                    else list(guidance.steps)
                 )
+                if not steps and not guidance.body:
+                    raise HTTPException(422, "procedure steps cannot be empty")
+                guidance = guidance.model_copy(
+                    update={
+                        "description": new_text,
+                        "steps": steps,
+                        "analysis": (
+                            body.analysis.strip()
+                            if body.analysis is not None
+                            else guidance.analysis
+                        ),
+                        "decision_guide": (
+                            body.decision_guide.strip()
+                            if body.decision_guide is not None
+                            else guidance.decision_guide
+                        ),
+                    }
+                )
+            else:
+                guidance = guidance.model_copy(update={"summary": new_text})
             title = (body.title or "").strip() or default_title(guidance)
             goal = body.goal.strip() if body.goal is not None else u.goal
-            when = (body.when or "").strip() or u.conditions.when
+            when = body.when.strip() if body.when is not None else u.conditions.when
             cond_items = (
                 _parse_conditions(body.conditions)
                 if body.conditions is not None
@@ -939,13 +1012,17 @@ def register_maintenance_routes(
                     "flags": kept_flags,
                 }
             )
+            problems = support_problems(lib.store, updated)
+            if problems:
+                raise HTTPException(422, "; ".join(problems))
             reason = body.reason.strip() or "refined via web UI"
-            with lib.store.transaction():
+            with meter() as metered, lib.store.transaction():
                 written = lib.store.update_unit(
                     updated, operation="refine", check_level="none", reason=reason
                 )
                 lib.maintainer._reindex(written)
                 lib.maintainer._flag_dependents(u.id, f"review:depends_on_revised:{u.id}")
+            lib._spend("maintenance", metered.cost)
             return respond({"unit": _unit_brief(written)})
 
     # ==================================================================================
@@ -992,31 +1069,59 @@ def register_maintenance_routes(
                 )
 
             # mode == "llm"
+            if any(isinstance(u.guidance, Precedent) for u in units):
+                raise HTTPException(
+                    422,
+                    "precedents reference specific trajectories; use absorb mode to merge them",
+                )
             llm = lib.llm or rt.llm
             if llm is None:
                 raise HTTPException(422, "LLM merge needs a configured model")
+            target_form: Literal["lesson", "procedure"] = (
+                "procedure"
+                if all(isinstance(u.guidance, Procedure) for u in units)
+                else "lesson"
+            )
             rendered = "\n\n".join(
-                f"[{u.id}] Title: {u.title or '-'} | Goal: {u.goal or '-'}\n"
+                f"[{u.id}] Form: {u.form} | Title: {u.title or '-'} | Goal: {u.goal or '-'}\n"
                 f"When: {u.conditions.when}\n"
                 f"Conditions: {'; '.join(c.describe() for c in u.conditions.items) or '-'}\n"
                 f"Guidance: {u.guidance_text(decision_guide=True, details=True)}"
                 for u in units
             )
-            prompt = _LLM_MERGE_PROMPT.format(units=rendered) + f"\n\n{language_help(lib.language)}"
+            prompt = (
+                _LLM_MERGE_PROMPT.format(form=target_form, units=rendered)
+                + f"\n\n{language_help(lib.language)}"
+            )
             try:
-                out = complete_json(llm, prompt, _LLMMergeOut)
+                with meter() as metered:
+                    out = complete_json(llm, prompt, _LLMMergeOut)
+                lib._spend("maintenance", metered.cost)
             except LLMError as exc:
                 raise HTTPException(502, f"LLM call failed: {exc}") from exc
             if out is None or not out.text.strip():
                 raise HTTPException(502, "the model gave no usable merged unit")
+            merged_steps = [s.strip() for s in out.steps if s and s.strip()]
+            if target_form == "procedure" and not merged_steps:
+                merged_steps = list(
+                    dict.fromkeys(
+                        s
+                        for u in units
+                        if isinstance(u.guidance, Procedure)
+                        for s in u.guidance.steps
+                    )
+                )
             return respond(
                 {
                     "mode": "llm",
                     "sources": [_unit_brief(u) for u in units],
                     "proposal": {
+                        "form": target_form,
                         "title": out.title.strip(),
                         "goal": out.goal.strip() or next((u.goal for u in units if u.goal), ""),
+                        "name": out.name.strip(),
                         "text": out.text.strip(),
+                        "steps": merged_steps,
                         "analysis": out.analysis.strip(),
                         "decision_guide": out.decision_guide.strip(),
                         "when": out.when.strip() or units[0].conditions.when,
@@ -1065,7 +1170,9 @@ def register_maintenance_routes(
                     )
                     for loser in losers
                 ]
-                plan = m.apply(MaintenancePlan(decisions=decisions))
+                with meter() as metered:
+                    plan = m.apply(MaintenancePlan(decisions=decisions))
+                lib._spend("maintenance", metered.cost)
                 updated_survivor = lib.get(survivor.id)
                 return respond(
                     {
@@ -1077,6 +1184,11 @@ def register_maintenance_routes(
                 )
 
             # mode == "llm"
+            if any(isinstance(u.guidance, Precedent) for u in units):
+                raise HTTPException(
+                    422,
+                    "precedents reference specific trajectories; use absorb mode to merge them",
+                )
             if not body.text.strip():
                 raise HTTPException(422, "merged guidance text cannot be empty")
             evidence: list[EvidenceRef] = []
@@ -1087,17 +1199,51 @@ def register_maintenance_routes(
                     if key not in seen_ev:
                         seen_ev.add(key)
                         evidence.append(e.model_copy(update={"derived": True}))
-            trajectories = {e.trajectory_id for e in evidence if e.role == "supports"}
             lineage = list(dict.fromkeys(i for u in units for i in (u.id, *u.lineage)))
             projects = {u.project for u in units}
             common_project = projects.pop() if len(projects) == 1 else None
             families = {u.task_family for u in units if u.task_family}
             common_family = families.pop() if len(families) == 1 else None
-            guidance = Lesson(
-                text=body.text.strip(),
-                analysis=body.analysis.strip(),
-                decision_guide=body.decision_guide.strip(),
+            want_proc = body.form == "procedure" or (
+                body.form is None and all(isinstance(u.guidance, Procedure) for u in units)
             )
+            if want_proc:
+                proc_units = [u.guidance for u in units if isinstance(u.guidance, Procedure)]
+                steps = [s.strip() for s in body.steps if s and s.strip()]
+                if not steps:
+                    steps = list(dict.fromkeys(s for g in proc_units for s in g.steps))
+                if not steps:
+                    raise HTTPException(422, "merged procedure steps cannot be empty")
+                params: dict[str, str] = {}
+                for g in proc_units:
+                    for k, v in g.params.items():
+                        params.setdefault(k, v)
+                preconditions = list(dict.fromkeys(p for g in proc_units for p in g.preconditions))
+                terminations = [g.termination for g in proc_units if g.termination]
+                proc_name = (
+                    body.name.strip()
+                    or (proc_units[0].name if proc_units else "")
+                    or body.title.strip()
+                    or "merged_procedure"
+                )
+                guidance: Lesson | Procedure = Procedure(
+                    name=proc_name,
+                    description=body.text.strip(),
+                    steps=steps,
+                    params=params,
+                    preconditions=preconditions,
+                    termination=terminations[0] if terminations else None,
+                    analysis=body.analysis.strip(),
+                    decision_guide=body.decision_guide.strip(),
+                )
+            else:
+                guidance = Lesson(
+                    text=body.text.strip(),
+                    analysis=body.analysis.strip(),
+                    decision_guide=body.decision_guide.strip(),
+                )
+            prov = regions.consolidated_provenance(lib.store, units, evidence)
+            prov["reliability"] = prov["reliability"].model_copy(update={"check_level": "support"})
             merged_goal = (
                 body.goal.strip()
                 or next((u.goal for u in units if u.goal), "")
@@ -1113,21 +1259,25 @@ def register_maintenance_routes(
                     items=_parse_conditions(body.conditions),
                 ),
                 evidence=evidence,
-                reliability=Reliability(alpha=1.0 + len(trajectories), check_level="support"),
                 status="admitted",
                 formed_by="llm_merge",
                 task_family=common_family,
                 project=common_project,
                 lineage=lineage,
                 producers=sorted({p for u in units for p in u.producers}),
-                mechanism_id=lib.store.mechanism_id,
+                **prov,
             )
+            problems = support_problems(lib.store, new_unit)
+            if problems:
+                raise HTTPException(422, "; ".join(problems))
             reason = body.reason.strip() or f"merged from {', '.join(unique_ids)} via web UI"
-            with lib.store.transaction():
+            retired_set = set(unique_ids)
+            with meter() as metered, lib.store.transaction():
                 written = m._write(new_unit, "merge", "support", reason)
                 index_unit(lib.store, lib.embedder, written)
                 link_provenance(lib.store, written)
                 link_similar(lib.store, written)
+                link_variants(lib.store, written)
                 for old in units:
                     m._write(
                         old.model_copy(update={"status": "retired"}),
@@ -1135,9 +1285,28 @@ def register_maintenance_routes(
                         "support",
                         f"merged into {written.id}",
                     )
+                    lib.store.delete_keys(old.id)
                     lib.store.add_relation(
                         Relation(type="merged_into", src=old.id, dst=written.id, check="declared")
                     )
+                    for rel in lib.store.relations(
+                        old.id,
+                        types=[
+                            "part_of",
+                            "specializes",
+                            "variant_of",
+                            "requires",
+                            "implemented_by",
+                        ],
+                        direction="in",
+                    ):
+                        if rel.src not in retired_set and rel.src != written.id:
+                            m._add_flag(
+                                rel.src,
+                                f"review:depends_on_retired:{old.id}",
+                                f"depends on {old.id}",
+                            )
+            lib._spend("maintenance", metered.cost)
             return respond(
                 {
                     "mode": "llm",

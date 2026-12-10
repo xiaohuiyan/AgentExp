@@ -197,3 +197,127 @@ def test_a_sweep_replaces_regions_when_enabled(store, repair_trajectory):
     assert [d.operation for d in plan.decisions] == ["consolidate_region"]
     assert plan.decisions[0].check_level == "collection"
     assert [u.guidance_text() for u in store.list_units(status="admitted")] == [SHARED]
+
+
+def test_region_and_absorb_preserve_document_provenance_and_protect_authored(
+    store, repair_trajectory
+):
+    from agentexp.formation.document import NOT_OBSERVED
+    from agentexp.maintenance.maintainer import _absorb
+    from agentexp.model import EvidenceRef, ExperienceUnit, Reliability, Step
+    from agentexp.utilization.selection import evidence_basis
+
+    # 1. Explicit consolidate_region honors protect_authored.
+    authored_units = region(store, repair_trajectory)
+    store.put_unit(authored_units[0].model_copy(update={"origin": "human_authored"}))
+    m_protected = Maintainer(store, EMBEDDER, llm=ScriptedLLM([reply(authored_units)]))
+    blocked = m_protected.consolidate_region([u.id for u in authored_units])
+    assert blocked.decisions == []
+    assert any("human-authored" in n for n in blocked.notes)
+
+    # 2. Region consolidation & _absorb over unobserved document units keep provenance and alpha=1.
+    read_1 = Trajectory(
+        task="Read Paper 1",
+        steps=[Step(action="read", observation="finding 1")],
+        outcome="unknown",
+        tags=["reading", "doc"],
+    )
+    read_2 = Trajectory(
+        task="Read Paper 2",
+        steps=[Step(action="read", observation="finding 2")],
+        outcome="unknown",
+        tags=["reading", "doc"],
+    )
+    store.put_trajectory(read_1)
+    store.put_trajectory(read_2)
+
+    doc_a = admit(
+        store,
+        ExperienceUnit(
+            goal="Repair missing imports",
+            guidance=Lesson(
+                text="Carefully inspect pyproject.toml before running pip install in tests.",
+                analysis="Paper 1 finding.",
+            ),
+            conditions=Conditions(when=WHEN),
+            evidence=[EvidenceRef(trajectory_id=read_1.id, step_span=(0, 0), derived=True)],
+            reliability=Reliability(alpha=1.0, beta=1.0, notes=NOT_OBSERVED),
+            origin="imported",
+            source="doc:Paper 1",
+            domain="SE / Testing",
+            source_time="2026-02",
+            tags=["document"],
+            task_family="doc-family",
+        ),
+    )
+    doc_b = admit(
+        store,
+        ExperienceUnit(
+            goal="Repair missing imports",
+            guidance=Lesson(
+                text="Carefully check uv.lock before running uv sync for missing test modules.",
+                analysis="Paper 2 finding.",
+            ),
+            conditions=Conditions(when=WHEN),
+            evidence=[EvidenceRef(trajectory_id=read_2.id, step_span=(0, 0), derived=True)],
+            reliability=Reliability(alpha=1.0, beta=1.0, notes=NOT_OBSERVED),
+            origin="imported",
+            source="doc:Paper 2",
+            domain="SE / Testing",
+            source_time="2026-02",
+            tags=["document"],
+            task_family="doc-family",
+        ),
+    )
+
+    absorbed = _absorb(doc_a, doc_b)
+    assert absorbed.reliability.alpha == 1.0
+    assert absorbed.source == "doc:multiple documents"
+    assert "not yet observed" in absorbed.reliability.notes
+    # Absorbing real execution support clears the unobserved note and increments alpha.
+    observed = _absorb(doc_a, env_check_lesson(repair_trajectory.id))
+    assert observed.reliability.alpha == 2.0
+    assert "not yet observed" not in observed.reliability.notes
+
+    store.add_relation(Relation(type="variant_of", src=doc_a.id, dst=doc_b.id, check="declared"))
+    store.put_usage(
+        UsageEvent(
+            task="tests fail at import time with ModuleNotFoundError",
+            task_family="doc-family",
+            supplied=[doc_a.id, doc_b.id],
+            applied=[doc_a.id],
+            outcome="success",
+        )
+    )
+    doc_reply = json.dumps(
+        {
+            "units": [
+                {
+                    "text": "Check pyproject.toml or uv.lock before installing test dependencies.",
+                    "analysis": "Combined paper findings.",
+                    "when": WHEN,
+                    "conditions": [],
+                }
+            ],
+            "conditions": [],
+            "sources": {doc_a.id: [0], doc_b.id: [0]},
+        }
+    )
+    plan = Maintainer(store, EMBEDDER, llm=ScriptedLLM([doc_reply])).consolidate_region(
+        [doc_a.id, doc_b.id]
+    )
+    assert [d.operation for d in plan.decisions] == ["consolidate_region"]
+    consolidated = next(
+        u
+        for u in store.list_units(status="admitted")
+        if u.task_family == "doc-family" and u.formed_by == "region_consolidation"
+    )
+    assert consolidated.origin == "imported"
+    assert consolidated.source == "doc:multiple documents"
+    assert consolidated.reliability.alpha == 1.0
+    assert "not yet observed" in consolidated.reliability.notes
+    assert consolidated.domain == "SE / Testing"
+    assert consolidated.source_time == "2026-02"
+    assert "document" in consolidated.tags
+    basis = evidence_basis(consolidated) or ""
+    assert "papers/documents" in basis and "not yet observed in execution" in basis

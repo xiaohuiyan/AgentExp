@@ -27,13 +27,15 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from typing import TYPE_CHECKING, Any, Literal
 
 from pydantic import BaseModel
 
 from agentexp.formation.base import ConditionOut
 from agentexp.formation.checks import check_candidate
+from agentexp.formation.document import NOT_OBSERVED
+from agentexp.io.documents import is_reading
 from agentexp.llm.base import LLMError, complete_json
 from agentexp.maintenance.checks import compare, support_problems
 from agentexp.maintenance.policy import CheckTask, MaintenanceDecision, MaintenancePlan
@@ -43,6 +45,7 @@ from agentexp.model import (
     EvidenceRef,
     ExperienceUnit,
     Lesson,
+    Origin,
     Procedure,
     Relation,
     RelationType,
@@ -51,6 +54,7 @@ from agentexp.model import (
     utcnow,
 )
 from agentexp.organization import index_unit, link_provenance, link_similar, link_variants
+from agentexp.store.base import GraphStore
 from agentexp.utilization.adaptation import SituatedGuidance
 from agentexp.utilization.context import Context
 
@@ -222,6 +226,8 @@ def propose(m: Maintainer, region: Region) -> tuple[RegionProposal | None, str]:
     originals = [u for u in found if u is not None and u.status == "admitted"]
     if len(originals) != len(found):
         return None, "region is no longer all admitted"
+    if m.policy.protect_authored and any(u.origin == "human_authored" for u in originals):
+        return None, "region contains protected human-authored units"
     from agentexp.formation.base import CONDITION_KEY_HELP, TITLE_HELP, language_help
 
     prompt = _PROMPT.format(
@@ -348,12 +354,80 @@ def _common_project(units: list[ExperienceUnit]) -> str | None:
     return projects.pop() if len(projects) == 1 else None
 
 
+def _from_doc_or_skill(unit: ExperienceUnit) -> bool:
+    return (unit.source or "").startswith(("doc:", "skill:"))
+
+
+def _unobserved_doc(unit: ExperienceUnit) -> bool:
+    return _from_doc_or_skill(unit) and "not yet observed" in unit.reliability.notes
+
+
+def consolidated_provenance(
+    store: GraphStore,
+    sources: Sequence[ExperienceUnit],
+    evidence: Sequence[EvidenceRef],
+) -> dict[str, Any]:
+    """Provenance and initial reliability for a unit synthesized from ``sources``: reading
+    passages never count as execution observations, and document/authored origins are kept."""
+    support_tids = {e.trajectory_id for e in evidence if e.role == "supports"}
+    unobserved_tids = {
+        e.trajectory_id
+        for u in sources
+        if _unobserved_doc(u)
+        for e in u.evidence
+        if e.role == "supports"
+    }
+    reading_tids = {
+        tid
+        for tid in support_tids
+        if (t := store.get_trajectory(tid)) is not None and is_reading(t)
+    } | unobserved_tids
+    exec_tids = support_tids - reading_tids
+
+    if sources and all(u.origin == "human_authored" for u in sources) and not evidence:
+        origin: Origin = "human_authored"
+    elif sources and all(u.origin == "imported" for u in sources) and not exec_tids:
+        origin = "imported"
+    else:
+        origin = "agent_formed"
+
+    distinct_sources = list(dict.fromkeys(u.source for u in sources if u.source))
+    source: str | None = None
+    if distinct_sources and (not exec_tids or all(_from_doc_or_skill(u) for u in sources)):
+        if len(distinct_sources) == 1:
+            source = distinct_sources[0]
+        elif all(s.startswith("doc:") for s in distinct_sources):
+            source = "doc:multiple documents"
+        elif all(s.startswith("skill:") for s in distinct_sources):
+            source = "skill:multiple skills"
+        else:
+            source = distinct_sources[0]
+
+    notes = (
+        NOT_OBSERVED
+        if sources and all(_unobserved_doc(u) for u in sources) and not exec_tids
+        else ""
+    )
+    domains = {u.domain for u in sources if u.domain}
+    times = {u.source_time for u in sources if u.source_time}
+    tags = [t for t in ("document", "skill") if sources and all(t in u.tags for u in sources)]
+    return {
+        "origin": origin,
+        "source": source,
+        "source_time": times.pop() if len(times) == 1 else None,
+        "domain": domains.pop() if len(domains) == 1 else None,
+        "tags": tags,
+        "reliability": Reliability(alpha=1.0 + len(exec_tids), notes=notes),
+        "mechanism_id": store.mechanism_id,
+    }
+
+
 def _build(
     m: Maintainer, region: Region, originals: list[ExperienceUnit], out: _RegionOut
 ) -> list[ExperienceUnit]:
     units = []
     for index, new in enumerate(out.units):
-        sources = [u for u in originals if index in out.sources.get(u.id, [])]
+        sources = [u for u in originals if index in out.sources.get(u.id, [])] or list(originals)
         evidence: list[EvidenceRef] = []
         seen = set()
         for u in sources:
@@ -362,8 +436,8 @@ def _build(
                     continue
                 seen.add((e.trajectory_id, e.step_span))
                 evidence.append(e.model_copy(update={"derived": True}))
-        trajectories = {e.trajectory_id for e in evidence}
         lineage = [i for u in sources for i in (u.id, *u.lineage)]
+        prov = consolidated_provenance(m.store, sources, evidence)
         if new.form == "procedure" or new.steps:
             carrier: Lesson | Procedure = Procedure(
                 name=new.name or new.title or "consolidated_procedure",
@@ -394,14 +468,13 @@ def _build(
                     when=new.when, items=[c.to_condition() for c in new.conditions]
                 ),
                 evidence=evidence,
-                reliability=Reliability(alpha=1.0 + len(trajectories)),
                 formed_by="region_consolidation",
                 task_family=region.task_family,
                 # One project's units stay in it; units of several projects yield general ones.
-                project=_common_project(sources or originals),
+                project=_common_project(sources),
                 lineage=list(dict.fromkeys(lineage)),
                 producers=sorted({p for u in sources for p in u.producers}),
-                mechanism_id=m.store.mechanism_id,
+                **prov,
             )
         )
     return units
@@ -471,6 +544,7 @@ def apply(m: Maintainer, d: MaintenanceDecision) -> None:
         link_similar(m.store, written)
         link_variants(m.store, written)
         new_ids.append(written.id)
+    region_set = set(region.unit_ids)
     for uid in region.unit_ids:
         old = m._unit(uid)
         flag = f"consolidated_into:{region.id}"
@@ -481,6 +555,15 @@ def apply(m: Maintainer, d: MaintenanceDecision) -> None:
             reason,
         )
         m.store.delete_keys(uid)
+        for rel in m.store.relations(
+            uid,
+            types=["part_of", "specializes", "variant_of", "requires", "implemented_by"],
+            direction="in",
+        ):
+            if rel.src not in region_set and rel.src not in new_ids:
+                m._add_flag(
+                    rel.src, f"review:depends_on_retired:{uid}", f"depends on {uid}"
+                )
         for index in proposal.sources.get(uid, []):
             m.store.add_relation(
                 Relation(type="specializes", src=uid, dst=new_ids[index], check="declared")

@@ -308,3 +308,67 @@ def test_closed_loop_sweeps_the_repository_every_few_episodes(repair_trajectory)
                 ep.record(step)
             ep.finish("success")
     assert sweeps == [False, True, False, True]
+
+
+def test_precedent_refinement_updates_summary_and_noop_revision_is_rejected(
+    store, repair_trajectory
+):
+    from agentexp.model import Precedent
+
+    store.put_trajectory(repair_trajectory)
+    prec = admit(
+        store,
+        ExperienceUnit(
+            goal="Recover from missing import",
+            guidance=Precedent(
+                trajectory_id=repair_trajectory.id,
+                step_span=(0, 2),
+                summary="Old precedent summary.",
+            ),
+            conditions=Conditions(when="tests fail with ModuleNotFoundError"),
+            evidence=[EvidenceRef(trajectory_id=repair_trajectory.id, step_span=(0, 2))],
+        ),
+    )
+    failed_use(store, prec)
+    # 1. No-op revision (neither guidance nor conditions changed) is rejected, not applied.
+    noop_llm = ScriptedLLM([contradicts()])
+    noop_plan = Maintainer(store, EMBEDDER, llm=noop_llm).maintain()
+    assert ops(noop_plan) == [("flag", prec.id)]
+    assert "review:revision_rejected" in store.get_unit(prec.id).flags
+    assert store.get_unit(prec.id).reliability.beta == 1.0
+
+    # 2. Precedent summary revision updates summary and keeps trajectory reference.
+    failed_use(store, prec)
+    ok_llm = ScriptedLLM([contradicts(revised_text="Updated precedent summary for non-CI envs.")])
+    ok_plan = Maintainer(store, EMBEDDER, llm=ok_llm).maintain()
+    assert ops(ok_plan) == [("refine", prec.id)]
+    updated = store.get_unit(prec.id)
+    assert isinstance(updated.guidance, Precedent)
+    assert updated.guidance.summary == "Updated precedent summary for non-CI envs."
+    assert updated.guidance.trajectory_id == repair_trajectory.id
+
+
+def test_revision_checks_source_task_by_default_and_rejects_strict_small_sample_loss(
+    store, repair_trajectory
+):
+    store.put_trajectory(repair_trajectory)
+    unit = admit(store, env_check_lesson(repair_trajectory.id))
+    original_text = unit.guidance_text()
+    failed_use(store, unit)
+    seen_tasks: list[str] = []
+
+    def run(task, guidance):
+        seen_tasks.append(task)
+        # On FAILED.task both arms fail; on repair_trajectory.task only the original succeeds.
+        # That yields pairs=[(False, False), (False, True)] (n=2, gain=-0.5, stderr=0.5,
+        # upper=0.0 at z=1.0), which previously slipped past `upper < 0` AND was never run
+        # when `paired_tasks` was left empty.
+        ok = task == repair_trajectory.task and guidance is not None and original_text in guidance.render()
+        return Trajectory(task=task, outcome="success" if ok else "failure")
+
+    llm = ScriptedLLM([contradicts(revised_text="Delete the virtualenv and reboot.")])
+    plan = Maintainer(store, EMBEDDER, llm=llm, runner=run).maintain()
+    assert repair_trajectory.task in seen_tasks
+    assert ops(plan) == [("flag", unit.id)]
+    assert "worse than the original" in plan.decisions[0].reason
+    assert store.get_unit(unit.id).guidance_text() == original_text

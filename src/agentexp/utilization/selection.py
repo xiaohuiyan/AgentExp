@@ -62,9 +62,14 @@ def evidence_basis(unit: ExperienceUnit) -> str | None:
     paper or document is one study's finding in its own setting, not a general rule. The title
     stays out: an agent given it credits the paper in its answer instead of checking whether
     the finding carries over."""
-    if not (unit.source or "").startswith("doc:"):
+    source = unit.source or ""
+    if not source.startswith("doc:"):
         return None
-    basis = "findings reported in one paper/document, under its own setting"
+    basis = (
+        "findings reported in papers/documents, under their own settings"
+        if source == "doc:multiple documents"
+        else "findings reported in one paper/document, under its own setting"
+    )
     if "not yet observed" in unit.reliability.notes:
         basis += "; not yet observed in execution"
     return basis
@@ -454,7 +459,7 @@ class Selector:
         # Findings from one document share its setting: a second one crowds out other aspects
         # of the request rather than adding one (experiments/nlp_frontier).
         source = item.unit.source or ""
-        if source.startswith("doc:"):
+        if source.startswith("doc:") and source != "doc:multiple documents":
             same_doc = next((s.unit.id for s in chosen if s.unit.source == source), None)
             if same_doc:
                 return f"same document as {same_doc}"

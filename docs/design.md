@@ -574,17 +574,21 @@ differences: the check passes when the lower bound (`confidence_z` errors below 
 exceeds `min_gain`, fails when the upper bound does not, and otherwise leaves the candidate
 deferred, as it does when no task applies.
 
-A refinement is kept only if the revised unit still passes the support check (and the support
-judge, when enabled) and, with a runner, does not do confidently worse than the original on the
-failed task and the paired tasks; otherwise the unit is flagged `review:revision_rejected` and
+A refinement is kept only if it actually changes guidance or conditions, the revised unit still
+passes the support check (and the support judge, when enabled), and, with a runner, does not
+regress on the failed task, `paired_tasks`, or the execution tasks the original unit was
+supported by or succeeded on; otherwise the unit is flagged `review:revision_rejected` and
 left unchanged. The counterexample is cited with a step span that exists, and refinement can revise a
-procedure's steps as well as a lesson's directive. A revision or
-rollback re-indexes the unit and redraws its `similar_to` edges (using vectors when an embedder
+procedure's steps or a precedent's summary as well as a lesson's directive. A revision or
+rollback re-indexes the unit when admitted (or drops keys otherwise) and redraws its `similar_to` edges (using vectors when an embedder
 is configured and content-word sequence similarity otherwise), retiring or merging a unit
-removes its active index keys, and consolidation re-measures
+removes its active index keys and flags external dependents, and consolidation re-measures
 guidance similarity and negation-aware condition compatibility before merging, since a merge
-keeps only the survivor's text. Region consolidation preserves procedures as procedures rather
-than flattening them into lessons.
+keeps only the survivor's text. Absorption, LLM merges, and region consolidation preserve
+document and authored provenance (`origin`, `source`, `"not yet observed"` notes, `domain`,
+`source_time`) without counting reading passages as execution observations; region consolidation
+also enforces `protect_authored` and preserves procedures as procedures rather than flattening
+them into lessons.
 
 Consolidation is not bounded by project. Merging units of one project keeps the project; a
 merge or absorption across projects, or a region replaced jointly whose units come from several

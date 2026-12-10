@@ -28,7 +28,7 @@ def check_candidate(
         problems.append("no execution evidence: cite the trajectory segments behind it")
     if (
         isinstance(unit.guidance, (Lesson, Procedure))
-        and unit.formed_by != "region_consolidation"
+        and unit.formed_by not in ("region_consolidation", "llm_merge")
         and any(e.derived for e in unit.evidence)
         and not unit.guidance.analysis.strip()
     ):
