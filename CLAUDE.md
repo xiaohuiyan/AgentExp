@@ -92,7 +92,8 @@ Further rules from design.md worth keeping in mind when editing utilization:
 - LLM-backed formers/judges validate structured output; malformed output yields nothing rather
   than a guess. A failed `Judge` supplies nothing.
 - Rewrites (judge or adapter) may only remove, bind to entities the request names, and reorder;
-  over-long rewrites are discarded, not truncated.
+  over-long rewrites are discarded, not truncated. The exception is `StrategySynthesis`, which
+  may derive steps from the immediate context but must mark each step's basis (design.md §7).
 - Rendered guidance omits unit ids (they leak into agent output).
 
 ## Tests

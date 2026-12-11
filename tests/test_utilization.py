@@ -532,6 +532,8 @@ def test_strategy_synthesis_combines_experience_with_immediate_context(store, re
     assert "run pytest tests/test_inventory.py" in prompt
     assert "offline=True" in prompt
     assert "pytest, uv" in prompt
+    # The rules hold for any domain: no pipeline of one kind of task is imposed on every plan.
+    assert "source authority" not in prompt and "deduplication" not in prompt
 
     rendered = guidance.render()
     assert "Synthesized strategy for the current situation" in rendered
@@ -692,6 +694,38 @@ def test_a_kept_unit_brings_what_it_requires(store):
     selection = selector.select(pool, Context(), IMPORT_QUERY)
     assert [s.unit.id for s in selection.items] == [main.id, helper.id]
     assert selection.items[1].adapted is None
+
+
+def _ref_of(prompt: str, marker: str) -> str:
+    """The judge prompt's reference for the candidate whose block contains ``marker``."""
+    for block in prompt.split("\n[E")[1:]:
+        if marker in block:
+            return "E" + block.split("]", 1)[0]
+    raise AssertionError(f"{marker!r} is not among the candidates")
+
+
+def test_a_judged_unit_is_dropped_with_what_it_requires_over_the_budget(store):
+    first = admit(store, lesson("Read the traceback on ModuleNotFoundError.", "import failure"))
+    main = admit(store, lesson("Use the deploy script on ModuleNotFoundError.", "deploying"))
+    helper = admit(
+        store, lesson("Export DEPLOY_ENV first. " + "Details. " * 30, "before the deploy script")
+    )
+    store.add_relation(Relation(type="requires", src=main.id, dst=helper.id))
+    pool = Retriever(store, EMBEDDER, expand_types=()).retrieve(IMPORT_QUERY)
+
+    def answer(prompt: str) -> str:
+        return _reply(
+            {"ref": _ref_of(prompt, "Read the traceback"), "guidance": "Read the traceback."},
+            {"ref": _ref_of(prompt, "deploy script on"), "guidance": "Use the deploy script."},
+        )
+
+    selector = Selector(store, max_units=8, max_chars=120, judge=Judge(ScriptedLLM(answer)))
+    selection = selector.select(pool, Context(), IMPORT_QUERY)
+    # The helper does not fit next to the first unit, and the unit that requires it does not
+    # enter without it.
+    assert [s.unit.id for s in selection.items] == [first.id]
+    reasons = dict(selection.excluded)
+    assert reasons[main.id] == reasons[helper.id] == "over the delivery budget with what it requires"
 
 
 # --- reminders --------------------------------------------------------------------------------

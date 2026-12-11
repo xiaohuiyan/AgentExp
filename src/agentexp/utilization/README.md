@@ -79,7 +79,8 @@ Each candidate shows its basis (`evidence_basis`); one paper's findings are kept
 request is in that paper's setting, and restating never moves a unit to another goal or subject. The
 web UI turns the judge on by default (`judge_selection`).
 A rewrite may only remove, bind to entities the request names, and reorder; an over-long
-rewrite is discarded, not truncated. A failed or malformed call supplies nothing.
+rewrite is discarded, not truncated. A failed or malformed call supplies nothing. Kept units
+then meet the delivery budget each together with what it `requires`: both enter or neither.
 
 ## Rendering
 

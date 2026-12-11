@@ -38,8 +38,6 @@ from agentexp.utilization import (
     SituatedGuidance,
 )
 
-# Hybrid retrieval sums lexical (0.75) + vector (1.0) = 1.75; lexical-only has weight 1.0.
-_HYBRID_MODALITY_SCALE = 1.75
 _SLUG_RE = re.compile(r"[^\w-]+", re.UNICODE)
 
 
@@ -575,21 +573,41 @@ class LibraryManager:
         exclude_by_lib: dict[str, set[str]] | None = None,
         double_budget: bool = False,
     ) -> tuple[list[Candidate], dict[str, tuple[str, str]]]:
-        merged: dict[str, Candidate] = {}
-        unit_libs: dict[str, tuple[str, str]] = {}
+        """Each library's pool, put on one scale and merged.
+
+        Retrieval scores are reciprocal-rank fusions: they follow rank, not how well a unit
+        matches, so every library's first candidate scores alike however poorly it fits. Each
+        library's scores are therefore divided by its own best raw score, keeping its own
+        order, and then weighted by how well its best match fits (the highest ``relevance``
+        among its matched candidates) relative to the best fit over all the libraries. A
+        library with nothing close then sinks below one that answers the request, instead of
+        taking every other place in the merged pool."""
+        pools: dict[str, list[Candidate]] = {}
         for lid in selected_ids:
-            lib = libs[lid]
-            cfg = self._configs[lid]
-            retriever = lib._retriever(context.project)
+            retriever = libs[lid]._retriever(context.project)
             if exclude_by_lib and lid in exclude_by_lib:
                 retriever.exclude |= exclude_by_lib[lid]
             if double_budget:
                 retriever.search_budget *= 2
-            scale = _HYBRID_MODALITY_SCALE if lib.embedder is not None else 1.0
-            for cand in retriever.retrieve(query):
-                raw = cand.raw_score if cand.raw_score is not None else cand.score
-                norm_raw = raw / scale
-                norm_score = cand.score / scale
+            pools[lid] = retriever.retrieve(query)
+        fit = {
+            lid: max((c.relevance for c in pool if c.source == "match"), default=0.0)
+            for lid, pool in pools.items()
+        }
+        best_fit = max(fit.values(), default=0.0)
+
+        merged: dict[str, Candidate] = {}
+        unit_libs: dict[str, tuple[str, str]] = {}
+        for lid in selected_ids:
+            cfg = self._configs[lid]
+            pool = pools[lid]
+            top = max((_raw(c) for c in pool), default=0.0)
+            if top <= 0:
+                continue
+            factor = (fit[lid] / best_fit if best_fit > 0 else 1.0) / top
+            for cand in pool:
+                norm_raw = _raw(cand) * factor
+                norm_score = cand.score * factor
                 tagged = Candidate(
                     unit=cand.unit,
                     score=norm_score,
@@ -658,6 +676,11 @@ class LibraryManager:
             }
         )
         return candidates + more, combined_selection, unit_libs
+
+
+def _raw(candidate: Candidate) -> float:
+    """The candidate's retrieval score before scope weighting."""
+    return candidate.raw_score if candidate.raw_score is not None else candidate.score
 
 
 def _tag_inspection(inspection: Inspection, library_id: str, library_name: str) -> Inspection:

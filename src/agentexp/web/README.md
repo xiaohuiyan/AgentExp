@@ -104,7 +104,9 @@ files are served with `Cache-Control: no-cache`, so an upgrade shows on the next
   isolation.
   - **Consulting (Compare & Retrieval):** pick one or more experience libraries in the composer
     or retrieval debugger. Each selected library runs its own retriever; candidates are merged
-    (normalized by retrieval modality) into one unified selection pass, tagged with their source
+    (each library's scores rescaled to its own best and weighted by how well its best match
+    fits, so a library with nothing close does not take half the pool) into one unified
+    selection pass, tagged with their source
     library, and outcome/applied stats are recorded back to each source library.
   - **Acquisition:** *Learn* (on a comparison turn), *Learn from materials* (single or directory
     batch), *Distill from trajectories*, and *Distill from skills* all let you choose an existing

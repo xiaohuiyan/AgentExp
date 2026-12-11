@@ -368,3 +368,37 @@ def test_library_dir_default_autodiscovery_and_web_config(tmp_path: Path, monkey
     libs_after = client.get("/api/libraries").json()["libraries"]
     assert any(x["name"] == "omega" for x in libs_after)
     assert "library_dir:" in cfg_file.read_text(encoding="utf-8")
+
+
+def test_federated_pool_ranks_a_poorly_matching_library_below_a_matching_one(tmp_path: Path):
+    """Retrieval scores follow rank, so every library's first candidate scores alike: merged
+    as they are, a library with nothing close would take every other place in the pool."""
+    lib_a = ExperienceLibrary.open(str(tmp_path / "a.db"))
+    lib_b = ExperienceLibrary.open(str(tmp_path / "b.db"))
+    for n in range(3):
+        _admitted_lesson(
+            lib_a,
+            f"Install PyYAML when pytest fails with ModuleNotFoundError yaml (variant {n})",
+            f"pytest fails with ModuleNotFoundError yaml, case {n}",
+            title=f"Fix missing yaml {n}",
+        )
+        _admitted_lesson(
+            lib_b,
+            f"Split slow pytest suites across workers (variant {n})",
+            f"a pytest suite takes too long, case {n}",
+            title=f"Parallel pytest {n}",
+        )
+    configs = [
+        LibraryConfig(id="a", name="Alpha", path=str(tmp_path / "a.db")),
+        LibraryConfig(id="b", name="Beta", path=str(tmp_path / "b.db")),
+    ]
+    mgr = LibraryManager(configs, opened={"a": lib_a, "b": lib_b})
+    try:
+        inspected = mgr.inspect_multi(["a", "b"], "pytest fails with ModuleNotFoundError yaml")
+        owners = [c.library_id for c in inspected.candidates]
+        assert owners == ["a", "a", "a", "b", "b", "b"]
+        # Each library keeps its own order, and the matching library's best leads.
+        assert inspected.candidates[0].raw_score == pytest.approx(1.0)
+        assert inspected.candidates[3].raw_score < inspected.candidates[2].raw_score
+    finally:
+        mgr.close_all()

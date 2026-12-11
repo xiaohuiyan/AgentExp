@@ -500,7 +500,8 @@ The four runtime questions of the survey are four steps:
    by default; see adaptation). Binding fills a reference and never changes a unit's `goal` or
    what it is about: a finding about another goal or subject (a toxicity classifier's transfer
    restated as instruction tuning's) is a unit that does not hold, to be skipped, not restated. A
-   kept unit brings its `requires` dependencies as stored. **A failed judge supplies
+   kept unit brings its `requires` dependencies as stored, and the delivery budget takes or
+   drops it together with them, never the unit without what it requires. **A failed judge supplies
    nothing**: unjudged guidance is the copy-paste reuse the judge exists to prevent.
 3. **Adaptation** — `Adapter.adapt(selection, query, context) -> SituatedGuidance`. Built-ins:
    `StrategySynthesis` (default when an LLM is configured) for situated strategy generation,
@@ -872,8 +873,12 @@ orthogonal to `Project`: projects group sessions and apply soft scope ranking, w
 libraries enforce hard asset isolation.
 
 - **Federated consultation.** Consulting one or more libraries runs each library's `Retriever`
-  against its own index and embedder, normalizes `raw_score` by retrieval modality weight
-  (`1.75` for hybrid lexical+vector vs. `1.0` for lexical-only), merges the candidate pool, and
+  against its own index and embedder and puts the pools on one scale before merging them.
+  Retrieval scores are reciprocal-rank fusions, which follow rank rather than how well a unit
+  matches, so each library's scores are divided by its own best score (keeping its order) and
+  weighted by its best `relevance` relative to the best over the consulted libraries: a library
+  with nothing close sinks below one that answers the request instead of taking every other
+  place in the pool. The federated layer then merges the candidate pool and
   runs one unified `Selector` (via `FederatedStoreView` routing per-unit metadata, relations, and
   trajectories to the owning store) and `Adapter`. Source library provenance (`library_id`,
   `library_name`) is carried on `Candidate`, `Selected`, and `GuidanceItem` for inspection and UI

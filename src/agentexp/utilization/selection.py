@@ -338,21 +338,26 @@ class Selector:
                 }
             )
         # A kept unit brings the units it requires, directly or through them: the judge's own
-        # version where it kept one too, otherwise as selected.
+        # version where it kept one too, otherwise as selected. Each kept unit and what it
+        # brings form one group, which enters whole or not at all.
         offered = {s.unit.id: s for s in selection.items}
         chosen = {s.unit.id: s for s in kept}
-        items: list[Selected] = []
+        groups: list[list[Selected]] = []
         placed: set[str] = set()
-        queue = list(kept)
-        while queue:
-            item = queue.pop(0)
-            if item.unit.id in placed:
-                continue
-            items.append(item)
-            placed.add(item.unit.id)
-            queue[:0] = [
-                chosen.get(dep) or offered[dep] for dep in item.requires if dep in offered
-            ]
+        for head in kept:
+            group: list[Selected] = []
+            queue = [head]
+            while queue:
+                item = queue.pop(0)
+                if item.unit.id in placed:
+                    continue
+                group.append(item)
+                placed.add(item.unit.id)
+                queue[:0] = [
+                    chosen.get(dep) or offered[dep] for dep in item.requires if dep in offered
+                ]
+            if group:
+                groups.append(group)
         dropped = [
             (s.unit.id, "not chosen by the judge")
             for s in selection.items
@@ -362,18 +367,40 @@ class Selector:
         # unadapted items, so an item promoted to #1 after an earlier candidate was rejected
         # keeps its decision guide.
         final_items: list[Selected] = []
+        over: set[str] = set()
         chars = 0
-        for idx, item in enumerate(items):
-            if self.decision_guide_units is not None and idx >= self.decision_guide_units:
-                item = _condensed(item)
-            size = len(item.adapted or item.text or item.unit.guidance_text())
-            if final_items and chars + size > self.max_chars and item.adapted is None:
-                item = _condensed(item, drop_precedent_steps=True)
-                size = len(item.text or item.unit.guidance_text())
-            if final_items and chars + size > self.max_chars:
-                dropped.append((item.unit.id, "over the delivery budget"))
+        for group in groups:
+            lost = next(
+                (dep for s in group for dep in s.requires if dep in over and dep in offered),
+                None,
+            )
+            if lost:  # what it requires was left out over the budget in an earlier group
+                over.update(s.unit.id for s in group)
+                why = f"requires {lost}, over the delivery budget"
+                dropped += [(s.unit.id, why) for s in group]
                 continue
-            final_items.append(item)
+            fitted: list[Selected] = []
+            size = 0
+            for item in group:
+                idx = len(final_items) + len(fitted)
+                if self.decision_guide_units is not None and idx >= self.decision_guide_units:
+                    item = _condensed(item)
+                item_size = len(item.adapted or item.text or item.unit.guidance_text())
+                if (
+                    (final_items or fitted)
+                    and chars + size + item_size > self.max_chars
+                    and item.adapted is None
+                ):
+                    item = _condensed(item, drop_precedent_steps=True)
+                    item_size = len(item.text or item.unit.guidance_text())
+                fitted.append(item)
+                size += item_size
+            if final_items and chars + size > self.max_chars:
+                needs = " with what it requires" if len(group) > 1 else ""
+                over.update(s.unit.id for s in group)
+                dropped += [(s.unit.id, f"over the delivery budget{needs}") for s in group]
+                continue
+            final_items.extend(fitted)
             chars += size
         return selection.model_copy(
             update={
