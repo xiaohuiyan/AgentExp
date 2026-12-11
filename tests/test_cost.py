@@ -180,3 +180,36 @@ def test_agent_runs_for_checks_are_part_of_the_plan_cost(store, repair_trajector
     policy = MaintenancePolicy(paired_tasks=["a", "b"], check_repeats=2)
     plan = Maintainer(store, EMBEDDER, policy=policy, runner=run).maintain(dry_run=True)
     assert plan.cost.agent_runs == 2 * 2 * 2  # tasks x repeats x arms
+
+
+def test_a_scope_counts_every_report_from_threads_running_in_its_context():
+    import contextvars
+    from concurrent.futures import ThreadPoolExecutor
+
+    from agentexp.cost import record_embedding
+
+    def work():
+        for _ in range(500):
+            record_embedding(1, 0.0)
+
+    with meter() as metered:
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            for future in [pool.submit(contextvars.copy_context().run, work) for _ in range(8)]:
+                future.result()
+        with ThreadPoolExecutor(max_workers=1) as pool:  # no copied context: not counted
+            pool.submit(work).result()
+    assert metered.cost.embed_calls == 4000 and metered.cost.embedded_texts == 4000
+
+
+def test_a_failed_embedding_raises_llm_error_and_is_still_counted():
+    from agentexp.llm.base import embed
+
+    class Broken:
+        name = "broken"
+
+        def embed(self, texts):
+            raise ConnectionError("provider unavailable")
+
+    with meter() as metered, pytest.raises(LLMError, match="provider unavailable"):
+        embed(Broken(), ["a"])
+    assert metered.cost.embed_calls == 1

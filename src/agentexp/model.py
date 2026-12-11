@@ -664,8 +664,10 @@ class HistoryRecord(_Record):
 
 
 class Project(_Record):
-    """A named group of sessions and the experience scoped to them. ``path`` is a note of
-    where the work lives; nothing reads it."""
+    """A named group of sessions and the experience scoped to them. ``path`` is where the
+    work lives: lifecycle hooks map a working directory to its project by it
+    (``integrations.claude_hooks.resolve_project_for_cwd``); retrieval and maintenance ignore
+    it."""
 
     id: str = Field(default_factory=lambda: new_id("proj"))
     name: str

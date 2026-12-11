@@ -5,10 +5,16 @@ only net of them (survey sections 5.6 and 7.4.2).
 ``meter()`` opens a scope; the library's LLM, embedding, and runner call sites report into
 every open scope, so nested operations are counted in each. A provider reports tokens by
 setting ``last_usage = (input_tokens, output_tokens)`` after each call; one that does not is
-still counted, as an unmetered call. Web searches (``search.web_search``) are counted too."""
+still counted, as an unmetered call. Web searches (``search.web_search``) are counted too.
+
+Open scopes live in a ``ContextVar``: a worker thread reports into the caller's scopes only
+when it runs in a copy of the caller's context (``contextvars.copy_context().run``); a plain
+``ThreadPoolExecutor`` task starts with no open scope. A scope itself is safe to add to from
+several threads."""
 
 from __future__ import annotations
 
+import threading
 import time
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -25,10 +31,12 @@ class _Meter:
         self.fields: dict[str, Any] = {}
         self.started = time.perf_counter()
         self.cost: Cost | None = None
+        self._lock = threading.Lock()
 
     def add(self, **amounts: float) -> None:
-        for name, amount in amounts.items():
-            self.fields[name] = self.fields.get(name, 0) + amount
+        with self._lock:  # worker threads running in this scope's context add concurrently
+            for name, amount in amounts.items():
+                self.fields[name] = self.fields.get(name, 0) + amount
 
     def close(self) -> Cost:
         self.cost = Cost(**self.fields, seconds=time.perf_counter() - self.started)

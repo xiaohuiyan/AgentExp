@@ -124,6 +124,9 @@ class Selected(BaseModel):
     """Source experience library id when consulting across multiple libraries."""
     library_name: str | None = None
     """Display name of the source experience library, if known."""
+    point: int | None = None
+    """The decision point (index into ``Selection.points``) the unit argues at, as the judge
+    attached it; ``None`` when unattached."""
 
 
 class Selection(BaseModel):
@@ -138,6 +141,9 @@ class Selection(BaseModel):
     searches: int = 1
     """Retrieval passes behind the selection: 2 when every candidate of the first pool was
     excluded and the library searched past it once."""
+    points: list[str] = []
+    """The request's decision points (design.md section 1): the judge's list when it gave one,
+    else the query's own. The answer is to settle each; supplied units argue at them."""
 
 
 class Selector:
@@ -219,8 +225,9 @@ class Selector:
         """``query`` is the request the judge checks fit against; without a judge only the
         keyed conditions in ``context`` are checked."""
         retrieved = [c.unit.id for c in candidates]
+        given = [p.strip() for p in query.points if p.strip()] if query is not None else []
         if not candidates:
-            return Selection(decision="none", reason="no candidates retrieved")
+            return Selection(decision="none", reason="no candidates retrieved", points=given)
         excluded: list[tuple[str, str]] = []
         viable: list[Selected] = []
         top = max(_match_score(c) for c in candidates) or 1.0
@@ -308,6 +315,7 @@ class Selector:
                 conflicts=conflicts,
                 reason="every candidate was excluded",
                 explored=explored,
+                points=given,
             )
         selection = Selection(
             decision="use",
@@ -316,6 +324,7 @@ class Selector:
             excluded=excluded,
             conflicts=conflicts,
             explored=explored,
+            points=given,
         )
         if self.judge is None:
             return selection
@@ -326,7 +335,7 @@ class Selector:
             return selection
         pool = [s for s in selection.items if not s.source.startswith("required by ")]
         try:
-            kept = self.judge.choose(pool, query, context)
+            judged = self.judge.judge(pool, query, context)
         except JudgeError as exc:
             return selection.model_copy(
                 update={
@@ -337,9 +346,11 @@ class Selector:
                     "reason": str(exc),
                 }
             )
+        kept = judged.items
+        points = judged.points or selection.points
         # A kept unit brings the units it requires, directly or through them: the judge's own
         # version where it kept one too, otherwise as selected. Each kept unit and what it
-        # brings form one group, which enters whole or not at all.
+        # brings form one group, which enters whole or not at all, at its head's decision point.
         offered = {s.unit.id: s for s in selection.items}
         chosen = {s.unit.id: s for s in kept}
         groups: list[list[Selected]] = []
@@ -351,6 +362,8 @@ class Selector:
                 item = queue.pop(0)
                 if item.unit.id in placed:
                     continue
+                if item is not head and item.point is None and head.point is not None:
+                    item = item.model_copy(update={"point": head.point})
                 group.append(item)
                 placed.add(item.unit.id)
                 queue[:0] = [
@@ -358,8 +371,12 @@ class Selector:
                 ]
             if group:
                 groups.append(group)
+        unattached = set(judged.unattached)
         dropped = [
-            (s.unit.id, "not chosen by the judge")
+            (
+                s.unit.id,
+                "named no decision point" if s.unit.id in unattached else "not chosen by the judge",
+            )
             for s in selection.items
             if s.unit.id not in placed
         ]
@@ -408,6 +425,7 @@ class Selector:
                 "items": final_items,
                 "excluded": selection.excluded + dropped,
                 "reason": "" if final_items else "the judge found no candidate that fits",
+                "points": points,
             }
         )
 

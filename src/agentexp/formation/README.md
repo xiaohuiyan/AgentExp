@@ -1,7 +1,7 @@
 # `agentexp.formation`
 
 `Form(T_k, R_k, H_<k) -> E_k`: propose candidate experience units from a finished trajectory.
-Spec: [design.md §6](../../../docs/design.md#6-formation).
+Spec: [design.md §4](../../../docs/design.md#4-formation).
 
 Formation only proposes. Every unit it returns has `status="candidate"`; admission, and every
 later status change, belongs to maintenance (invariant 1).

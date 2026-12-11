@@ -149,10 +149,15 @@ def embedder_name(embedder: Embedder | None) -> str:
 
 def embed(embedder: Embedder, texts: Sequence[str]) -> list[list[float]]:
     """Embed and report the call to any open cost meter. Without an embedder (lexical
-    retrieval) nothing calls this."""
+    retrieval) nothing calls this. A provider's failure is raised as ``LLMError``, as a failed
+    completion is, so callers handle one error type whatever the provider."""
     started = time.perf_counter()
     try:
         return embedder.embed(texts)
+    except LLMError:
+        raise
+    except Exception as exc:
+        raise LLMError(f"embedding failed ({embedder_name(embedder)}): {exc}") from exc
     finally:
         record_embedding(len(texts), time.perf_counter() - started)
 

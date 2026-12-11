@@ -191,14 +191,16 @@ class CorrectiveFormer:
                 f"{CONDITION_KEY_HELP}\n\n{language_help(self.language)}"
             )
             out = complete_json(self.llm, prompt, _CorrectionOut)
-            if out is not None:
-                if not out.text.strip():
-                    return failure, None
-                title, goal, text, when = out.title, out.goal.strip(), out.text, out.when
-                analysis = out.analysis
-                decision_guide = out.decision_guide
-                conditions = [c.to_condition() for c in out.conditions]
-                derived = True
+            # Malformed output yields nothing rather than the rule-based lesson: an LLM-backed
+            # former does not fall back to a heuristic guess (design.md section 4), and the
+            # failure precedent goes with its lesson, as when existing experience covers it.
+            if out is None or not out.text.strip():
+                return failure, None
+            title, goal, text, when = out.title, out.goal.strip(), out.text, out.when
+            analysis = out.analysis
+            decision_guide = out.decision_guide
+            conditions = [c.to_condition() for c in out.conditions]
+            derived = True
         fix = ExperienceUnit(
             title=title,
             goal=goal,

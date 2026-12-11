@@ -310,3 +310,68 @@ def test_read_directory_batch_cli(tmp_path, monkeypatch):
     assert "concurrency=2" in out
     assert "2/2 files succeeded" in out
     assert "maintenance:" in out
+
+
+def test_backfill_goal_prepends_goal_key_and_preserves_section_task_keys_and_reviews(
+    tmp_path, monkeypatch
+):
+    from helpers import FakeEmbedder
+
+    from agentexp import ExperienceLibrary, cli
+    from agentexp.llm.base import ScriptedLLM
+    from agentexp.model import Conditions, CriterionScore, ExperienceUnit, Lesson, Review
+    from agentexp.store.base import IndexKey
+
+    db = str(tmp_path / "legacy.db")
+    embedder = FakeEmbedder()
+    with ExperienceLibrary.open(db, embedder=embedder) as lib:
+        unit = ExperienceUnit(
+            title="按条件而非来源任务建索引",
+            guidance=Lesson(text="使用适用条件和错误症状作为检索键。"),
+            conditions=Conditions(when="设计经验库索引结构时"),
+            status="admitted",
+            origin="imported",
+            source="doc:Survey",
+        )
+        lib.store.put_unit(unit)
+        vec = embedder.embed(["4 Organization"])[0]
+        lib.store.put_keys(unit.id, [IndexKey(kind="task", text="4 Organization", vector=vec)])
+        lib.store.set_meta("embedder", embedder.name)
+        lib.store.put_review(
+            Review(
+                unit_id=unit.id,
+                unit_version=unit.version,
+                content_hash=unit.content_hash(),
+                score=4.0,
+                criteria=[
+                    CriterionScore(criterion=c, score=4)
+                    for c in (
+                        "evidential_support",
+                        "actionability",
+                        "applicability",
+                        "reasoning",
+                        "generality",
+                    )
+                ],
+                feedback="Good.",
+            )
+        )
+
+    reply = json.dumps({"items": [{"ref": "U1", "goal": "构建高泛化性的经验库检索索引"}]})
+    monkeypatch.setattr(cli, "_llm", lambda spec: ScriptedLLM([reply]))
+    monkeypatch.setattr(cli, "_resolved", lambda _db, _spec: embedder)
+
+    out = invoke("backfill-goal", "--db", db, "--llm", "scripted", "--embedder", "fake")
+    assert "backfilled goal on 1 units (0 pending)" in out
+
+    with ExperienceLibrary.open(db, embedder=embedder) as lib:
+        updated = lib.get(unit.id)
+        assert updated.goal == "构建高泛化性的经验库检索索引"
+        keys = lib.store.keys(unit.id)
+        assert [(k.kind, k.text) for k in keys] == [
+            ("goal", "构建高泛化性的经验库检索索引"),
+            ("task", "4 Organization"),
+        ]
+        assert all(k.vector is not None for k in keys)
+        assert lib.review_of(unit.id) is not None
+        assert lib.review_of(unit.id).score == 4.0

@@ -57,6 +57,9 @@ class GuidanceItem(BaseModel):
     """Source experience library id when consulting across multiple libraries."""
     library_name: str | None = None
     """Display name of the source experience library, if known."""
+    point: str | None = None
+    """The decision point of the request this item argues at (one of
+    ``SituatedGuidance.points``), when the judge attached it to one."""
 
 
 class StrategyStep(BaseModel):
@@ -126,6 +129,10 @@ class SituatedGuidance(BaseModel):
     reason: str = ""
     adapter: str = "direct"
     usage_id: str | None = None
+    points: list[str] = []
+    """The request's decision points (design.md section 1), from the judge or the query. They
+    lead the answer's coverage: it is to make a choice at each, and the items argue only at
+    the point each names."""
 
     def is_empty(self) -> bool:
         return not self.items and self.strategy is None
@@ -135,10 +142,21 @@ class SituatedGuidance(BaseModel):
 
     def render(self) -> str:
         """A prompt block for the executor; empty when there is nothing to supply. Unit ids
-        stay out of the text so they cannot leak into the agent's output."""
+        stay out of the text so they cannot leak into the agent's output.
+
+        With decision points the block opens with them: the answer's coverage is to follow
+        the request's decision points, not the points the supplied items happen to touch,
+        so that experience deepens choices without crowding other points out."""
         if not self.items and self.strategy is None:
             return ""
         blocks: list[str] = []
+        if self.points:
+            lines = [
+                "Decision points of this request. Make a choice at each of them; the experience "
+                "below bears only on the point it names, and no point needs less room for it:"
+            ]
+            lines += [f"{n}. {point}" for n, point in enumerate(self.points, 1)]
+            blocks.append("\n".join(lines))
         if self.strategy is not None:
             blocks.append(self.strategy.render())
         if self.items:
@@ -158,6 +176,10 @@ class SituatedGuidance(BaseModel):
                 lines.append(
                     f"[{n}] {label[item.form]}{scope_tag} (reliability {item.reliability:.2f})"
                 )
+                if item.point and item.point in self.points:
+                    lines.append(
+                        f"    On decision point {self.points.index(item.point) + 1}: {item.point}"
+                    )
                 if item.basis:
                     lines.append(f"    Basis: {item.basis}")
                 lines.extend(f"    {line}" for line in item.text.splitlines())
@@ -207,8 +229,11 @@ def _document_title(unit: ExperienceUnit) -> str | None:
     return title or None
 
 
-def _item(selected: Selected) -> GuidanceItem:
+def _item(selected: Selected, points: list[str] | None = None) -> GuidanceItem:
     unit: ExperienceUnit = selected.unit
+    point = None
+    if points and selected.point is not None and 0 <= selected.point < len(points):
+        point = points[selected.point]
     text = selected.text or unit.guidance_text(details=True)
     return GuidanceItem(
         unit_id=unit.id,
@@ -234,21 +259,25 @@ def _item(selected: Selected) -> GuidanceItem:
         basis=evidence_basis(unit),
         library_id=selected.library_id,
         library_name=selected.library_name,
+        point=point,
     )
 
 
 class DirectUse:
-    """Supply the selected guidance as stored. The default: rewriting what does not need it
-    only risks distorting guidance its evidence supports."""
+    """Supply the selected guidance as stored, under the request's decision points when the
+    selection has them. The default, with or without an LLM: rewriting what does not need it
+    only risks distorting guidance its evidence supports, and a plan built around the selected
+    units lets them crowd the request's other decision points out (design.md section 1)."""
 
     name = "direct"
 
     def adapt(self, selection: Selection, query: Query, context: Context) -> SituatedGuidance:
         return SituatedGuidance(
             decision=selection.decision,
-            items=[_item(s) for s in selection.items],
+            items=[_item(s, selection.points) for s in selection.items],
             reason=selection.reason,
             adapter=self.name,
+            points=selection.points,
         )
 
 
@@ -305,7 +334,7 @@ class _LLMAdapter:
             "per item. Return every unit_id, unchanged if no change is needed."
             f"\n\nCurrent task: {query.task}\n"
             f"Subgoal: {query.subgoal or '-'}\n"
-            f"Decision points: {'; '.join(query.points) or '-'}\n"
+            f"Decision points: {'; '.join(base.points or query.points) or '-'}\n"
             f"Observed symptoms: {'; '.join(query.symptoms) or '-'}\n"
             f"Latest observation: {'; '.join(query.observations) or '-'}\n"
             f"Available tools: {tools}\n"
@@ -463,8 +492,14 @@ class StrategySynthesis:
 
     Unlike item-by-item rewriters, this adapter may combine multiple experiences and derive new
     tactical steps and contingency branches from the immediate context, provided each step states
-    its provenance (experience refs vs ``context``) and respects known tool/permission boundaries.
-    An over-long or failed synthesis falls back to ``DirectUse`` rather than truncating."""
+    its provenance (experience refs vs ``context``; a step that names none counts as
+    ``context``) and respects known tool/permission boundaries. An over-long or failed synthesis
+    falls back to ``DirectUse`` rather than truncating.
+
+    Not a default: a plan built around the selected units sets the answer's coverage by what
+    they touch, which crowds the request's other decision points out where the model already
+    covers them (design.md section 1). It suits a library holding a complete, tried procedure
+    for a task the model knows poorly."""
 
     name = "strategy_synthesis"
 
@@ -528,7 +563,7 @@ class StrategySynthesis:
             f"Current task: {query.task}\n"
             f"Subgoal: {query.subgoal or '-'}\n"
             f"Next action: {query.next_action or '-'}\n"
-            f"Decision points: {'; '.join(query.points) or '-'}\n"
+            f"Decision points: {'; '.join(base.points or query.points) or '-'}\n"
             f"Observed symptoms: {'; '.join(query.symptoms) or '-'}\n"
             f"Latest observation: {'; '.join(query.observations) or '-'}\n"
             f"Help request: {query.help or '-'}\n"

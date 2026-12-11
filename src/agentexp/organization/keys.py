@@ -52,9 +52,8 @@ def index_key_texts(store: GraphStore, unit: ExperienceUnit) -> list[tuple[KeyKi
     ]
     if isinstance(unit.guidance, Precedent):
         cited.insert(0, (unit.guidance.trajectory_id, unit.guidance.step_span))
-    goals: list[str] = []
     if unit.goal and unit.goal.strip():
-        goals.append(unit.goal.strip())
+        texts.append(("goal", unit.goal.strip()))
     tasks: list[str] = []
     symptoms: list[str] = []
     for trajectory_id, span in cited:
@@ -65,11 +64,11 @@ def index_key_texts(store: GraphStore, unit: ExperienceUnit) -> list[tuple[KeyKi
         if is_reading(trajectory):
             # A reading trajectory's task ("Read: <title>") is shared by everything learned
             # from the document, so it would file every unit under every mention of the title.
-            # The sections of the cited passages anchor the high-signal goal scope instead.
+            # The sections of the cited passages provide low-weight source context instead.
             for index in range(start, min(end, len(trajectory.steps) - 1) + 1):
                 section = passage_section(trajectory, index)
-                if section and section not in goals:
-                    goals.append(section)
+                if section and section not in tasks:
+                    tasks.append(section)
             continue
         compact = compact_task_key(trajectory.task)
         if compact and compact not in tasks:
@@ -77,8 +76,6 @@ def index_key_texts(store: GraphStore, unit: ExperienceUnit) -> list[tuple[KeyKi
         for index, error in trajectory.errors():
             if start <= index <= end and error not in symptoms:
                 symptoms.append(error)
-    for g in goals:
-        texts.append(("goal", g))
     for t in tasks:
         texts.append(("task", t))
     for s in symptoms:

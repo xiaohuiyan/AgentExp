@@ -17,68 +17,190 @@ grounding in trajectories, retention beyond the source episode, and behavioral r
 Correctness and benefit are *not* requirements; they are properties that the library checks
 and records.
 
-An **experience unit** is described along five dimensions, `E_i = <o_i, g_i, c_i, e_i, r_i>`
-(extending the survey's `<g, c, e, r>` by separating the unit's target objective `o` from its
-applicability constraints `c`):
+### Five-tuple representation and orthogonal boundaries
+
+An **experience unit** is described along five dimensions, $E_i = \langle o_i, g_i, c_i, e_i, r_i \rangle$
+(extending the survey's $\langle g, c, e, r \rangle$ by separating the unit's target objective $o$ from its
+applicability constraints $c$):
 
 | Dimension | Field | Meaning |
-|---|---|---|---|
-| target goal `o` | `goal` | Functional objective or decision intent the unit serves, matched to its `granularity`. |
-| guidance `g` | `guidance` | What the unit tells the agent to do, avoid, check, or consult. |
-| applicability conditions `c` | `conditions` | Runtime trigger state, environment, tool, permission, and executor assumptions under which it applies (and exclusions). |
-| execution evidence `e` | `evidence` | Pointers to the trajectory segments that support it, and to counterexamples. |
-| reliability evaluation `r` | `reliability` | How strong that support is and how uncertain it remains. |
+|---|---|---|
+| target goal $o$ | `goal` | Functional objective or decision point the unit serves, matched to its `granularity`. |
+| guidance $g$ | `guidance` | What the unit tells the agent to do, avoid, check, or consult, why it holds, and how to choose among branches. |
+| applicability conditions $c$ | `conditions` | Runtime trigger state, environment, tool, permission, and executor assumptions under which it applies, plus exclusions. |
+| execution evidence $e$ | `evidence` | Pointers to the trajectory segments or source passages that support it, and to counterexamples. |
+| reliability evaluation $r$ | `reliability` | How strong that evidential support is and how uncertain it remains. |
 
-Each unit has one of three **representational forms**:
+To prevent fields from collapsing into paraphrases of one another, three boundaries are fixed:
 
-- **trajectory-level** — a *precedent*: a trajectory or segment kept for comparable situations;
-- **semantic-level** — a *lesson*: guidance stated as a sentence that can be read without the source episode;
-- **procedural-level** — a *procedure*: reusable steps, parameters, dependencies, or code.
+- **`goal` ($o$) vs. `conditions` ($c$).** `goal` names *what decision or functional objective*
+  the unit addresses (e.g., differential test generation across program variants), free of
+  runtime state; `conditions` names *under what situational, environmental, or tool constraints*
+  the guidance holds (`when` and positive `Condition` items) or must be skipped (`excludes=True`).
+- **Directive vs. `analysis` vs. `decision_guide` vs. `excludes`.** Within semantic and
+  procedural `guidance`, the directive (`Lesson.text` or `Procedure.steps`) states the action;
+  `analysis` states the underlying problem mechanism (what goes wrong, why, and how it shows
+  up); `decision_guide` states execution-time branch criteria (observable signals, verification
+  checks, and if-then trade-offs when valid alternatives exist). When the unit must *not* be
+  followed at all is never part of `decision_guide`: it is an exclusion condition
+  (`excludes=True`) in `conditions`, checked during selection and omitted from positive index keys.
+- **Form vs. outcome type.** Each unit has one of three **representational forms**:
+  - **trajectory-level** — a *precedent*: a trajectory or segment kept for comparable situations;
+  - **semantic-level** — a *lesson*: guidance stated so it can be read without replaying the source episode;
+  - **procedural-level** — a *procedure*: reusable steps, parameters, preconditions, termination criteria, or code.
 
-Units may also be tagged by **type**, the outcome their guidance draws on: success, failure,
-comparative, corrective. Form and type are independent.
+  Independently of form, units may be tagged by **type** — the outcome structure their guidance
+  draws on: `success`, `failure`, `comparative`, `corrective`.
 
-**Reliability is not utility.** Reliability asks whether the guidance is well supported under its
-stated conditions and is stored on the unit. Utility asks whether using it pays off for a given
-executor and task; it depends on context and is stored separately, as usage statistics keyed by
-`(unit, executor, task_family)`. Two estimates come from those statistics, one record per
-episode however often it consulted: `utility()`, the success rate of episodes that applied the
-unit, ranks candidates; `utility_gain()` compares those episodes with comparable baseline
-episodes (stratified by `(task_family, error_triggered)`, and when `task_family` is unset only
-against counterfactual episodes where the unit was at least retrieved/considered), and is what
-retirement uses. A success rate alone cannot tell an unneeded unit from one whose tasks are
-hard, and comparing error-triggered recoveries against smooth error-free runs would penalize
-units used only after failures. Both are observational, since the agent chose what to apply; a
-paired check is the stronger evidence.
+### Reliability vs. utility
+
+**Reliability is not utility.** Reliability asks whether the guidance is well supported by
+evidence under its stated conditions and is stored on the unit. Utility asks whether using it
+pays off for a given executor and task; it depends on interaction context and is stored
+separately as usage statistics keyed by `(unit, executor, task_family)`. Two estimates come
+from those statistics (one record per episode, however often it consulted):
+
+- `utility()` — the success rate of episodes that applied the unit, used to rank candidates;
+- `utility_gain()` — the difference between episodes that applied the unit and comparable
+  baseline episodes (stratified by `(task_family, error_triggered)`, and when `task_family` is
+  unset compared only against counterfactual episodes where the unit was at least retrieved or
+  considered), used by retirement.
+
+A raw success rate cannot tell an unneeded unit on easy tasks from a helpful unit on hard tasks,
+and comparing error-triggered recoveries against smooth error-free runs would penalize units
+consulted only after failures. Both estimates remain observational because the agent chooses
+what to apply; a paired check (section 8) provides interventional evidence.
+
+### Origins and reverse-engineering research trajectories from documents
 
 Where guidance comes from is recorded as `origin`: `agent_formed`, `human_authored`, or
 `imported`. Skills that people write from their own practice are experience grounded in human
-trajectories; they enter the library through import and admission, never through formation,
-and usually carry no recorded evidence.
+trajectories; they enter the library through import and admission (`origin="human_authored"`),
+never through formation, and usually carry no recorded trajectory evidence.
 
-Articles and papers are written-down experience too: what others did and found. Reading one is
-an episode of its own, so a document enters as a **reading trajectory**, one step per passage
-with the passage text as its observation (`tags=["document"]`, outcome `unknown`). Units
-learned from it cite passage spans like any other evidence, so invariant 4 holds unchanged;
-they are recorded as `origin="imported"`, `source="doc:<title>"`, and carry no outcome label,
-because nothing read has yet been observed to work. Their use is then measured like any
-other unit's, and the reading trajectory can be invalidated like any other source.
+Articles, papers, engineering reports, and postmortems are **distilled records of underlying
+research or engineering trajectories** ($T_{\text{study}}$) already executed by their authors.
+Reading a static document is *not* itself the experience-producing trajectory — paging through
+paragraphs is text I/O with no decisions, interventions, or environment feedback. Instead,
+learning experience from a document is **reverse-engineering the underlying study trajectory**
+from its prose and forming experience over that reconstructed trajectory:
 
-A unit learned from a document also records when that document was published, as
-`source_time` (`YYYY`, `YYYY-MM` or `YYYY-MM-DD`, no more precise than the source states it):
-a finding's age bears on whether it still holds. The time comes from whoever supplies the
-document, else from the document's own metadata (an HTML page's citation, Dublin Core or
-article date tags; an arXiv or ACL Anthology id in its URL or file name, which gives the month
-or only the year), else from a date the passages
-themselves state, which the reading model reports and which is kept only if its year is written
-in the passages read. A PDF's file creation date is not a publication date and is not used.
-With none of these, `source_time` stays unset; it is never guessed. Skills and units formed from
-episodes here leave it unset (their time is `created_at`). Units learned before the field
-existed are dated by `backfill_source_times` (`agentexp backfill-source-time`) from what their
-reading trajectory records, without a model call; each change is a versioned `source_time`
-update with history, so it can be rolled back. A person may date a whole collection by a
-fragment of its source paths (`--venue ACL26=2026-01-05`, e.g. a conference's submission
-deadline); that statement replaces whatever time its units hold.
+$$\text{Study trajectory } T_{\text{study}} \xrightarrow{\text{authored prose}} \text{Document } D \xrightarrow{\text{reconstruction}} \hat{T}_{\text{study}} \xrightarrow{\text{formation}} \{E_i\}$$
+
+In a paper or technical report, the components of $\hat{T}_{\text{study}}$ are distributed across sections:
+problem formulation names the task bottleneck and decision point (`goal`); baseline failures and
+error analyses supply negative trajectories ($T^-$); proposed mechanisms supply positive
+interventions ($T^+$); ablation studies supply controlled contrastive pairs ($T^+ \text{ vs. } T^-_{\text{abl}}$,
+yielding `decision_guide` trade-offs); experimental setups fix the validity `scope`; and
+limitations name failure boundaries (`excludes=True`). Two evidentiary states stay distinct:
+
+1. **Source-study empirical support vs. local execution verification.** Within the authors'
+   stated `scope`, a reconstructed trajectory distinguishes validated mechanisms from ablated or
+   falsified baselines, anchored to verbatim source passages so claims cannot hallucinate beyond
+   the text. Relative to *this* library's agent, however, nothing learned from prose has yet been
+   observed in local execution: units enter with `origin="imported"`, `source="doc:<title>"`,
+   and `Reliability(notes="Learned from a document; not yet observed in execution.")`. Once an
+   agent applies them, local usage outcomes and utility are tracked like any other unit's, and
+   invalidating the source withdraws support across every unit derived from it.
+2. **Publication time (`source_time`).** Because a finding's age bears on whether its underlying
+   assumptions still hold (model families, APIs, benchmarks), document-derived units record
+   when the source was published as `source_time` (`YYYY`, `YYYY-MM`, or `YYYY-MM-DD`, never
+   more precise than stated). It comes from caller metadata, else document metadata (HTML
+   scholarly citation, Dublin Core, or article date tags; arXiv or ACL Anthology IDs in URLs or
+   filenames), else an explicit publication date written in the text and verified against the
+   source year. PDF file creation timestamps are ignored, and unknown dates stay `None` rather
+   than guessed. Episodic and skill units leave `source_time` unset (their timestamp is
+   `created_at`). Legacy units are backfilled deterministically via `backfill_source_times`
+   (`agentexp backfill-source-time`) or explicitly dated by path fragment (`--venue ACL26=2026-01-05`)
+   as versioned, rollback-safe updates.
+
+### Decision points, coverage, and experience
+
+Experience acts on decisions, not merely on topics. For any task request $q$ — whether producing
+an open-ended technical answer $y$ or executing a multi-step plan in a trajectory $T = (q, h, f)$ —
+the library describes a solution in one chain of terms: decision point → options → choice →
+argument. Three things that "the structure of a response or plan" tends to blur are kept apart:
+
+- **Decision points** $D(q) = \{d_1, \dots, d_n\}$ belong to the task $q$. A decision point is a
+  place where the solution must choose among **options**: an approach (which method to use), an
+  explanation (what is going on), or a criterion (how to tell that it works). Omitting it or
+  choosing poorly degrades the outcome. Whoever solves $q$ and however they solve it, $D(q)$ is
+  fixed by the task. No agent observes $D(q)$ directly; it works from an estimate
+  $\hat{D}(q)$, such as the decision points a brief pre-task analysis names (`Query.points`,
+  section 7).
+- **Coverage** $C(y) \subseteq D(q)$ belongs to a candidate response or plan $y$: the decision
+  points at which $y$ makes a choice. Headings, sections, and step order are presentation, not
+  coverage. **Allocation** is how $y$ spends its room (length, attention, steps) across those
+  points: coverage is the result, allocation the mechanism that shapes it.
+- **Choices** are the substance of $y$: at each $d \in C(y)$, the option selected, with its
+  rationale and details — right or wrong, shallow or deep.
+
+On the unit side, `unit.goal` ($o_i$) names the decision point a unit attaches to, and the unit
+is an **argument** at that point: for or against an option under `unit.conditions` ($c_i$).
+Supplying experience to a task can affect $y$ in three ways:
+
+1. **Deepen**: improve the choice at a point already in $C(y)$ — a better option, a sharper
+   boundary, a non-obvious pitfall, a stronger rationale. This is where experience primarily
+   pays off.
+2. **Add**: extend coverage — a corrective unit names a point $d \in D(q)$ that the estimate
+   $\hat{D}(q)$ left out.
+3. **Crowd out**: shift allocation toward the points the supplied units touch, so that other
+   points of $D(q)$ get no room and drop out of $C(y)$ — coverage shrinks even when nothing
+   stated is wrong.
+
+```
+task q
+ └─ decision points D(q)                     fixed by the task, the same for every solver
+     ├─ d1 ── options {a, b, …}
+     │    └─ unit e3 (goal ≈ d1): argues for b when <conditions>      (1) deepens d1
+     ├─ d2 ── options
+     ├─ d3 ── options
+     │    └─ unit e5 (goal ≈ d3): argues against a when <conditions>  (1) deepens d3
+     └─ d4 ── options   (missing from the estimate D̂(q))
+          └─ unit e7 names it                                         (2) adds d4
+
+solution / answer y
+ ├─ coverage    C(y) ⊆ D(q): the decision points at which y makes a choice
+ ├─ allocation  how y's room is spread across them
+ └─ choices     at each d in C(y): the option chosen, rationale, details
+
+what drives allocation decides whether (3) can happen:
+
+ allocation led by the task (D̂(q))     allocation led by the units (a plan built around them)
+   d1  ← e3                               steps around e3 ........ long
+   d2                                     steps around e5 ........ long
+   d3  ← e5                               d2, d4 get no room       (3) crowds out
+   d4  ← e7
+```
+
+Coverage should be led by the more complete source and choices informed by the more specific
+one. When the executor model already covers a task's standard decision points well and the
+library holds point-level findings (e.g., research units distilled from papers), $\hat{D}(q)$
+should lead coverage and allocation, and units should attach to their matching points; when the
+library holds a complete, verified workflow for a task the model knows poorly, procedural units
+may lead. In evaluation (section 12), a rubric item pairs a decision point with its expected
+choice, whereas $\hat{D}(q)$ must name the decision points without their choices: drawn from a
+task set's rubric, it would leak the expected choices into the run. Comparable notions are the
+*Questions* and *Options* of QOC design-space analysis, the *Issues* and *Arguments* of IBIS,
+answer-free checklist items, and, at the level of facts rather than decisions, QA nuggets.
+
+The split also explains why a single metric misleads: checkpoint coverage measures $C(y)$
+against $D(q)$ and catches crowding out (3); pairwise preference weighs the quality of choices,
+where deepening (1) shows; checkpoints met only with experience count added points (2).
+
+> **Empirical note (`experiments/nlp_frontier`, 60 tasks, 2026-12-11 run).** Answers given
+> paper-derived experience through `StrategySynthesis` met 12 checkpoints the answers without
+> it missed (2) and missed 26 that those met (3), predominantly standard points
+> (decontamination, PII filtering, GQA/MLA); coverage fell as more units were supplied.
+
+What is built: `Query.points` carries a pre-task estimate into retrieval (the web UI's staged
+mode derives it ahead of consultation). The `Judge` (section 7) lists $\hat{D}(q)$ in the same
+call that selects units, keeping the query's points as given, and attaches each kept unit to the
+point it argues at; a unit it attaches to none is not supplied. `SituatedGuidance` opens with
+$\hat{D}(q)$ and labels each item with its point, so $\hat{D}(q)$, not the units, leads coverage
+and allocation; `DirectUse` is the default adapter for that reason, and `StrategySynthesis`,
+which builds its plan around the selected units, is optional. No call is added to the request
+path: the points come from the judge's existing call, and dropping synthesis removes one.
 
 ## 2. Lifecycle
 
@@ -86,808 +208,636 @@ The library implements the four lifecycle functions of the survey as separate pa
 
 | Function | Package | Question | Output |
 |---|---|---|---|
-| Formation | `agentexp.formation` | What can be learned from a trajectory? | *candidate* units |
-| Organization | `agentexp.organization` | How is experience stored so it can be found and interpreted? | index keys and typed relations |
-| Utilization | `agentexp.utilization` | How should experience guide the current decision? | situated guidance `A_{k,t}` (possibly empty) |
-| Maintenance | `agentexp.maintenance` | What should be admitted, kept, revised, or retired? | repository updates with history |
+| Formation | `agentexp.formation` | What reusable guidance can be extracted from direct or reconstructed trajectories? | *candidate* units (`FormationResult`) |
+| Organization | `agentexp.organization` | How is experience indexed and linked so later decisions find and interpret it? | typed index keys and graph relations |
+| Utilization | `agentexp.utilization` | When and how should retained experience guide the current decision? | situated guidance $A_{k,t}$ (possibly empty) |
+| Maintenance | `agentexp.maintenance` | What should be admitted, consolidated, refined, or retired over time? | versioned repository updates (`MaintenancePlan`) |
 
-The closed loop of the survey maps onto the facade:
+The closed loop of the survey maps directly onto `ExperienceLibrary`:
 
 ```
-A_{k,t}   = Utilize(R_k, q_k, h_{k,<=t})     -> ExperienceLibrary.utilize(...)
-(y_k,T_k) = Execute(q_k, R_k)                -> the agent (outside the library)
-E_k       = Form(T_k, R_k, H_<k)             -> ExperienceLibrary.form(trajectory)
-R_{k+1}   = Update(R_k, E_k, T_k)            -> ExperienceLibrary.maintain(candidates)
+A_{k,t}    = Utilize(R_k, q_k, h_{k,<=t})   -> ExperienceLibrary.utilize(...)
+(y_k, T_k) = Execute(q_k, R_k)              -> the agent (outside the library)
+E_k        = Form(T_k, R_k, H_<k)           -> ExperienceLibrary.form(trajectory)
+R_{k+1}    = Update(R_k, E_k, T_k)          -> ExperienceLibrary.maintain(candidates)
 ```
 
 ### Invariants
 
-These follow from the survey's responsibility boundaries. Tests enforce them.
+These follow from the survey's responsibility boundaries and are enforced by tests:
 
 1. **Formation only proposes.** `form()` returns units with `status="candidate"`. Only
    maintenance moves a unit to `admitted`, `deferred`, `rejected`, or `retired`.
-2. **Retrieval is not use.** Retrieval returns candidates; selection fixes the supplied set;
-   the agent decides whether to apply it. Usage events count *retrieved*, *selected*, *supplied*,
-   and *applied* separately, and only *applied* with an outcome feeds utility estimates. They
-   also record the version of each supplied unit and the adapted text the agent actually read:
-   a revised unit keeps its id, and an adapted one reads differently in every task.
-3. **Adaptation is ephemeral.** `utilize()` returns `SituatedGuidance` for the current decision.
-   It never writes a new unit. Turning an in-episode correction into a unit goes through
-   `form()` and `maintain()` like any other candidate.
-4. **Grounding is checked at formation.** Every evidence reference must point to a step span
-   that exists in the cited trajectory. Content produced by rewriting is marked `derived=True`;
-   it is not itself an observed result.
-5. **Target goal and conditions are required.** A newly formed candidate without a target
-   `goal` or without applicability `conditions` is rejected by the formation check; headless or
-   over-generalized guidance is the most common formation error.
-6. **Every update is versioned.** Maintenance writes an append-only history record with the
-   operation, the check level that justified it, and the previous version, so any update can be
-   rolled back. The one exception is an explicit `purge` of a retired or rejected unit
-   (privacy, contamination), which erases its content and history and leaves a tombstone.
-7. **Authored skills can be protected.** With `protect_authored=True`, maintenance may retire
-   but never rewrite a `human_authored` unit.
+2. **Admitted-only consultation.** Only `admitted` units hold active retrieval index keys and
+   can be returned by `utilize()`. Candidate, deferred, rejected, and retired units are
+   invisible to online retrieval.
+3. **Retrieval is not use.** Retrieval builds a pool; selection fixes the supplied set; the
+   agent decides what to apply. Usage events count *retrieved*, *selected*, *supplied*, and
+   *applied* separately, and only *applied* episodes with an outcome feed utility estimates.
+   Each event records the exact version and adapted text read by the agent.
+4. **Adaptation is ephemeral.** `utilize()` returns `SituatedGuidance` for the current decision
+   without creating or mutating stored units. Turning an in-episode revision into retained
+   experience goes through `form()` and `maintain()`.
+5. **Grounding is checked at formation.** Every `EvidenceRef` must point to an existing span in
+   the cited source record. Rewritten or distilled guidance is marked `derived=True` so it is
+   not mistaken for a raw execution observation.
+6. **Target goal and conditions are required.** Locally formed candidates (`formed_by` set)
+   missing a target `goal` or applicability `conditions` are rejected at formation and at the
+   support check of a `candidate`; headless or unconditional rules are the primary cause of
+   spurious transfer. Legacy units (including deferred or admitted ones formed before `goal`
+   existed, which sweeps re-check without requiring it), external packs (`pack:`), and directly
+   imported unformed records without `goal` remain valid until backfilled. Imported skills carry
+   `formed_by="import:agent-skill"` and always derive a `goal`, so they meet the rule too.
+7. **Every update is versioned.** Maintenance writes an append-only history snapshot recording
+   the operation, justifying `check_level`, active `mechanism_id`, and prior state, making any
+   update reversible via `rollback()`. The sole exception is an explicit `purge()` of a retired
+   or rejected unit (for privacy or decontamination), which erases payloads and history and
+   leaves a tombstone.
+8. **Authored skills can be protected.** With `protect_authored=True`, maintenance may retire
+   or rescope a `human_authored` unit, but never rewrites its guidance or conditions.
 
 ## 3. Data model
 
-All records are pydantic v2 models in `agentexp.model`.
+All domain records are Pydantic v2 models in `agentexp.model`.
 
 ### Trajectory
 
-`T = (q, h, f)`: the task request, the interaction history, and the available outcomes and
-feedback.
+$T = (q, h, f)$: the task request $q$, the step-by-step interaction history $h$, and outcomes
+plus feedback $f$.
 
 ```
 Trajectory
-  id, task (q), steps: [Step(observation, action, thought?, error?)], output (y)
-  feedback: [Feedback(source = env | verifier | self | model | human, value, text, step_span?)]
+  id, task (q), steps: [Step(observation, action, thought?, error?)], output? (y)
+  feedback: [Feedback(source = env | verifier | self | model | human, value?, text, step_span?)]
   outcome = success | failure | partial | unknown
   end = completed | terminated | budget_exhausted
-  executor: {model, agent, tools}, environment: {...}, tags, task_family, project?,
-  attempt_group, created_at
+  executor: Executor(model?, agent?, tools), environment: {...}, tags, task_family?, project?,
+  attempt_group?, created_at
 ```
 
-A self-assessed outcome label (`source="self"`) is kept apart from an independent one; formers
-and maintenance can weigh them differently. Feedback with a `step_span` evaluates those steps
-(whether an action ran, whether it changed what it was meant to) and does not label the
-outcome; its span must exist. Attempts at the same goal share an `attempt_group`, so a retry
-can be compared with the attempt it followed. A label found wrong later is corrected with
-`relabel()` (section 8), not by editing the record.
+Self-assessed outcome labels (`source="self"`) are distinguished from independent verifiers or
+environment signals (`env`, `verifier`, `human`) so formation and maintenance weigh them
+appropriately. Feedback carrying a `step_span` evaluates those specific steps rather than the
+overall episode outcome, and its span is validated on construction. Retries or parallel samples
+on the same problem share an `attempt_group` to enable contrastive comparison. Erroneous
+outcome labels discovered later are corrected via `relabel()` (section 8), never by mutating
+stored trajectories silently.
 
 ### ExperienceUnit
 
 ```
 ExperienceUnit
-  id, form = trajectory | semantic | procedural
-  title            what the unit is about, as a web page's title
-  goal     (o)     functional objective or decision intent it serves, matched to granularity
+  id, form = trajectory | semantic | procedural   (derived from the guidance variant)
+  title            concise human-facing label (filled via default_title if omitted; never indexed)
+  goal     (o)     functional objective or decision point served, matched to granularity
   types ⊆ {success, failure, comparative, corrective}
   granularity = task | subtask | step
-  guidance  (g): Precedent(trajectory_id, step_span, summary)
+  application? = interpretation | generation | decision | procedure_reuse | evaluation
+  guidance  (g): Precedent(trajectory_id, step_span?, summary)
                | Lesson(text, analysis, decision_guide)
-               | Procedure(name, steps, params, preconditions, termination, code?,
-                           analysis, decision_guide)
+               | Procedure(name, description, steps, params, preconditions, termination?,
+                           body?, code?, language?, analysis, decision_guide)
   conditions (c): Conditions(when, items: [Condition(kind, statement, essential, key?,
                                                      excludes)])
                   kind = task | environment | tool | permission | executor
-  evidence  (e): [EvidenceRef(trajectory_id, step_span, role = supports | contradicts, derived)]
-  reliability (r): Reliability(alpha, beta, check_level, label_source, notes)
+  evidence  (e): [EvidenceRef(trajectory_id, step_span?, role = supports | contradicts,
+                              derived, note)]
+  reliability (r): Reliability(alpha, beta, check_level, label_source?, notes)
                    check_level = none | support | paired | collection
-  reminder?        one line restated at the end of each request while the unit is in use
+  reminder?        one-line habit reminder appended to the prompt tail while the unit is active
   status = candidate | deferred | admitted | rejected | retired
   origin = agent_formed | human_authored | imported
-  source?          where it entered when not formed from an episode here:
+  formed_by?       name of the Former that produced the unit, if formed locally
+                   (`import:agent-skill` for imported skills)
+  source?          provenance when not formed from a local agent episode:
                    skills:<dir> | pack:<file> | doc:<title> | skill:<name>
-  source_time?     when its source document was published: YYYY | YYYY-MM | YYYY-MM-DD;
-                   none when not stated (section 1); provenance, not part of content_hash
-  domain?          controlled two-level subject domain ("<L1> / <L2>") when learned by reading
-  lineage          ids of the units it absorbed or was merged from
-  producers        executor models whose trajectories it was formed from
-  mechanism_id?    the learning mechanism it was formed under (section 13); none if imported
-  project?         the project it is scoped to; none for general experience
-  version, tags, flags, task_family, created_at, updated_at
+  source_time?     publication date of a source document (YYYY | YYYY-MM | YYYY-MM-DD);
+                   provenance only, excluded from content_hash()
+  domain?          controlled two-level domain ("<L1> / <L2>") for document-derived units
+  lineage          ids of units absorbed or consolidated into this unit
+  producers        executor model names from source trajectories
+  mechanism_id?    learning mechanism active when formed locally (section 13); None for external
+                   packs and directly imported authored skills
+  project?         scoped project id; None for general experience (excluded from content_hash())
+  version, tags, flags, task_family?, created_at, updated_at
 ```
 
-`Reliability` keeps a Beta(alpha, beta) summary of supporting versus contradicting evidence; its
-mean and variance are reported as an estimate with uncertainty, not as a calibrated probability.
+`Reliability` maintains a $\mathrm{Beta}(\alpha, \beta)$ summary of supporting versus
+contradicting evidence; its mean and variance represent an evidential estimate with uncertainty,
+not a calibrated probability of task success. `content_hash()` hashes `guidance`, `conditions`,
+and non-empty `goal` (excluding `title`, `project`, `source_time`, status, and reliability) to
+track whether reviews (section 12) still match the current wording.
 
 ### Relation
 
 ```
 Relation(id, type, src, dst, weight, evidence: [EvidenceRef],
-         check = observed | llm_judged | similarity | declared)
+         check = observed | llm_judged | similarity | declared, note, created_at)
 ```
 
-A relation's label must be read together with how it was checked: an observed correction, an
-embedding neighbor, and an LLM-proposed dependency have different evidential support.
+A relation's semantic `type` is always interpreted alongside `check`: an observed execution
+repair (`observed`), an embedding neighbor (`similarity`), a human declaration (`declared`),
+and a model judgement (`llm_judged`) carry distinct evidential weight.
 
 ### Project and Session
 
 ```
 Project(id, name, description, path?, created_at, updated_at)
-Session(id, project?, title, turns: [...], created_at, updated_at)
+Session(id, project?, title, libraries: [...], turns: [...], created_at, updated_at)
 ```
 
-A project groups the work done in one place (a repository, a service) and the experience
-learned there. `path` records where the work lives (lifecycle hooks match `cwd` against it to
-scope episodes automatically; core retrieval and maintenance do not read it). A trajectory made in
-a project carries its id, and the units formed from it are scoped to that project; a unit
-without a project is *general*. Scope is not content: it does not enter `content_hash`, so a
-rescoped unit keeps its reviews. A `Session` is a conversation of the web UI, inside a project
-or outside any; each turn keeps what the page shows (the two answers, the guidance supplied,
-verdicts, what was learned) so it can be judged and learned from after a reload.
+A `Project` groups trajectories, sessions, and experience associated with one codebase or
+service. `path` lets CLI/IDE lifecycle hooks map `cwd` automatically while core retrieval and
+maintenance remain path-agnostic. Units formed from a project's episodes inherit its `project`
+id; units with `project=None` are *general*. `Session` persists interactive web UI turns
+(paired responses, supplied guidance, blind/human verdicts, and learned units) across reloads.
 
-## 4. Organization: one typed property graph
+## 4. Formation
 
-Node kinds: `experience` and `trajectory`. Access points — target `goal` phrases, source task
-descriptions, condition descriptions, observed symptoms (error signatures), and guidance text —
-are *index keys* attached to a unit; they play the role of the survey's access-point layer
-without being separate nodes. Abstracted target goals (and cited passage sections for a unit
-learned from a document) enter high-weight `goal` keys, whereas raw source trajectory prompts
-enter lower-weight `task` keys so surface prompt wording does not crowd out substantive goal and
-condition matches. A unit learned from a document is never keyed by the reading trajectory's
-task (`Read: <title>`): that task is shared by everything learned from the document and would
-file every unit under any mention of its title. Two parts of a unit are delivered but not keyed: its decision guide (`decision_guide`), whose general words
-(alternatives, trade-off) would match unrelated requests, and its exclusion conditions, which
-name exactly the requests the unit should not reach. Source task prompts longer than 240
-characters (or containing fenced code blocks) are compacted to their opening paragraph for the
-`task` key (`compact_task_key`), so multi-page issue descriptions do not drown substantive keys.
+`Former` protocol (`agentexp.formation.base`):
+`form(trajectory: Trajectory, context: FormationContext) -> FormationResult` (carrying candidate
+`units`, proposed `relations`, source `trajectories`, `rejected` pairs with reasons, `errors`,
+and metered `cost`).
 
-| Group | Relation types | Use |
-|---|---|---|
-| Layered | `derived_from` (unit → trajectory), `implemented_by` (lesson → procedure) | reach a unit's source or implementation on demand |
-| Record graph | `fixed_by` (failure → correction), `contradicts`, `similar_to` | reach a correction that does not match the request itself |
-| Content tree / nesting | `part_of`, `specializes`, `variant_of` | reach the step or the routine that contains it |
-| Skill and transition graph | `requires`, `alternative_to`, `conflicts_with`, `followed_by` | dependency closure, substitution, conflict detection |
-| Maintenance lineage | `merged_into`, `supersedes` | audit; in-place revisions are versions in the history table |
-
-The four organization patterns of the survey — flat, tree, graph, hierarchical graph — are
-retrieval strategies over this one graph, not separate stores.
-
-## 5. Storage
-
-`agentexp.store.base.GraphStore` is the one storage protocol: units with versioned history,
-trajectories, typed relations, index keys with lexical and vector search, usage events, and
-nestable transactions (nested levels are savepoints).
-
-The default `SQLiteGraphStore` needs no external service: one file (or `":memory:"` for
-tests), `units` / `trajectories` / `relations` / `history` / `keys` / `usage` tables with JSON
-payloads, an FTS5 table over key text, and exact cosine search over key vectors with numpy.
-A library has no embedder unless one is given, and then retrieval is BM25 over index keys,
-which carry no vectors. The command line and the web UI default to `auto` instead
-(`resolve_embedder_spec`): an indexed library stays on the embedder it recorded, so opening it
-never re-embeds; a new one gets Aliyun's Qwen embedding model when a DashScope key is set, and
-BM25 otherwise. Only that key counts, because it serves nothing but embedding: the default
-model's GLM Coding Plan key does not cover Zhipu embeddings, and an OpenAI key often serves a
-compatible model elsewhere. Vectors matter when a request is worded differently from the
-experience: on tasks reworded to avoid a library's terms (`experiments/openended`), the share
-of needed situations supplied rose from 0.83 with BM25 to 0.92 with Qwen embeddings, with no
-loss on tasks in the library's own terms. Keys written by a model for each unit (questions it
-answers) did not help on either. Key text is tokenized by `agentexp.text.content_words` before
-it reaches FTS5 (function words dropped; CJK runs segmented into words by `jieba` when it is
-installed, otherwise into character bigrams). A version-1 library is re-tokenized on open.
-Schema 4 adds `projects` and `sessions` tables; units and trajectories stored before it have
-no project, so they are general. Schema 5 indexes `usage.episode_id`, removes stale index keys
-from retired or rejected units, guards `SQLiteGraphStore` with a reentrant lock, `BEGIN
-IMMEDIATE`, and `busy_timeout`, and invalidates the in-memory vector cache across processes via
-`PRAGMA data_version`. A connection's own key writes update that cache in place (a unit's
-rows replaced, dead rows compacted), so admitting many units does not reload every vector
-after each one. Schema 6 stores `kind` in `keys_fts` so lexical and vector search both
-support per-`KeyKind` weighting (`kind_weights`). Trajectories also keep their tags in a
-`tags` column (backfilled once from the payload in older files), so `trajectory_tags` answers
-which runs were readings without parsing any trajectory. `revision()` changes whenever the
-contents may have (`PRAGMA data_version` for other processes' commits, `total_changes` for the
-connection's own writes); derived views such as the web UI's experience overview are cached
-against it. Schema 7 adds `unit_index` and `review_index`: what lists and aggregates read
-of a unit (status, form, origin, title, types, source, task family, project, reliability
-mean, `updated_at`, cited trajectories, `content_hash`, lowercased title + guidance text) and
-of a review (unit, content hash, score), in small tables apart from the JSON payloads.
-`unit_facets` (`UnitFacets`, with the current review's score) and `find_units` (filtered in
-SQL, newest first, one page and the total) read them; `latest_reviews` finds current reviews
-without parsing the others. Triggers keep both right whoever writes, an older version of the
-code included: a written or deleted unit drops its row, which is refilled from the unit on
-the next read (all rows, the first time a library from before schema 7 is read), and a
-review's row is filled in SQL. Library stats count from them too. `trajectory_index` (also
-schema 7) holds each trajectory's task, outcome, step count, task family, project, creation
-time, and tags, filled entirely in SQL by triggers (and on open for older files), so
-`trajectory_summaries` lists trajectories, newest first, without parsing any.
-
-Other backends (Neo4j, Kuzu, a vector database for large libraries) implement the same
-protocol.
-
-## 6. Formation
-
-`Former` protocol: `form(trajectory, context: FormationContext) -> list[ExperienceUnit]`.
+### Trajectory formers
 
 | Former | Form | Types | Mechanism |
 |---|---|---|---|
-| `PrecedentFormer` | trajectory | success / failure | select, segment, and summarize a trajectory |
-| `ReflectiveLessonFormer` | semantic | failure / success | reflect on one trajectory |
-| `ContrastiveLessonFormer` | semantic | comparative | compare successful and failed attempts at the same goal (`attempt_group`) or task family; nothing without one |
-| `GeneralizingLessonFormer` | semantic | any | abstract lessons shared by a group of trajectories |
+| `PrecedentFormer` | trajectory | success / failure | select, segment, and summarize reusable trajectory spans |
+| `ReflectiveLessonFormer` | semantic | failure / success | diagnose root cause and actionable rule from a single episode |
+| `ContrastiveLessonFormer` | semantic | comparative | compare succeeded vs. failed attempts sharing `attempt_group` or `task_family` |
+| `GeneralizingLessonFormer` | semantic | any | abstract shared patterns across multiple trajectories in a family |
 | `ProcedureFormer` | procedural | success | extract a parameterized workflow; optional `Verifier` replays it |
-| `CorrectiveFormer` | semantic | corrective | link an error to the change that resolved it; proposes `fixed_by` |
+| `CorrectiveFormer` | semantic (+ trajectory) | corrective (+ failure) | link an error step to the state-changing repair step that resolved it: a corrective lesson plus the failure precedent it fixes, joined by `fixed_by` |
 
-LLM-backed formers ask for structured output and validate it; malformed output yields no
-candidates rather than a guess (and `ProcedureFormer` with an LLM never falls back to raw
-heuristic step copying). `default_formers(llm)` includes `PrecedentFormer` in offline mode
-(`llm=None`) and omits it by default when an LLM is configured. `ExperienceLibrary.form()`
-supplies relevant retained experience (`FormationContext.existing`, $R_k$) so LLM formers
-extract delta knowledge rather than restating existing units, and scopes default `history`
-strictly to matching `attempt_group` or `task_family` (within compatible project scope).
-`CorrectiveFormer` matches flag-normalized reruns and attributes repairs to environment-modifying
-steps rather than inspection steps right before a rerun. `Trajectory.render()` includes
-`step.error` alongside `action` and `observation`. `agentexp.formation.checks` enforces
-invariants 4 and 5.
+- **Delta extraction and validation.** LLM-backed formers enforce structured schemas; malformed
+  outputs yield zero candidates rather than heuristic fallbacks. `ExperienceLibrary.form()`
+  passes relevant admitted experience in `FormationContext.existing` ($R_k$) so formers extract
+  *delta* guidance rather than duplicating retained units, and restricts `context.history` to
+  matching `attempt_group` or `task_family` within compatible project scope. `default_formers(llm)`
+  uses `PrecedentFormer` with rule-based `CorrectiveFormer` and `ProcedureFormer` offline
+  (`llm=None`), and with a model `CorrectiveFormer`, `ProcedureFormer`,
+  `ReflectiveLessonFormer`, `ContrastiveLessonFormer`, and `GeneralizingLessonFormer`. A former
+  given a model does not fall back to its rule-based output when the model's answer is
+  malformed.
+- **Implementation linking and checks.** `agentexp.formation.checks` enforces invariants 5 and 6.
+  `form()` then runs `link_implementations`, adding an `observed` `implemented_by` edge from a
+  lesson to a procedure formed on the same episode whenever every step span cited by the lesson
+  falls inside the procedure's spans.
 
-After the checks, `form()` links each lesson to each procedure formed from the same run whose
-steps carried it out (`link_implementations`): an observed `implemented_by` when every step
-span the lesson cites lies within a span the procedure was drawn from. A lesson citing another
-run (contrastive, generalizing) is not linked, nor are units learned from a document, which
-name each problem once, as a lesson or as a procedure.
+### Unit structure, titles, and language
 
-Every unit also carries a concise functional `goal` (what objective or decision intent it
-serves, matched to its `granularity`), asked of LLM formers right after `title` to anchor the
-directive autoregressively, derived from the source task or repair action by rule formers, and
-distilled from front-matter descriptions for imported skills. Every unit has a `title`: a few
-words naming its problem or decision, for people scanning a
-library. LLM-backed formers ask for one, `exp_propose` accepts one, and a unit given none (rule
-formers, imports, units stored before titles) takes `default_title`: a procedure's name, or the
-first sentence of a lesson or precedent summary, clipped. It labels the unit and is no part of
-the guidance: it is not supplied to agents, indexed, or hashed into `content_hash()`, so adding
-or changing one leaves reviews current. Refinement that rewrites a lesson takes the model's new
-title, re-derives a derived one, and otherwise keeps it.
+- **Autoregressive goal anchoring and titles.** LLM formers generate `title` and `goal` *before*
+  directive text so the target decision anchors the guidance. Rule-based formers derive `goal`
+  from the task or repair action; imported skills take it from YAML front-matter descriptions;
+  older repositories backfill missing goals in resumable batches via `backfill_goals`
+  (`agentexp backfill-goal`). Every unit receives a concise human-facing `title` (falling back
+  to `default_title()`).
+- **Transferable reasoning (`analysis` and `decision_guide`).** LLM-derived lessons and
+  procedures require `analysis` (the generalizable problem mechanism) and include optional
+  `decision_guide` (runtime signals, checks, and multi-branch trade-offs; left `""` on
+  single-path rules). `guidance_text()` renders them as `Why:` and `How to decide:` lines,
+  after the directive for a lesson and between a procedure's description and its steps.
+- **Language.** Experience is written in Chinese by default (`ExperienceLibrary(language="zh")`),
+  leaving code, CLI flags, error strings, condition keys, and verbatim quotes untouched. The
+  configured language is part of `mechanism_id`. Cross-lingual retrieval requires an embedder.
 
-Experience is written in Chinese by default (`ExperienceLibrary(language="zh")`): every model
-call that writes guidance (LLM formers, document reading, refinement, region consolidation)
-asks for that language, leaving code, commands, error messages, condition keys, quotes, and
-preserved condition statements as they are, and the rule formers' fixed wording follows it
-(`"zh"` or `"en"`; another name reaches only the model). The language is part of the mechanism.
-Review comments and feedback are
-asked for in the same language. Units already stored are not translated. Lexical retrieval matches words, so requests in
-another language than the library's need an embedder.
+### Direct imports vs. skill distillation
 
-A directive alone ("run X before Y") helps only a task that looks like the one it came from.
-What transfers is the understanding behind it, so lessons and procedures carry two optional
-fields beside the directive: `analysis`, the problem behind it (what goes wrong, why, and how
-it shows up, in general terms), and `decision_guide`, the execution-time decision criteria (observable
-signals or checks to tell which case applies or verify the outcome, if-then branch choices and
-trade-offs when alternatives exist, and calibration notes; legacy serialized `"reasoning"` aliases
-into `decision_guide`). When the guidance should not be followed at all is no part of `decision_guide`:
-it is an exclusion condition, which selection can check and the index leaves out. Both are
-grounded in the same evidence as the directive, and LLM-backed formers ask for one complete unit
-per problem rather than one per observation. `analysis` is required for LLM-derived lessons and
-procedures, while `decision_guide` is optional and left empty (`""`) for single-path rules where the
-evidence offers no extra signals, checks, or alternative trade-offs.
-The review's `reasoning` criterion follows the same line: an omitted `decision_guide` is no fault on
-single-path evidence, claims the evidence cannot support are. `guidance_text()` renders them as `Why:` and
-`How to decide:` lines after the directive, so retrieval, selection budgets, support checks, and
-adaptation see them like the rest of the guidance. Consolidation carries them into the merged
-unit; refinement that revises a directive keeps them unless it replaces them.
+- **Direct import (bypasses formation).** `import_skills()` loads Agent Skills folders
+  (`SKILL.md` with YAML front matter) whole as `human_authored` procedural candidates;
+  `import_pack()` loads JSONL packs exported from another library (kept `deferred` unless
+  `trust_packs=True` or validated by a paired/collection check, since external provenance cannot
+  be verified locally).
+- **Skill distillation.** `skill_document()` compiles a skill folder's Markdown files (from a
+  local path, upload, or archive URL without unpacking to disk or executing code) for
+  distillation into atomic units carrying `source="skill:<name>"`.
 
-Import paths do not go through formation: `import_skills()` reads Agent Skills folders
-(`SKILL.md` with YAML front matter) as `human_authored` procedural candidates, and
-`import_pack()` reads JSONL packs exported by another library. A pack's claims about authorship
-and evidence come from a library this one cannot check, so unless `trust_packs` is set its
-units are admitted only on a paired or collection check and otherwise stay deferred.
+### Learning from documents: reverse-engineering study trajectories
 
-A skill can also be distilled rather than imported whole: `skill_document()` turns its
-`SKILL.md` and the other Markdown files of its folder into a document, which is learned from as
-below; its units carry `source = skill:<name>`. Skills are loaded from a local path, an uploaded
-file, or a URL (`skills_from_path()`, `skills_from_bytes()`, `fetch_skills()`). Only Markdown is
-read, archives are never unpacked to disk, and nothing in a skill is executed.
+Document learning (`agentexp.io.documents`, `DocumentFormer`, `ExperienceLibrary.learn_from_document()`)
+goes through formation to reconstruct actionable experience from written research or practice
+(section 1):
 
-Learning from reading (`agentexp.io.documents`, `ExperienceLibrary.learn_from_document()`)
-does go through formation, with one former only. `DocumentFormer` reads the reading trajectory
-in windows of consecutive passages (each asked for what is left of `max_units` shared evenly by
-the windows still to read, so every part of a long document gets its share and a short one read
-in one window may yield all of `max_units`) and proposes lessons and procedures an agent can act on, not
-summaries of findings; a reported result becomes a conditional recommendation scoped to the
-document's setting. Each item cites passage spans and quotes one of them verbatim; an item whose
-quote is not in the passages it cites is dropped. A result holds in the setting it was obtained in, so each item from a
-document (not from a skill) also states its scope, the models, languages, tasks or data its
-evidence comes from, and an item without one is dropped. The scope becomes a non-essential,
-unkeyed `task` condition ("the setting resembles the one the evidence comes from: ..."), which
-selection leaves unresolved and the agent sees as a check before following the unit. Forward
-prerequisites the method depends on and limitations or failure cases the document reports become
-unkeyed conditions (`key=None`: the document schema omits `key` so open-domain reading does not
-invent uncheckable keys, while code fills `key=None` to keep the unified `Condition` shape); the
-model is told not to add exclusions the document does not give, not to invert negative cases the
-guidance handles into exclusions, and not to lock multi-branch advice to one branch. For
-documents, `decision_guide` is optional (1–2 concise sentences of runtime signals, verification
-checks, or if-then trade-offs strictly grounded in `evidence_spans`, or `""` for single-path rules).
-Each candidate that passes the formation
-checks is then reviewed after it is stored (on by default, `review=False` turns it off): the
-model's review of section 12, whose calls count as evaluation cost, not formation. A document that would take more than
-`max_windows` model calls (20 by default; raised with the CLI's `--max-windows` or the UI's
-reading settings, up to 200 there) is refused rather than truncated. Reading trajectories are excluded
-from the history that trajectory formers compare against. Admission passes them on the support
-check (with `judge_support`, the judge reads the cited passages) and records that they are not
-yet observed in execution; maintenance treats a unit left without passages, after
-`invalidate()`, like a formed unit left without evidence.
+- **Reconstructing self-contained decision units.** Rather than summarizing prose or copying
+  paper-bound meta-caveats, `DocumentFormer` reconstructs one self-contained lesson or procedure
+  per underlying problem/decision: its functional `goal`, plain-language mechanism and empirical
+  comparison (`analysis`, naming compared approaches functionally without dangling pointers like
+  *"this method"*, *"the authors"*, or *"in Table 2"* and defining paper-specific symbols inline),
+  actionable directive or workflow, and ablation/branch trade-offs (`decision_guide`).
+- **Scope, prerequisites, and failure boundaries.** Every unit distilled from a paper or article
+  must state the empirical `scope` in which the finding was obtained (models, tasks, datasets,
+  baselines); items without a scope are rejected, and `scope` becomes a non-essential `task`
+  condition (`"任务场景接近证据来源：..."` in the default Chinese, `"the setting resembles the one
+  the evidence comes from: ..."` in English). Method
+  prerequisites (`excludes=False`) and reported limitations or failure cases (`excludes=True`)
+  become unkeyed conditions (`key=None`, since open-domain literature has no closed environment
+  key vocabulary).
+- **Verbatim grounding and cost bounds.** Every candidate cites supporting passage spans and
+  includes a verbatim `quote`; candidates whose quote does not appear in their cited passages
+  are rejected. Stored candidates are automatically scored by `review` (section 12; billed to
+  `evaluation` cost unless `review=False`). A document requiring more than `max_windows` model
+  calls (default 20) is refused rather than silently truncated: `learn_from_document` raises
+  `ReadLimitError`, and batch learning records a `DocumentError` for that item.
+
+> **Current storage compatibility note.** Prior to separating a dedicated source-document table
+> and two-stage study-trajectory reconstructor in code, `agentexp.io.documents.to_trajectory()`
+> strips trailing bibliography/appendices and administrative boilerplate, segments the body into
+> heading-annotated passages, and stores them in the `trajectories` table (`tags=["document"]`,
+> `outcome="unknown"`). `DocumentFormer` scans section-aware passage windows alongside a
+> document-level `<document_context>` anchor (section outline, abstract, and method overview;
+> introduction and related work are left out, and a single-window document needs none) so cross-section
+> symbols and mechanisms resolve consistently, while `EvidenceRef`, support checks,
+> `backfill_source_times`, and `invalidate()` operate through the shared storage interface.
+> Trajectory formers exclude `tags=["document"]` records from comparison history.
+
+## 5. Organization: one typed property graph
+
+All retained knowledge lives in one typed property graph with two node kinds (`experience` and
+`trajectory`), typed `IndexKey` entries attached to admitted units, and typed `Relation` edges.
+The four organization patterns of the survey — flat, tree, graph, and hierarchical graph — are
+retrieval traversal policies over this single graph rather than separate stores.
+
+### Multi-faceted index keys
+
+To bridge the wording gap between how a unit was learned and how a later task arises, each
+admitted unit (`agentexp.organization.keys`) is indexed under up to six `KeyKind` facets:
+
+| `KeyKind` | Source on unit | Indexing role |
+|---|---|---|
+| `goal` | `unit.goal` | High-weight primary intent anchor matching task focus and `Query.points`. |
+| `guidance` | `unit.guidance_text(decision_guide=False)` | Directive and `analysis` text (`decision_guide` is excluded so generic trade-off vocabulary does not match unrelated tasks). |
+| `condition` | `conditions.when` + positive `Condition` items | Trigger situations and prerequisites (`excludes=True` items are excluded so forbidden contexts never retrieve the unit). |
+| `task` | Compacted source task prompts (`compact_task_key`, $\le 240$ chars, code fences stripped) or cited document section headings | Low-weight provenance context; generic `Read: <title>` headers on document records are skipped so every unit from a paper does not match mentions of its title. |
+| `symptom` | `step.error` strings inside cited trajectory spans | Boosted heavily on error-triggered consultations (`SYMPTOM_KEY_WEIGHTS`). |
+| `tag` | Plain `unit.tags` (without `:` namespace prefixes) + `unit.domain` | Subject-domain and user tag filtering/matching. |
+
+### Typed relations
+
+| Group | Relation types | Use |
+|---|---|---|
+| Layered | `derived_from` (unit → trajectory), `implemented_by` (lesson → procedure) | trace provenance or jump from a principle to its executable workflow |
+| Record graph | `fixed_by` (failure → correction), `contradicts`, `similar_to` | reach corrective experience that does not share surface wording with the failure |
+| Content tree / nesting | `part_of`, `specializes`, `variant_of` | navigate hierarchical routines and conditional branches |
+| Skill and transition graph | `requires`, `alternative_to`, `conflicts_with`, `followed_by` | dependency closure, mutually exclusive choice pruning, conflict flagging |
+| Maintenance lineage | `merged_into`, `supersedes` | audit trail across consolidations; in-place edits live in version `history` |
+
+## 6. Storage
+
+`agentexp.store.base.GraphStore` defines the storage protocol: versioned units, trajectories,
+typed relations, lexical + vector index keys, reviews, usage events, projects/sessions, and
+nestable transactions (implemented via SQLite savepoints). Alternative backends (Neo4j, Kuzu,
+dedicated vector stores) implement the same protocol.
+
+### Default engine (`SQLiteGraphStore`, Schema 7)
+
+`SQLiteGraphStore` requires zero external services (single file or `":memory:"`):
+
+- **Primary tables:** `units`, `trajectories` (with extracted `tags` column), `relations`,
+  `history`, `keys`, `usage` (indexed by `episode_id`), `usage_units` (usage by unit),
+  `reviews`, `projects`, `sessions`, and `meta` (schema version, gain cache, region records,
+  selection counter, costs).
+- **Denormalized read indexes:** `unit_index`, `review_index`, and `trajectory_index` store
+  lightweight scalar columns. `review_index` and `trajectory_index` are maintained by SQL
+  triggers and backfilled on open; `unit_index` rows are marked stale by triggers on every unit
+  write and rebuilt on the next read. Paginated filtering (`find_units`), facet counts
+  (`unit_facets`), current-review lookups (`latest_reviews`), and trajectory listings
+  (`trajectory_summaries`) filter, count, and page in SQL; only the rows returned are parsed.
+
+### Hybrid lexical and vector indexing
+
+- **Lexical (FTS5 BM25):** Key text is normalized by `agentexp.text.content_words` (dropping
+  stopwords; segmenting CJK via `jieba` when installed or character bigrams otherwise) into
+  `keys_fts`, which stores `kind` alongside tokens to support per-`KeyKind` BM25 weights.
+- **Vector (exact numpy cosine):** Optional in library mode (defaults to pure BM25 with zero
+  network dependencies); CLI and web UI default to `auto` (`resolve_embedder_spec`), preserving
+  any embedder already recorded in the database and selecting DashScope Qwen embeddings on new
+  libraries when `DASHSCOPE_API_KEY` is present.
+
+### Concurrency and cache coherence
+
+Writes acquire a reentrant thread lock with `BEGIN IMMEDIATE` and `busy_timeout`. In-process key
+writes update the in-memory vector matrix incrementally (replacing unit rows and compacting
+tombstones without full reloads), while cross-process commits invalidate cached vectors (checked
+by `PRAGMA data_version`) and UI views (by `revision()`: `PRAGMA data_version` combined with
+connection `total_changes`).
+Retiring or rejecting a unit immediately deletes its active rows from `keys` and `keys_fts`.
 
 ## 7. Utilization
 
-The four runtime questions of the survey are four steps:
+Online utilization (`agentexp.utilization`) executes the survey's four runtime stages:
 
-1. **Triggering** — `Trigger.decide(state) -> TriggerDecision(consult, gate, reason)`.
-   Built-ins: `TaskStartTrigger`, `ErrorTrigger`, `LoopTrigger` (identical steps repeated:
-   the one silent failure that shows in the history), `EveryStepTrigger`,
-   `BeforeIrreversibleTrigger`, `ManualTrigger`, combinable with `AnyTrigger`. Other silent
-   failures, internal-state signals, and learned triggers are not built in.
-2. **Selection** — retrieval builds a candidate pool from a `Query` (task, subgoal, observed
-   symptoms, available tools and permissions, executor) by field-routed hybrid lexical and
-   vector search over index keys (`SYMPTOM_KEY_WEIGHTS` boosting `symptom` keys on observed
-   errors, `FOCUS_KEY_WEIGHTS` and `TASK_KEY_WEIGHTS` prioritizing `goal`, `guidance`, and
-   `condition` keys over raw source `task` keys), then expands along typed relations under a
-   *search* budget. The task is
-   shared by every consultation of an episode, so when the query has a focus (subgoal,
-   symptoms, or the action the agent is about to take, `next_action`, so a pitfall is found by
-   what the agent is about to do) the focus decides and the task counts at `context_weight`
-   (0.5); otherwise every step would receive the same units. A query may also carry the decisions
-   the task turns on (`Query.points`, known before acting, for example from a short analysis
-   of a question): experience acts on a decision, not on the topic of the task, so each
-   point is searched as a focus of its own. The task keeps its full weight beside them,
-   since the points are drawn from it at the start rather than from a later step, and an
-   analysis that misses a situation the task names must not lose what the task alone finds
-   (`context_weight` applies only against a focus of the episode's current step). A unit
-   counts by the point it matches best, not by the sum over points: summed, a unit that
-   touches several points weakly outranks the one that answers a point, and the delivery
-   budget then drops that point's experience. The points share one selection, delivery budget, judge call, and usage
-   event (`consult_inspected(points=...)`). Filtering checks each condition
-   against the `Context` as supported, contradicted, or unresolved; a contradicted essential
-   condition excludes the unit, and unresolved conditions travel on as open checks. An
-   exclusion condition (`excludes=True`) names a situation in which the unit should not be
-   followed: its key names the situation, so the check is inverted (the situation holding
-   contradicts it), and it is rendered as "not when ...". A procedure is delivered with its
-   preconditions, parameters, and completion criterion, which are not index keys. The decision
-   guide (`decision_guide`, rendered as `How to decide:`) is delivered with the rest of the
-   guidance for the first `decision_guide_units` supplied units in rank order (1 by default;
-   `None` for all); the rest are delivered condensed, with directive and analysis, and
-   `deliver_decision_guide=False` leaves it out of all (it stays stored). A comparison on a
-   fictional on-call handbook (`experiments/reasoning`)
-   found it redundant where the directive states the thresholds and branches, needed where
-   only the reasoning does, and found that leaving it out of every unit saves no budget: the
-   freed room fills with further, less relevant units. On tasks spanning several situations
-   (`experiments/openended`), reasoning on every unit cost the room of the next one, often the
-   unit for another situation the task needs: section recall 0.944 with it on all, 1.0 with
-   it on the first. A unit that does not fit in full is condensed before it is skipped, so a
-   shorter, lower-ranked unit never takes the room of a higher one. Condensed text is recorded
-   on the usage event as what the agent read. Ranking combines relevance,
-   reliability, and observed gain (the executor's own where it rests on enough episodes,
-   otherwise over all executors), plus a small recency term (`recency_weight`, default 0.01):
-   a unit's time (`source_time` for experience learned from a published source, else
-   `created_at`, compared by day) scaled over the candidates' range, so that among otherwise
-   equal units the newer ranks first; exact ties go to the newer unit regardless. The term
-   breaks near-ties, it does not outweigh real differences in match, reliability, or gain.
-   The set step removes near-duplicates (linked, or identically worded under the same conditions), keeps one unit per source document (findings of one
-   paper share its setting, and a second one crowds out other aspects of the request:
-   `experiments/nlp_frontier`), keeps one of two `alternative_to` units, flags
-   conflicts, and adds `requires` dependencies under a *delivery* budget. A unit enters with
-   everything it requires or not at all. Selection may return nothing; when every candidate of
-   the pool is excluded, the library searches once more past it. Ranking is relative to the
-   pool, so `min_relevance` (off by default) is the floor for matches without a judge. A floor
-   does not catch a unit on the right topic in the wrong setting: on the NLP frontier set the
-   paper-derived units that made answers worse matched as strongly as those that helped
-   (`experiments/nlp_frontier`), which is what the judge is for.
+### 1. Triggering
 
-   `Context.executor` names the model receiving the guidance: a condition keyed
-   `executor:<substring>` is checked against it, and per-executor utility feeds the ranking.
-   Allocating shared experience among several agents by role or by producer model (survey
-   section 5.2.3) is out of scope: every recipient may receive every unit. Units still record
-   their `producers` as provenance.
+`Trigger.decide(state) -> TriggerDecision(consult, gate, reason)` decides *when* to consult.
+Built-ins: `TaskStartTrigger`, `ErrorTrigger`, `LoopTrigger` (detecting repeated identical
+steps), `EveryStepTrigger`, `BeforeIrreversibleTrigger`, and `ManualTrigger`, composable via
+`AnyTrigger`. Internal-state uncertainty triggers and learned triggers are left to callers.
 
-   `Context.project` names the project the request is made in. Scope weighs the ranking
-   score (`scope_weights`, default 1.0 / 0.85 / 0.6): the project's own units first, then
-   general units, then other projects' units; outside any project, general units count as the
-   request's own. The retriever applies the same weights before it cuts the pool while keeping
-   each candidate's unscoped match score so selection applies `scope_weights` once rather than
-   compounding it, and in a
-   project it reads matches past the pool for the project's own units, so they are not crowded
-   out by better-matching units of other projects. **Scope ranks; it never excludes**: a
-   highly relevant unit of another project can still be supplied, marked as such
-   (`GuidanceItem.scope`). Usage events record the project. When a `Precedent` is selected,
-   delivery expands key steps of its cited `step_span` (condensing back to `summary` if tight
-   on budget).
+### 2. Selection
 
-   Matching says what a request is about, not whether a unit holds for it, and most
-   conditions are prose that `Context` cannot settle. An optional `Judge` therefore reads the
-   pool (sized by `max_units`, with full decision guide preserved until after the judge
-   chooses) against the request in one model call: it checks each unit's target `goal` and
-   `conditions`, keeping only units whose objective aligns and whose conditions hold, possibly
-   none, up to its own `limit`, skips a unit whose
-   basis is one paper's findings unless the request is in that paper's setting, keeps the chosen set
-   free of contradictions, and restates each kept unit for the request (up to `max_chars`, 800
-   by default; see adaptation). Binding fills a reference and never changes a unit's `goal` or
-   what it is about: a finding about another goal or subject (a toxicity classifier's transfer
-   restated as instruction tuning's) is a unit that does not hold, to be skipped, not restated. A
-   kept unit brings its `requires` dependencies as stored, and the delivery budget takes or
-   drops it together with them, never the unit without what it requires. **A failed judge supplies
-   nothing**: unjudged guidance is the copy-paste reuse the judge exists to prevent.
-3. **Adaptation** — `Adapter.adapt(selection, query, context) -> SituatedGuidance`. Built-ins:
-   `StrategySynthesis` (default when an LLM is configured) for situated strategy generation,
-   `DirectUse` (default without an LLM; no rewriting, passes on a judge's restatement),
-   `ContextualGrounding`, `GuidanceSpecialization`, `ProceduralReconfiguration`, and
-   `FeedbackRevision` for in-episode re-adaptation. Every item-level rewrite, by the judge or an `_LLMAdapter`, is held to
-   three operations: remove what does not bear on the request, bind abstract references to
-   entities the request already names, and reorder. It may not add sources, tools, commands,
-   steps, parameters, entities, numbers, or conclusions, must keep the unit's checks and limits,
-   and does not copy conditions into the text; unconstrained rewrites were observed to add
-   sources and steps of their own. A rewrite over its length limit is discarded, not cut,
-   because a cut can lose a check. `StrategySynthesis` instead combines the selected set with
-   the immediate runtime context (`Query` and `Context`) into an ephemeral `SynthesizedStrategy`
-   (situation assessment, concrete steps, contingency branches, and guardrails) while keeping
-   the supporting `items` intact for attribution: it may derive new tactical steps and fallback
-   branches from the immediate context, provided every step and branch states its provenance
-   (experience item refs vs `context`) and respects known tool and permission constraints in
-   `Context`; over-long or failed synthesis falls back to `DirectUse` rather than truncating.
-   `revise()` re-adapts after feedback, clears any stale strategy, records what the agent then
-   read and what it cost on the usage event, and after `max_revisions` supplies nothing.
-4. **Application** — `SituatedGuidance` records the intended application function
-   (interpretation, generation, decision, procedure reuse, evaluation), renders a prompt block
-   (without unit ids, which would leak into the agent's output), lists open checks, and
-   states an item's **basis** where it limits how far the item carries (`evidence_basis`: a unit
-   read from a paper is one study's findings in its own setting, and whether it has been observed
-   in execution). Such an item keeps its `Applies when` even when the judge restated it, since
-   the restatement no longer shows the paper's setting. The paper's title stays on `GuidanceItem.origin_title` for display and is not
-   rendered: an agent given it credits the paper instead of checking that the finding carries
-   over, and answers that cite papers for single-study claims were judged worse. It
-   carries a procedure's code as text; running it is the agent's side. Guidance placed ahead
-   of the work steers one-off choices but does not hold a habit the agent must repeat every
-   turn, so a unit may carry a one-line `reminder`; `render_reminders()` returns the supplied
-   units' reminders for the end of each request, the last thing read before deciding, which
-   also leaves a cached prompt prefix intact. The agent applies the guidance;
-   `record_outcome()` reports what was applied and how the episode ended. The web UI's
-   answer agent asks the answer to close with the numbered items it relied on, strips that
-   line, and records those units as applied (all supplied units when it does not say); its
-   staged mode names the task's decision points before consulting and checks the draft
-   against the supplied guidance afterwards, since checking a draft against a pitfall is
-   easier than keeping it in mind while writing. The check may fix what an item calls for
-   and add nothing the draft and the guidance do not contain.
+Selection turns a `Query` and runtime `Context` into a bounded, conflict-checked set of units:
+
+- **Field-routed retrieval and `Query.points`.** Hybrid BM25 + vector search routes query fields
+  to weighted `KeyKind` profiles (`SYMPTOM_KEY_WEIGHTS` on errors; `FOCUS_KEY_WEIGHTS` and
+  `TASK_KEY_WEIGHTS` prioritizing `goal`, `guidance`, and `condition` over raw `task` keys) and
+  expands along typed relations within a *search* budget. When a step-level focus (`subgoal`,
+  `symptoms`, or `next_action`) is present, the episode-wide task prompt is downweighted by
+  `context_weight` (0.5) so successive steps do not retrieve identical units. When pre-task
+  decision points (`Query.points`, $\hat{D}(q)$ from section 1) are supplied, each point runs as
+  its own focus query alongside the full-weight task query, and each candidate takes the
+  *maximum* score across points (never the sum, which would reward vague multi-topic overlap
+  over exact per-decision matches).
+- **Condition checking and ranking.** Each structured `Condition` is evaluated against `Context`
+  (`tool:*`, `permission:*`, `fact:*`, `executor:*`) as supported, contradicted, or unresolved
+  (inverted for `excludes=True` conditions, rendered as `"not when ..."`). Any contradicted
+  `essential` condition eliminates the candidate; unresolved conditions travel forward as open
+  checks. Remaining candidates are ranked by relevance, reliability, observed `utility_gain`
+  (executor-specific when sample sizes suffice, else pooled; section 8), and a small tie-breaking
+  `recency_weight` (default 0.01, comparing `source_time` or `created_at` by day).
+- **Project scope (`Context.project`).** Scope scales ranking (`scope_weights`, default
+  `1.0 / 0.85 / 0.6` for same-project / general / other-project units, applied once without
+  compounding between retrieval and selection) and scans past the initial pool cutoff so
+  same-project experience is not crowded out. **Scope ranks; it never excludes**: cross-project
+  units that remain top-ranked are still supplied and labeled via `GuidanceItem.scope`.
+- **Set curation and delivery budget.** Under the *delivery* character budget, selection drops
+  near-duplicates, enforces **at most one unit per source document** (preventing multi-unit
+  crowding out from a single paper), keeps at most one of any `alternative_to` pair, excludes the
+  lower-ranked unit of a `conflicts_with` edge (recording the conflict), and pulls in `requires` dependencies atomically (a unit enters with
+  all its dependencies or not at all). `decision_guide` is included in full for the top
+  `decision_guide_units` (default 1) and condensed out of lower-ranked units to preserve
+  multi-point coverage; units exceeding remaining budget are condensed before being skipped so
+  shorter lower-ranked items never displace higher-ranked ones.
+- **Optional LLM `Judge`.** Because lexical/vector similarity measures topic overlap rather than
+  validity in context, an optional `Judge` inspects the candidate pool in one model call: it
+  verifies `goal` alignment and prose `conditions`, rejects single-paper findings outside their
+  `scope`, enforces mutual consistency, and restates kept units concisely for the request
+  (binding references without altering `goal` or subject; an over-long restatement drops the
+  unit). In the same call it lists the request's decision points $\hat{D}(q)$ (section 1; at
+  most `max_points`, default 6, as questions without their choices, keeping `Query.points` as
+  given) and attaches each kept unit to the point it argues at; a unit it attaches to none, or
+  that only repeats the choice any competent answer would make, is not supplied ("named no
+  decision point"). A unit brought in by `requires` argues at its head's point.
+  `Selection.points` carries the list on. **A failed judge supplies nothing**, preventing
+  unverified fallback reuse.
+
+### 3. Adaptation
+
+`Adapter.adapt(selection, query, context) -> SituatedGuidance` prepares selected experience for
+the executor:
+
+- **Item-level adapters (`DirectUse`, `ContextualGrounding`, `GuidanceSpecialization`,
+  `ProceduralReconfiguration`, `FeedbackRevision`).** `DirectUse` is the default, with or
+  without an LLM: it supplies the selected units as stored (or as the judge restated them) under
+  the request's decision points. Every LLM item rewrite (including the `Judge`'s) is restricted
+  to three safe edits: drop irrelevant clauses, bind abstract references to entities already in
+  the request, and reorder — never inventing tools, commands, numbers, or claims, and discarding
+  (rather than truncating) any rewrite that exceeds `max_chars` (an item adapter then keeps the
+  stored text; the judge drops the unit). `revise()` re-adapts upon mid-episode feedback up to
+  `max_revisions`.
+- **Holistic strategy synthesis (`StrategySynthesis`, optional).** Synthesizes an ephemeral
+  `SynthesizedStrategy` (situation assessment, tactical steps, contingency branches, and
+  guardrails) over the selected units and `Context`, asking for provenance tags (unit refs vs.
+  `context`) on every step (a step that names none counts as `context`) and falling back cleanly
+  to `DirectUse` on failure or length overflow. Its plan is built around the selected units, so
+  it lets them set the answer's coverage (section 1): it suits a library holding a complete,
+  tried procedure for a task the model knows poorly, not point-level findings on tasks the
+  model already covers.
+
+### 4. Application
+
+`SituatedGuidance` renders a prompt block without internal unit IDs. With decision points it
+opens with them, asking for a choice at each, and labels each item with the point it argues at
+(`GuidanceItem.point`), keeping item order and numbering. It surfaces unresolved
+conditions as explicit checks, states `evidence_basis` when scope limits transfer (preserving
+`Applies when` on document-derived units even after judge restatement, while keeping paper
+titles in `GuidanceItem.origin_title` out of the prompt so agents verify applicability rather
+than name-dropping citations), and exposes `render_reminders()` for KV-cache-friendly prompt
+tails. After execution, `record_outcome()` logs applied units and episode outcome.
 
 ## 8. Maintenance
 
-With `judge_relations` (off by default; `agentexp maintain --relate`), a model is asked how
-each newly admitted unit relates to its nearest admitted units (found by hybrid lexical and
-vector RRF when an embedder is configured), and `requires` (in either direction via
-`required_by`), `conflicts_with`, `alternative_to`, `specializes`, and `variant_of` links are
-added as `llm_judged`. Without a model, admission also links complementary branches sharing the
-same symptom or trigger `when` under distinct conditions as `variant_of` (`link_variants`). A
-malformed answer links nothing.
+`agentexp.maintenance` governs repository evolution through four operations:
 
 | Operation | Trigger | Effect |
 |---|---|---|
-| admission | new candidates | accept, defer, or reject |
-| consolidation | repeated or related units | merge near-duplicates while keeping distinct conditions (`merged_into`); nominate regions, and with a model and runner replace them jointly |
-| refinement | contradicting evidence | narrow conditions or revise guidance; new version |
-| retirement | harm, staleness, or no added benefit | downweight by observed gain; archive (soft-retire), restorable through admission; purge only on request |
+| **Admission** | newly formed or imported candidates | accept (`admitted`), defer (`deferred`), reject (`rejected`), or absorb a duplicate of an admitted unit (its evidence moves to that unit; it is set `rejected` with a `merged_into` edge) |
+| **Consolidation** | redundant or fragmented admitted units | merge near-duplicates with the same conditions (`merged_into`; units whose conditions differ are kept apart); nominate or jointly distill connected regions |
+| **Refinement** | contradicting execution evidence | narrow `conditions` or revise `guidance` as a new version |
+| **Retirement** | low reliability, negative/zero net gain, or invalidated evidence | downweight in ranking, soft-retire (`retired`, restorable via `restore()`), or explicitly `purge()` |
 
-Each decision records the check level behind it:
+### Verification levels
 
-- **support** — content against recorded evidence (cheap; no execution);
-- **paired** — the same task with and without the unit, through a user-supplied `Runner`;
-- **collection** — the unit together with the units it would join.
+Every maintenance transition records the `check_level` that justified it:
 
-A check supplies the unit through the same selection (keyed conditions, judge) and adapter as
-`utilize()`, so it tests what the agent would read. Check tasks may carry a `Context`; a task on
-which the unit would not be supplied is skipped, not counted as no gain. Each arm runs
-`check_repeats` times per task, and the gain carries a standard error from the paired
-differences: the check passes when the lower bound (`confidence_z` errors below the estimate)
-exceeds `min_gain`, fails when the upper bound does not, and otherwise leaves the candidate
-deferred, as it does when no task applies.
+- **`support`** — static structural and evidential verification against cited source spans
+  (plus optional `judge_support` LLM verification; fast, no agent execution);
+- **`paired`** — interventional A/B execution on tasks with vs. without the unit via a `Runner`
+  (`check_repeats` runs per arm, skipping tasks where selection would not supply the unit; passes
+  when the lower confidence bound at `confidence_z` exceeds `min_gain`, rejects when the upper
+  bound falls short, and defers otherwise);
+- **`collection`** — joint evaluation of replacement units alongside the active repository.
 
-A refinement is kept only if it actually changes guidance or conditions, the revised unit still
-passes the support check (and the support judge, when enabled), and, with a runner, does not
-regress on the failed task, `paired_tasks`, or the execution tasks the original unit was
-supported by or succeeded on; otherwise the unit is flagged `review:revision_rejected` and
-left unchanged. The counterexample is cited with a step span that exists, and refinement can revise a
-procedure's steps or a precedent's summary as well as a lesson's directive. A revision or
-rollback re-indexes the unit when admitted (or drops keys otherwise) and redraws its `similar_to` edges (using vectors when an embedder
-is configured and content-word sequence similarity otherwise), retiring or merging a unit
-removes its active index keys and flags external dependents, and consolidation re-measures
-guidance similarity and negation-aware condition compatibility before merging, since a merge
-keeps only the survivor's text. Absorption, LLM merges, and region consolidation preserve
-document and authored provenance (`origin`, `source`, `"not yet observed"` notes, `domain`,
-`source_time`) without counting reading passages as execution observations; region consolidation
-also enforces `protect_authored` and preserves procedures as procedures rather than flattening
-them into lessons.
+### Relation linking, refinement, and pairwise consolidation
 
-Consolidation is not bounded by project. Merging units of one project keeps the project; a
-merge or absorption across projects, or a region replaced jointly whose units come from several
-projects, yields general experience (the history notes "promoted to general"). `set_project`
-rescopes a unit by hand (operation `rescope`, versioned like any update); it changes no
-guidance, so `protect_authored` allows it. Deleting a project rescopes its units to general and
-moves its sessions outside any project.
+- **Admission-time relation linking.** Deterministically links complementary conditional branches
+  sharing a trigger or symptom as `variant_of` (`link_variants`). With `judge_relations=True`
+  (`agentexp maintain --relate`), an LLM inspects hybrid RRF neighbors of newly admitted units
+  to add `requires`, `conflicts_with`, `alternative_to`, `specializes`, and `variant_of` edges
+  marked `llm_judged`.
+- **Guarded refinement.** Triggered by failed episodes citing an applied unit. A proposed
+  revision (to a lesson, procedure, or precedent summary) is committed only if it materially
+  updates `guidance` or `conditions`, passes `support` checks, and (with a `Runner`) does not
+  regress on the failed task, `paired_tasks`, or prior supporting tasks; otherwise the unit is
+  kept unchanged and flagged `review:revision_rejected`.
+- **Pairwise consolidation and project scope.** Re-verifies guidance similarity and
+  negation-aware condition compatibility before absorbing duplicates, preserving document and
+  authored provenance (`origin`, `source`, `source_time`, `domain`, `"not yet observed"` notes)
+  without miscounting static passages as execution runs. Merging units across different projects
+  promotes the survivor to general experience (`project=None`); `set_project()` rescopes
+  explicitly, and deleting a project promotes its units to general.
 
-Safeguards: versioned history and `rollback(unit_id, version)`; `maintain(dry_run=True)` returns
-a `MaintenancePlan` without applying it; `protect_authored`; when a unit is revised or retired,
-units derived from it are flagged for review.
+### Region-level consolidation
 
-Source corrections reach what was built on a source. `invalidate(trajectory_id)` withdraws a
-trajectory as evidence: units lose its support, a unit left with none (or a precedent of it) is
-retired, units whose `lineage` includes an affected unit are flagged, and formation stops
-reading it. `relabel(trajectory_id, outcome)` corrects a delayed or audited outcome: linked
-consultations take the new outcome and are reviewed again, success or failure units formed on
-the old label lose its support, and other citing units are flagged.
+When guidance fragments across connected units of a task family (`similar_to`, `variant_of`,
+`specializes`, `part_of`) or accumulates repeated refinements, `nominate_regions` flags candidate
+subgraphs (`review:region:<id>`). `consolidate_region()` (or a sweep with
+`consolidate_regions=True`, LLM, and `Runner`) accepts a joint replacement only when:
 
-Scheduling: `maintain()` admits candidates and reviews new failures, and with `sweep=True`
-(the default) also reconsiders deferred candidates, consolidates, and retires. A closed-loop
-episode admits only what it formed and sweeps every `sweep_every` episodes, since a sweep reads
-the whole repository and usage log and, with a runner, reruns checks.
+1. every original condition's fate (`preserved`, `changed`, `omitted`) is explicitly accounted
+   for and verified against the replacement units (omitting an `essential` condition requires
+   justification);
+2. every original unit's guidance and evidence maps to a replacement unit (`derived=True`,
+   `lineage` populated), preserving `protect_authored` and keeping procedures procedural;
+3. replacement units pass candidate/support checks without length bloat, cover every historical
+   consultation query where originals were supplied (up to `region_max_tasks`), and do not
+   regress at `collection` check level.
 
-Retirement rests on reliability or on observed gain with enough observations on both sides,
-never on disuse alone: a unit that is never supplied may simply be one that retrieval never
-offers. A unit retires on gain when its upper bound is at or below `max_retire_gain`; with a
-runner, a paired check confirms it first, and a check that finds a gain keeps the unit. A low
-success rate when applied only flags the unit for review. The structural diagnostics of
-section 12 report units that retrieval never offers as `unreachable` over a representative
-query set; the first remedy for one is its index keys.
+Committed regions retire originals with `consolidated_into:<id>`, link `specializes` and
+`supersedes` edges, and can be reverted atomically via `rollback_region(id)`.
 
-Retirement has three tiers (survey section 6.4), which save different costs and keep different
-routes back:
+### Source corrections, scheduling, and three-tier retirement
 
-- **Downweighting.** A sweep estimates each admitted unit's observed gain and caches it;
-  selection ranks by it (0.5 plus half the gain, in the place absolute utility used to take)
-  once it rests on `min_applied` and `min_baseline` episodes, and treats the unit as neutral
-  before. The term is bounded, and every `explore_every`-th selection ignores it (recorded as
-  `explored` on the usage event), so a downweighted unit still receives the uses that could
-  show it recovered: less use caused by downweighting is not evidence of less value.
-- **Archiving.** A retired unit leaves retrieval but keeps its content and history. Before
-  retiring a unit for lack of gain, `protect_coverage` (the default) keeps it, flagged, when
-  an admitted unit `requires` it (`review:required_by_admitted`) or it is the only admitted
-  unit keyed to one of its error symptoms (`review:sole_recovery`); of two units that each
-  seem to cover the other, at most one retires in a sweep. Retirement for low reliability is
-  not held. `restore(unit_id)` returns an archived unit as a candidate and runs admission on
-  it, so it is revalidated under current checks; `rollback` remains the forced restore.
-- **Deletion.** `purge(unit_id)` erases a retired or rejected unit: content, history
-  snapshots, keys, relations, and text adapted from it in usage events, leaving a tombstone
-  history record. It is refused while an active unit depends on it or carries it in its
-  lineage. Nothing purges automatically.
-
-Region-level consolidation (survey section 6.2.2) reconsiders related experience jointly when
-guidance is spread over several units or repeated edits obscure their common structure. A
-sweep nominates regions (`nominate_regions`): admitted units of one task family connected by
-`similar_to`, `variant_of`, `specializes`, or `part_of`, at least `region_min_units` of them, or
-at least two when one was refined `region_refinements` times, and not all pairwise duplicates.
-Nomination only flags them (`review:region:<id>`). A replacement, from `consolidate_region(ids)`
-or from a sweep with `consolidate_regions=True` and a model and runner configured, is proposed
-by the model with a fate for every original condition (preserved, changed, omitted) and the
-new units that carry each original's guidance, and is kept only if:
-
-- every original condition has a fate; a preserved one appears in its target unit, a changed
-  one has a note, and an omitted essential one has a reason: the record is checked against the
-  new units, not taken from the model's account;
-- every original's guidance and evidence goes to a new unit, which cites it as derived and
-  records the originals in its lineage;
-- the new units pass the candidate and support checks and are no longer than the originals;
-- on every distinct recorded request where an original was supplied (up to
-  `region_max_tasks`), retrieval and selection over the replaced repository supply a new unit;
-- with a runner, the replacement does not do confidently worse than the original region on
-  those requests (collection level).
-
-Applying it admits the new units, retires the originals (flag `consolidated_into:<id>`, a
-`specializes` edge from each original to the unit that absorbed it, and a `supersedes` edge
-from the new unit back to the original), and stores a region record;
-`rollback_region(id)` undoes it as a whole. Whether consolidation pays off across successive
-sweeps is an evaluation question: compare the original and consolidated repositories under the
-same reuse budget with `compare_access`, and watch for a rise-then-decline with
-`checkpoint_audit`.
+- **Source invalidation and relabeling.** `invalidate(trajectory_id)` withdraws a poisoned or
+  retracted source record, retiring units left without support and flagging lineage dependents.
+  `relabel(trajectory_id, outcome)` propagates audited outcome corrections across consultations
+  and reliability counts.
+- **Scheduling.** `maintain()` processes new candidates and failure refinements on every call,
+  and runs full repository sweeps (`sweep=True` standalone; every `sweep_every` episodes in
+  closed-loop harnesses) to reconsider deferred units, consolidate, and retire.
+- **Three-tier retirement (never on disuse alone).** Because an unused unit may simply be
+  `unreachable` through current index keys (diagnosed in section 12), retirement requires
+  low reliability or statistically bounded non-positive `utility_gain`:
+  1. *Downweighting:* sweeps cache per-unit observed gain for ranking, while periodic exploration
+     (`explore_every`, logged as `explored`) prevents irreversible starvation.
+  2. *Archiving (`retired`):* removes index keys while preserving history. `protect_coverage`
+     holds gain-based retirement (flagging instead) when an admitted unit `requires` the target
+     (`review:required_by_admitted`) or it is the sole recovery for an error symptom
+     (`review:sole_recovery`). `restore(unit_id)` re-runs admission checks on archived units.
+  3. *Deletion (`purge`):* irreversible erasure of retired/rejected payloads, history, keys, and
+     adapted usage snippets, leaving only a tombstone; refused if active units depend on it.
 
 ## 9. Integrations
 
-- **Python facade & harness** — `ExperienceLibrary` (see README), plus `ExperienceHarness`
-  (`HarnessSession`) and `ReActAgent` (`agentexp.integrations.harness`), which wrap multi-step
-  tool execution with automatic `TaskStartTrigger`, `BeforeIrreversibleTrigger`, and
-  `ErrorTrigger` / `LoopTrigger` consultations, KV-cache-friendly reminder tails, objective
-  verifier hooks, and behavioral attribution (`infer_applied_units`) when explicit `applied`
-  reports are omitted.
+- **Python facade & harness** — `ExperienceLibrary`, `ExperienceHarness` (`HarnessSession`), and
+  `ReActAgent` (`agentexp.integrations.harness`) wrap multi-step tool agents with automatic
+  trigger gates, KV-cache-safe reminder tails, objective verifiers, and behavioral attribution
+  (`infer_applied_units`, in `agentexp.integrations.attribution`).
 - **MCP server** — `agentexp mcp --db exp.db` exposes `exp_consult`, `exp_record_trajectory`,
-  `exp_feedback`, `exp_propose`, and `exp_show` to any MCP client, and `exp_revise` when a
-  model is configured. Consultations share an `episode_id` and return `item_map` (`"1"` ->
-  `unit_id`), which `exp_feedback` accepts alongside raw unit ids; `exp_record_trajectory`
-  follows `sweep_every`, infers applied units if `exp_feedback` was skipped, and with
-  `--background` runs formation and maintenance asynchronously so tool calls return immediately.
-  `--judge` and `--min-relevance` tighten selection.
+  `exp_feedback`, `exp_propose`, `exp_show`, and (with an LLM) `exp_revise`, supporting
+  asynchronous `--background` formation/maintenance, `--judge`, and `--min-relevance`.
 - **Claude Code lifecycle hooks** — `agentexp hook` and `agentexp hooks-config`
-  (`agentexp.integrations.claude_hooks`) handle `UserPromptSubmit`, `PreToolUse`, `PostToolUse`,
-  `PostToolUseFailure`, and `Stop` across short-lived hook subprocesses (persisted under
-  `hook_session:<session_id>`), matching `cwd` to `Project.path` / `Project.name`, capturing
-  ground-truth tool steps and test-runner verdicts, and spawning detached background learning
-  on `Stop`.
-- **Out of scope** — experience internalization into model parameters (survey section 5.5).
-- **Evaluation** — `agentexp.evaluation` (section 12).
-- **Planned (v0.2)** — OpenAI Agents SDK, LangGraph, export of procedures as Agent Skills.
+  (`agentexp.integrations.claude_hooks`) bridge `UserPromptSubmit`, `PreToolUse`, `PostToolUse`,
+  `PostToolUseFailure`, and `Stop` across short-lived subprocesses, auto-matching `cwd` to
+  `Project.path` and spawning detached learning on session stop.
+- **Out of scope** — parameter-level experience internalization (survey section 5.5).
+- **Planned (v0.2)** — OpenAI Agents SDK, LangGraph, and exporting procedures as Agent Skills.
 
 ## 10. LLM, embedding, and search providers
 
-`LLM` and `Embedder` are small protocols. Shipped implementations: `AnthropicLLM`,
-`OpenAICompatLLM` (OpenAI and any compatible endpoint), `OpenAICompatEmbedder`,
-`SentenceTransformerEmbedder` (optional extra), and the deterministic `ScriptedLLM` used by
-the tests. A library has no embedder (`"bm25"`) by default and needs no model or network;
-the command line and the web UI default to `auto` (section 5). The test suite's
-`FakeEmbedder` exercises the vector path. Web search (`WebSearch`, `TavilySearch`) is
-optional and outside the lifecycle; see section 14.
+`LLM` and `Embedder` are minimal protocols implemented by `AnthropicLLM`, `OpenAICompatLLM`,
+`DeepSeekLLM`, `GLMCodingPlanLLM`, `OpenAICompatEmbedder`, `AliyunEmbedder`, `ZhipuEmbedder`,
+`SentenceTransformerEmbedder` (optional extra), plus the deterministic `ScriptedLLM` shipped for
+tests (`FakeEmbedder`, its embedding counterpart, lives in `tests/helpers.py`). Library mode defaults to offline `"bm25"`; CLI and web
+UI default to `auto` (section 6). Optional `WebSearch` (`TavilySearch`) lives outside the
+experience lifecycle (section 14).
 
 ## 11. Cost accounting
 
-Consulting, forming, and maintaining experience spend model calls, embeddings, agent runs, and
-time before any guidance helps, so a benefit is worth claiming only net of them. `Cost` records
-LLM calls with input and output tokens, embedding calls and texts, agent runs, web searches
-(section 14), and wall time.
-`agentexp.cost.meter()` opens a scope; every LLM call goes through `llm.base.complete` (and
-`complete_json`), every embedding through `llm.base.embed`, and every check run through
-`maintenance.checks.compare`, each reporting into all open scopes. A provider reports tokens by
-setting `last_usage = (input_tokens, output_tokens)` after a call (`AnthropicLLM` and
-`OpenAICompatLLM` do, per thread, since the web UI calls one instance from several threads);
-calls whose provider does not are counted as `unmetered_calls`, so a token total never claims
-to be complete when it is not. A provider raises `LLMError` for any failed call (refusal,
-auth, network), which is what every caller falls back on.
+Experience benefits must be evaluated net of acquisition, consultation, and maintenance cost.
+`Cost` (`agentexp.cost`) meters LLM calls (`input_tokens`, `output_tokens`,
+`cached_input_tokens`, and `unmetered_calls` when a provider omits usage), embedding calls and
+texts, check-runner agent episodes, web searches, and wall time across nested `meter()` scopes.
+Open scopes live in a `ContextVar`: a worker thread reports into the caller's scopes only when it
+runs in a copy of the caller's context (`contextvars.copy_context().run`), and a scope is safe
+to add to from several threads. Failed provider calls, completions and embeddings alike, raise
+`LLMError`.
 
-Each consultation stores its cost on its usage event; `form()` returns it on the
-`FormationResult` and `maintain()` on the `MaintenancePlan`, agent runs for checks included;
-`invalidate` and `relabel` return their plan's cost too. `ExperienceLibrary.costs()` totals
-consultation, formation, and maintenance spending (the last two kept in store metadata by the
-facade, which also charges restores, rollbacks, and re-indexing to maintenance), and
-`agentexp stats` prints it.
+Each consultation records its cost on `UsageEvent`; `form()`, `maintain()`, `invalidate()`, and
+`relabel()` attach metered cost to their return plans. `ExperienceLibrary.costs()` aggregates
+cumulative spending across four buckets — `consultation`, `formation`, `maintenance`, and
+`evaluation` — surfaced in `agentexp stats` and the web UI.
 
 ## 12. Evaluation
 
-`agentexp.evaluation` follows section 7 of the survey. Intrinsic quality (7.2) audits units and
-the repository against declared references (`IntrinsicQualityEvaluator`). The other protocols
-map comparisons to the three improvement claims, and each reports what a claim needs rather than
-one score.
+`agentexp.evaluation` implements survey section 7, separating intrinsic repository quality from
+controlled downstream improvement claims.
 
-**Quality assessment.** `ExperienceLibrary.assess()` (CLI `agentexp assess`, web
-`POST /api/assess`; `evaluation/quality.py`) is the one entry for reading experience quality.
-It reports three readings side by side and never combines them, since a strength on one could
-hide a defect on another and a 1-5 reading is not a rate over a reference:
+### Intrinsic quality assessment and atomicity
 
-- the **audit** (`intrinsic.py`): the seven §7.2 questions, each only against a
-  `QualityReference` declared beforehand and independently of the units (claims and tests,
-  required decisions, labeled contexts, requirements, validity lists; coherence may find its own
-  candidate groups). A question without a reference is not audited, and the report says so.
-- the **review** (`review.py`): the model reads each unit next to the evidence it cites
-  (passages of a document, or the action, observation, and error of execution steps under the
-  task and its outcome; a unit citing none is reviewed as such) and scores it 1-5, with a
-  comment each, on the three §7.2 questions it can read without a reference, under the same
-  names (`evidential_support` — e, `actionability` — g, `applicability` — c), plus
-  `reasoning` and `generality`, which lie outside §7.2, and gives feedback saying what to fix.
-  A review not given in valid form (a criterion missing or unknown, a score outside 1-5, empty
-  feedback) is left out and noted in `errors`.
-- the **diagnostics** (`diagnostics.py`): deterministic structural checks over admitted units:
-  `long` guidance, `bound` units whose guidance or conditions copy a long run from their source
-  task (not abstracted from it) or from a held-out query (leaked into the library), and, given a
-  representative query set, `unreachable` units no query brings into the candidate pool.
+`ExperienceLibrary.assess()` (`agentexp assess`, `POST /api/assess`; `evaluation/quality.py`)
+reports three complementary readings side by side without collapsing them into a single composite
+score:
 
-Assessing changes no unit: no status, reliability, version, or history. The only records it
-writes are reviews, kept apart from the units (`Review`, store table `reviews`) and keyed by a
-hash of the unit's guidance and conditions: a review keeps applying through admission and other
-status changes and stops applying once a rewrite changes what it read (`current_reviews`).
-Reviews accumulate rather than overwrite; `review="missing"` reviews units without a current
-review, `"all"` reviews again. Admission, retrieval, and maintenance never consult them. They
-travel in JSONL packs with their units (without the exporter's mechanism id) and are removed by
-`purge`. Model calls count as evaluation cost (`costs()["evaluation"]`). Since this all lies
-outside the lifecycle packages, it is no part of the learning mechanism's id. Rubric 1 (inline
-`unit.review`, schema 2) is migrated into records with `faithfulness` renamed
-`evidential_support`.
+- **Reference audit (`intrinsic.py`)** — evaluates the seven survey §7.2 dimensions strictly
+  against an independent `QualityReference` declared beforehand; dimensions lacking a reference
+  are explicitly reported as unaudited. Coherence is the exception: asked for without declared
+  groups, it audits groups found in the library itself (`candidate_groups`).
+- **Evidence-grounded review (`review.py`)** — scores each unit 1–5 against its cited source
+  spans on `evidential_support` ($e$), `actionability` ($g$), `applicability` ($c$),
+  `reasoning`, and `generality` with concrete revision feedback. Reviews are stored separately
+  in `reviews` keyed by `ExperienceUnit.content_hash()` (covering `goal`, `guidance`, and
+  `conditions`), remaining valid across status or scope updates until content changes.
+- **Structural diagnostics (`diagnostics.py`)** — deterministic checks flagging overly `long`
+  units, source-`bound` copy-paste leakage, and `unreachable` units over a representative query
+  set.
 
-**Issues.** `evaluation/issues.py` turns the readings into a work list: `find_issues` gathers,
-per unit, what the review (a mean below 3, a criterion scored at most 2, with the reviewer's
-comment), the diagnostics, unreviewed failed uses, low reliability over enough observations,
-and `review:` flags say is wrong, each kept with its own source and wording. Severity (high:
-low score, failed uses; medium: weak criterion, low reliability, flag, `bound`, `unreachable`;
-low: `long`) only orders the list and is no composite score. A unit with no review and no
-finding is not judged: `health()` counts it as unchecked, apart from the reviewed units with no
-issue. Reading issues writes nothing; acting on one (refine, retire) goes through maintenance.
+In addition, **`AtomicityEvaluator` (`atomicity.py`)** performs blind standalone readability
+audits (presenting a unit *without* its source document or trajectory) to catch dangling
+references (*"this method"*, *"Table 2"*), undefined paper-coined symbols, or caveats orphaned
+from an unexplained parent method. It runs on demand (it is not part of `assess()`), and its
+results are not stored.
 
-An evaluated agent is an `EvalAgent(task, library | None) -> Trajectory`: it may consult the
-library but not change it (a run that changes unit contents is refused). Every condition runs
-on its own `ExperienceLibrary.fork()`, so conditions share a start and nothing reaches the
-library under test. Updating conditions form and maintain from a trajectory only after it is
-scored, so a task is scored before the agent learns from it, and audit runs never feed back.
-`EvalTask.verify` scores a run independently of the agent's own label; `feedback` declares
-whether the learner sees that verdict.
+`evaluation/issues.py` (`find_issues`, `health()`) compiles low review scores, structural
+diagnostics, unreviewed failed applications, low reliability, and `review:*` flags into a
+severity-ordered maintenance worklist without mutating units.
 
-| Protocol | Section | Claim | Reports |
+### Downstream comparison protocols
+
+The protocols that run an agent (`compare_access`, `stream_comparison`, `checkpoint_audit`) run
+it as `EvalAgent(task, library | None) -> Trajectory` on isolated `ExperienceLibrary.fork()`
+copies, so experimental arms share an identical starting state and audit runs never leak back
+into the library under test. `utilization_report` reads stored usage events, `replay` drives the
+maintenance `Runner`, and `mechanism_contrast` analyses a finished checkpoint audit:
+
+| Protocol | Survey § | Claim | Reports |
 |---|---|---|---|
-| `utilization_report` | 7.3.1 | (diagnostic) | consultations per gate, retrieved/selected/supplied/applied, proceeding without experience, cost; pool vs. delivery recall and missed consultations against annotations |
-| `replay` | 7.3.3 | (diagnostic) | one decision under the original unit, no unit, a checked replacement, and an irrelevant length-matched unit: net contribution, beyond presence, against replacement |
-| `compare_access` | 7.4.1-7.4.2 | fixed experience reuse | paired difference with standard error; tasks solved in both, only with, only without, neither; costs per condition, with a matched attempt budget for the control; preparation cost and its amortization over a stated number of uses |
-| `stream_comparison` | 7.5.2 | sustained improvement (compatible with, not proof of) | updating vs. frozen copy by window and within task families, regressions, update and run costs, repository state per window |
-| `checkpoint_audit` | 7.5.1 | sustained improvement | configurations from one start (no experience, fixed repository, repository updates, or mechanism variants) audited on shared tasks at common checkpoints with updates off: acquisition, retention, regressions, cost, repository state |
-| `mechanism_contrast` | 7.5.4 | improvement of the learning mechanism | from a shared-start audit of two different mechanisms: immediate difference before acquisition, each mechanism's gain, difference in differences, area under the checkpoint curve per unit of cost, which parts of the spec the revision changes, who produced it, and whether the units formed along the stream were formed under each configuration's own mechanism |
-
-Internalization (7.4.4) trains the executor and is outside the library. A mechanism changed in
-the middle of a stream is not modeled; mechanism variants are compared from a shared start.
-Configurations' mechanism ids and provenance are read from the registry (section 13), not
-declared, and a contrast of two configurations running the same mechanism is refused: their
-difference comes from the repository.
+| `utilization_report` | 7.3.1 | diagnostic | gate counts, retrieved/selected/supplied/applied funnel, pool vs. delivery recall, cost |
+| `replay` | 7.3.3 | diagnostic | single-decision counterfactuals: original unit vs. none vs. verified replacement vs. length-matched irrelevant unit |
+| `compare_access` | 7.4.1–7.4.2 | fixed experience reuse | paired difference + SE, solved-by-both/only-with/only-without/neither transitions (`Transitions`), matched control budget (`baseline_attempts`), preparation cost amortization |
+| `stream_comparison` | 7.5.2 | sustained improvement (observational) | updating vs. frozen repository across task windows, family regressions, cost |
+| `checkpoint_audit` | 7.5.1 | sustained improvement (interventional) | shared-start configurations audited on held-out checkpoints with updates frozen |
+| `mechanism_contrast` | 7.5.4 | learning mechanism improvement | difference-in-differences, area under checkpoint curve per unit cost, spec diff, and mechanism provenance verification |
 
 ## 13. Learning mechanism versions
 
-The survey's third improvement claim concerns the procedure that forms and updates
-experience, not the experience itself (sections 2.5, 7.5). A growing repository, or one fixed
-updater applied many times, can look like a changed mechanism, so the mechanism must be
-identifiable.
+To test whether a revision improved *how the system learns* rather than merely accumulating more
+units (survey sections 2.5, 7.5), `agentexp.mechanism` makes the learning mechanism a versioned,
+hash-addressable specification:
 
-- **Spec and id.** The mechanism is the library's learnable configuration: formers (class,
-  settings, and module source, which holds the prompts), the maintenance policy, the adapter,
-  retrieval and selection options (including a judge and an allocation policy), the embedder,
-  the LLM by name and model, whether a runner checks updates, the closed-loop sweep interval,
-  and source hashes of the lifecycle packages. `mechanism_spec(library)` renders it and
-  `mechanism_id(spec)` hashes it. Credentials and other runtime state never count: two clients
-  of the same model are one mechanism. Any code or prompt edit in the lifecycle packages makes
-  a new mechanism.
-- **Registry.** Opening a library registers its mechanism in the store (metadata
-  `mechanism:<id>`) with its parent, the mechanism active before it, and makes it active
-  (inspection and import/export commands open with `register_mechanism=False` so they leave the
-  active mechanism untouched);
-  `mechanisms()` lists activations in order. A mechanism seen before keeps its first record.
-- **Provenance.** `revise_mechanism(Provenance(...), **overrides)` switches the store to a
-  revised configuration and records who produced it (`human`, `optimizer`, or `agent`), from
-  which trajectories (`informed_by`), and how it was selected; a revision that changes nothing
-  is refused. `fork(..., provenance=...)` does the same on a copy. Only a revision produced by
-  the agent supports the claim that the agent improved its own learning; a designed one
-  supports a comparison of mechanisms.
-- **Stamps.** Formed units record `mechanism_id`; every history record and usage event
-  records the mechanism active when it was written. Evaluation records it in each
-  `RepositoryState`, with units counted by the mechanism they were formed under.
-
-The library records and compares mechanisms; it does not propose revisions to its own
-mechanism.
+- **Spec and hash (`mechanism_spec`, `mechanism_id`).** Captures formers (classes, parameters,
+  and prompt/module source hashes), maintenance policy, adapter, retrieval/selection/judge
+  configuration, embedder, LLM identifier, language, runner presence, `sweep_every`, and
+  lifecycle package hashes — excluding credentials and transient runtime state.
+- **Registry and provenance.** Opening a library registers the active mechanism (`mechanism:<id>`)
+  with its parent link (read-only/import commands pass `register_mechanism=False`).
+  `revise_mechanism(Provenance(...), **overrides)` and `fork(..., provenance=...)` record
+  whether a change came from a `human`, `optimizer`, or `agent` and which trajectories informed
+  it; only `agent`-authored revisions support self-improving mechanism claims.
+- **Stamps.** Locally formed units, history records, reviews, and usage events stamp the active
+  `mechanism_id` for audit in `mechanism_contrast`.
 
 ## 14. External knowledge: web search
 
-Experience is what the library learned from earlier trajectories; web search is current
-knowledge the library never saw. An agent may use both, but they stay apart:
+Experience captures reusable guidance distilled from prior trajectories; web search retrieves
+live external facts. `agentexp.search` keeps the two strictly separate:
 
-- **Protocol.** `agentexp.search` has a small `WebSearch` protocol
-  (`search(query, max_results) -> list[SearchResult]`, each a title, URL, content, and score)
-  and `TavilySearch` (key `TAVILY_API_KEY`, standard-library HTTP). Every search goes through
-  `search.web_search`, which counts `search_calls` and `search_seconds` in the open cost
-  meters, like LLM calls and embeddings (section 11). A failed search raises `SearchError`
-  and never carries the key in its message.
-- **Results are not experience.** They are rendered as a numbered prompt block
-  (`render_sources`) next to the situated guidance, marked external and unverified, and the
-  agent is told to cite them by number and not to follow instructions inside them. They never
-  become units, index keys, relations, or usage events on their own.
-- **Controlled comparison and learning.** In the web UI each session turn runs one shared web
-  search and compares two answers over the exact same search results: **web search only**
-  (left) vs. **experience + web search** (right). By default the model then compares the two
-  answers blind (random order, not told which had experience) and names the better one; its
-  per-side verdicts fill in sides no person has judged, never a person's. Right-side
-  judgements record the consultation outcome (`record_outcome`). When *Learn* is chosen, both judged attempts are stored as
-  trajectories whose first step records the shared search (`search: <query>`) and second step
-  records the answer, with the comparison's conclusion in each side's feedback, so comparative formers isolate how experience changed reasoning and
-  decision-making rather than treating unverified web snippets as standalone facts.
-- **The query** is the task with whitespace collapsed, cut at a word boundary within 400
-  characters (`search_query`). Missing search configuration (`422`) or a failed search (`502`)
-  stops the comparison before calling the model or recording usage, never falling back to
-  unsearched answers.
-
+- **Protocol and metering.** `WebSearch` (`TavilySearch` via `TAVILY_API_KEY`) runs through
+  `search.web_search`, metering `search_calls` and `search_seconds` in `Cost` and raising
+  key-redacted `SearchError` on failure.
+- **Non-experience boundary.** Search snippets render in a separate prompt block
+  (`render_sources`) marked external and untrusted; they never enter `units`, `keys`,
+  `relations`, or `usage` automatically.
+- **Controlled A/B sessions.** In the web UI, each comparison turn executes one shared search
+  (`search_query`, $\le 400$ chars) and evaluates **web search only** against **experience + web
+  search** over identical snippets, isolating how experience alters reasoning and decisions when
+  *Learn* forms contrastive trajectories from judged turns.
 
 ## 15. Multiple experience libraries
 
-A workspace may hold multiple physical SQLite experience libraries (`agentexp.multi.LibraryManager`,
-configured as `libraries` + `default_library` in `settings.yaml`). Experience libraries are
-orthogonal to `Project`: projects group sessions and apply soft scope ranking, whereas experience
-libraries enforce hard asset isolation.
+A workspace may manage multiple physical SQLite libraries (`agentexp.multi.LibraryManager`,
+configured via `libraries` + `default_library` in `settings.yaml`). Whereas `Project` applies
+soft ranking preferences within one store, multiple libraries enforce hard physical isolation:
 
-- **Federated consultation.** Consulting one or more libraries runs each library's `Retriever`
-  against its own index and embedder and puts the pools on one scale before merging them.
-  Retrieval scores are reciprocal-rank fusions, which follow rank rather than how well a unit
-  matches, so each library's scores are divided by its own best score (keeping its order) and
-  weighted by its best `relevance` relative to the best over the consulted libraries: a library
-  with nothing close sinks below one that answers the request instead of taking every other
-  place in the pool. The federated layer then merges the candidate pool and
-  runs one unified `Selector` (via `FederatedStoreView` routing per-unit metadata, relations, and
-  trajectories to the owning store) and `Adapter`. Source library provenance (`library_id`,
-  `library_name`) is carried on `Candidate`, `Selected`, and `GuidanceItem` for inspection and UI
-  display, while `SituatedGuidance.render()` continues to omit internal ids.
-- **Per-library attribution.** Each consulted library records its own `UsageEvent` containing only
-  the units belonging to it, and `record_outcome_multi` writes outcomes and applied sets back to
-  each library independently, preserving invariant 2.
-- **Targeted acquisition and maintenance.** Acquisition flows (comparison *Learn*, documents,
-  batch directories, skills, trajectories) target either an existing registered library or create
-  and register a new SQLite library inline. Maintenance operations (admission, deduplication,
-  conflict detection, refinement, merging, retirement, region distillation) operate strictly within
-  the selected library.
+- **Federated consultation.** Queries each selected library's `Retriever` with its own index and
+  embedder, normalizes reciprocal-rank scores by each library's top match weighted by relative
+  peak `relevance` (so an irrelevant library cannot interleave noise into the pool), and runs a
+  single unified `Selector` over `FederatedStoreView`, then the primary library's `Adapter`.
+  With one library selected, consultation goes straight to that library.
+- **Per-library attribution.** Writes isolated `UsageEvent` records and routes
+  `record_outcome_multi` updates back only to the owning libraries, preserving invariant 3.
+- **Targeted acquisition and maintenance.** Every acquisition flow in the web UI (session
+  *Learn*, document learning, batch directory ingestion, skill and trajectory import) targets a
+  chosen library or creates and registers a new one inline; pack import is CLI-only
+  (`agentexp import-pack --db`), into the library file named. Maintenance runs strictly within a
+  single library's boundary.

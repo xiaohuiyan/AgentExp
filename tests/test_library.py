@@ -216,3 +216,22 @@ def test_offline_read_only_agent_is_not_given_the_installation_procedure(repair_
     fix = next(i for i in g.items if "pip install" in i.text and i.form == "semantic")
     assert fix.unmet == ["允许修改环境"]
     assert "Not met here: 允许修改环境" in g.render()
+
+
+def test_comparison_history_stays_within_the_project_even_for_one_attempt_group(store):
+    def attempt(project):
+        return Trajectory(
+            task="fix the import",
+            steps=[Step(action="python app.py", observation="ok")],
+            outcome="success",
+            attempt_group="g1",
+            project=project,
+        )
+
+    same, general, other, current = attempt("proj_a"), attempt(None), attempt("proj_b"), attempt(
+        "proj_a"
+    )
+    for t in (same, general, other, current):
+        store.put_trajectory(t)
+    history = ExperienceLibrary(store)._comparable_history(current)
+    assert {t.id for t in history} == {same.id, general.id}

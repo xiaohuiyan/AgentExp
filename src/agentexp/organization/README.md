@@ -1,12 +1,12 @@
 # `agentexp.organization`
 
 Index keys and typed relations over **one** typed property graph. Spec:
-[design.md §4](../../../docs/design.md#4-organization-one-typed-property-graph).
+[design.md §5](../../../docs/design.md#5-organization-one-typed-property-graph).
 
 Node kinds are `experience` and `trajectory`; index keys are access points attached to a unit,
 not separate nodes. The survey's flat, tree, graph, and hierarchical-graph patterns are
 retrieval strategies over this one graph (see `utilization/retrieval.py`), not separate
-stores. Relation types are grouped in design.md §4: layered (`derived_from`,
+stores. Relation types are grouped in design.md §5: layered (`derived_from`,
 `implemented_by`), record graph (`fixed_by`, `contradicts`, `similar_to`), content tree
 (`part_of`, `specializes`, `variant_of`), skill graph (`requires`, `alternative_to`,
 `conflicts_with`, `followed_by`), and maintenance lineage (`merged_into`, `supersedes`).
@@ -17,10 +17,10 @@ A unit filed only under the task it was learned in is missed by a new task with 
 problem under another description, so `index_keys(store, embedder, unit)` keys each unit
 several ways:
 
-- its target `goal` (plus cited passage sections when learned from a document);
+- its target `goal` (`kind="goal"`, exclusively for the unit's abstracted objective);
 - its guidance text;
 - its applicability conditions;
-- the source tasks behind its evidence (compacted via `compact_task_key` when a source prompt exceeds 240 characters or contains code fences);
+- the source tasks behind its evidence (`kind="task"`: compacted via `compact_task_key` when a source prompt exceeds 240 characters or contains code fences, or cited passage sections when learned from a document);
 - the symptoms (normalized error signatures) observable before the remedy is known.
 
 Without an embedder (`"bm25"`, a library's default) keys carry no vectors and are matched by BM25

@@ -62,18 +62,42 @@ Conditions are for judging fit; do not copy them into the rewrite, and do not me
 experience, candidates, or reference labels.
 4. If a chosen candidate has a reminder, restate it for the request as one line of at most \
 {max_reminder} characters; otherwise leave reminder empty.
+{points_rules}
+Return {{{points_field}"selected": [{{"ref": "E1", {point_field}"guidance": "...", \
+"reminder": ""}}]}}."""
 
-Return {{"selected": [{{"ref": "E1", "guidance": "...", "reminder": ""}}]}}."""
+POINTS_RULES = """5. List the decision points of the request: the places where a good answer must \
+choose among options (an approach, an explanation of what is going on, or a criterion for \
+telling that it works), at most {max_points}, each one question of at most {max_point_chars} \
+characters. Name the decision, never the choice. List them from the request itself, whether or \
+not any candidate bears on them; where the request gives decision points, keep them as given \
+and add only the ones they miss.
+6. A chosen item argues at one decision point: give its number as "point". Skip a candidate \
+that bears on none of them, or that only repeats the choice any competent answer would make \
+there.
+"""
 
 
 class _Choice(BaseModel):
     ref: str
+    point: int | None = None
     guidance: str = ""
     reminder: str = ""
 
 
 class _Choices(BaseModel):
+    points: list[str] = []
     selected: list[_Choice]
+
+
+class Judged(BaseModel):
+    """What the judge kept, and the decision points of the request it kept them against
+    (empty when it was not asked for them or gave none)."""
+
+    items: list[Selected]
+    points: list[str] = []
+    unattached: list[str] = []
+    """Ids of units the judge chose but attached to no decision point (so not kept)."""
 
 
 class Judge:
@@ -82,7 +106,13 @@ class Judge:
     ``limit`` caps the supplied set; give the selector a wider ``max_units`` so the judge has
     something to choose from. ``adapt=False`` keeps the choice but supplies stored guidance.
     A rewrite longer than ``max_chars`` drops its item rather than being cut, since a cut can
-    lose a condition or a check."""
+    lose a condition or a check.
+
+    With ``points=True`` the same call also lists the request's decision points (design.md
+    section 1: the places where an answer must choose among options) and attaches each kept
+    item to the point it argues at; once it lists points, an item it attaches to none is
+    dropped. Points given in the query are kept as given. A point longer than
+    ``max_point_chars`` is dropped, not cut."""
 
     def __init__(
         self,
@@ -92,30 +122,53 @@ class Judge:
         adapt: bool = True,
         max_chars: int = 800,
         max_reminder_chars: int = 120,
+        points: bool = True,
+        max_points: int = 6,
+        max_point_chars: int = 160,
     ) -> None:
         self.llm = llm
         self.limit = limit
         self.adapt = adapt
         self.max_chars = max_chars
         self.max_reminder_chars = max_reminder_chars
+        self.points = points
+        self.max_points = max_points
+        self.max_point_chars = max_point_chars
 
     def choose(self, items: Sequence[Selected], query: Query, context: Context) -> list[Selected]:
         """Return the chosen items in the judge's order, possibly none. Raises
         ``JudgeError`` when the model fails or answers with something unusable."""
+        return self.judge(items, query, context).items
+
+    def judge(self, items: Sequence[Selected], query: Query, context: Context) -> Judged:
+        """The chosen items in the judge's order, possibly none, with the decision points they
+        were attached to. Raises ``JudgeError`` when the model fails or answers with something
+        unusable."""
         if not items or self.limit <= 0:
-            return []
+            return Judged(items=[], points=self._given_points(query))
         try:
             out = complete_json(self.llm, self.prompt(items, query, context), _Choices)
         except Exception as exc:  # a provider error must not break the agent's loop
             raise JudgeError(f"judge call failed: {exc}") from exc
         if out is None:
             raise JudgeError("judge returned no valid JSON")
+        points, at = self._points(out.points, query) if self.points else ([], {})
+        # Attachment is required only once the judge listed the points itself: an answer
+        # without them (an older prompt's shape) keeps its items, as before.
+        listed = self.points and bool(out.points)
         by_ref = {f"E{n}": item for n, item in enumerate(items, 1)}
         chosen: list[Selected] = []
+        unattached: list[str] = []
         for choice in out.selected:
             item = by_ref.pop(choice.ref.strip().upper(), None)
             if item is None or len(chosen) >= self.limit:
                 continue
+            point = at.get(choice.point) if choice.point is not None else None
+            if point is None and listed:
+                unattached.append(item.unit.id)  # no decision point: nothing to argue at
+                continue
+            if point is not None:
+                item = item.model_copy(update={"point": point})
             if not self.adapt:
                 chosen.append(item)
                 continue
@@ -128,7 +181,37 @@ class Judge:
                 if not reminder or len(reminder) > self.max_reminder_chars:
                     reminder = item.unit.reminder
             chosen.append(item.model_copy(update={"adapted": guidance, "reminder": reminder}))
-        return chosen
+        return Judged(items=chosen, points=points, unattached=unattached)
+
+    def _given_points(self, query: Query) -> list[str]:
+        return [p.strip() for p in query.points if p.strip()][: self.max_points]
+
+    def _points(
+        self, listed: Sequence[str], query: Query
+    ) -> tuple[list[str], dict[int, int]]:
+        """The decision points to attach to, and where each number the judge gave lands in
+        them. The judge numbers its own list (or the query's points when it lists none). A
+        point that is over-long is dropped, not cut, and the items attached to it with it; a
+        repeated point maps to the one kept. Points the query gave that the judge's list lost
+        are kept after it: they were given, so the answer is still to settle them."""
+        given = self._given_points(query)
+        kept: list[str] = []
+        at: dict[int, int] = {}
+        index: dict[str, int] = {}
+        for n, point in enumerate(listed or given, 1):
+            text = " ".join(str(point).split())
+            folded = text.lower()
+            if folded in index:
+                at[n] = index[folded]
+            elif text and len(text) <= self.max_point_chars and len(kept) < self.max_points:
+                index[folded] = at[n] = len(kept)
+                kept.append(text)
+        for point in given:
+            folded = " ".join(point.split()).lower()
+            if folded not in index and len(kept) < self.max_points:
+                index[folded] = len(kept)
+                kept.append(" ".join(point.split()))
+        return kept, at
 
     def prompt(self, items: Sequence[Selected], query: Query, context: Context) -> str:
         def known(values: list[str] | None) -> str:
@@ -137,7 +220,8 @@ class Judge:
         return PROMPT.format(
             task=query.task,
             subgoal=query.subgoal or "-",
-            points="; ".join(query.points) or "-",
+            points="; ".join(f"{n}. {p}" for n, p in enumerate(self._given_points(query), 1))
+            or "-",
             symptoms="; ".join(query.symptoms) or "-",
             observation="; ".join(query.observations) or "-",
             tools=known(context.tools),
@@ -147,6 +231,13 @@ class Judge:
             limit=self.limit,
             max_chars=self.max_chars,
             max_reminder=self.max_reminder_chars,
+            points_rules=POINTS_RULES.format(
+                max_points=self.max_points, max_point_chars=self.max_point_chars
+            )
+            if self.points
+            else "",
+            points_field='"points": ["...", "..."], ' if self.points else "",
+            point_field='"point": 1, ' if self.points else "",
         )
 
 

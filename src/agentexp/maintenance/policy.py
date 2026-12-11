@@ -72,7 +72,8 @@ class MaintenancePolicy:
     # organization
     judge_relations: bool = False
     """With an LLM, ask how each newly admitted unit relates to its nearest admitted units
-    (``requires``, ``conflicts_with``, ``alternative_to``); one call per unit."""
+    (``requires``, ``conflicts_with``, ``alternative_to``, ``specializes``, ``variant_of``);
+    one call per unit."""
     # retirement
     retire_below: float = 0.3
     min_observations: float = 5

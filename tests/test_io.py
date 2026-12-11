@@ -93,6 +93,7 @@ def test_pack_round_trip_imports_units_as_candidates(tmp_path, repair_trajectory
         conditions=Conditions(when="import failure"),
         evidence=[EvidenceRef(trajectory_id=repair_trajectory.id, step_span=(0, 2))],
         status="admitted",
+        mechanism_id="mech_exporter",
     )
     proc = ExperienceUnit(
         guidance=Procedure(name="install", steps=["pip install -r requirements.txt"]),
@@ -124,6 +125,7 @@ def test_pack_round_trip_imports_units_as_candidates(tmp_path, repair_trajectory
     assert arrived.feedback == "Say when not to." and arrived.mechanism_id is None
     restored = dst.get_unit(lesson.id)
     assert restored.status == "candidate" and restored.origin == "imported"
+    assert restored.mechanism_id is None  # the exporter's mechanism is not this library's
     assert restored.guidance == lesson.guidance
     assert dst.get_trajectory(repair_trajectory.id) == repair_trajectory
     assert dst.relations(lesson.id)[0].type == "implemented_by"

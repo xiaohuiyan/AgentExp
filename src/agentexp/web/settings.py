@@ -117,10 +117,10 @@ class UISettings(BaseModel):
     default: it is the only check that reads a unit's prose conditions against the request and
     may supply nothing, and similarity alone keeps supplying units on the right topic in the
     wrong setting (experiments/nlp_frontier)."""
-    adapter: str = "strategy_synthesis"
-    """How selected experience is adapted for the current decision (``strategy_synthesis`` by
-    default, or ``direct``, ``contextual_grounding``, ``guidance_specialization``,
-    ``procedural_reconfiguration``)."""
+    adapter: str = "direct"
+    """How selected experience is adapted for the current decision (``direct`` by default:
+    supplied under the request's decision points; or ``strategy_synthesis``,
+    ``contextual_grounding``, ``guidance_specialization``, ``procedural_reconfiguration``)."""
     search_provider: str = "tavily"
     """Web search provider used on every session comparison (default: ``tavily``)."""
     search_max_results: int = Field(default=5, ge=1, le=MAX_SEARCH_RESULTS)
@@ -144,7 +144,7 @@ class UISettings(BaseModel):
     @field_validator("adapter", mode="before")
     @classmethod
     def _valid_adapter(cls, value: str | None) -> str:
-        name = ("" if value is None else str(value)).strip().lower() or "strategy_synthesis"
+        name = ("" if value is None else str(value)).strip().lower() or "direct"
         if name not in ADAPTER_NAMES:
             raise ValueError(
                 f"unknown adapter {name!r}; expected one of {', '.join(ADAPTER_NAMES)}"
