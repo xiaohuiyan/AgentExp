@@ -2237,6 +2237,7 @@ function renderLibrary() {
     },
       h("td", {}, tag("state", u.status)), h("td", {}, label("form", u.form)),
       h("td", { class: "text", title: u.text }, h("div", { class: "unit-title" }, u.title),
+        u.goal ? h("div", { class: "sub unit-goal" }, `${t("drawer.goal")}: ${short(u.goal, 120)}`) : "",
         h("div", { class: "sub muted" }, short(u.text)), u.flags.length ? h("div", { class: "sub muted" }, u.flags.join(" · ")) : ""),
       h("td", { class: "muted", title: u.when }, short(u.when, 90)),
       h("td", { class: "num" }, fmt(u.reliability)),
@@ -2374,6 +2375,7 @@ function renderDrawer() {
         return select;
       })()),
     renderReview(s.review),
+    u.goal ? [h("h4", {}, t("drawer.goal")), h("p", { class: "unit-goal" }, u.goal)] : "",
     h("h4", {}, t("drawer.guidance")), renderText(d.text),
     h("h4", {}, t("drawer.conditions")),
     h("p", {}, u.conditions.when),
@@ -2390,7 +2392,7 @@ function renderDrawer() {
     h("h4", {}, t("drawer.meta")),
     kv([
       [t("drawer.id"), u.id], [t("drawer.version"), u.version], [t("drawer.formedBy"), u.formed_by], [t("col.family"), u.task_family],
-      [t("drawer.domain"), u.domain], [t("drawer.goal"), u.goal],
+      [t("drawer.domain"), u.domain],
       [t("drawer.source"), u.source], [t("drawer.sourceTime"), u.source_time],
       [t("drawer.producers"), (u.producers || []).join(", ")], [t("drawer.mechanism"), u.mechanism_id],
       [t("drawer.lineage"), (u.lineage || []).length ? h("span", {}, u.lineage.map((id) => [unitLink(id), " "])) : ""],
