@@ -152,8 +152,11 @@ class SituatedGuidance(BaseModel):
         blocks: list[str] = []
         if self.points:
             lines = [
-                "Decision points of this request. Make a choice at each of them; the experience "
-                "below bears only on the point it names, and no point needs less room for it:"
+                "Decision points of this request. Make a choice at each of them, and cover any "
+                "other core aspects the request or external sources call for—this list is not an "
+                "exhaustive outline. Organize the answer naturally for the reader (do not expose "
+                "'Decision point N' headings or internal reference labels); the experience below "
+                "bears only on the point it names, and no point needs less room for it:"
             ]
             lines += [f"{n}. {point}" for n, point in enumerate(self.points, 1)]
             blocks.append("\n".join(lines))
@@ -163,7 +166,9 @@ class SituatedGuidance(BaseModel):
             lines = [
                 "Experience from earlier tasks. Check it against the current situation before "
                 "relying on it; current observations take precedence, and so do your instructions "
-                "and the task's requirements where they conflict with it."
+                "and the task's requirements where they conflict with it. Treat single-paper "
+                "findings as situational caveats, boundary checks, or conditional alternatives "
+                "rather than replacements for mainstream baselines."
             ]
             for n, item in enumerate(self.items, 1):
                 label = {
