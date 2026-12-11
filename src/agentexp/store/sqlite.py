@@ -1042,6 +1042,22 @@ class SQLiteGraphStore:
                 (review.id, review.unit_id, review.model_dump_json()),
             )
 
+    def rebind_review_hash(self, unit_id: str, old_hash: str, new_hash: str) -> None:
+        """Carry existing reviews for ``old_hash`` forward to ``new_hash`` when a backfill
+        populates metadata that did not alter the reviewed guidance or conditions."""
+        if old_hash == new_hash:
+            return
+        with self.transaction():
+            self._conn.execute(
+                "UPDATE reviews SET data = json_set(data, '$.content_hash', ?) "
+                "WHERE unit_id = ? AND json_extract(data, '$.content_hash') = ?",
+                (new_hash, unit_id, old_hash),
+            )
+            self._conn.execute(
+                "UPDATE review_index SET content_hash = ? WHERE unit_id = ? AND content_hash = ?",
+                (new_hash, unit_id, old_hash),
+            )
+
     def reviews(self, unit_id: str | None = None) -> list[Review]:
         with self._lock:
             if unit_id is None:

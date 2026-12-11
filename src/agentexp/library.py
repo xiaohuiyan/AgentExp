@@ -17,6 +17,8 @@ from functools import partial
 from pathlib import Path
 from typing import Any, Literal
 
+from pydantic import BaseModel
+
 from agentexp import mechanism
 from agentexp.cost import meter
 from agentexp.evaluation import quality
@@ -31,6 +33,7 @@ from agentexp.formation import (
     default_formers,
     form,
 )
+from agentexp.formation.base import clip, language_name
 from agentexp.io.documents import (
     DOCUMENT_EXTENSIONS,
     Document,
@@ -45,7 +48,7 @@ from agentexp.io.documents import (
 )
 from agentexp.io.packs import export_pack, import_pack
 from agentexp.io.skills import import_skills
-from agentexp.llm.base import LLM, Embedder, LLMError, embedder_name
+from agentexp.llm.base import LLM, Embedder, LLMError, complete_json, embed, embedder_name
 from agentexp.maintenance import Maintainer, MaintenancePlan, MaintenancePolicy, Runner
 from agentexp.mechanism import Provenance
 from agentexp.model import (
@@ -70,8 +73,8 @@ from agentexp.model import (
     new_id,
     parse_source_time,
 )
-from agentexp.organization import index_unit
-from agentexp.store.base import GraphStore
+from agentexp.organization import index_keys, index_unit
+from agentexp.store.base import GraphStore, IndexKey
 from agentexp.store.sqlite import SQLiteGraphStore
 from agentexp.utilization import (
     Adapter,
@@ -898,6 +901,120 @@ class ExperienceLibrary:
                         )
         return found
 
+    def backfill_goals(
+        self,
+        *,
+        batch_size: int = 10,
+        max_concurrency: int = 4,
+        limit: int | None = None,
+        dry_run: bool = False,
+        progress: Callable[[int, int], None] | None = None,
+    ) -> dict[str, Any]:
+        """Populate ``goal`` on units stored before the dimension existed.
+
+        Processes units in checkpoint waves so an interrupted run resumes where it left off;
+        admitted units prepend one embedded ``goal`` key while keeping their existing vectors
+        and current reviews intact."""
+        pending = [u for u in self.store.list_units() if not u.goal.strip()]
+        total_pending = len(pending)
+        if limit is not None:
+            pending = pending[: max(0, limit)]
+        if not pending:
+            return {
+                "updated_units": 0,
+                "pending_units": 0,
+                "cost": Cost(),
+            }
+        if dry_run:
+            return {
+                "updated_units": len(pending),
+                "pending_units": total_pending,
+                "cost": Cost(),
+            }
+        if self.llm is None:
+            raise ValueError("backfilling goals needs an LLM")
+
+        rebind_fn = getattr(self.store, "rebind_review_hash", None)
+        wave_size = max(1, batch_size * max(1, max_concurrency))
+        updated_count = 0
+        total_cost = Cost()
+        done_so_far = 0
+
+        for wave_start in range(0, len(pending), wave_size):
+            wave = pending[wave_start : wave_start + wave_size]
+            synthesized, wave_cost = synthesize_goals(
+                self.llm,
+                wave,
+                language=self.language,
+                batch_size=batch_size,
+                max_concurrency=max_concurrency,
+            )
+            total_cost = total_cost + wave_cost
+
+            admitted_goals = list(
+                dict.fromkeys(
+                    goal
+                    for u in wave
+                    if u.status == "admitted" and (goal := synthesized.get(u.id, ""))
+                )
+            )
+            vec_by_goal: dict[str, list[float]] = {}
+            if self.embedder is not None and admitted_goals:
+                with meter() as emb_meter:
+                    for i in range(0, len(admitted_goals), 10):
+                        chunk = admitted_goals[i : i + 10]
+                        vecs = embed(self.embedder, chunk)
+                        vec_by_goal.update(zip(chunk, vecs, strict=True))
+                total_cost = total_cost + emb_meter.cost
+
+            with self.store.transaction():
+                for u in wave:
+                    goal = synthesized.get(u.id, "")
+                    if not goal:
+                        continue
+                    current = self.store.get_unit(u.id)
+                    if current is None or current.goal.strip():
+                        continue
+                    old_hash = current.content_hash()
+                    revised = current.model_copy(update={"goal": goal})
+                    written = self.store.update_unit(
+                        revised,
+                        operation="backfill_goal",
+                        reason=f"backfilled target goal: {goal}",
+                    )
+                    if callable(rebind_fn):
+                        rebind_fn(written.id, old_hash, written.content_hash())
+                    if written.status == "admitted":
+                        existing = self.store.keys(written.id)
+                        if existing:
+                            kept = [
+                                k
+                                for k in existing
+                                if not (k.kind == "goal" and k.text == goal)
+                            ]
+                            goal_key = IndexKey(
+                                kind="goal",
+                                text=goal,
+                                vector=vec_by_goal.get(goal),
+                            )
+                            self.store.put_keys(written.id, [goal_key, *kept])
+                        else:
+                            self.store.put_keys(
+                                written.id, index_keys(self.store, self.embedder, written)
+                            )
+                    updated_count += 1
+            done_so_far += len(wave)
+            if progress is not None:
+                progress(done_so_far, len(pending))
+
+        self._spend("maintenance", total_cost)
+        remaining = sum(1 for u in self.store.list_units() if not u.goal.strip())
+        return {
+            "updated_units": updated_count,
+            "pending_units": remaining,
+            "cost": total_cost,
+        }
+
     def delete_project(self, project_id: str) -> None:
         """Remove a project: its units become general (each a rescope with history) and its
         sessions move outside any project."""
@@ -1489,3 +1606,85 @@ class Episode:
                 None if sweep else self.formation.units, sweep=sweep
             )
         return self.trajectory
+
+
+class _BackfillGoalItem(BaseModel):
+    ref: str
+    goal: str = ""
+
+
+class _BackfillGoalsOut(BaseModel):
+    items: list[_BackfillGoalItem]
+
+
+_BACKFILL_GOAL_SYSTEM = """You synthesize concise functional target goals ("goal") for stored \
+experience units of an LLM agent.
+
+For each unit [U1], [U2], ..., return its "goal":
+- State WHAT functional objective or decision intent the unit serves, matched to its granularity \
+(<=12 English words or ~25 Chinese chars, e.g., "修复测试缺失第三方依赖").
+- Use plain, self-contained functional terms; omit instance-specific repository/benchmark names \
+and omit environment preconditions or exclusions (those stay in "when"/conditions).
+- Write every "goal" in {language} (keeping code identifiers, tool names, and technical acronyms \
+as written). Return every requested ref."""
+
+
+def synthesize_goals(
+    llm: LLM,
+    units: Sequence[ExperienceUnit],
+    *,
+    language: str = DEFAULT_LANGUAGE,
+    batch_size: int = 10,
+    max_concurrency: int = 4,
+) -> tuple[dict[str, str], Cost]:
+    """Synthesize concise ``goal`` strings for ``units`` in concurrent batches."""
+    if not units:
+        return {}, Cost()
+    lang = language_name(language or "zh")
+    system = _BACKFILL_GOAL_SYSTEM.format(language=lang)
+    batches = [list(units[i : i + batch_size]) for i in range(0, len(units), batch_size)]
+
+    def run_batch(batch: list[ExperienceUnit]) -> tuple[dict[str, str], Cost]:
+        by_ref = {f"U{idx}": u for idx, u in enumerate(batch, 1)}
+        blocks = []
+        for ref, u in by_ref.items():
+            directive = clip(u.guidance_text(decision_guide=False).splitlines()[0], 280)
+            blocks.append(
+                f"[{ref}] ({u.form}, granularity={u.granularity})\n"
+                f"Title: {u.title}\n"
+                f"Applies when: {clip(u.conditions.when, 220)}\n"
+                f"Directive: {directive}"
+            )
+        prompt = "\n\n".join(blocks)
+        with meter() as m:
+            try:
+                out = complete_json(llm, prompt, _BackfillGoalsOut, system=system)
+            except Exception:
+                out = None
+        if out is None:
+            return {}, m.cost
+        mapped: dict[str, str] = {}
+        for item in out.items:
+            unit = by_ref.get(item.ref.strip().upper())
+            cleaned = " ".join(item.goal.split())
+            if unit is not None and cleaned:
+                mapped[unit.id] = cleaned
+        return mapped, m.cost
+
+    merged: dict[str, str] = {}
+    total_cost = Cost()
+    workers = min(max(1, max_concurrency), len(batches))
+    if workers == 1:
+        for batch in batches:
+            part, c = run_batch(batch)
+            merged.update(part)
+            total_cost = total_cost + c
+        return merged, total_cost
+
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        futures = [pool.submit(run_batch, b) for b in batches]
+        for fut in as_completed(futures):
+            part, c = fut.result()
+            merged.update(part)
+            total_cost = total_cost + c
+    return merged, total_cost

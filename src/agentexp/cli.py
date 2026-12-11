@@ -687,6 +687,64 @@ def backfill_source_time(
     typer.echo(f"{left} document units have no publication time in their source")
 
 
+@app.command("backfill-goal")
+def backfill_goal(
+    db: Db = "agentexp.db",
+    llm: LlmSpec = None,
+    embedder: EmbedderSpec = AUTO,
+    batch_size: Annotated[
+        int, typer.Option("--batch-size", min=1, max=50, help="Units per LLM batch.")
+    ] = 10,
+    concurrency: Annotated[
+        int | None,
+        typer.Option("--concurrency", min=1, help="Max concurrent LLM batch calls."),
+    ] = None,
+    limit: Annotated[
+        int | None, typer.Option("--limit", min=1, help="Backfill at most this many units.")
+    ] = None,
+    dry_run: Annotated[
+        bool, typer.Option("--dry-run", help="Report what would be updated; change nothing.")
+    ] = False,
+) -> None:
+    """Synthesize target goals for units stored before the goal dimension existed."""
+    from agentexp.web.settings import DEFAULT_LLM_CONCURRENCY, load_settings
+
+    saved = load_settings()
+    resolved_llm = llm or (saved.llm_spec if saved else None)
+    if not dry_run and not resolved_llm:
+        raise typer.BadParameter(
+            "backfilling goals needs a model; pass --llm or configure settings.yaml",
+            param_hint="--llm",
+        )
+    workers = concurrency or (saved.llm_max_concurrency if saved else DEFAULT_LLM_CONCURRENCY)
+    if dry_run:
+        ctx = ExperienceLibrary.open(
+            db, embedder=_stored_embedder(db), register_mechanism=False
+        )
+    else:
+        ctx = _open(db, llm=resolved_llm, embedder=embedder, register_mechanism=False)
+    with ctx as lib:
+        summary = lib.backfill_goals(
+            batch_size=batch_size,
+            max_concurrency=workers,
+            limit=limit,
+            dry_run=dry_run,
+            progress=lambda done, total: typer.echo(f"[goal {done}/{total}]", err=True),
+        )
+    u_verb = "would backfill" if dry_run else "backfilled"
+    typer.echo(
+        f"{u_verb} goal on {summary['updated_units']} units "
+        f"({summary['pending_units']} pending)"
+    )
+    cost = summary["cost"]
+    if cost.llm_calls or cost.embed_calls:
+        typer.echo(
+            f"cost: {cost.llm_calls} llm calls ({cost.tokens} tokens), "
+            f"{cost.embed_calls} embed calls ({cost.embedded_texts} texts), "
+            f"{cost.seconds:.1f}s"
+        )
+
+
 @app.command()
 def reindex(db: Db = "agentexp.db", embedder: EmbedderSpec = AUTO) -> None:
     """Re-embed index keys with another embedder."""

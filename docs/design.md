@@ -328,8 +328,10 @@ name each problem once, as a lesson or as a procedure.
 Every unit also carries a concise functional `goal` (what objective or decision intent it
 serves, matched to its `granularity`), asked of LLM formers right after `title` to anchor the
 directive autoregressively, derived from the source task or repair action by rule formers, and
-distilled from front-matter descriptions for imported skills. Every unit has a `title`: a few
-words naming its problem or decision, for people scanning a
+distilled from front-matter descriptions for imported skills. Units stored before `goal` existed
+are updated by `backfill_goals` (`agentexp backfill-goal`), which synthesizes missing `goal`
+phrases in resumable batches while preserving existing vectors and reviews. Every unit has a
+`title`: a few words naming its problem or decision, for people scanning a
 library. LLM-backed formers ask for one, `exp_propose` accepts one, and a unit given none (rule
 formers, imports, units stored before titles) takes `default_title`: a procedure's name, or the
 first sentence of a lesson or precedent summary, clipped. It labels the unit and is no part of
