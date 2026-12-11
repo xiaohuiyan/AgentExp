@@ -221,12 +221,12 @@ verdicts, what was learned) so it can be judged and learned from after a reload.
 Node kinds: `experience` and `trajectory`. Access points — target `goal` phrases, source task
 descriptions, condition descriptions, observed symptoms (error signatures), and guidance text —
 are *index keys* attached to a unit; they play the role of the survey's access-point layer
-without being separate nodes. Abstracted target goals (and cited passage sections for a unit
-learned from a document) enter high-weight `goal` keys, whereas raw source trajectory prompts
-enter lower-weight `task` keys so surface prompt wording does not crowd out substantive goal and
-condition matches. A unit learned from a document is never keyed by the reading trajectory's
-task (`Read: <title>`): that task is shared by everything learned from the document and would
-file every unit under any mention of its title. Two parts of a unit are delivered but not keyed: its decision guide (`decision_guide`), whose general words
+without being separate nodes. Abstracted target goals enter high-weight `goal` keys exclusively,
+whereas raw source trajectory prompts and cited passage sections (for a unit learned from a
+document) enter lower-weight `task` keys so surface prompt wording and generic paper headings do
+not crowd out substantive goal and condition matches. A unit learned from a document is never
+keyed by the reading trajectory's task (`Read: <title>`): that task is shared by everything
+learned from the document and would file every unit under any mention of its title. Two parts of a unit are delivered but not keyed: its decision guide (`decision_guide`), whose general words
 (alternatives, trade-off) would match unrelated requests, and its exclusion conditions, which
 name exactly the requests the unit should not reach. Source task prompts longer than 240
 characters (or containing fenced code blocks) are compacted to their opening paragraph for the

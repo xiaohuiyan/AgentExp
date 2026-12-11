@@ -507,8 +507,8 @@ def test_units_are_keyed_by_section_not_by_document_title():
     for unit in result.units:
         goals = [k.text for k in lib.store.keys(unit.id) if k.kind == "goal"]
         tasks = [k.text for k in lib.store.keys(unit.id) if k.kind == "task"]
-        assert goals == [unit.goal, "Missing dependencies"]
-        assert tasks == []
+        assert goals == [unit.goal]
+        assert tasks == ["Missing dependencies"]
     assert documents.passage_section(result.source, 1) == "Flaky tests"
 
 
