@@ -236,6 +236,11 @@ const fmt = (n, d = 2) => (n === null || n === undefined ? "–" : Number(n).toF
 const pct = (n) => (n === null || n === undefined ? "–" : `${Math.round(n * 100)}%`);
 const tokens = (cost) => (cost ? (cost.input_tokens || 0) + (cost.output_tokens || 0) : 0);
 const short = (text, n = 160) => (text.length > n ? text.slice(0, n) + "…" : text);
+
+// A unit's target goal as one line under its title; nothing when the unit has none.
+function goalLine(u, n = 160) {
+  return u && u.goal ? h("div", { class: "sub unit-goal", title: u.goal }, `${t("drawer.goal")}: ${short(u.goal, n)}`) : "";
+}
 function shortExpandable(text, n = 240) {
   const s = String(text || "");
   if (s.length <= n) return s;
@@ -1408,6 +1413,7 @@ function renderFormation(data) {
   parts.push(data.formed.length ? data.formed.map((u) => h("div", { class: "item" },
     h("div", {}, tag("state", u.status), tag("form", u.form, "accent"), unitLink(u.id, libId)),
     h("div", { class: "unit-title" }, u.title),
+    goalLine(u),
     h("div", { class: "text" }, u.text),
     h("div", { class: "sub" }, `${t("col.when")}: ${u.when}`))) : h("p", { class: "muted" }, t("compare.nothingFormed")));
   if (data.rejected && data.rejected.length) {
@@ -2237,7 +2243,7 @@ function renderLibrary() {
     },
       h("td", {}, tag("state", u.status)), h("td", {}, label("form", u.form)),
       h("td", { class: "text", title: u.text }, h("div", { class: "unit-title" }, u.title),
-        u.goal ? h("div", { class: "sub unit-goal" }, `${t("drawer.goal")}: ${short(u.goal, 120)}`) : "",
+        goalLine(u, 120),
         h("div", { class: "sub muted" }, short(u.text)), u.flags.length ? h("div", { class: "sub muted" }, u.flags.join(" · ")) : ""),
       h("td", { class: "muted", title: u.when }, short(u.when, 90)),
       h("td", { class: "num" }, fmt(u.reliability)),
@@ -2594,6 +2600,7 @@ function renderFormedUnit(u, i, libId = null) {
       tag("state", u.status), tag("form", u.form, "accent"), unitLink(u.id, libId),
       u.review ? badge(`${t("reading.reviewScore")} ${fmt(u.review.score, 1)}`, reviewLevel(u.review.score)) : ""),
     h("div", { class: "unit-title" }, u.title),
+    goalLine(u),
     h("div", { class: "text" }, u.text),
     u.when ? h("div", { class: "sub" }, `${t("col.when")}: ${u.when}`) : "",
     renderReview(u.review, { open: true }),

@@ -1539,6 +1539,7 @@ def register_maintenance_routes(
                     "units": [
                         {
                             "title": u.get("title", ""),
+                            "goal": u.get("goal", ""),
                             "text": (u.get("guidance") or {}).get("text", ""),
                             "analysis": (u.get("guidance") or {}).get("analysis", ""),
                             "decision_guide": (

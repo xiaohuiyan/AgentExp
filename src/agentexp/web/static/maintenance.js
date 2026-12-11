@@ -59,6 +59,7 @@ function maintUnitCol(titleLabel, u, libId = null) {
       badge(pct(u.reliability), u.reliability >= 0.6 ? "good" : "warn"),
       u.task_family ? badge(u.task_family, "scope-general") : ""),
     u.title ? h("div", { class: "unit-title" }, u.title) : "",
+    goalLine(u),
     h("div", { class: "text" }, short(u.text || "", 260)),
     u.when ? h("div", { class: "unit-when" }, `${t("xp.when")}: ${u.when}`) : "");
 }
@@ -379,6 +380,7 @@ function renderRefine() {
             ...u.flags.map((f) => badge(f, "unresolved")),
             ...u.diagnostics.map((d) => badge(d.kind, "unresolved"))),
           u.title ? h("div", { class: "unit-title" }, u.title) : "",
+          goalLine(u, 120),
           h("div", { class: "muted" }, short(u.text || "", 160))),
         h("button", {
           class: "small",
@@ -520,7 +522,7 @@ function renderMergeList() {
           unitLink(u.id, maintLib("#mg-library")),
           u.task_family ? badge(u.task_family, "scope-general") : "",
           badge(pct(u.reliability), u.reliability >= 0.6 ? "good" : "warn")),
-        h("div", {}, u.title || short(u.text || "", 120))));
+        h("div", {}, u.title || short(u.text || "", 120)), goalLine(u, 120)));
   }));
 }
 
@@ -704,7 +706,7 @@ function renderRetire() {
           })),
         h("div", { class: "maint-row-body" },
           h("div", { class: "maint-row-meta" }, unitLink(r.unit.id), badge(pct(r.unit.reliability), "conflict"), h("span", { class: "muted" }, r.reason)),
-          h("div", {}, r.unit.title || short(r.unit.text, 140))),
+          h("div", {}, r.unit.title || short(r.unit.text, 140)), goalLine(r.unit)),
         h("button", {
           class: "small danger",
           onclick: (e) => applyRetire([r.unit.id], e.currentTarget),
@@ -715,14 +717,14 @@ function renderRetire() {
     h("div", { class: "maint-list" }, data.held.map((r) => h("div", { class: "maint-row" },
       h("div", { class: "maint-row-body" },
         h("div", { class: "maint-row-meta" }, unitLink(r.unit.id), r.flag ? badge(r.flag, "unresolved") : "", h("span", { class: "muted" }, r.reason)),
-        h("div", {}, r.unit.title || short(r.unit.text, 140))))))) : "";
+        h("div", {}, r.unit.title || short(r.unit.text, 140)), goalLine(r.unit)))))) : "";
 
   const activeCard = h("div", { class: "card" },
     h("h3", {}, t("maint.retire.activeTitle", { n: data.active.length })),
     data.active.length ? h("div", { class: "maint-list" }, data.active.map((u) => h("div", { class: "maint-row" },
       h("div", { class: "maint-row-body" },
         h("div", { class: "maint-row-meta" }, unitLink(u.id), badge(pct(u.reliability), u.reliability >= 0.6 ? "good" : "warn"), u.task_family ? badge(u.task_family, "scope-general") : ""),
-        h("div", {}, u.title || short(u.text, 140))),
+        h("div", {}, u.title || short(u.text, 140)), goalLine(u)),
       h("button", {
         class: "small ghost danger",
         onclick: (e) => applyRetire([u.id], e.currentTarget),
@@ -733,7 +735,7 @@ function renderRetire() {
     data.archived.length ? h("div", { class: "maint-list" }, data.archived.map((u) => h("div", { class: "maint-row" },
       h("div", { class: "maint-row-body" },
         h("div", { class: "maint-row-meta" }, unitLink(u.id), tag("state", u.status), badge(pct(u.reliability), "scope-general")),
-        h("div", {}, u.title || short(u.text, 140))),
+        h("div", {}, u.title || short(u.text, 140)), goalLine(u)),
       h("div", { class: "actions" },
         u.status === "retired" ? h("button", {
           class: "small",
@@ -822,7 +824,7 @@ function renderDistill() {
         h("div", { class: "maint-list" }, reg.units.map((u) => h("div", { class: "maint-row" },
           h("div", { class: "maint-row-body" },
             h("div", { class: "maint-row-meta" }, unitLink(u.id), badge(pct(u.reliability), "good")),
-            h("div", {}, u.title || short(u.text, 140))))))))));
+            h("div", {}, u.title || short(u.text, 140)), goalLine(u)))))))));
   }
 
   // Custom picker
@@ -838,7 +840,7 @@ function renderDistill() {
     }),
     h("div", { class: "sk-meta" },
       h("div", { class: "maint-row-meta" }, unitLink(u.id), u.task_family ? badge(u.task_family, "scope-general") : ""),
-      h("div", {}, u.title || short(u.text, 120))))));
+      h("div", {}, u.title || short(u.text, 120)), goalLine(u, 120)))));
 
   // History
   if (!data.history.length) {
@@ -893,6 +895,7 @@ function renderDistillProposal() {
     h("h4", {}, t("maint.distill.newUnits", { n: p.units.length })),
     ...p.units.map((u, idx) => h("div", { class: "maint-pair" },
       h("div", { class: "unit-title" }, `${idx + 1}. ${u.title || ""}`),
+      goalLine(u),
       h("div", { class: "text" }, u.text),
       u.when ? h("div", { class: "unit-when" }, `${t("xp.when")}: ${u.when}`) : "")),
     fateRows.length ? h("div", { style: "margin-top:12px" },
