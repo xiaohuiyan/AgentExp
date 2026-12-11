@@ -88,21 +88,28 @@ then meet the delivery budget each together with what it `requires`: both enter 
 
 In the same call (`points=True`, the default) the judge lists the request's decision points,
 at most `max_points` (6), each a question without its choice, keeping `Query.points` as given,
-and attaches every kept unit to the point it argues at. Once it lists points, a unit attached to
-none is not supplied ("named no decision point"); an over-long point is dropped, not cut; a unit
-brought in by `requires` argues at its head's point. The list travels as `Selection.points` and
-`SituatedGuidance.points`, the attachment as `Selected.point` / `GuidanceItem.point`. Without a
-judge, `Selection.points` is the query's own.
+and attaches every kept unit to the point it argues at. With `separate_points=True`, the judge
+first decomposes the request's core decision points without seeing any candidates (or reuses
+`Query.points` when already supplied) and locks that list for candidate selection so candidates
+cannot anchor the decision points. It also avoids selecting redundant candidates that make the
+same core claim at the same decision point, preferring fewer items over padding to `limit`.
+Once points are listed, a unit attached to none is not supplied ("named no decision point"); an
+over-long point is dropped, not cut; a unit brought in by `requires` argues at its head's point.
+The list travels as `Selection.points` and `SituatedGuidance.points`, the attachment as
+`Selected.point` / `GuidanceItem.point`. Without a judge, `Selection.points` is the query's own.
 
 ## Rendering
 
 `SituatedGuidance.render()` is the block placed ahead of the work: the request's decision
-points first when there are any (asking for a choice at each, so they, not the supplied units,
-lead the answer's coverage), then the `SynthesizedStrategy` when `StrategySynthesis` produced
-one, then the numbered experience items, each labelled `On decision point k` when attached; `render_reminders()` is the short tail appended to every later
-request. Rendered text omits unit ids and paper titles; an item read from a paper says so as
-its `Basis` (one study's findings in its own setting, and whether observed in execution) and
-keeps its `Applies when` even after the judge restated it; the title stays on `GuidanceItem.origin_title` for display.
+points first when there are any (asking for a choice at each as a non-exhaustive coverage floor,
+organized naturally without exposing meta-headings), then the `SynthesizedStrategy` when
+`StrategySynthesis` produced one, then the numbered experience items (framing single-paper
+findings as situational caveats or conditional alternatives rather than replacements for
+mainstream baselines), each labelled `On decision point k` when attached; `render_reminders()`
+is the short tail appended to every later request. Rendered text omits unit ids and paper
+titles; an item read from a paper says so as its `Basis` (one study's findings in its own
+setting, and whether observed in execution) and keeps its `Applies when` even after the judge
+restated it; the title stays on `GuidanceItem.origin_title` for display.
 
 ## Tests
 

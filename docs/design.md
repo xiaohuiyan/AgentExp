@@ -571,12 +571,16 @@ Selection turns a `Query` and runtime `Context` into a bounded, conflict-checked
 - **Optional LLM `Judge`.** Because lexical/vector similarity measures topic overlap rather than
   validity in context, an optional `Judge` inspects the candidate pool in one model call: it
   verifies `goal` alignment and prose `conditions`, rejects single-paper findings outside their
-  `scope`, enforces mutual consistency, and restates kept units concisely for the request
+  `scope`, enforces mutual consistency and per-point non-redundancy (preferring fewer items over
+  padding to `limit`), and restates kept units concisely for the request
   (binding references without altering `goal` or subject; an over-long restatement drops the
   unit). In the same call it lists the request's decision points $\hat{D}(q)$ (section 1; at
   most `max_points`, default 6, as questions without their choices, keeping `Query.points` as
-  given) and attaches each kept unit to the point it argues at; a unit it attaches to none, or
-  that only repeats the choice any competent answer would make, is not supplied ("named no
+  given) — or, with `separate_points=True`, decomposes them in a task-only call without seeing
+  candidates (or locks `Query.points` when already supplied) so candidates cannot anchor the
+  points — and attaches each kept unit to the point it argues at; a unit it attaches to none,
+  that only repeats the choice any competent answer would make, or that only offers a narrow
+  single-paper variant without clear marginal value is not supplied ("named no
   decision point"). A unit brought in by `requires` argues at its head's point.
   `Selection.points` carries the list on. **A failed judge supplies nothing**, preventing
   unverified fallback reuse.
@@ -607,8 +611,10 @@ the executor:
 ### 4. Application
 
 `SituatedGuidance` renders a prompt block without internal unit IDs. With decision points it
-opens with them, asking for a choice at each, and labels each item with the point it argues at
-(`GuidanceItem.point`), keeping item order and numbering. It surfaces unresolved
+opens with them as a non-exhaustive coverage floor (asking for a choice at each while keeping
+answer organization natural without meta-headings), and labels each item with the point it argues
+at (`GuidanceItem.point`), keeping item order and numbering and framing single-paper findings as
+situational caveats or conditional alternatives rather than replacements for mainstream baselines. It surfaces unresolved
 conditions as explicit checks, states `evidence_basis` when scope limits transfer (preserving
 `Applies when` on document-derived units even after judge restatement, while keeping paper
 titles in `GuidanceItem.origin_title` out of the prompt so agents verify applicability rather

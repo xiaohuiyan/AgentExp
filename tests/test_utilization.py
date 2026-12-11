@@ -814,6 +814,76 @@ def test_a_judge_without_points_asks_for_none(store, repair_trajectory):
     assert selection.points == [] and "decision points of the request" not in llm.calls[0].prompt
 
 
+def test_separate_points_decomposes_without_candidates_and_locks_them(store):
+    a = admit(store, lesson("Lesson A on ModuleNotFoundError.", "import failure"))
+    b = admit(store, lesson("Lesson B on ModuleNotFoundError.", "import failure"))
+    pool = Retriever(store, EMBEDDER).retrieve(IMPORT_QUERY)
+    refs = _refs(pool)
+    llm = ScriptedLLM(
+        [
+            json.dumps(
+                {
+                    "points": [
+                        "Which package provides the missing module?",
+                        "How is the fix verified?",
+                    ]
+                }
+            ),
+            _reply(
+                {"ref": refs[a.id], "point": 1, "guidance": "Check PyYAML."},
+                {"ref": refs[b.id], "point": 5, "guidance": "Out of range."},
+            ),
+        ]
+    )
+    selection = Selector(store, max_units=8, judge=Judge(llm, separate_points=True)).select(
+        pool, Context(), IMPORT_QUERY
+    )
+    assert len(llm.calls) == 2
+    assert "[E1]" not in llm.calls[0].prompt
+    assert "Lesson A" not in llm.calls[0].prompt
+    assert '"points"' not in llm.calls[1].prompt
+    assert selection.points == [
+        "Which package provides the missing module?",
+        "How is the fix verified?",
+    ]
+    assert [(s.unit.id, s.point) for s in selection.items] == [(a.id, 0)]
+    assert (b.id, "named no decision point") in selection.excluded
+
+
+def test_separate_points_reuses_and_locks_given_query_points(store):
+    a = admit(store, lesson("Lesson A on ModuleNotFoundError.", "import failure"))
+    pool = Retriever(store, EMBEDDER).retrieve(IMPORT_QUERY)
+    query = IMPORT_QUERY.model_copy(update={"points": ["Which package is missing?"]})
+    llm = ScriptedLLM(
+        [
+            json.dumps(
+                {
+                    "points": ["Invented candidate point?"],
+                    "selected": [{"ref": _refs(pool)[a.id], "point": 1, "guidance": "Check it."}],
+                }
+            )
+        ]
+    )
+    selection = Selector(store, max_units=8, judge=Judge(llm, separate_points=True)).select(
+        pool, Context(), query
+    )
+    assert len(llm.calls) == 1
+    assert selection.points == ["Which package is missing?"]
+    assert [(s.unit.id, s.point) for s in selection.items] == [(a.id, 0)]
+
+
+def test_rendered_guidance_frames_points_as_non_exhaustive_and_natural(store, repair_trajectory):
+    admit(store, env_check_lesson(repair_trajectory.id))
+    query = IMPORT_QUERY.model_copy(update={"points": ["Which package is missing?"]})
+    pool = Retriever(store, EMBEDDER).retrieve(query)
+    guidance = DirectUse().adapt(Selector(store).select(pool, Context(), query), query, Context())
+    text = guidance.render()
+    assert text.startswith("Decision points of this request.")
+    assert "not an exhaustive outline" in text
+    assert "Organize the answer naturally" in text
+    assert "single-paper findings" in text
+
+
 def _ref_of(prompt: str, marker: str) -> str:
     """The judge prompt's reference for the candidate whose block contains ``marker``."""
     for block in prompt.split("\n[E")[1:]:
