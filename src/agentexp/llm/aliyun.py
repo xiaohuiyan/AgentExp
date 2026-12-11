@@ -32,6 +32,7 @@ class AliyunEmbedder(OpenAICompatEmbedder):
         base_url: str | None = None,
         region: Literal["cn", "intl"] = "cn",
         dimensions: int | None = None,
+        batch_size: int = 10,
         client: Any = None,
     ) -> None:
         resolved_base_url = (
@@ -50,6 +51,7 @@ class AliyunEmbedder(OpenAICompatEmbedder):
             base_url=resolved_base_url,
             api_key=resolved_api_key,
             dimensions=dimensions,
+            batch_size=batch_size,
             client=client,
         )
         self.base_url = resolved_base_url

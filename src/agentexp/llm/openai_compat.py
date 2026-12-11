@@ -9,7 +9,9 @@ from typing import Any
 from agentexp.llm.base import LLMError, PerThreadUsage
 
 
-def _client(client: Any, base_url: str | None, api_key: str | None) -> Any:
+def _client(
+    client: Any, base_url: str | None, api_key: str | None, *, timeout: float = 120.0
+) -> Any:
     if client is not None:
         return client
     try:
@@ -18,7 +20,7 @@ def _client(client: Any, base_url: str | None, api_key: str | None) -> Any:
         raise ImportError(
             'OpenAI-compatible providers need: pip install "agentexp[openai]"'
         ) from exc
-    return openai.OpenAI(base_url=base_url, api_key=api_key)
+    return openai.OpenAI(base_url=base_url, api_key=api_key, timeout=timeout)
 
 
 def _extract_usage_details(usage: Any) -> dict[str, int]:
@@ -58,10 +60,12 @@ class OpenAICompatLLM:
         api_key: str | None = None,
         client: Any = None,
         max_tokens: int = 4096,
+        reasoning_effort: str | None = None,
     ) -> None:
         self.client = _client(client, base_url, api_key)
         self.model = model
         self.max_tokens = max_tokens
+        self.reasoning_effort = reasoning_effort
         self.name = f"openai-compat:{model}"
         self.last_usage = None
         self.last_usage_details = None
@@ -72,10 +76,15 @@ class OpenAICompatLLM:
     ) -> str:
         messages = [{"role": "system", "content": system}] if system else []
         messages.append({"role": "user", "content": prompt})
+        kwargs: dict[str, Any] = {
+            "model": self.model,
+            "messages": messages,
+            "max_tokens": max_tokens or self.max_tokens,
+        }
+        if self.reasoning_effort:
+            kwargs["reasoning_effort"] = self.reasoning_effort
         try:
-            response = self.client.chat.completions.create(
-                model=self.model, messages=messages, max_tokens=max_tokens or self.max_tokens
-            )
+            response = self.client.chat.completions.create(**kwargs)
         except Exception as exc:  # SDK errors: auth, connection, rate limits, bad requests
             raise LLMError(f"{type(exc).__name__}: {exc}") from exc
         usage = getattr(response, "usage", None)
@@ -97,19 +106,29 @@ class OpenAICompatEmbedder:
         base_url: str | None = None,
         api_key: str | None = None,
         dimensions: int | None = None,
+        batch_size: int | None = None,
         client: Any = None,
     ) -> None:
         self.client = _client(client, base_url, api_key)
         self.model = model
         self.dimensions = dimensions
+        self.batch_size = batch_size
         self.name = f"openai-compat:{model}"
 
     def embed(self, texts: Sequence[str]) -> list[list[float]]:
-        kwargs: dict[str, Any] = {"model": self.model, "input": list(texts)}
-        if self.dimensions is not None:
-            kwargs["dimensions"] = self.dimensions
-        response = self.client.embeddings.create(**kwargs)
-        return [list(d.embedding) for d in response.data]
+        items = list(texts)
+        if not items:
+            return []
+        step = self.batch_size if self.batch_size and self.batch_size > 0 else len(items)
+        vectors: list[list[float]] = []
+        for start in range(0, len(items), step):
+            chunk = items[start : start + step]
+            kwargs: dict[str, Any] = {"model": self.model, "input": chunk}
+            if self.dimensions is not None:
+                kwargs["dimensions"] = self.dimensions
+            response = self.client.embeddings.create(**kwargs)
+            vectors.extend(list(d.embedding) for d in response.data)
+        return vectors
 
 
 class SentenceTransformerEmbedder:

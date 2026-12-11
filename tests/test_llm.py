@@ -232,6 +232,26 @@ def test_glm_coding_plan_reads_api_key_from_env(monkeypatch):
     assert seen == {"base_url": GLM_CODING_BASE_URL, "api_key": "glm-test-key"}
 
 
+def test_glm_coding_plan_reasoning_effort(monkeypatch):
+    monkeypatch.delenv("GLM_REASONING_EFFORT", raising=False)
+    captured = {}
+    client = _fake_openai_client(captured)
+
+    llm = GLMCodingPlanLLM(client=client)
+    assert llm.reasoning_effort == "low"
+    llm.complete("hi")
+    assert captured["chat"]["reasoning_effort"] == "low"
+
+    monkeypatch.setenv("GLM_REASONING_EFFORT", "medium")
+    env_llm = GLMCodingPlanLLM(client=client)
+    env_llm.complete("hi")
+    assert captured["chat"]["reasoning_effort"] == "medium"
+
+    plain = OpenAICompatLLM("m", client=client)
+    plain.complete("hi")
+    assert "reasoning_effort" not in captured["chat"]
+
+
 def test_deepseek_model_from_env(monkeypatch):
     monkeypatch.setenv("DEEPSEEK_API_KEY", "ds-test-key")
     monkeypatch.setenv("DEEPSEEK_MODEL", "deepseek-v4.1-flash")

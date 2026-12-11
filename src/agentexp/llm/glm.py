@@ -16,6 +16,7 @@ from agentexp.llm.openai_compat import OpenAICompatEmbedder, OpenAICompatLLM
 GLM_CODING_BASE_URL = "https://open.bigmodel.cn/api/coding/paas/v4"
 GLM_CODING_INTL_BASE_URL = "https://api.z.ai/api/coding/paas/v4"
 DEFAULT_GLM_MODEL = "GLM-5.4"
+DEFAULT_GLM_REASONING_EFFORT = "low"
 
 ZHIPU_BASE_URL = "https://open.bigmodel.cn/api/paas/v4"
 ZHIPU_INTL_BASE_URL = "https://api.z.ai/api/paas/v4"
@@ -34,6 +35,7 @@ class GLMCodingPlanLLM(OpenAICompatLLM):
         region: Literal["cn", "intl"] = "cn",
         client: Any = None,
         max_tokens: int = 4096,
+        reasoning_effort: str | None = None,
     ) -> None:
         resolved_base_url = (
             base_url
@@ -46,12 +48,18 @@ class GLMCodingPlanLLM(OpenAICompatLLM):
             or os.getenv("GLM_API_KEY")
             or os.getenv("ZAI_API_KEY")
         )
+        resolved_reasoning_effort = (
+            reasoning_effort
+            if reasoning_effort is not None
+            else (os.getenv("GLM_REASONING_EFFORT") or DEFAULT_GLM_REASONING_EFFORT)
+        )
         super().__init__(
             model,
             base_url=resolved_base_url,
             api_key=resolved_api_key,
             client=client,
             max_tokens=max_tokens,
+            reasoning_effort=resolved_reasoning_effort,
         )
         self.base_url = resolved_base_url
         self.name = f"glm-coding:{model}"
