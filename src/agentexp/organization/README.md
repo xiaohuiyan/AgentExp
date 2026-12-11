@@ -1,12 +1,12 @@
 # `agentexp.organization`
 
 Index keys and typed relations over **one** typed property graph. Spec:
-[design.md §4](../../../docs/design.md#4-organization-one-typed-property-graph).
+[design.md §5](../../../docs/design.md#5-organization-one-typed-property-graph).
 
 Node kinds are `experience` and `trajectory`; index keys are access points attached to a unit,
 not separate nodes. The survey's flat, tree, graph, and hierarchical-graph patterns are
 retrieval strategies over this one graph (see `utilization/retrieval.py`), not separate
-stores. Relation types are grouped in design.md §4: layered (`derived_from`,
+stores. Relation types are grouped in design.md §5: layered (`derived_from`,
 `implemented_by`), record graph (`fixed_by`, `contradicts`, `similar_to`), content tree
 (`part_of`, `specializes`, `variant_of`), skill graph (`requires`, `alternative_to`,
 `conflicts_with`, `followed_by`), and maintenance lineage (`merged_into`, `supersedes`).

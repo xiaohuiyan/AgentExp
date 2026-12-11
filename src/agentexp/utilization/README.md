@@ -14,7 +14,7 @@ maintenance.
 | Triggering | `triggers.py` | When to consult. `default_trigger()` is `AnyTrigger` of `TaskStartTrigger`, `ErrorTrigger`, `LoopTrigger`, `BeforeIrreversibleTrigger`, and `ManualTrigger`. |
 | Retrieval | `retrieval.py` | `Retriever` builds a candidate pool: field-routed BM25 (FTS5) over index keys (`symptom` boosted on error queries, `goal`/`guidance`/`condition` prioritized over raw source `task`), plus vector matching when an embedder is set, fused by reciprocal rank, then expanded along `fixed_by`, `requires`, `implemented_by`, `alternative_to`. A high rank reflects only the matcher. |
 | Selection | `selection.py` | `Selector` checks applicability against `Context`, ranks, builds the set, and stops at the delivery budget. Optional `Judge` (`judge.py`) decides fit in one model call. |
-| Adaptation | `adaptation.py` | `Adapter`s turn the selected set into `SituatedGuidance`: `StrategySynthesis` (default with an LLM), `DirectUse` (default without an LLM), `ContextualGrounding`, `GuidanceSpecialization`, `ProceduralReconfiguration`, `FeedbackRevision` (`adapter_from_name` resolves built-ins by name). |
+| Adaptation | `adaptation.py` | `Adapter`s turn the selected set into `SituatedGuidance`: `DirectUse` (default, with or without an LLM: supplied under the request's decision points), `StrategySynthesis` (optional), `ContextualGrounding`, `GuidanceSpecialization`, `ProceduralReconfiguration`, `FeedbackRevision` (`adapter_from_name` resolves built-ins by name). |
 | Usage | `usage.py` | Utility from usage events: `utility()` (success rate when applied) and `utility_gain()` (stratified by `(task_family, error_triggered)`, and restricted to retrieved/considered counterfactuals when `task_family` is unset). |
 
 `context.py` holds `Context` (facts conditions are checked against; `None` means unknown, so
@@ -32,6 +32,10 @@ the condition stays open) and `Query` (the retrieval request; observed symptoms 
   out the one answering a point. The task keeps its full weight beside them, so an analysis
   that misses a situation the task names loses nothing the task alone finds. The points share
   one selection, budget, judge call, and usage event.
+  The points are an estimate of the task's decision points (design.md section 1: decision
+  point → options → choice → argument). An answer's coverage is the points at which it makes a
+  choice; a unit is an argument at one point and can deepen a choice, add a missed point, or,
+  by drawing the answer's allocation toward its own points, crowd other points out.
 
 ## Selection
 
@@ -82,11 +86,20 @@ A rewrite may only remove, bind to entities the request names, and reorder; an o
 rewrite is discarded, not truncated. A failed or malformed call supplies nothing. Kept units
 then meet the delivery budget each together with what it `requires`: both enter or neither.
 
+In the same call (`points=True`, the default) the judge lists the request's decision points,
+at most `max_points` (6), each a question without its choice, keeping `Query.points` as given,
+and attaches every kept unit to the point it argues at. Once it lists points, a unit attached to
+none is not supplied ("named no decision point"); an over-long point is dropped, not cut; a unit
+brought in by `requires` argues at its head's point. The list travels as `Selection.points` and
+`SituatedGuidance.points`, the attachment as `Selected.point` / `GuidanceItem.point`. Without a
+judge, `Selection.points` is the query's own.
+
 ## Rendering
 
-`SituatedGuidance.render()` is the block placed ahead of the work (starting with the
-`SynthesizedStrategy` when `StrategySynthesis` produced one, followed by the numbered
-supporting experience items); `render_reminders()` is the short tail appended to every later
+`SituatedGuidance.render()` is the block placed ahead of the work: the request's decision
+points first when there are any (asking for a choice at each, so they, not the supplied units,
+lead the answer's coverage), then the `SynthesizedStrategy` when `StrategySynthesis` produced
+one, then the numbered experience items, each labelled `On decision point k` when attached; `render_reminders()` is the short tail appended to every later
 request. Rendered text omits unit ids and paper titles; an item read from a paper says so as
 its `Basis` (one study's findings in its own setting, and whether observed in execution) and
 keeps its `Applies when` even after the judge restated it; the title stays on `GuidanceItem.origin_title` for display.

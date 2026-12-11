@@ -59,7 +59,7 @@ def test_yaml_fields_left_out_keep_their_defaults(tmp_path):
     assert loaded.llm_max_concurrency == 4
     assert loaded.library_dir == "library"
     assert loaded.db == "library/agentexp.db" and loaded.embedder_provider == "auto"
-    assert loaded.adapter == "strategy_synthesis"
+    assert loaded.adapter == "direct"
     assert loaded.search_provider == "tavily" and loaded.search_max_results == 5
     assert (loaded.reading_max_units, loaded.reading_max_windows) == (12, 20)
     # Legacy empty or 'none' search_provider migrates to tavily.

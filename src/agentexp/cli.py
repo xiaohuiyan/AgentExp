@@ -785,9 +785,8 @@ def mcp(
         str | None,
         typer.Option(
             "--adapter",
-            help="Adaptation mode: strategy_synthesis (default with --llm), direct (default "
-            "without --llm), contextual_grounding, guidance_specialization, or "
-            "procedural_reconfiguration.",
+            help="Adaptation mode: direct (default), strategy_synthesis, contextual_grounding, "
+            "guidance_specialization, or procedural_reconfiguration.",
         ),
     ] = None,
     min_relevance: Annotated[
@@ -814,7 +813,7 @@ def mcp(
         if model is None:
             raise typer.BadParameter("--judge needs --llm", param_hint="--judge")
         selection.update(judge=Judge(model, limit=3), max_units=8)
-    adapter_name = adapter or ("strategy_synthesis" if model is not None else "direct")
+    adapter_name = adapter or "direct"
     try:
         chosen_adapter = adapter_from_name(adapter_name, model)
     except ValueError as exc:

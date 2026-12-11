@@ -599,9 +599,9 @@ def test_adapter_from_name_resolves_and_validates():
         adapter_from_name("nonexistent", llm)
 
 
-def test_library_defaults_to_strategy_synthesis_when_llm_is_set(store):
+def test_library_defaults_to_direct_use_even_when_llm_is_set(store):
     assert ExperienceLibrary(store).adapter.name == "direct"
-    assert ExperienceLibrary(store, llm=ScriptedLLM([])).adapter.name == "strategy_synthesis"
+    assert ExperienceLibrary(store, llm=ScriptedLLM([])).adapter.name == "direct"
 
 
 # --- judged selection -------------------------------------------------------------------------
@@ -694,6 +694,124 @@ def test_a_kept_unit_brings_what_it_requires(store):
     selection = selector.select(pool, Context(), IMPORT_QUERY)
     assert [s.unit.id for s in selection.items] == [main.id, helper.id]
     assert selection.items[1].adapted is None
+
+
+# --- decision points (design.md section 1) -----------------------------------------------------
+
+
+def _pointed(*choices: dict, points: list[str]) -> str:
+    return json.dumps({"points": points, "selected": list(choices)})
+
+
+def _refs(pool) -> dict[str, str]:
+    return {cand.unit.id: f"E{n}" for n, cand in enumerate(pool, 1)}
+
+
+def test_judge_lists_decision_points_and_attaches_each_item(store, repair_trajectory):
+    check = admit(store, env_check_lesson(repair_trajectory.id))
+    pool = Retriever(store, EMBEDDER).retrieve(IMPORT_QUERY)
+    points = ["Which dependency is missing?", "How is the fix verified?"]
+    llm = ScriptedLLM(
+        [_pointed({"ref": _refs(pool)[check.id], "point": 2, "guidance": "Re-run the import."},
+                  points=points)]
+    )
+    selector = Selector(store, max_units=8, judge=Judge(llm))
+    selection = selector.select(pool, Context(), IMPORT_QUERY)
+    assert selection.points == points
+    assert [(s.unit.id, s.point) for s in selection.items] == [(check.id, 1)]
+    assert "List the decision points of the request" in llm.calls[0].prompt
+
+    guidance = DirectUse().adapt(selection, IMPORT_QUERY, Context())
+    assert guidance.points == points and guidance.items[0].point == points[1]
+    text = guidance.render()
+    assert text.startswith("Decision points of this request.")
+    assert "1. Which dependency is missing?" in text
+    assert "On decision point 2: How is the fix verified?" in text
+    assert text.index("Decision points") < text.index("Experience from earlier tasks")
+
+
+def test_an_item_attached_to_no_decision_point_is_dropped(store):
+    a = admit(store, lesson("Lesson A on ModuleNotFoundError.", "import failure"))
+    b = admit(store, lesson("Lesson B on ModuleNotFoundError.", "import failure"))
+    c = admit(store, lesson("Lesson C on ModuleNotFoundError.", "import failure"))
+    pool = Retriever(store, EMBEDDER).retrieve(IMPORT_QUERY)
+    refs = _refs(pool)
+    llm = ScriptedLLM(
+        [
+            _pointed(
+                {"ref": refs[a.id], "guidance": "Do A."},
+                {"ref": refs[b.id], "point": 7, "guidance": "Do B."},
+                {"ref": refs[c.id], "point": 1, "guidance": "Do C."},
+                points=["Which package provides the module?"],
+            )
+        ]
+    )
+    selection = Selector(store, max_units=8, judge=Judge(llm)).select(pool, Context(), IMPORT_QUERY)
+    assert [s.unit.id for s in selection.items] == [c.id]
+    assert (a.id, "named no decision point") in selection.excluded
+    assert (b.id, "named no decision point") in selection.excluded
+
+
+def test_given_points_are_kept_and_the_judges_numbers_follow_its_own_list(store):
+    a = admit(store, lesson("Lesson A on ModuleNotFoundError.", "import failure"))
+    pool = Retriever(store, EMBEDDER).retrieve(IMPORT_QUERY)
+    query = IMPORT_QUERY.model_copy(update={"points": ["Which package is missing?"]})
+    llm = ScriptedLLM(
+        [
+            _pointed(
+                {"ref": _refs(pool)[a.id], "point": 3, "guidance": "Do A."},
+                # an over-long point is dropped, not cut; numbering still follows this list
+                points=["Which package is missing?", "x" * 300, "Pin it or not?"],
+            )
+        ]
+    )
+    selection = Selector(store, max_units=8, judge=Judge(llm)).select(pool, Context(), query)
+    assert selection.points == ["Which package is missing?", "Pin it or not?"]
+    assert selection.items[0].point == 1
+    assert "1. Which package is missing?" in llm.calls[0].prompt
+
+
+def test_a_judge_answer_without_points_keeps_its_items_under_the_querys_points(store):
+    a = admit(store, lesson("Lesson A on ModuleNotFoundError.", "import failure"))
+    pool = Retriever(store, EMBEDDER).retrieve(IMPORT_QUERY)
+    query = IMPORT_QUERY.model_copy(update={"points": ["Which package is missing?"]})
+    llm = ScriptedLLM([_reply({"ref": _refs(pool)[a.id], "guidance": "Do A."})])
+    selection = Selector(store, max_units=8, judge=Judge(llm)).select(pool, Context(), query)
+    assert [s.unit.id for s in selection.items] == [a.id]
+    assert selection.items[0].point is None
+    assert selection.points == ["Which package is missing?"]
+
+
+def test_a_required_unit_argues_at_its_heads_decision_point(store):
+    main = admit(store, lesson("Use the deploy script on ModuleNotFoundError.", "deploying"))
+    helper = admit(store, lesson("Export DEPLOY_ENV first.", "before running the deploy script"))
+    store.add_relation(Relation(type="requires", src=main.id, dst=helper.id))
+    pool = Retriever(store, EMBEDDER, expand_types=()).retrieve(IMPORT_QUERY)
+    llm = ScriptedLLM(
+        [_pointed({"ref": "E1", "point": 1, "guidance": "Use the deploy script."},
+                  points=["How is the fix deployed?"])]
+    )
+    selection = Selector(store, max_units=8, judge=Judge(llm)).select(pool, Context(), IMPORT_QUERY)
+    assert [(s.unit.id, s.point) for s in selection.items] == [(main.id, 0), (helper.id, 0)]
+
+
+def test_without_a_judge_the_querys_points_lead_the_guidance(store, repair_trajectory):
+    admit(store, env_check_lesson(repair_trajectory.id))
+    query = IMPORT_QUERY.model_copy(update={"points": ["Which package is missing?"]})
+    pool = Retriever(store, EMBEDDER).retrieve(query)
+    selection = Selector(store).select(pool, Context(), query)
+    assert selection.points == ["Which package is missing?"]
+    guidance = DirectUse().adapt(selection, query, Context())
+    text = guidance.render()
+    assert "1. Which package is missing?" in text and "On decision point" not in text
+
+
+def test_a_judge_without_points_asks_for_none(store, repair_trajectory):
+    check = admit(store, env_check_lesson(repair_trajectory.id))
+    llm = ScriptedLLM([_reply({"ref": "E1", "guidance": "Check yaml."})])
+    selection = _judged(store, llm, points=False)
+    assert [s.unit.id for s in selection.items] == [check.id]
+    assert selection.points == [] and "decision points of the request" not in llm.calls[0].prompt
 
 
 def _ref_of(prompt: str, marker: str) -> str:

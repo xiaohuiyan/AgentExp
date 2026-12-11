@@ -87,7 +87,6 @@ from agentexp.utilization import (
     Selection,
     Selector,
     SituatedGuidance,
-    StrategySynthesis,
     Trigger,
     TriggerState,
     UtilityEstimate,
@@ -192,7 +191,7 @@ class ExperienceLibrary:
         self.formers = (
             list(formers) if formers is not None else default_formers(llm, language=language)
         )
-        self.adapter = adapter or (StrategySynthesis(llm) if llm is not None else DirectUse())
+        self.adapter = adapter or DirectUse()
         self.retriever_options = retriever_options or {}
         self.selector_options = selector_options or {}
         self.sweep_every = max(1, sweep_every)
@@ -340,11 +339,11 @@ class ExperienceLibrary:
         def matches(t: Trajectory) -> bool:
             if t.id == trajectory.id or "invalidated" in t.tags or is_reading(t):
                 return False
+            if trajectory.project is not None and t.project not in (trajectory.project, None):
+                return False  # another project's episode, however it is grouped
             if trajectory.attempt_group is not None and t.attempt_group == trajectory.attempt_group:
                 return True
-            if trajectory.task_family is None or t.task_family != trajectory.task_family:
-                return False
-            return trajectory.project is None or t.project in (trajectory.project, None)
+            return trajectory.task_family is not None and t.task_family == trajectory.task_family
 
         recent = getattr(self.store, "recent_trajectories", None)
         if callable(recent):
@@ -1480,9 +1479,7 @@ class _Configured:
             if formers is not None
             else default_formers(settings["llm"], language=self.language)
         )
-        self.adapter = settings["adapter"] or (
-            StrategySynthesis(self.llm) if self.llm is not None else DirectUse()
-        )
+        self.adapter = settings["adapter"] or DirectUse()
         self.policy = settings["policy"]
         self.retriever_options = settings["retriever_options"] or {}
         self.selector_options = settings["selector_options"] or {}

@@ -2784,6 +2784,7 @@ def _trace(
                 ],
                 "condensed": s.condensed,
                 "judged": s.adapted is not None,
+                "point": item.point if item else None,
                 "chars": len(item.text) if item else len(s.text or s.unit.guidance_text()),
             }
         )
@@ -2811,6 +2812,7 @@ def _trace(
             "reason": selection.reason,
             "explored": selection.explored,
             "judge": selector.judge is not None,
+            "points": list(selection.points),
             "weights": list(selector.weights),
             "max_units": selector.max_units,
             "max_chars": selector.max_chars,
@@ -2829,6 +2831,7 @@ def _trace(
         },
         "adaptation": {
             "adapter": guidance.adapter,
+            "points": list(guidance.points),
             "decision": guidance.decision,
             "reason": guidance.reason,
             "strategy": guidance.strategy.model_dump(mode="json") if guidance.strategy else None,

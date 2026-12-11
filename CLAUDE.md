@@ -37,8 +37,10 @@ lifecycle packages, mapping the survey's closed loop:
   and typed relations. Flat/tree/graph patterns are retrieval strategies over **one** typed
   property graph, not separate stores.
 - `utilization/` — triggers → retrieval (hybrid lexical+vector, relation expansion) → selection
-  (condition filtering against `Context`, ranking, budgets; optional LLM `Judge`) → adaptation →
-  `SituatedGuidance`. `Episode` (in library.py) wraps an agent loop, `frozen` or `closed_loop`.
+  (condition filtering against `Context`, ranking, budgets; optional LLM `Judge`, which also lists
+  the request's decision points and attaches each unit to one) → adaptation (`DirectUse` by
+  default, rendering guidance under those points; design.md §1) → `SituatedGuidance`.
+  `Episode` (in library.py) wraps an agent loop, `frozen` or `closed_loop`.
   `Context.project` scopes a request: the project's units rank first, then general units (no
   project), then other projects' (`scope_weights`; scope ranks, never excludes).
 - `maintenance/` — admission, consolidation, refinement, retirement, all versioned.

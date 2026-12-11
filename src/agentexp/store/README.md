@@ -2,7 +2,7 @@
 
 Storage for the one typed property graph: trajectories, experience units, relations, index
 keys, usage events, reviews, projects, sessions, and library metadata. Spec:
-[design.md §5](../../../docs/design.md#5-storage).
+[design.md §6](../../../docs/design.md#6-storage).
 
 ## `GraphStore` (`base.py`)
 

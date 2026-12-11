@@ -51,6 +51,7 @@ embedder:
   base_url: ''
 judge_support: false
 judge_selection: true    # the model decides which retrieved experience fits (`ui --no-judge` to skip)
+adapter: direct          # experience under the request's decision points; or strategy_synthesis, ...
 search:
   provider: tavily      # required for session comparisons
   max_results: 5
@@ -154,7 +155,8 @@ stored in the library, so they survive a reload and can be judged and learned fr
      3. *Query*: the task, the points, and the project scope it ranks by.
      4. *Retrieval*: every candidate with its score, relevance, source (a match or a relation),
         scope, and what selection did with it (selected, excluded with the reason, not reached).
-     5. *Selection*: the ranking formula and delivery budget, each selected unit with its
+     5. *Selection*: the ranking formula and delivery budget, the request's decision points the
+        judge listed, each selected unit (with the point it argues at) and its
         score, reliability, gain weight, length, and every condition checked against the
         context (holds / does not hold / to check), then the excluded units and conflicts.
      6. *Adaptation*: the adapter and how each unit was delivered (as stored, condensed,

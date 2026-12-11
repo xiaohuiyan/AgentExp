@@ -38,7 +38,7 @@ def resolve_embedder_spec(
     library (nothing recorded) gets the first embedder in ``AUTO_EMBEDDERS`` whose API key is
     set (a DashScope key: Aliyun's Qwen embedding model), and BM25 when none is: vectors
     match a request worded differently from the experience, which lexical search misses
-    (design.md section 5)."""
+    (design.md section 6)."""
     if spec.strip().lower() != AUTO:
         return spec
     if recorded:

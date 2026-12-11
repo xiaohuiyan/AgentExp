@@ -72,6 +72,16 @@ def test_corrective_former_with_a_model_asks_for_analysis_and_decision_guide(
     assert '"analysis"' in prompt and '"decision_guide"' in prompt
 
 
+def test_corrective_former_gives_no_lesson_when_the_model_answers_malformed(
+    repair_trajectory: Trajectory,
+):
+    result = CorrectiveFormer(ScriptedLLM(lambda prompt: "not json")).form(
+        repair_trajectory, FormationContext()
+    )
+    # No rule-based fallback once a model is configured: malformed output yields nothing.
+    assert result.units == [] and result.relations == []
+
+
 def test_corrective_former_needs_an_error(repair_trajectory: Trajectory):
     clean = repair_trajectory.model_copy(update={"steps": repair_trajectory.steps[1:]})
     assert CorrectiveFormer().form(clean, FormationContext()).units == []

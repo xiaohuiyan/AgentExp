@@ -81,6 +81,9 @@ def import_pack(
                                 "version": 1,
                                 "source": f"pack:{Path(path).name}",
                                 "project": unit.project or project,
+                                # The exporting library's mechanism is not one this library
+                                # ran: an external unit carries none (design.md section 3).
+                                "mechanism_id": None,
                             }
                         ),
                         operation="import",
