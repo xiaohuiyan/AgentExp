@@ -2381,7 +2381,7 @@ function renderDrawer() {
         return select;
       })()),
     renderReview(s.review),
-    u.goal ? [h("h4", {}, t("drawer.goal")), h("p", { class: "unit-goal" }, u.goal)] : "",
+    ...(u.goal ? [h("h4", {}, t("drawer.goal")), h("p", { class: "unit-goal" }, u.goal)] : []),
     h("h4", {}, t("drawer.guidance")), renderText(d.text),
     h("h4", {}, t("drawer.conditions")),
     h("p", {}, u.conditions.when),
