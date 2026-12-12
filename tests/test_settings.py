@@ -17,6 +17,14 @@ from agentexp.web.settings import (
 )
 
 
+def test_only_persisted_settings_migrate_the_retired_adapter(tmp_path):
+    path = tmp_path / "settings.yaml"
+    path.write_text("adapter: ' Strategy_Synthesis '", encoding="utf-8")
+    assert load_settings(path).adapter == "direct"
+    with pytest.raises(ValueError, match="unknown adapter"):
+        UISettings(adapter="strategy_synthesis")
+
+
 def test_settings_round_trip_through_yaml_without_secrets(tmp_path):
     file = tmp_path / "settings.yaml"
     saved = UISettings(
@@ -27,7 +35,7 @@ def test_settings_round_trip_through_yaml_without_secrets(tmp_path):
         embedder_provider="st",
         embedder_model="m",
         judge_support=True,
-        adapter="strategy_synthesis",
+        adapter="contextual_grounding",
         search_provider="tavily",
         search_max_results=7,
         reading_max_units=20,
@@ -44,7 +52,7 @@ def test_settings_round_trip_through_yaml_without_secrets(tmp_path):
         "max_concurrency": 6,
     }
     assert doc["embedder"]["provider"] == "st" and doc["judge_support"] is True
-    assert doc["adapter"] == "strategy_synthesis"
+    assert doc["adapter"] == "contextual_grounding"
     assert doc["search"] == {"provider": "tavily", "max_results": 7}
     assert doc["reading"] == {"max_units": 20, "max_windows": 60}
     assert "sk-" not in text and "api_key:" not in text.lower()
@@ -121,9 +129,11 @@ def test_an_old_ui_json_is_read_once_when_there_is_no_settings_yaml(tmp_path, mo
     monkeypatch.delenv("AGENTEXP_SETTINGS", raising=False)
     monkeypatch.delenv("AGENTEXP_UI_CONFIG", raising=False)
     legacy = tmp_path / "ui.json"
-    legacy.write_text(json.dumps({"db": "old.db", "llm_provider": "openai"}), encoding="utf-8")
+    saved = {"db": "old.db", "llm_provider": "openai", "adapter": "strategy_synthesis"}
+    legacy.write_text(json.dumps(saved), encoding="utf-8")
     monkeypatch.setattr(settings_module, "LEGACY_CONFIG", legacy)
     assert load_settings().llm_provider == "openai"
+    assert load_settings().adapter == "direct"
     save_settings(load_settings())
     assert (tmp_path / "settings.yaml").exists()
     assert load_settings().db == "old.db"

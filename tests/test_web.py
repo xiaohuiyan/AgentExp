@@ -180,6 +180,9 @@ def test_judging_and_learning_close_the_loop(seeded, lib):
                                               "task_family": data["suggested_family"]}).json()
     assert learned["formed"] and learned["decisions"]
     assert lib.store.list_usage()[-1].trajectory_id is not None
+    change = {"compare_id": cid, "side": "right", "success": False}
+    assert seeded.post("/api/judge", json=change).status_code == 409
+    assert lib.store.list_usage()[-1].outcome == "success"
     assert seeded.post("/api/learn", json={"compare_id": cid}).status_code == 409
 
 
@@ -390,6 +393,24 @@ def test_batch_evaluation_runs_on_a_copy(seeded, lib):
     assert len(data["transitions"]["only_with"]) == 2
     assert sorted((u.id, u.version, u.status) for u in lib.units()) == before
     assert len(lib.store.list_usage()) == usage
+
+
+def test_multi_library_preparation_is_independent_of_order(tmp_path):
+    from agentexp.model import Cost
+
+    with ExperienceLibrary.open(":memory:") as lib:
+        lib._spend("formation", Cost(llm_calls=2))
+        path = tmp_path / "second.db"
+        with ExperienceLibrary.open(path) as other:
+            other._spend("maintenance", Cost(llm_calls=5))
+        c = TestClient(create_app(lib, Model(model), search=FakeSearch()))
+        first = c.get("/api/libraries").json()["default_library"]
+        second = c.post("/api/libraries", json={"name": "Other", "path": str(path)}).json()["id"]
+        for ids in ([first, second], [second, first]):
+            body = {"tasks": [{"task": TASK}], "library_ids": ids}
+            job = c.post("/api/eval", json=body).json()
+            result = _finish(c, "/api/eval", job)["result"]
+            assert result["preparation"]["llm_calls"] == 7
 
 
 def _finish(client, path, job):
@@ -1274,3 +1295,77 @@ def test_running_assessment_can_be_listed_and_cancelled(repair_trajectory):
     assert client.get("/api/quality").json()["reviews"]["reviewed"] == 1
     assert client.post("/api/assess/assess_missing/cancel").status_code == 404
 
+
+
+def test_experience_prompt_keeps_decision_points_out_of_the_answer_form():
+    task = "Use exactly the two headings Option A and Option B."
+    llm = ScriptedLLM(["Option A\nOption B\nExperience applied: none", "NO CHANGES"])
+    AnswerAgent(llm).answer_checked(task, "Questions this request turns on ...")
+    answer, review = llm.calls
+    assert task in answer.prompt and task in review.prompt
+    for prompt in (answer.system, review.prompt):
+        assert "Do not copy the internal checklist" in prompt
+        assert "Follow the user's explicit formatting instructions" in prompt
+        assert "Never title or label" not in prompt
+
+
+@pytest.mark.parametrize("tail, expected", [
+    ("\nExperience applied: none", []), ("\nExperience applied: 2", [2]), ("", [1]),
+])
+def test_revision_replaces_draft_attribution_when_declared(tail, expected):
+    llm = ScriptedLLM(["Draft\nExperience applied: 1", "Final" + tail])
+    answer = AnswerAgent(llm).answer_checked(TASK, "[1] first\n[2] second")
+    assert answer.revised and answer.applied == expected
+
+
+def test_explicit_retired_adapter_is_rejected_before_saving(tmp_path, monkeypatch):
+    client, built, _ = _settings_app(tmp_path, monkeypatch)
+    settings = client.get("/api/settings").json()["settings"]
+    path = tmp_path / "settings.yaml"
+    path.write_text("adapter: direct\n", encoding="utf-8")
+    bad = settings | {"adapter": "strategy_synthesis"}
+    assert client.post("/api/settings", json={"settings": bad}).status_code == 422
+    assert path.read_text(encoding="utf-8") == "adapter: direct\n"
+    assert not built and client.get("/api/settings").json()["settings"] == settings
+
+
+@pytest.mark.parametrize("change, status", [("delete", 404), ("switch", 409)])
+def test_compare_cannot_recreate_or_move_a_session(change, status, tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+
+    import agentexp.web.app as web_app
+
+    entered, release = threading.Event(), threading.Event()
+
+    def blocked(prompt):
+        entered.set()
+        assert release.wait(10)
+        return GOOD
+
+    a, b = ExperienceLibrary.open(":memory:"), ExperienceLibrary.open(":memory:")
+    llm = ScriptedLLM(blocked)
+    monkeypatch.setattr(web_app, "build_search", lambda settings: FakeSearch())
+    client = TestClient(create_app(
+        a, llm, search=FakeSearch(), factory=lambda settings, reindex: (b, llm),
+        config_file=tmp_path / "settings.yaml",
+    ))
+    sid = client.post("/api/sessions", json={"title": "Original"}).json()["id"]
+    url = f"/api/sessions/{sid}"
+    with ThreadPoolExecutor(1) as pool:
+        future = pool.submit(client.post, "/api/compare", json={"task": TASK, "session_id": sid})
+        try:
+            assert entered.wait(10)
+            if change == "delete":
+                assert client.delete(url).status_code == 200
+            else:
+                settings = client.get("/api/settings").json()["settings"]
+                settings.update(db=str(tmp_path / "b.db"), search_provider="tavily")
+                assert client.post("/api/settings", json={"settings": settings}).status_code == 200
+        finally:
+            release.set()
+        assert future.result().status_code == status
+    assert client.get(url).status_code == 404
+    assert b.store.list_sessions() == []
+    b.close()
+    if change == "delete":
+        a.close()

@@ -785,7 +785,7 @@ def mcp(
         str | None,
         typer.Option(
             "--adapter",
-            help="Adaptation mode: direct (default), strategy_synthesis, contextual_grounding, "
+            help="Adaptation mode: direct (default), contextual_grounding, "
             "guidance_specialization, or procedural_reconfiguration.",
         ),
     ] = None,
@@ -962,8 +962,8 @@ def ui(
         str | None,
         typer.Option(
             "--adapter",
-            help="Adaptation mode: direct, strategy_synthesis, contextual_grounding, "
-            "guidance_specialization, or procedural_reconfiguration (default: as saved).",
+            help="Adaptation mode: direct, contextual_grounding, guidance_specialization, or "
+            "procedural_reconfiguration (default: as saved).",
         ),
     ] = None,
     host: Annotated[str, typer.Option(help="Interface to bind; keep it local.")] = "127.0.0.1",
@@ -993,6 +993,11 @@ def ui(
     load_keys(env_path(config))  # keys saved from the settings page, or written by hand
     saved = load_settings(config)
     base = saved or UISettings()  # default model: GLM-5.4 on the Zhipu Coding Plan
+    if adapter is not None:
+        try:
+            adapter = UISettings.validate_adapter(adapter)
+        except ValueError as exc:
+            raise typer.BadParameter(str(exc), param_hint="--adapter") from exc
     initial_db = db or base.db
     if not db and saved is None:
         discovered = discover_library_files(base.library_dir)
@@ -1003,6 +1008,7 @@ def ui(
         llm or base.llm_spec,
         embedder or base.embedder_spec,
         library_dir=base.library_dir,
+        llm_max_concurrency=base.llm_max_concurrency,
         judge_support=base.judge_support,
         judge_selection=base.judge_selection if judge is None else judge,
         adapter=base.adapter if adapter is None else adapter,

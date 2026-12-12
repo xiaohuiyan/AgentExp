@@ -14,6 +14,12 @@
 
 ### Experience utilization
 
+- The `strategy_synthesis` adapter and its Python types have been retired. In Python, use
+  `DirectUse()` and read `SituatedGuidance.items` or call `render()`. Existing UI settings
+  migrate to `direct`. Explicit requests for the retired adapter are rejected. MCP
+  `exp_consult` retains `strategy: null` for older clients, and saved session traces
+  still show previously generated strategies.
+
 - A unit whose requirement is excluded or does not fit the budget is no longer supplied.
 - Decision reasoning is delivered for the first `reasoning_units` supplied units in rank
   order (`Selector(reasoning_units=1)` by default; `None` for all); the rest are delivered

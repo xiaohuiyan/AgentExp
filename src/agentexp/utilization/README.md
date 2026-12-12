@@ -14,7 +14,7 @@ maintenance.
 | Triggering | `triggers.py` | When to consult. `default_trigger()` is `AnyTrigger` of `TaskStartTrigger`, `ErrorTrigger`, `LoopTrigger`, `BeforeIrreversibleTrigger`, and `ManualTrigger`. |
 | Retrieval | `retrieval.py` | `Retriever` builds a candidate pool: field-routed BM25 (FTS5) over index keys (`symptom` boosted on error queries, `goal`/`guidance`/`condition` prioritized over raw source `task`), plus vector matching when an embedder is set, fused by reciprocal rank, then expanded along `fixed_by`, `requires`, `implemented_by`, `alternative_to`. A high rank reflects only the matcher. |
 | Selection | `selection.py` | `Selector` checks applicability against `Context`, ranks, builds the set, and stops at the delivery budget. Optional `Judge` (`judge.py`) decides fit in one model call. |
-| Adaptation | `adaptation.py` | `Adapter`s turn the selected set into `SituatedGuidance`: `DirectUse` (default, with or without an LLM: supplied under the request's decision points), `StrategySynthesis` (optional), `ContextualGrounding`, `GuidanceSpecialization`, `ProceduralReconfiguration`, `FeedbackRevision` (`adapter_from_name` resolves built-ins by name). |
+| Adaptation | `adaptation.py` | `Adapter`s turn the selected set into `SituatedGuidance`: `DirectUse` (default, with or without an LLM: supplied under the request's decision points), `ContextualGrounding`, `GuidanceSpecialization`, `ProceduralReconfiguration`, `FeedbackRevision` (`adapter_from_name` resolves built-ins by name). |
 | Usage | `usage.py` | Utility from usage events: `utility()` (success rate when applied) and `utility_gain()` (stratified by `(task_family, error_triggered)`, and restricted to retrieved/considered counterfactuals when `task_family` is unset). |
 
 `context.py` holds `Context` (facts conditions are checked against; `None` means unknown, so
@@ -87,29 +87,33 @@ rewrite is discarded, not truncated. A failed or malformed call supplies nothing
 then meet the delivery budget each together with what it `requires`: both enter or neither.
 
 In the same call (`points=True`, the default) the judge lists the request's decision points,
-at most `max_points` (6), each a question without its choice, keeping `Query.points` as given,
-and attaches every kept unit to the point it argues at. With `separate_points=True`, the judge
-first decomposes the request's core decision points without seeing any candidates (or reuses
-`Query.points` when already supplied) and locks that list for candidate selection so candidates
-cannot anchor the decision points. It also avoids selecting redundant candidates that make the
-same core claim at the same decision point, preferring fewer items over padding to `limit`.
-Once points are listed, a unit attached to none is not supplied ("named no decision point"); an
-over-long point is dropped, not cut; a unit brought in by `requires` argues at its head's point.
-The list travels as `Selection.points` and `SituatedGuidance.points`, the attachment as
-`Selected.point` / `GuidanceItem.point`. Without a judge, `Selection.points` is the query's own.
+at most `max_points` (6), each a question without its choice. The query's own points take
+the first slots, and the judge's item numbers are mapped to the retained points, even when the
+judge lists them in a different order. With `separate_points=True`, the judge first decomposes
+the request's core decision points without seeing any candidates (or reuses `Query.points` when
+already supplied) and locks that list for candidate selection so candidates cannot anchor the
+decision points. It also avoids selecting redundant candidates that make the same core claim at
+the same decision point, preferring fewer items over padding to `limit`. Once points are listed,
+a unit attached to none is not supplied ("named no decision point"); an over-long point is
+dropped, not cut; a unit brought in by `requires` argues at its head's point. The list travels
+as `Selection.points`, the attachment as `Selected.point` / `GuidanceItem.point`. Without a
+judge, `Selection.points` is the query's own. `SituatedGuidance.points`, the list that leads the
+answer's coverage, is `Selection.points` only when the query brought points: a list the judge
+drew up alone, with the candidates in view, leans toward their topics and is used for attachment
+only.
 
 ## Rendering
 
 `SituatedGuidance.render()` is the block placed ahead of the work: the request's decision
-points first when there are any (asking for a choice at each as a non-exhaustive coverage floor,
-organized naturally without exposing meta-headings), then the `SynthesizedStrategy` when
-`StrategySynthesis` produced one, then the numbered experience items (framing single-paper
-findings as situational caveats or conditional alternatives rather than replacements for
-mainstream baselines), each labelled `On decision point k` when attached; `render_reminders()`
-is the short tail appended to every later request. Rendered text omits unit ids and paper
-titles; an item read from a paper says so as its `Basis` (one study's findings in its own
-setting, and whether observed in execution) and keeps its `Applies when` even after the judge
-restated it; the title stays on `GuidanceItem.origin_title` for display.
+points first when there are any, as an unnumbered, non-exhaustive checklist of questions a
+complete answer settles (so they, not the supplied units, lead coverage, without reading as an
+outline to copy), then the numbered experience items (framing single-paper findings as
+situational caveats or conditional alternatives rather than replacements for mainstream
+baselines), each with `Bears on: <question>` when attached; `render_reminders()` is the short
+tail appended to every later request. Rendered text omits unit ids and paper titles; an item
+read from a paper says so as its `Basis` (one study's findings in its own setting, and whether
+observed in execution) and keeps its `Applies when` even after the judge restated it; the title
+stays on `GuidanceItem.origin_title` for display.
 
 ## Tests
 

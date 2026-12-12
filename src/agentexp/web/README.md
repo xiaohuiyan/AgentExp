@@ -34,6 +34,8 @@ The comparison needs a real model. The default is `glm` (GLM-5.4 on the Zhipu Co
 so set `ZHIPUAI_API_KEY` or pass `--llm` to use another provider. After the first run,
 `agentexp ui` alone reopens the library, model, and embedder last used, and you can change them
 on the **Settings** page. Options given on the command line override the saved settings.
+Loading a file that names the retired `strategy_synthesis` adapter selects `direct`.
+Explicit CLI and API requests for a retired adapter fail before settings are saved.
 
 The saved settings live in `settings.yaml` (the repository ships one with the defaults). The
 UI reads its fields as the defaults of the Settings page, and saving on the page rewrites it:
@@ -51,7 +53,7 @@ embedder:
   base_url: ''
 judge_support: false
 judge_selection: true    # the model decides which retrieved experience fits (`ui --no-judge` to skip)
-adapter: direct          # experience under the request's decision points; or strategy_synthesis, ...
+adapter: direct          # experience under the request's decision points; or contextual_grounding, ...
 search:
   provider: tavily      # required for session comparisons
   max_results: 5
@@ -160,7 +162,8 @@ stored in the library, so they survive a reload and can be judged and learned fr
         score, reliability, gain weight, length, and every condition checked against the
         context (holds / does not hold / to check), then the excluded units and conflicts.
      6. *Adaptation*: the adapter and how each unit was delivered (as stored, condensed,
-        adapted), with its length against the budget.
+        adapted), with its length against the budget. Older sessions also show any archived
+        strategy, including steps, evidence, contingencies and constraints.
      7. *Prompt*: the exact text placed in the prompt.
      8. *Answer*: the units the answer says it applied and, when staged, whether the check
         revised it.
@@ -178,7 +181,9 @@ stored in the library, so they survive a reload and can be judged and learned fr
      better answer is outlined; the card can be re-run. Each side no person has judged takes
      the model's verdict from it (recording the consultation outcome as a judgement does); a
      person's verdict is never overwritten, and a later one replaces the model's (flagged if
-     they disagree). After *Learn* a comparison changes no verdict.
+     they disagree). After *Learn* the verdicts are locked to the stored trajectories.
+     A comparison interrupted by a library switch is discarded. Deleting its session
+     while answers are pending also prevents the response from recreating it.
    - **Staged** (composer toggle, `staged` in `/api/compare`): the model first names the
      decisions the task turns on (in parallel with the web search), experience is searched by
      them (`Query.points`), and the answer with experience + web search is checked against the
@@ -187,7 +192,8 @@ stored in the library, so they survive a reload and can be judged and learned fr
      are shown above the prompt text, with whether the check changed the answer.
    - An answer given experience ends with an `Experience applied:` line naming the numbered
      items it relied on; the line is cut from the answer, mapped to unit ids, and recorded as
-     the applied set when the answer is judged. Without that line every supplied unit counts.
+     the applied set when the answer is judged. A revision's explicit list (including
+     `none`) replaces the draft's. If neither version declares a list, every supplied unit counts.
    - **Learn** stores the judged runs as two-step trajectories (`search` + `answer`), with
      the comparison's conclusion appended to each side's feedback, forms
      candidates, and runs admission on them. The task family is suggested from the supplied

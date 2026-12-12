@@ -146,12 +146,12 @@ def test_ui_starts_from_saved_settings_and_options_override_them(tmp_path, monke
     import uvicorn
 
     from agentexp.llm.base import ScriptedLLM
-    from agentexp.web.settings import UISettings, save_settings
+    from agentexp.web.settings import UISettings, load_settings, save_settings
 
     config = tmp_path / "settings.yaml"
     saved_db = str(tmp_path / "saved.db")
     save_settings(
-        UISettings(db=saved_db, llm_provider="deepseek", llm_model="m1", llm_base_url=""), config
+        UISettings(db=saved_db, llm_provider="deepseek", llm_model="m1", llm_base_url="", llm_max_concurrency=1), config
     )
     served = []
     monkeypatch.setattr(uvicorn, "run", lambda app, **kw: served.append(app))
@@ -161,6 +161,11 @@ def test_ui_starts_from_saved_settings_and_options_override_them(tmp_path, monke
     result = runner.invoke(app, ["ui", "--config", str(config)])
     assert result.exit_code == 0, result.output
     assert served[0].llm_spec == "deepseek:m1" and served[0].db == saved_db
+    assert served[0].llm_max_concurrency == load_settings(config).llm_max_concurrency == 1
+    before = config.read_bytes()
+    bad = runner.invoke(app, ["ui", "--config", str(config), "--adapter", "strategy_synthesis"])
+    assert bad.exit_code == 2 and "unknown adapter" in bad.output
+    assert config.read_bytes() == before and len(served) == 2
     other = str(tmp_path / "other.db")
     result = runner.invoke(app, ["ui", "--config", str(config), "--db", other, "--llm", "glm"])
     assert result.exit_code == 0, result.output

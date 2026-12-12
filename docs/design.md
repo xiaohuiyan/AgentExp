@@ -189,18 +189,24 @@ against $D(q)$ and catches crowding out (3); pairwise preference weighs the qual
 where deepening (1) shows; checkpoints met only with experience count added points (2).
 
 > **Empirical note (`experiments/nlp_frontier`, 60 tasks, 2026-12-11 run).** Answers given
-> paper-derived experience through `StrategySynthesis` met 12 checkpoints the answers without
-> it missed (2) and missed 26 that those met (3), predominantly standard points
-> (decontamination, PII filtering, GQA/MLA); coverage fell as more units were supplied.
+> paper-derived experience through a plan synthesized around the selected units (the former
+> `StrategySynthesis` adapter, since removed) met 12 checkpoints the answers without it missed
+> (2) and missed 26 that those met (3), predominantly standard points (decontamination, PII
+> filtering, GQA/MLA); coverage fell as more units were supplied.
 
 What is built: `Query.points` carries a pre-task estimate into retrieval (the web UI's staged
-mode derives it ahead of consultation). The `Judge` (section 7) lists $\hat{D}(q)$ in the same
-call that selects units, keeping the query's points as given, and attaches each kept unit to the
-point it argues at; a unit it attaches to none is not supplied. `SituatedGuidance` opens with
-$\hat{D}(q)$ and labels each item with its point, so $\hat{D}(q)$, not the units, leads coverage
-and allocation; `DirectUse` is the default adapter for that reason, and `StrategySynthesis`,
-which builds its plan around the selected units, is optional. No call is added to the request
-path: the points come from the judge's existing call, and dropping synthesis removes one.
+mode derives it ahead of consultation, without the candidates in view). The `Judge` (section 7)
+lists $\hat{D}(q)$ in the same call that selects units, keeping the query's points as given, and
+attaches each kept unit to the point it argues at; a unit it attaches to none is not supplied.
+When the query brought points, `SituatedGuidance` opens with $\hat{D}(q)$ so that it, not the
+units, leads coverage and allocation. When it brought none, the judge's list is used for
+attachment only and not rendered: a list drawn up with only the candidates in view leans toward
+what they touch (in the web UI it turned into the units' topics rephrased as questions), and
+leading coverage by it would invite (3) rather than prevent it. The rendered points are an
+unnumbered checklist of questions, and each item names the question it bears on in words, not
+by number: a numbered list of "decision points" with items keyed to it reads as an outline, and
+answers copied it as their headings ("Decision point 1: … Choice: …"). Every adapter supplies
+the units item by item; no adapter builds a plan around them.
 
 ## 2. Lifecycle
 
@@ -599,23 +605,23 @@ the executor:
   (rather than truncating) any rewrite that exceeds `max_chars` (an item adapter then keeps the
   stored text; the judge drops the unit). `revise()` re-adapts upon mid-episode feedback up to
   `max_revisions`.
-- **Holistic strategy synthesis (`StrategySynthesis`, optional).** Synthesizes an ephemeral
-  `SynthesizedStrategy` (situation assessment, tactical steps, contingency branches, and
-  guardrails) over the selected units and `Context`, asking for provenance tags (unit refs vs.
-  `context`) on every step (a step that names none counts as `context`) and falling back cleanly
-  to `DirectUse` on failure or length overflow. Its plan is built around the selected units, so
-  it lets them set the answer's coverage (section 1): it suits a library holding a complete,
-  tried procedure for a task the model knows poorly, not point-level findings on tasks the
-  model already covers.
+- **No plan synthesis.** An adapter that synthesized a plan around the selected units
+  (`StrategySynthesis`) was removed: its plan set the answer's coverage by what the units touch
+  (section 1), and in the web UI its numbered steps, aligned one to one with the decision points,
+  became the answer's outline. A settings file that still names `strategy_synthesis` opens with
+  `direct`. Explicit requests for that adapter through the CLI or API fail validation.
 
 ### 4. Application
 
-`SituatedGuidance` renders a prompt block without internal unit IDs. With decision points it
-opens with them as a non-exhaustive coverage floor (asking for a choice at each while keeping
-answer organization natural without meta-headings), and labels each item with the point it argues
-at (`GuidanceItem.point`), keeping item order and numbering and framing single-paper findings as
-situational caveats or conditional alternatives rather than replacements for mainstream baselines. It surfaces unresolved
-conditions as explicit checks, states `evidence_basis` when scope limits transfer (preserving
+`SituatedGuidance` renders a prompt block without internal unit IDs. With decision points (the
+query's, section 1) it opens with them as an unnumbered, non-exhaustive coverage checklist of
+questions a complete answer settles, and labels each item with the question it bears on
+(`Bears on:`, from `GuidanceItem.point`), keeping item order and numbering and framing
+single-paper findings as situational caveats or conditional alternatives rather than replacements
+for mainstream baselines. The points check coverage. Both web prompts respect the user's requested
+structure and headings and avoid copying the checklist's labels and numbering. The guidance
+surfaces unresolved conditions as explicit checks, states `evidence_basis` when scope limits
+transfer (preserving
 `Applies when` on document-derived units even after judge restatement, while keeping paper
 titles in `GuidanceItem.origin_title` out of the prompt so agents verify applicability rather
 than name-dropping citations), and exposes `render_reminders()` for KV-cache-friendly prompt
