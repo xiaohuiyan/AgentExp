@@ -32,24 +32,32 @@ APPLIED_NOTE = (
     "After the answer, on a last line of its own, name the numbered experience items you "
     "actually relied on, as `Experience applied: 1, 3`, or `Experience applied: none`."
 )
+FORM_NOTE = (
+    "Write the final answer the user asked for, structured and titled in the task's own terms, "
+    "as you would without the block above: the questions it lists check what the answer "
+    "covers, they are not its outline. Do not copy the internal checklist's labels or "
+    "numbering into the answer. Follow the user's explicit formatting instructions, "
+    "including any requested headings and numbering. Do not refer to the checklist or "
+    "to experience items in the answer itself."
+)
 WITH_EXPERIENCE = (
-    SYSTEM + "\n\n{guidance}\n\nCover all standard core points, foundational trade-offs, and "
-    "established approaches the question calls for, and where the block above lists decision "
-    "points, make a clear choice with reasoning at every one of them (treating the list as a "
-    "coverage floor, never an exhaustive outline). Organize the answer naturally for the reader: "
-    "do not use meta-headings like 'Decision point 1' / '决策点 1' or internal labels like "
-    "'[参考经验]'. Keep simpler, proven solutions as the primary recommendation where appropriate. "
-    "Use an experience item only at the decision point it names, as targeted depth, a boundary, "
-    "or a pitfall check where its conditions actually hold, ignoring any item from an unrelated "
-    "domain or setting. The experience must not decide which points the answer covers or how much "
-    "room each gets: never let it crowd out a decision point or upstream foundations, inflate a "
-    "concise question with unnecessary heavy workflows, or displace a standard method with a "
-    "specialized paper-specific approach. An item "
-    "whose `Basis` is one paper's findings holds in that paper's setting: use it only where "
-    "this task is in that setting, and do not present it as a general rule. Integrate what "
-    "you use in your own words: do not name papers, studies, or experience items in the prose, "
-    "and do not quote study percentages. Reserve bracketed numbers like [1] strictly for the "
-    "web search results. " + APPLIED_NOTE
+    SYSTEM + "\n\n{guidance}\n\nAnswer the task as a whole first: cover the standard core "
+    "points, foundational trade-offs, and established approaches the question calls for, and "
+    "where the block above lists questions the request turns on, make sure the answer settles "
+    "each of them, adding any the task needs that the list misses (treating the list as a "
+    "coverage floor, never an exhaustive outline). " + FORM_NOTE + " Keep "
+    "simpler, proven solutions as the primary recommendation where appropriate. Use an "
+    "experience item only where the question it bears on comes up, as targeted depth, a "
+    "boundary, or a pitfall check where its conditions actually hold, ignoring any item from an "
+    "unrelated domain or setting. The experience must not decide which points the answer "
+    "covers or how much room each gets: never let it crowd out other points or upstream "
+    "foundations, inflate a concise question with unnecessary heavy workflows, or displace a "
+    "standard method with a specialized paper-specific approach. An item whose `Basis` is one "
+    "paper's findings holds in that paper's setting: use it only where this task is in that "
+    "setting, and do not present it as a general rule. Integrate what you use in your own "
+    "words: do not name papers, studies, or experience items in the prose, and do not quote "
+    "study percentages. Reserve bracketed numbers like [1] strictly for the web search "
+    "results. " + APPLIED_NOTE
 )
 WITH_SOURCES = (
     "{sources}\n\nUse these results only where they bear on the task: they may be outdated or "
@@ -82,7 +90,8 @@ Go through the numbered experience items whose conditions hold for this task. Wh
 misses a check, a pitfall, or a step such an item calls for, or contradicts one, fix the \
 draft. Change nothing else, and do not add claims, sources, tools, or steps that neither the \
 draft nor the experience contains. If nothing needs fixing, reply with exactly NO CHANGES. \
-Otherwise reply with the complete revised answer only. {applied_note}"""
+Otherwise reply with the complete revised answer only, keeping the draft's structure and \
+headings. {form_note} {applied_note}"""
 
 NO_CHANGES = "NO CHANGES"
 
@@ -271,7 +280,11 @@ class AnswerAgent:
             return draft
         started = time.perf_counter()
         prompt = CRITIQUE_PROMPT.format(
-            task=task, guidance=guidance, draft=draft.output, applied_note=APPLIED_NOTE
+            task=task,
+            guidance=guidance,
+            draft=draft.output,
+            form_note=FORM_NOTE,
+            applied_note=APPLIED_NOTE,
         )
         system = SYSTEM + ("\n\n" + WITH_SOURCES.format(sources=sources) if sources else "")
         with meter() as metered:
@@ -286,10 +299,13 @@ class AnswerAgent:
             return checked
         if output.strip().strip(".").upper() == NO_CHANGES:
             return replace(checked, revised=False)
-        both = None if applied is None and draft.applied is None else sorted(
-            {*(applied or []), *(draft.applied or [])}
+        # An explicit "none" in the replacement answer withdraws all draft attributions.
+        return replace(
+            checked,
+            output=output,
+            applied=draft.applied if applied is None else applied,
+            revised=True,
         )
-        return replace(checked, output=output, applied=both, revised=True)
 
     def lookup(self, searcher: WebSearch, task: str, max_results: int = 5) -> Lookup:
         """Search the web for a task; a failed search is reported, never raised."""

@@ -106,9 +106,11 @@ class FederatedStoreView:
         lib_id = self._unit_owner.get(unit_id)
         if lib_id and lib_id in self._stores:
             return self._stores[lib_id].get_unit(unit_id)
-        for store in self._stores.values():
+        for lid, store in self._stores.items():
             unit = store.get_unit(unit_id)
             if unit is not None:
+                # A dependency outside the retrieval pool may itself require other units.
+                self._unit_owner[unit_id] = lid
                 return unit
         return None
 

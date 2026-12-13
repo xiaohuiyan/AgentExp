@@ -46,6 +46,8 @@ _HEADER = """\
 # the .env file beside this one.
 """
 MAX_RECENT = 6
+RETIRED_ADAPTERS = frozenset({"strategy_synthesis"})
+"""Adapter names no longer built: a settings file that still names one opens with ``direct``."""
 
 # Provider -> the environment variable its API key is read from (None: no key needed).
 LLM_KEYS: dict[str, str | None] = {
@@ -119,8 +121,9 @@ class UISettings(BaseModel):
     wrong setting (experiments/nlp_frontier)."""
     adapter: str = "direct"
     """How selected experience is adapted for the current decision (``direct`` by default:
-    supplied under the request's decision points; or ``strategy_synthesis``,
-    ``contextual_grounding``, ``guidance_specialization``, ``procedural_reconfiguration``)."""
+    supplied under the request's decision points; or ``contextual_grounding``,
+    ``guidance_specialization``, ``procedural_reconfiguration``). A retired adapter name in a
+    saved settings file (``RETIRED_ADAPTERS``) reads as ``direct``."""
     search_provider: str = "tavily"
     """Web search provider used on every session comparison (default: ``tavily``)."""
     search_max_results: int = Field(default=5, ge=1, le=MAX_SEARCH_RESULTS)
@@ -143,7 +146,7 @@ class UISettings(BaseModel):
 
     @field_validator("adapter", mode="before")
     @classmethod
-    def _valid_adapter(cls, value: str | None) -> str:
+    def validate_adapter(cls, value: str | None) -> str:
         name = ("" if value is None else str(value)).strip().lower() or "direct"
         if name not in ADAPTER_NAMES:
             raise ValueError(
@@ -343,6 +346,15 @@ def to_document(settings: UISettings) -> dict[str, Any]:
     }
 
 
+def _saved_settings(values: Any) -> UISettings:
+    """Migrate retired adapters only on disk, for both YAML and legacy flat JSON."""
+    if isinstance(values, dict):
+        adapter = values.get("adapter")
+        if isinstance(adapter, str) and adapter.strip().lower() in RETIRED_ADAPTERS:
+            values = {**values, "adapter": "direct"}
+    return UISettings.model_validate(values)
+
+
 def from_document(doc: Any) -> UISettings:
     """Settings from a YAML document. Fields left out keep their defaults; a document that
     does not fit the layout raises ``ValueError``."""
@@ -375,7 +387,7 @@ def from_document(doc: Any) -> UISettings:
         "default_library": doc.get("default_library"),
         "libraries": doc.get("libraries"),
     }
-    return UISettings.model_validate({k: v for k, v in pairs.items() if v is not None})
+    return _saved_settings({k: v for k, v in pairs.items() if v is not None})
 
 
 def load_settings(path: str | Path | None = None) -> UISettings | None:
@@ -386,9 +398,7 @@ def load_settings(path: str | Path | None = None) -> UISettings | None:
     legacy = path is None and not os.environ.get(CONFIG_ENV) and not file.exists()
     try:
         if legacy and LEGACY_CONFIG.exists():
-            return UISettings.model_validate(
-                json.loads(LEGACY_CONFIG.read_text(encoding="utf-8"))
-            )
+            return _saved_settings(json.loads(LEGACY_CONFIG.read_text(encoding="utf-8")))
         return from_document(yaml.safe_load(file.read_text(encoding="utf-8")))
     except FileNotFoundError:
         return None

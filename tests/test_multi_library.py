@@ -141,6 +141,27 @@ def test_library_manager_crud_and_federated_consult(tmp_path: Path):
         mgr.close_all()
 
 
+def test_dependency_outside_secondary_pool_keeps_its_owner():
+    from agentexp.model import Relation
+    from agentexp.multi import FederatedStoreView
+    from agentexp.utilization import Context, Selector
+    from agentexp.utilization.retrieval import Candidate
+
+    with ExperienceLibrary.open(":memory:") as a, ExperienceLibrary.open(":memory:") as b:
+        units = [
+            _admitted_lesson(b, action, "rebuilding the application")
+            for action in ("Run tests", "Compile sources", "Install dependencies", "Verify checksums")
+        ]
+        for head, dep in zip(units, units[1:], strict=False):
+            b.store.add_relation(Relation(type="requires", src=head.id, dst=dep.id))
+        owners = {u.id: "b" for u in units[:2]}
+        view = FederatedStoreView(a.store, {"a": a.store, "b": b.store}, owners)
+        pool = [Candidate(unit=u, score=1.0, library_id="b") for u in units[:2]]
+        selection = Selector(view).select(pool, Context())
+        assert {s.unit.id for s in selection.items} == {u.id for u in units}
+        assert all(s.library_id == "b" for s in selection.items)
+
+
 def test_web_api_multi_library_compare_acquire_and_maintain(tmp_path: Path):
     def scripted(prompt: str) -> str:
         if prompt.startswith("Decide whether an answer"):

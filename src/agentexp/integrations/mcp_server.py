@@ -134,7 +134,7 @@ class ExperienceTools:
             "unit_ids": unit_ids,
             "item_map": {str(n): uid for n, uid in enumerate(unit_ids, 1)},
             "repeated_unit_ids": [i.unit_id for i in g.items if i.repeated],
-            "strategy": g.strategy.model_dump(mode="json") if g.strategy else None,
+            "strategy": None,  # Preserve the response shape for older MCP clients.
             "guidance": g.render() or "No applicable experience.",
             "reminders": g.render_reminders(),
             "reason": g.reason,

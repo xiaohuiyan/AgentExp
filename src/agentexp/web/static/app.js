@@ -1038,9 +1038,8 @@ function renderGuidance(turn) {
     h("div", { class: "text" }, item.text),
     h("div", { class: "sub" }, `${t("col.when")}: ${item.when} · ${t("col.reliability")} ${fmt(item.reliability)}`),
     item.open_checks.length ? h("div", { class: "sub" }, `⚑ ${item.open_checks.join("; ")}`) : "")));
-  $("[data-rendered]", box).textContent = right.points && right.points.length
-    ? `${t("compare.points")}:\n${right.points.map((p) => `- ${p}`).join("\n")}\n\n${g.rendered || "—"}`
-    : g.rendered || "—";
+  // Exactly what the answer model read: the block carries the request's points itself.
+  $("[data-rendered]", box).textContent = g.rendered || "—";
   const excluded = f.excluded || [];
   $("[data-excluded]", box).replaceChildren(excluded.length ? h("details", { class: "raw" },
     h("summary", {}, `${t("compare.excluded")} (${excluded.length})`),
@@ -1048,6 +1047,27 @@ function renderGuidance(turn) {
       h("div", {}, badge(t("retrieval.excluded"), "excluded"), unitLink(x.unit_id)),
       h("div", { class: "sub" }, x.reason),
       h("div", { class: "text" }, short(x.text, 220))))) : "");
+}
+
+// Replay only. New turns contain guidance items without a synthesized strategy.
+function renderLegacyStrategy(strategy) {
+  if (!strategy) return null;
+  const basis = (item) => (item.basis || []).map((b) => badge(b, b === "context" ? "plain" : "accent"));
+  const section = (key, items, render, tag = "ul") => items?.length ? [
+    h("div", { class: "sub" }, t(key)),
+    h(tag, { class: "plain-list" }, items.map((item) => h("li", {}, render(item)))),
+  ] : null;
+  return h("div", { class: "item" },
+    badge(t("trace.strategy"), "accent"),
+    strategy.assessment ? h("div", { class: "text" }, strategy.assessment) : null,
+    section("trace.strategyPlan", strategy.steps, (s) => [
+      s.action, " ", basis(s),
+      s.check ? h("div", { class: "sub" }, `${t("trace.strategyCheck")}: ${s.check}`) : null,
+    ], "ol"),
+    section("trace.strategyContingencies", strategy.contingencies, (b) => [
+      `${b.when} → ${b.action} `, basis(b),
+    ]),
+    section("trace.strategyConstraints", strategy.constraints, (c) => c));
 }
 
 // The consultation of one turn, step by step: trigger, (staged) decision points, query,
@@ -1131,30 +1151,9 @@ function renderTrace(tr, g) {
      s.conflicts.length ? h("div", { class: "warn" }, t("trace.conflicts"), s.conflicts.map(([x, y]) => h("div", { class: "mono" }, `${x} ⟷ ${y}`))) : ""]));
 
   const ad = tr.adaptation;
-  const strategyBlock = ad.strategy ? h("div", { class: "item" },
-    h("div", {}, badge(t("trace.strategy"), "accent")),
-    ad.strategy.assessment ? h("div", { class: "text" }, ad.strategy.assessment) : "",
-    ad.strategy.steps && ad.strategy.steps.length ? [
-      h("div", { class: "sub" }, t("trace.strategyPlan")),
-      h("ol", { class: "plain-list" }, ad.strategy.steps.map((st) => h("li", {},
-        st.action,
-        st.basis && st.basis.length ? [" ", ...st.basis.map((b) => [badge(b, b === "context" ? "plain" : "accent"), " "])] : "",
-        st.check ? h("div", { class: "sub" }, `${t("trace.strategyCheck")}: ${st.check}`) : ""))),
-    ] : "",
-    ad.strategy.contingencies && ad.strategy.contingencies.length ? [
-      h("div", { class: "sub" }, t("trace.strategyContingencies")),
-      h("ul", { class: "plain-list" }, ad.strategy.contingencies.map((br) => h("li", {},
-        `${br.when} → ${br.action}`,
-        br.basis && br.basis.length ? [" ", ...br.basis.map((b) => [badge(b, b === "context" ? "plain" : "accent"), " "])] : ""))),
-    ] : "",
-    ad.strategy.constraints && ad.strategy.constraints.length ? [
-      h("div", { class: "sub" }, t("trace.strategyConstraints")),
-      h("ul", { class: "plain-list" }, ad.strategy.constraints.map((c) => h("li", {}, c))),
-    ] : "") : "";
   steps.push(step(++n, t("trace.adaptation"),
-    [ad.adapter, ad.strategy ? t("trace.strategy") : "", t("trace.suppliedN", { n: ad.items.length }), `${ad.chars} / ${s.max_chars} ${t("trace.chars")}`].filter(Boolean).join(" · "),
-    [strategyBlock,
-     ad.items.length ? table(["#", "id", t("trace.delivered"), t("trace.chars")],
+    [ad.adapter, t("trace.suppliedN", { n: ad.items.length }), `${ad.chars} / ${s.max_chars} ${t("trace.chars")}`].filter(Boolean).join(" · "),
+    [renderLegacyStrategy(ad.strategy), ad.items.length ? table(["#", "id", t("trace.delivered"), t("trace.chars")],
       ad.items.map((x, i) => h("tr", {},
         h("td", { class: "num" }, i + 1), h("td", {}, libBadge(x.library_id, x.library_name), " ", unitLink(x.unit_id, x.library_id)),
         h("td", {}, x.adapted ? badge(t("trace.adapted"), "accent") : x.condensed ? badge(t("compare.condensed"), "flag") : badge(t("trace.asIs"), "plain"),
@@ -1162,9 +1161,8 @@ function renderTrace(tr, g) {
         h("td", { class: "num" }, x.chars))))
       : h("p", { class: "muted" }, ad.reason || t("compare.noGuidance"))], Boolean(ad.strategy)));
 
-  const pts = q.points.length ? `${t("compare.points")}:\n${q.points.map((p) => `- ${p}`).join("\n")}\n\n` : "";
   steps.push(step(++n, t("trace.prompt"), `${tr.prompt.chars} ${t("trace.chars")}`,
-    h("pre", { class: "block" }, g.rendered ? `${pts}${g.rendered}` : t("trace.promptNone"))));
+    h("pre", { class: "block" }, g.rendered || t("trace.promptNone"))));
 
   const ans = tr.answer || {};
   const applied = ans.applied;
@@ -1231,6 +1229,9 @@ function renderJudge(turn, side, root) {
   const down = iconButton(ICON_DOWN, plain("compare.failure"), { class: `no${on(false)}`, title: t("compare.failure") });
   const auto = iconButton(ICON_SPARK, t("compare.auto"), { class: "ghost", title: t("compare.autoHint") });
   const allButtons = [up, down, auto];
+  if (turn.learned) {
+    for (const control of [...allButtons, feedback]) control.disabled = true;
+  }
   const send = (button, body) => busy(button, async () => {
     allButtons.forEach((b) => { b.disabled = true; });
     try {
@@ -1373,6 +1374,9 @@ async function learn(turn) {
   bar.remove();
   if (!data) return;
   turn.learned = data;
+  for (const side of ["left", "right"]) {
+    renderJudge(turn, side, $(`[data-side="${side}"] [data-judge]`, turn.el));
+  }
   renderLearned(turn);
   if (target.new_library) await loadLibraries();
   refreshStatus();
@@ -2381,7 +2385,7 @@ function renderDrawer() {
         return select;
       })()),
     renderReview(s.review),
-    u.goal ? [h("h4", {}, t("drawer.goal")), h("p", { class: "unit-goal" }, u.goal)] : "",
+    ...(u.goal ? [h("h4", {}, t("drawer.goal")), h("p", { class: "unit-goal" }, u.goal)] : []),
     h("h4", {}, t("drawer.guidance")), renderText(d.text),
     h("h4", {}, t("drawer.conditions")),
     h("p", {}, u.conditions.when),
@@ -3298,7 +3302,7 @@ function renderSettings() {
   fillOptions(search, data.search_providers, search.options.length ? search.value : data.settings.search_provider || "tavily");
   const adapterEl = $("#st-adapter");
   if (adapterEl) {
-    const adapterNames = [...(data.adapters || ["direct", "strategy_synthesis"])];
+    const adapterNames = [...(data.adapters || ["direct"])];
     const current = adapterEl.options.length ? adapterEl.value : (data.settings.adapter || "direct");
     if (current && !adapterNames.includes(current)) adapterNames.push(current);
     adapterEl.replaceChildren(...adapterNames.map((n) => h("option", { value: n }, t(`adapter.${n}`) === `adapter.${n}` ? n : t(`adapter.${n}`))));

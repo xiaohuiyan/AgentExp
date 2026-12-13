@@ -268,12 +268,17 @@ class Judge:
         """The decision points to attach to, and where each number the judge gave lands in
         them. The judge numbers its own list (or the query's points when it lists none). A
         point that is over-long is dropped, not cut, and the items attached to it with it; a
-        repeated point maps to the one kept. Points the query gave that the judge's list lost
-        are kept after it: they were given, so the answer is still to settle them."""
+        repeated point maps to the one kept. Reserve the query's points first and map
+        the judge's own numbering onto the resulting list."""
         given = self._given_points(query)
         kept: list[str] = []
         at: dict[int, int] = {}
         index: dict[str, int] = {}
+        for point in given:
+            text = " ".join(point.split())
+            if text.lower() not in index:
+                index[text.lower()] = len(kept)
+                kept.append(text)
         for n, point in enumerate(listed or given, 1):
             text = " ".join(str(point).split())
             folded = text.lower()
@@ -282,11 +287,6 @@ class Judge:
             elif text and len(text) <= self.max_point_chars and len(kept) < self.max_points:
                 index[folded] = at[n] = len(kept)
                 kept.append(text)
-        for point in given:
-            folded = " ".join(point.split()).lower()
-            if folded not in index and len(kept) < self.max_points:
-                index[folded] = len(kept)
-                kept.append(" ".join(point.split()))
         return kept, at
 
     def prompt(

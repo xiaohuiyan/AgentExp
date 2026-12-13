@@ -7,7 +7,7 @@ from __future__ import annotations
 import re
 from typing import Literal, Protocol
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel
 
 from agentexp.llm.base import LLM, complete_json
 from agentexp.model import ApplicationFunction, ExperienceUnit, Form, Procedure
@@ -58,66 +58,8 @@ class GuidanceItem(BaseModel):
     library_name: str | None = None
     """Display name of the source experience library, if known."""
     point: str | None = None
-    """The decision point of the request this item argues at (one of
-    ``SituatedGuidance.points``), when the judge attached it to one."""
-
-
-class StrategyStep(BaseModel):
-    """One concrete step in a synthesized strategy."""
-
-    action: str
-    basis: list[str] = Field(default_factory=list)
-    """Provenance labels: experience item refs like ``[1]`` and/or ``context``."""
-    check: str = ""
-    """Optional verification or guard condition for this step."""
-
-
-class Contingency(BaseModel):
-    """A situational branch or fallback for adapting on the fly."""
-
-    when: str
-    action: str
-    basis: list[str] = Field(default_factory=list)
-
-
-class SynthesizedStrategy(BaseModel):
-    """Ephemeral, context-adapted strategy synthesized from selected experience and immediate
-    context. Never written back as a unit."""
-
-    assessment: str
-    """Diagnosis of the current situation relative to the selected experience."""
-    steps: list[StrategyStep] = Field(default_factory=list)
-    contingencies: list[Contingency] = Field(default_factory=list)
-    constraints: list[str] = Field(default_factory=list)
-    """Checks, limits, or tool/permission boundaries that must hold."""
-    referenced_unit_ids: list[str] = Field(default_factory=list)
-    """Selected unit ids cited by this strategy (internal provenance; omitted in render)."""
-
-    def render(self) -> str:
-        """Render the strategy for the executor without leaking internal unit ids."""
-        lines = [
-            "Synthesized strategy for the current situation (derived from experience and "
-            "immediate context; current observations and task requirements take precedence):"
-        ]
-        if self.assessment:
-            lines.append(f"Situation: {self.assessment}")
-        if self.steps:
-            lines.append("Plan:")
-            for n, step in enumerate(self.steps, 1):
-                basis = f" (basis: {', '.join(step.basis)})" if step.basis else ""
-                lines.append(f"  {n}. {step.action}{basis}")
-                if step.check:
-                    lines.append(f"     Check: {step.check}")
-        if self.contingencies:
-            lines.append("Contingencies:")
-            for branch in self.contingencies:
-                basis = f" (basis: {', '.join(branch.basis)})" if branch.basis else ""
-                lines.append(f"  - If {branch.when}: {branch.action}{basis}")
-        if self.constraints:
-            lines.append("Guardrails:")
-            for guard in self.constraints:
-                lines.append(f"  - {guard}")
-        return "\n".join(lines)
+    """The decision point of the request this item argues at (one of ``Selection.points``),
+    when the judge attached it to one."""
 
 
 class SituatedGuidance(BaseModel):
@@ -125,17 +67,17 @@ class SituatedGuidance(BaseModel):
 
     decision: Literal["use", "none", "renew_search", "not_triggered"]
     items: list[GuidanceItem] = []
-    strategy: SynthesizedStrategy | None = None
     reason: str = ""
     adapter: str = "direct"
     usage_id: str | None = None
     points: list[str] = []
-    """The request's decision points (design.md section 1), from the judge or the query. They
-    lead the answer's coverage: it is to make a choice at each, and the items argue only at
-    the point each names."""
+    """The request's decision points (design.md section 1) that lead the answer's coverage:
+    the query's own, as the judge kept them and added to them. Empty when the query gave none:
+    points the judge lists with only the candidates in view lean toward what the candidates
+    touch, and leading coverage by them would let the experience crowd the rest out."""
 
     def is_empty(self) -> bool:
-        return not self.items and self.strategy is None
+        return not self.items
 
     def unit_ids(self) -> list[str]:
         return [i.unit_id for i in self.items]
@@ -144,24 +86,24 @@ class SituatedGuidance(BaseModel):
         """A prompt block for the executor; empty when there is nothing to supply. Unit ids
         stay out of the text so they cannot leak into the agent's output.
 
-        With decision points the block opens with them: the answer's coverage is to follow
-        the request's decision points, not the points the supplied items happen to touch,
-        so that experience deepens choices without crowding other points out."""
-        if not self.items and self.strategy is None:
+        With decision points the block opens with them, as an unnumbered checklist of
+        questions the answer is to settle: its coverage is to follow the request's decision
+        points, not the points the supplied items happen to touch, so that experience deepens
+        choices without crowding other points out. They are neither numbered nor called
+        decision points, so that the answer does not take them for its outline."""
+        if not self.items:
             return ""
         blocks: list[str] = []
         if self.points:
             lines = [
-                "Decision points of this request. Make a choice at each of them, and cover any "
-                "other core aspects the request or external sources call for—this list is not an "
-                "exhaustive outline. Organize the answer naturally for the reader (do not expose "
-                "'Decision point N' headings or internal reference labels); the experience below "
-                "bears only on the point it names, and no point needs less room for it:"
+                "Questions this request turns on, for checking coverage only (not an exhaustive "
+                "outline—also cover any other core aspects the request or external sources call "
+                "for): a complete answer settles each of them, organized naturally in its own "
+                "structure and the task's own terms, and gives none of them less room because "
+                "experience below bears on another:"
             ]
-            lines += [f"{n}. {point}" for n, point in enumerate(self.points, 1)]
+            lines += [f"- {point}" for point in self.points]
             blocks.append("\n".join(lines))
-        if self.strategy is not None:
-            blocks.append(self.strategy.render())
         if self.items:
             lines = [
                 "Experience from earlier tasks. Check it against the current situation before "
@@ -181,10 +123,8 @@ class SituatedGuidance(BaseModel):
                 lines.append(
                     f"[{n}] {label[item.form]}{scope_tag} (reliability {item.reliability:.2f})"
                 )
-                if item.point and item.point in self.points:
-                    lines.append(
-                        f"    On decision point {self.points.index(item.point) + 1}: {item.point}"
-                    )
+                if item.point:
+                    lines.append(f"    Bears on: {item.point}")
                 if item.basis:
                     lines.append(f"    Basis: {item.basis}")
                 lines.extend(f"    {line}" for line in item.text.splitlines())
@@ -270,9 +210,10 @@ def _item(selected: Selected, points: list[str] | None = None) -> GuidanceItem:
 
 class DirectUse:
     """Supply the selected guidance as stored, under the request's decision points when the
-    selection has them. The default, with or without an LLM: rewriting what does not need it
-    only risks distorting guidance its evidence supports, and a plan built around the selected
-    units lets them crowd the request's other decision points out (design.md section 1)."""
+    query brought them (``SituatedGuidance.points``). The default, with or without an LLM:
+    rewriting what does not need it only risks distorting guidance its evidence supports, and
+    a plan built around the selected units lets them crowd the request's other decision points
+    out (design.md section 1)."""
 
     name = "direct"
 
@@ -282,7 +223,7 @@ class DirectUse:
             items=[_item(s, selection.points) for s in selection.items],
             reason=selection.reason,
             adapter=self.name,
-            points=selection.points,
+            points=selection.points if query.points else [],
         )
 
 
@@ -412,219 +353,11 @@ class FeedbackRevision(_LLMAdapter):
         self, guidance: SituatedGuidance, feedback: str, query: Query, context: Context
     ) -> SituatedGuidance:
         revised = self._rewrite(guidance, query, context, extra=f"Feedback: {feedback}\n")
-        return revised.model_copy(update={"usage_id": guidance.usage_id, "strategy": None})
-
-
-class _StrategyStepOut(BaseModel):
-    action: str
-    basis: list[str] = Field(default_factory=list)
-    check: str = ""
-
-
-class _ContingencyOut(BaseModel):
-    when: str
-    action: str
-    basis: list[str] = Field(default_factory=list)
-
-
-class _StrategyOut(BaseModel):
-    assessment: str = ""
-    steps: list[_StrategyStepOut] = Field(default_factory=list)
-    contingencies: list[_ContingencyOut] = Field(default_factory=list)
-    constraints: list[str] = Field(default_factory=list)
-
-
-_STRATEGY_RULES = (
-    "Synthesize a concrete, actionable strategy for the current situation by combining "
-    "applicable items from the selected experience with the immediate context (subgoal, next "
-    "action, symptoms, latest observations, facts, and environment). You may derive new "
-    "tactical steps, decision branches, and fallback contingencies needed to adapt on the fly, "
-    "including bridging gaps between stored experience and what is happening now.\n"
-    "Rules:\n"
-    "1. Applicability filter: check each item's `Goal` and `Applies when` condition against the "
-    "current task first. Ignore any item (`E1`, `E2`, ...) whose domain, target goal, or "
-    "precondition does not hold here—never force-fit unrelated items into steps or "
-    "contingencies.\n"
-    "2. Breadth and anti-narrowing: when the task asks for open-ended design, troubleshooting, "
-    "or methodological advice, let the plan cover what the task itself asks for, end to end, "
-    "with steps based on `context`, and fit applicable experience items in as specific "
-    "techniques and pitfall checks. Never let a narrow item crowd out parts of the task it "
-    "does not address or narrow the plan to one sub-case, and do not add stages the task does "
-    "not call for.\n"
-    "3. Provenance: every step and contingency must declare its `basis` using experience refs "
-    '("E1", "E2", ...) where it draws from experience, and/or "context" where it is derived '
-    "from immediate context. Do not name papers or studies in step descriptions, and omit raw "
-    "benchmark percentages. An item whose `Basis` is one paper's findings holds in that "
-    "paper's setting: use it only where the current task is in that setting, and never state "
-    "it as a general rule.\n"
-    "4. Hard constraints: when Available tools or Permissions are known (not 'unknown'), never "
-    "propose a tool or permission that is absent from those lists. Preserve critical checks, "
-    "limits, and guardrails from applicable experience.\n"
-    "5. Keep the strategy concise, concrete, and directly usable for the next decision. Do not "
-    "mention internal unit ids or candidate labels in the prose."
-)
-
-
-def _normalize_basis(
-    raw: list[str], by_ref: dict[str, tuple[str, str]]
-) -> tuple[list[str], list[str]]:
-    """Map LLM basis labels (``E1``, ``1``, ``[1]``, ``context``) to display labels and unit ids."""
-    labels: list[str] = []
-    unit_ids: list[str] = []
-    for token in raw:
-        cleaned = token.strip().strip("[]").upper()
-        if not cleaned:
-            continue
-        if cleaned == "CONTEXT":
-            if "context" not in labels:
-                labels.append("context")
-            continue
-        key = cleaned if cleaned.startswith("E") else f"E{cleaned}"
-        if key in by_ref:
-            display, uid = by_ref[key]
-            if display not in labels:
-                labels.append(display)
-            if uid not in unit_ids:
-                unit_ids.append(uid)
-    if not labels:
-        labels.append("context")
-    return labels, unit_ids
-
-
-class StrategySynthesis:
-    """Synthesize a situated, context-adapted strategy from the selected experience set and the
-    immediate runtime context, while keeping the supporting items intact for attribution.
-
-    Unlike item-by-item rewriters, this adapter may combine multiple experiences and derive new
-    tactical steps and contingency branches from the immediate context, provided each step states
-    its provenance (experience refs vs ``context``; a step that names none counts as
-    ``context``) and respects known tool/permission boundaries. An over-long or failed synthesis
-    falls back to ``DirectUse`` rather than truncating.
-
-    Not a default: a plan built around the selected units sets the answer's coverage by what
-    they touch, which crowds the request's other decision points out where the model already
-    covers them (design.md section 1). It suits a library holding a complete, tried procedure
-    for a task the model knows poorly."""
-
-    name = "strategy_synthesis"
-
-    def __init__(
-        self,
-        llm: LLM,
-        *,
-        max_chars: int = 1600,
-        max_steps: int = 6,
-        max_contingencies: int = 4,
-    ) -> None:
-        self.llm = llm
-        self.max_chars = max_chars
-        self.max_steps = max_steps
-        self.max_contingencies = max_contingencies
-
-    def adapt(self, selection: Selection, query: Query, context: Context) -> SituatedGuidance:
-        base = DirectUse().adapt(selection, query, context)
-        if base.is_empty():
-            return base.model_copy(update={"adapter": self.name})
-        prompt = self._prompt(base, query, context)
-        try:
-            out = complete_json(self.llm, prompt, _StrategyOut)
-        except Exception:  # a provider error must not break the agent's loop
-            out = None
-        if out is None:
-            return base.model_copy(update={"adapter": f"{self.name} (fallback: direct)"})
-        strategy = self._build(out, base.items)
-        if strategy is None or len(strategy.render()) > self.max_chars:
-            return base.model_copy(update={"adapter": f"{self.name} (fallback: direct)"})
-        return base.model_copy(update={"strategy": strategy, "adapter": self.name})
-
-    def _prompt(self, base: SituatedGuidance, query: Query, context: Context) -> str:
-        def known(values: list[str] | None) -> str:
-            return "unknown" if values is None else ", ".join(values) or "none"
-
-        facts = ", ".join(f"{k}={v}" for k, v in context.facts.items()) or "-"
-        env = ", ".join(f"{k}={v}" for k, v in context.environment.items()) or "-"
-        entries: list[str] = []
-        for n, item in enumerate(base.items, 1):
-            parts = [f"[E{n}] {item.form} (reliability {item.reliability:.2f})"]
-            if item.goal:
-                parts.append(f"Goal: {item.goal}")
-            parts.append(f"Applies when: {item.when}")
-            if item.basis:
-                parts.append(f"Basis: {item.basis}")
-            if item.open_checks:
-                parts.append(f"Open checks: {'; '.join(item.open_checks)}")
-            if item.unmet:
-                parts.append(f"Unmet non-essential conditions: {'; '.join(item.unmet)}")
-            parts.append(f"Guidance:\n{item.text}")
-            if item.code:
-                parts.append(f"Code:\n{item.code}")
-            entries.append("\n".join(parts))
-        listing = "\n\n".join(entries)
-        return (
-            f"{_STRATEGY_RULES}\n"
-            f"Use at most {self.max_steps} steps, at most {self.max_contingencies} contingencies, "
-            f"and stay under {self.max_chars} characters total.\n\n"
-            f"## Immediate context\n"
-            f"Current task: {query.task}\n"
-            f"Subgoal: {query.subgoal or '-'}\n"
-            f"Next action: {query.next_action or '-'}\n"
-            f"Decision points: {'; '.join(base.points or query.points) or '-'}\n"
-            f"Observed symptoms: {'; '.join(query.symptoms) or '-'}\n"
-            f"Latest observation: {'; '.join(query.observations) or '-'}\n"
-            f"Help request: {query.help or '-'}\n"
-            f"Available tools: {known(context.tools)}\n"
-            f"Permissions: {known(context.permissions)}\n"
-            f"Known facts: {facts}\n"
-            f"Environment: {env}\n"
-            f"Executor: {context.executor or 'unknown'}\n\n"
-            f"## Selected experience\n{listing}\n\n"
-            'Return JSON: {"assessment": "...", "steps": [{"action": "...", "basis": ["E1", '
-            '"context"], "check": "..."}], "contingencies": [{"when": "...", "action": "...", '
-            '"basis": ["E1", "context"]}], "constraints": ["..."]}.'
-        )
-
-    def _build(
-        self, out: _StrategyOut, items: list[GuidanceItem]
-    ) -> SynthesizedStrategy | None:
-        by_ref = {f"E{n}": (f"[{n}]", item.unit_id) for n, item in enumerate(items, 1)}
-        assessment = out.assessment.strip()
-        referenced: list[str] = []
-        steps: list[StrategyStep] = []
-        for raw_step in out.steps[: self.max_steps]:
-            action = raw_step.action.strip()
-            if not action:
-                continue
-            labels, uids = _normalize_basis(raw_step.basis, by_ref)
-            for uid in uids:
-                if uid not in referenced:
-                    referenced.append(uid)
-            steps.append(StrategyStep(action=action, basis=labels, check=raw_step.check.strip()))
-        contingencies: list[Contingency] = []
-        for raw_branch in out.contingencies[: self.max_contingencies]:
-            when = raw_branch.when.strip()
-            action = raw_branch.action.strip()
-            if not when or not action:
-                continue
-            labels, uids = _normalize_basis(raw_branch.basis, by_ref)
-            for uid in uids:
-                if uid not in referenced:
-                    referenced.append(uid)
-            contingencies.append(Contingency(when=when, action=action, basis=labels))
-        constraints = [c.strip() for c in out.constraints if c.strip()]
-        if not assessment and not steps:
-            return None
-        return SynthesizedStrategy(
-            assessment=assessment,
-            steps=steps,
-            contingencies=contingencies,
-            constraints=constraints,
-            referenced_unit_ids=referenced,
-        )
+        return revised.model_copy(update={"usage_id": guidance.usage_id})
 
 
 ADAPTER_NAMES: tuple[str, ...] = (
     "direct",
-    "strategy_synthesis",
     "contextual_grounding",
     "guidance_specialization",
     "procedural_reconfiguration",
@@ -642,8 +375,6 @@ def adapter_from_name(name: str, llm: LLM | None = None) -> Adapter:
         )
     if llm is None:
         raise ValueError(f"adapter {key!r} needs an LLM")
-    if key == "strategy_synthesis":
-        return StrategySynthesis(llm)
     if key == "contextual_grounding":
         return ContextualGrounding(llm)
     if key == "guidance_specialization":

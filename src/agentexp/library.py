@@ -1340,31 +1340,40 @@ class ExperienceLibrary:
             raise LLMError("revise() needs an LLM")
         if guidance.is_empty():
             return guidance
-        event = self.store.get_usage(guidance.usage_id) if guidance.usage_id else None
-        if event is not None and len(event.revisions) >= max_revisions:
+
+        def exhausted() -> SituatedGuidance:
             return SituatedGuidance(
                 decision="none",
                 reason=f"revision budget of {max_revisions} exhausted; consult again or "
                 "continue without this guidance",
                 usage_id=guidance.usage_id,
             )
+
+        usage_id = guidance.usage_id
+        event = self.store.get_usage(usage_id) if usage_id else None
+        if event is not None and len(event.revisions) >= max_revisions:
+            return exhausted()
         query = Query.from_history(task, history)
         with meter() as metered:
             revised = FeedbackRevision(self.llm).revise(
                 guidance, feedback, query, context or Context()
             )
-        if event is not None:
-            record = Revision(
-                feedback=feedback, supplied_text={i.unit_id: i.text for i in revised.items}
-            )
-            self.store.put_usage(
-                event.model_copy(
-                    update={
-                        "revisions": [*event.revisions, record],
-                        "cost": (event.cost or Cost()) + metered.cost,
-                    }
-                )
-            )
+        if usage_id and event is not None:
+            # Feedback and other revisions can arrive during the model call. Merge only
+            # into the latest event, charging the call even if it lost the last slot.
+            with self.store.transaction():
+                current = self.store.get_usage(usage_id)
+                if current is None:
+                    raise KeyError(f"no usage event {usage_id}")
+                updates: dict[str, Any] = {"cost": (current.cost or Cost()) + metered.cost}
+                if len(current.revisions) >= max_revisions:
+                    revised = exhausted()
+                else:
+                    record = Revision(
+                        feedback=feedback, supplied_text={i.unit_id: i.text for i in revised.items}
+                    )
+                    updates["revisions"] = [*current.revisions, record]
+                self.store.put_usage(current.model_copy(update=updates))
         return revised
 
     def record_outcome(
@@ -1377,21 +1386,22 @@ class ExperienceLibrary:
     ) -> UsageEvent:
         """Report how the episode ended and which supplied units the agent actually applied.
         Only applied units with an outcome count toward utility."""
-        event = self.store.get_usage(usage_id)
-        if event is None:
-            raise KeyError(f"no usage event {usage_id}")
-        updates: dict[str, Any] = {}
-        if trajectory is not None:
-            self.store.put_trajectory(trajectory)
-            updates["trajectory_id"] = trajectory.id
-            outcome = outcome or trajectory.outcome
-        if outcome is not None:
-            updates["outcome"] = outcome
-        if applied is not None:
-            updates["applied"] = [u for u in applied if u in event.supplied]
-        event = event.model_copy(update=updates)
-        self.store.put_usage(event)
-        return event
+        with self.store.transaction():
+            event = self.store.get_usage(usage_id)
+            if event is None:
+                raise KeyError(f"no usage event {usage_id}")
+            updates: dict[str, Any] = {}
+            if trajectory is not None:
+                self.store.put_trajectory(trajectory)
+                updates["trajectory_id"] = trajectory.id
+                outcome = outcome or trajectory.outcome
+            if outcome is not None:
+                updates["outcome"] = outcome
+            if applied is not None:
+                updates["applied"] = [u for u in applied if u in event.supplied]
+            event = event.model_copy(update=updates)
+            self.store.put_usage(event)
+            return event
 
     def search(self, text: str, *, limit: int = 10) -> list[Candidate]:
         """Raw retrieval for inspection; records no usage."""

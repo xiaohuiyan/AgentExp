@@ -26,7 +26,6 @@ from agentexp.utilization import (
     Context,
     DirectUse,
     ErrorTrigger,
-    FeedbackRevision,
     GuidanceSpecialization,
     Judge,
     LoopTrigger,
@@ -34,7 +33,6 @@ from agentexp.utilization import (
     Query,
     Retriever,
     Selector,
-    StrategySynthesis,
     TaskStartTrigger,
     TriggerState,
     adapter_from_name,
@@ -472,131 +470,15 @@ def test_llm_adapter_keeps_the_stored_text_for_an_over_long_rewrite(store, repai
     assert "Do not add sources, tools, commands" in llm.calls[0].prompt
 
 
-def test_strategy_synthesis_combines_experience_with_immediate_context(store, repair_trajectory):
-    check = admit(store, env_check_lesson(repair_trajectory.id))
-    proc = admit(store, install_procedure(repair_trajectory.id))
-    query = Query(
-        task="Make the failing tests of the inventory service pass",
-        subgoal="Resolve yaml import error without touching prod lockfile",
-        next_action="run pytest tests/test_inventory.py",
-        symptoms=["ModuleNotFoundError: No module named 'yaml'"],
-        observations=["virtualenv is .venv and network is offline"],
-    )
-    context = Context(
-        tools=["pytest", "uv"],
-        permissions=["read_env", "write_env"],
-        facts={"offline": True},
-        environment={"venv": ".venv"},
-    )
-    pool = Retriever(store, EMBEDDER).retrieve(query)
-    selection = Selector(store).select(pool, context)
-    reply = json.dumps(
-        {
-            "assessment": "Offline venv is missing pyyaml; verify declaration before installing.",
-            "steps": [
-                {
-                    "action": "Inspect pyproject.toml and .venv with uv pip list.",
-                    "basis": ["E1", "context"],
-                    "check": "Confirm pyyaml is declared in pyproject.toml.",
-                },
-                {
-                    "action": "Install pyyaml from the local cache using uv without network.",
-                    "basis": ["E2", "context"],
-                    "check": "Re-run pytest tests/test_inventory.py.",
-                },
-            ],
-            "contingencies": [
-                {
-                    "when": "local wheel cache lacks pyyaml",
-                    "action": "Stop and report offline dependency blocker instead of editing code.",
-                    "basis": ["context"],
-                }
-            ],
-            "constraints": ["Use only pytest and uv; do not assume pip or network access."],
-        }
-    )
-    before = len(store.list_units())
-    llm = ScriptedLLM([reply])
-    guidance = StrategySynthesis(llm).adapt(selection, query, context)
-
-    assert guidance.adapter == "strategy_synthesis"
-    assert guidance.strategy is not None
-    assert len(store.list_units()) == before  # invariant 3: ephemeral
-    assert set(guidance.unit_ids()) == {check.id, proc.id}
-    assert guidance.strategy.steps[0].basis == ["[1]", "context"]
-    assert guidance.strategy.contingencies[0].basis == ["context"]
-    assert len(guidance.strategy.referenced_unit_ids) == 2
-
-    prompt = llm.calls[0].prompt
-    assert "Resolve yaml import error without touching prod lockfile" in prompt
-    assert "run pytest tests/test_inventory.py" in prompt
-    assert "offline=True" in prompt
-    assert "pytest, uv" in prompt
-    # The rules hold for any domain: no pipeline of one kind of task is imposed on every plan.
-    assert "source authority" not in prompt and "deduplication" not in prompt
-
-    rendered = guidance.render()
-    assert "Synthesized strategy for the current situation" in rendered
-    assert "Plan:" in rendered
-    assert "Contingencies:" in rendered
-    assert "Guardrails:" in rendered
-    assert check.id not in rendered and proc.id not in rendered
-
-
-def test_strategy_synthesis_falls_back_on_error_or_overflow(store, repair_trajectory):
-    admit(store, env_check_lesson(repair_trajectory.id))
-    pool = Retriever(store, EMBEDDER).retrieve(IMPORT_QUERY)
-    selection = Selector(store).select(pool, Context(permissions=["read_env"]))
-
-    failed = StrategySynthesis(ScriptedLLM([])).adapt(selection, IMPORT_QUERY, Context())
-    assert failed.strategy is None and "fallback: direct" in failed.adapter and failed.items
-
-    oversized_reply = json.dumps(
-        {
-            "assessment": "A" * 200,
-            "steps": [{"action": "B" * 200, "basis": ["E1"]}],
-        }
-    )
-    oversized = StrategySynthesis(ScriptedLLM([oversized_reply]), max_chars=100).adapt(
-        selection, IMPORT_QUERY, Context()
-    )
-    assert oversized.strategy is None and "fallback: direct" in oversized.adapter
-
-
-def test_feedback_revision_clears_stale_strategy(store, repair_trajectory):
-    check = admit(store, env_check_lesson(repair_trajectory.id))
-    pool = Retriever(store, EMBEDDER).retrieve(IMPORT_QUERY)
-    selection = Selector(store).select(pool, Context(permissions=["read_env"]))
-    synth_reply = json.dumps(
-        {
-            "assessment": "Initial plan.",
-            "steps": [{"action": "Check pyproject.toml.", "basis": ["E1"]}],
-        }
-    )
-    guidance = StrategySynthesis(ScriptedLLM([synth_reply])).adapt(
-        selection, IMPORT_QUERY, Context()
-    )
-    assert guidance.strategy is not None
-
-    rev_reply = json.dumps(
-        {"items": [{"unit_id": check.id, "text": "Check requirements.txt instead."}]}
-    )
-    revised = FeedbackRevision(ScriptedLLM([rev_reply])).revise(
-        guidance, "This repo uses requirements.txt, not pyproject.toml.", IMPORT_QUERY, Context()
-    )
-    assert revised.strategy is None
-    assert revised.items[0].text == "Check requirements.txt instead."
-
-
 def test_adapter_from_name_resolves_and_validates():
     llm = ScriptedLLM([])
     assert adapter_from_name("direct").name == "direct"
-    assert adapter_from_name("strategy_synthesis", llm).name == "strategy_synthesis"
     assert adapter_from_name("contextual_grounding", llm).name == "contextual_grounding"
     with pytest.raises(ValueError, match="needs an LLM"):
-        adapter_from_name("strategy_synthesis")
-    with pytest.raises(ValueError, match="unknown adapter"):
-        adapter_from_name("nonexistent", llm)
+        adapter_from_name("contextual_grounding")
+    for retired in ("nonexistent", "strategy_synthesis"):
+        with pytest.raises(ValueError, match="unknown adapter"):
+            adapter_from_name(retired, llm)
 
 
 def test_library_defaults_to_direct_use_even_when_llm_is_set(store):
@@ -721,13 +603,35 @@ def test_judge_lists_decision_points_and_attaches_each_item(store, repair_trajec
     assert [(s.unit.id, s.point) for s in selection.items] == [(check.id, 1)]
     assert "List the decision points of the request" in llm.calls[0].prompt
 
+    # Points the judge listed alone, with only the candidates in view, do not lead coverage:
+    # the item keeps the point it argues at, but the block opens with no list of points.
     guidance = DirectUse().adapt(selection, IMPORT_QUERY, Context())
-    assert guidance.points == points and guidance.items[0].point == points[1]
+    assert guidance.points == [] and guidance.items[0].point == points[1]
     text = guidance.render()
-    assert text.startswith("Decision points of this request.")
-    assert "1. Which dependency is missing?" in text
-    assert "On decision point 2: How is the fix verified?" in text
-    assert text.index("Decision points") < text.index("Experience from earlier tasks")
+    assert text.startswith("Experience from earlier tasks")
+    assert "Bears on: How is the fix verified?" in text
+    assert "Which dependency is missing?" not in text
+
+
+def test_points_the_query_brought_lead_as_an_unnumbered_checklist(store, repair_trajectory):
+    check = admit(store, env_check_lesson(repair_trajectory.id))
+    query = IMPORT_QUERY.model_copy(update={"points": ["Which dependency is missing?"]})
+    pool = Retriever(store, EMBEDDER).retrieve(query)
+    points = ["Which dependency is missing?", "How is the fix verified?"]
+    llm = ScriptedLLM(
+        [_pointed({"ref": _refs(pool)[check.id], "point": 2, "guidance": "Re-run the import."},
+                  points=points)]
+    )
+    selection = Selector(store, max_units=8, judge=Judge(llm)).select(pool, Context(), query)
+    guidance = DirectUse().adapt(selection, query, Context())
+    assert guidance.points == points
+    text = guidance.render()
+    assert text.startswith("Questions this request turns on, for checking coverage only")
+    assert "- Which dependency is missing?\n- How is the fix verified?" in text
+    assert "Bears on: How is the fix verified?" in text
+    # Nothing in the block reads as an outline for the answer to copy.
+    assert "decision point" not in text.lower() and "1. Which" not in text
+    assert text.index("Questions this request") < text.index("Experience from earlier tasks")
 
 
 def test_an_item_attached_to_no_decision_point_is_dropped(store):
@@ -771,6 +675,21 @@ def test_given_points_are_kept_and_the_judges_numbers_follow_its_own_list(store)
     assert "1. Which package is missing?" in llm.calls[0].prompt
 
 
+def test_given_points_reserve_space_when_the_judge_fills_the_list(store):
+    a = admit(store, lesson("Lesson A on ModuleNotFoundError.", "import failure"))
+    query = IMPORT_QUERY.model_copy(update={"points": ["Which package is missing?"]})
+    pool = Retriever(store, EMBEDDER).retrieve(query)
+    points = [f"Extra {i}?" for i in range(6)]
+    llm = ScriptedLLM([_pointed(
+        {"ref": _refs(pool)[a.id], "point": 2, "guidance": "Do A."}, points=points
+    )])
+    selection = Selector(store, judge=Judge(llm)).select(pool, Context(), query)
+    g = DirectUse().adapt(selection, query, Context())
+    assert g.points == query.points + points[:5]
+    assert g.items[0].point == points[1]
+    assert query.points[0] in g.render()
+
+
 def test_a_judge_answer_without_points_keeps_its_items_under_the_querys_points(store):
     a = admit(store, lesson("Lesson A on ModuleNotFoundError.", "import failure"))
     pool = Retriever(store, EMBEDDER).retrieve(IMPORT_QUERY)
@@ -803,7 +722,7 @@ def test_without_a_judge_the_querys_points_lead_the_guidance(store, repair_traje
     assert selection.points == ["Which package is missing?"]
     guidance = DirectUse().adapt(selection, query, Context())
     text = guidance.render()
-    assert "1. Which package is missing?" in text and "On decision point" not in text
+    assert "- Which package is missing?" in text and "Bears on" not in text
 
 
 def test_a_judge_without_points_asks_for_none(store, repair_trajectory):
@@ -878,9 +797,9 @@ def test_rendered_guidance_frames_points_as_non_exhaustive_and_natural(store, re
     pool = Retriever(store, EMBEDDER).retrieve(query)
     guidance = DirectUse().adapt(Selector(store).select(pool, Context(), query), query, Context())
     text = guidance.render()
-    assert text.startswith("Decision points of this request.")
+    assert text.startswith("Questions this request turns on, for checking coverage only")
     assert "not an exhaustive outline" in text
-    assert "Organize the answer naturally" in text
+    assert "organized naturally" in text
     assert "single-paper findings" in text
 
 
@@ -1309,6 +1228,38 @@ def test_inspect_reports_each_step_in_order(repair_trajectory):
     ]
     assert seen[0][1].points == ["which package provides yaml"] == inspection.query.points
     assert seen[5][1] == "again" and seen[-1][1] is inspection.guidance
+
+
+@pytest.mark.parametrize("budget", [1, 2])
+def test_revision_merges_interleaved_feedback_and_rechecks_budget(store, budget):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    entered, release = Event(), Event()
+
+    def reply(prompt):
+        if "Feedback: slow" in prompt:
+            entered.set()
+            assert release.wait(10)
+        return '{"items": []}'
+
+    admit(store, lesson("Check the lock file.", "ModuleNotFoundError after a merge"))
+    lib = ExperienceLibrary(store, llm=ScriptedLLM(reply), adapter=DirectUse())
+    task = "Fix the ModuleNotFoundError after the merge"
+    g = lib.episode(task, mode="frozen").consult()
+    with ThreadPoolExecutor(1) as pool:
+        future = pool.submit(lib.revise, g, "slow", task, max_revisions=budget)
+        try:
+            assert entered.wait(10)
+            lib.record_outcome(g.usage_id, outcome="success", applied=g.unit_ids())
+            lib.revise(g, "fast", task, max_revisions=budget)
+        finally:
+            release.set()
+        assert future.result().is_empty() == (budget == 1)
+    event = store.get_usage(g.usage_id)
+    assert event.outcome == "success" and event.applied == g.unit_ids()
+    assert [r.feedback for r in event.revisions] == ["fast", "slow"][:budget]
+    assert event.cost.llm_calls == 2
 
 
 def test_an_episode_marks_repeats_and_revises_within_a_budget(store):

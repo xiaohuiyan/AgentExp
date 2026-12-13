@@ -826,11 +826,22 @@ def create_app(
 
     @app.post("/api/compare")
     def compare(body: CompareIn) -> JSONResponse:
+        # Search and generation run outside the lock. Library IDs can be reused after
+        # switching settings, so check the actual owners before consulting and committing.
+        def current_session() -> Session | None:
+            if rt.manager is not manager or rt.library is not owner:
+                raise HTTPException(409, "the active library changed during comparison")
+            if not body.session_id:
+                return None
+            session = owner.store.get_session(body.session_id)
+            if session is None:
+                raise HTTPException(404, f"no session {body.session_id}")
+            return session
+
         with lock:
-            if body.session_id:
-                sess = rt.library.store.get_session(body.session_id)
-                if sess is None:
-                    raise HTTPException(404, f"no session {body.session_id}")
+            manager, owner = rt.manager, rt.library
+            sess = current_session()
+            if sess is not None:
                 project = sess.project
                 sess_libs = list(sess.libraries)
             else:
@@ -872,7 +883,8 @@ def create_app(
         rendered_sources = render_sources(lookup.results) or None
         context = Context(project=project)
         with lock:
-            fed = rt.manager.consult_inspected(
+            current_session()
+            fed = manager.consult_inspected(
                 selected_ids, body.task, context=context, points=points
             )
             inspection = fed.inspection
@@ -974,10 +986,10 @@ def create_app(
         }
         answers = {"left": _answer(left), "right": _answer(right)}
         with lock:
-            sess = rt.library.store.get_session(body.session_id) if body.session_id else None
-            if sess is None:  # a new session, or one deleted while the models answered
+            sess = current_session()
+            if sess is None:
                 sess = Session(
-                    id=body.session_id or new_id("sess"),
+                    id=new_id("sess"),
                     project=project,
                     libraries=selected_ids,
                     title=body.task.strip().splitlines()[0][:SESSION_TITLE_CHARS],
@@ -1046,6 +1058,8 @@ def create_app(
     def judge(body: JudgeIn) -> JSONResponse:
         with lock:
             _, s = turn_of(body.compare_id, body.session_id)
+            if s["learned"]:
+                raise HTTPException(409, "already learned from this comparison")
             if body.side not in s["answers"]:
                 raise HTTPException(422, f"this comparison has no {body.side} answer")
             answer = _answer_of(s["answers"][body.side])
@@ -1061,6 +1075,8 @@ def create_app(
             raise HTTPException(422, "give success or ask for an automatic verdict")
         with lock:
             sess, s = turn_of(body.compare_id, body.session_id)  # read again: it may have moved
+            if s["learned"]:  # learning may have finished while the model judged
+                raise HTTPException(409, "already learned from this comparison")
             record_judgement(s, body.side, success, reason, source)
             payload = {"side": body.side, **s["judgements"][body.side], "cost": cost.model_dump()}
             save_session(sess)
@@ -1964,7 +1980,7 @@ def create_app(
             else:
                 selected_ids = [rt.manager.default_id]
             selected_configs = [library_of(lid)[2] for lid in selected_ids]
-            agent = rt.agent  # the job keeps the model it started with if settings change
+            agent, manager = rt.agent, rt.manager
         references: dict[str, str] = {}
         tasks = []
         for i, t in enumerate(body.tasks):
@@ -1986,7 +2002,9 @@ def create_app(
             fork_manager: LibraryManager | None = None
             try:
                 with lock:
-                    forked = {lid: rt.manager.get(lid).fork() for lid in selected_ids}
+                    if rt.manager is not manager:
+                        raise ValueError("settings changed before evaluation started")
+                    forked = {lid: manager.get(lid).fork() for lid in selected_ids}
                 fork_manager = LibraryManager(
                     selected_configs, default_id=selected_ids[0], opened=forked
                 )
@@ -2017,6 +2035,11 @@ def create_app(
                 report = compare_access(
                     run, fork_manager.get(selected_ids[0]), tasks, repeats=body.repeats
                 )
+                # compare_access accounts for the primary library only.
+                for lid in selected_ids[1:]:
+                    for kind, cost in forked[lid].costs().items():
+                        if kind != "consultation":
+                            report.preparation += cost
                 result = {
                     **_report(report, {t.id: t.task for t in tasks}),
                     "libraries": [{"id": c.id, "name": c.name} for c in selected_configs],
@@ -2834,7 +2857,6 @@ def _trace(
             "points": list(guidance.points),
             "decision": guidance.decision,
             "reason": guidance.reason,
-            "strategy": guidance.strategy.model_dump(mode="json") if guidance.strategy else None,
             "items": [
                 {
                     "unit_id": i.unit_id,
@@ -2847,8 +2869,7 @@ def _trace(
                 }
                 for i in guidance.items
             ],
-            "chars": sum(len(i.text) for i in guidance.items)
-            + (len(guidance.strategy.render()) if guidance.strategy else 0),
+            "chars": sum(len(i.text) for i in guidance.items),
         },
         "prompt": {"chars": len(guidance.render())},
         "cost": consult_cost.model_dump() if consult_cost else None,
@@ -2865,7 +2886,6 @@ def _guidance(g: SituatedGuidance) -> dict[str, Any]:
         "decision": g.decision,
         "adapter": g.adapter,
         "reason": g.reason,
-        "strategy": g.strategy.model_dump(mode="json") if g.strategy else None,
         "rendered": g.render(),
         "items": [i.model_dump(mode="json") for i in g.items],
     }
