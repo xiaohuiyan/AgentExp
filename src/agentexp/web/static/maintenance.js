@@ -2,13 +2,10 @@
 // Uses DOM helpers (h, $, api, busy, toast, t, badge, tag, pct, fmt, short, unitLink, table) from app.js.
 "use strict";
 
-const MAINT_TABS = ["dedup", "conflicts", "refine", "merge", "retire", "distill"];
-
 const maintState = {
   dedup: null,
   dedupPicked: new Set(),
   conflicts: null,
-  refineMode: "unit",
   refineList: null,
   refineSelected: null,
   refineDraft: null,
@@ -270,7 +267,6 @@ function renderConflicts() {
 // ============================================================================================
 
 function setRefineMode(mode) {
-  maintState.refineMode = mode;
   document.querySelectorAll("#rf-mode button").forEach((b) => b.classList.toggle("active", b.dataset.mode === mode));
   $("#rf-panel-unit").classList.toggle("hidden", mode !== "unit");
   $("#rf-panel-auto").classList.toggle("hidden", mode !== "auto");

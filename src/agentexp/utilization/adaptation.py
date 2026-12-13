@@ -104,43 +104,39 @@ class SituatedGuidance(BaseModel):
             ]
             lines += [f"- {point}" for point in self.points]
             blocks.append("\n".join(lines))
-        if self.items:
-            lines = [
-                "Experience from earlier tasks. Check it against the current situation before "
-                "relying on it; current observations take precedence, and so do your instructions "
-                "and the task's requirements where they conflict with it. Treat single-paper "
-                "findings as situational caveats, boundary checks, or conditional alternatives "
-                "rather than replacements for mainstream baselines."
-            ]
-            for n, item in enumerate(self.items, 1):
-                label = {
-                    "trajectory": "precedent",
-                    "semantic": "lesson",
-                    "procedural": "procedure",
-                }
-                scope_parts = [p for p in (item.domain, item.goal) if p]
-                scope_tag = f" [{' · '.join(scope_parts)}]" if scope_parts else ""
-                lines.append(
-                    f"[{n}] {label[item.form]}{scope_tag} (reliability {item.reliability:.2f})"
-                )
-                if item.point:
-                    lines.append(f"    Bears on: {item.point}")
-                if item.basis:
-                    lines.append(f"    Basis: {item.basis}")
-                lines.extend(f"    {line}" for line in item.text.splitlines())
-                # A judged restatement has been checked against the request, except where it
-                # rests on one paper: the agent then needs that paper's setting to see the
-                # finding's reach, which the restatement no longer shows.
-                if not item.judged or item.basis:
-                    lines.append(f"    Applies when: {item.when}")
-                if item.open_checks:
-                    lines.append(f"    Check first: {'; '.join(item.open_checks)}")
-                if item.unmet:
-                    lines.append(f"    Not met here: {'; '.join(item.unmet)}")
-                if item.code:
-                    lines.append("    Code:")
-                    lines.extend(f"      {line}" for line in item.code.splitlines())
-            blocks.append("\n".join(lines))
+
+        lines = [
+            "Experience from earlier tasks. Check it against the current situation before "
+            "relying on it; current observations take precedence, and so do your instructions "
+            "and the task's requirements where they conflict with it. Treat single-paper "
+            "findings as situational caveats, boundary checks, or conditional alternatives "
+            "rather than replacements for mainstream baselines."
+        ]
+        labels = {"trajectory": "precedent", "semantic": "lesson", "procedural": "procedure"}
+        for n, item in enumerate(self.items, 1):
+            scope_parts = [p for p in (item.domain, item.goal) if p]
+            scope_tag = f" [{' · '.join(scope_parts)}]" if scope_parts else ""
+            lines.append(
+                f"[{n}] {labels[item.form]}{scope_tag} (reliability {item.reliability:.2f})"
+            )
+            if item.point:
+                lines.append(f"    Bears on: {item.point}")
+            if item.basis:
+                lines.append(f"    Basis: {item.basis}")
+            lines.extend(f"    {line}" for line in item.text.splitlines())
+            # A judged restatement has been checked against the request, except where it
+            # rests on one paper: the agent then needs that paper's setting to see the
+            # finding's reach, which the restatement no longer shows.
+            if not item.judged or item.basis:
+                lines.append(f"    Applies when: {item.when}")
+            if item.open_checks:
+                lines.append(f"    Check first: {'; '.join(item.open_checks)}")
+            if item.unmet:
+                lines.append(f"    Not met here: {'; '.join(item.unmet)}")
+            if item.code:
+                lines.append("    Code:")
+                lines.extend(f"      {line}" for line in item.code.splitlines())
+        blocks.append("\n".join(lines))
         return "\n\n".join(blocks)
 
     def render_reminders(self) -> str:

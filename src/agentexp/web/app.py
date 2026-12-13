@@ -86,7 +86,7 @@ from agentexp.utilization.retrieval import scope_of
 from agentexp.utilization.selection import Selector
 from agentexp.web import seed
 from agentexp.web.agent import Answer, Contrast, Lookup
-from agentexp.web.maintenance import register_maintenance_routes
+from agentexp.web.maintenance import in_project, register_maintenance_routes
 from agentexp.web.settings import (
     EMBEDDER_KEYS,
     LLM_DEFAULTS,
@@ -2071,9 +2071,6 @@ def create_app(
                 raise HTTPException(404, f"no evaluation {job_id}")
             return respond(dict(job))
 
-    def reviews_of(units: list[ExperienceUnit]) -> dict[str, Review]:
-        return current_reviews(rt.library.store, units)
-
     @app.get("/api/quality")
     def quality(project: str | None = None, library_id: str | None = None) -> JSONResponse:
         """What is known about experience quality without running anything, over every
@@ -2083,7 +2080,7 @@ def create_app(
         each with what is wrong with it."""
         with lock:
             lid, lib, cfg = library_of(library_id)
-            units = _in_project(lib.units(status=REVIEWABLE), project)
+            units = in_project(lib.units(status=REVIEWABLE), project)
             reviews = current_reviews(lib.store, units)
             findings = diagnose(
                 lib.store,
@@ -2497,14 +2494,6 @@ def _project_scope(project: str | None) -> list[str | None] | None:
     if not project:
         return None
     return [None] if project == "general" else [project]
-
-
-def _in_project(units: list[ExperienceUnit], project: str | None) -> list[ExperienceUnit]:
-    """All units without ``project``; ``general`` for those of no project; else one's."""
-    if not project:
-        return units
-    wanted = None if project == "general" else project
-    return [u for u in units if u.project == wanted]
 
 
 def _session_header(sess: Session) -> dict[str, Any]:

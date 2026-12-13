@@ -1,4 +1,4 @@
-"""Tokenization shared by lexical (BM25) search, similarity checks, and the overlap heuristics.
+"""Text helpers for rendering, lexical search, similarity checks and overlap heuristics.
 
 Latin-script text is split on word characters. CJK runs are segmented into words with ``jieba``
 when it is installed; otherwise each run is split into overlapping character bigrams, which
@@ -209,7 +209,7 @@ def lexical_similarity(a: str, b: str) -> float:
     """Order-sensitive content-word similarity in ``[0, 1]`` for BM25/offline deduplication and
     applicability condition matching. Returns ``0.0`` when only one side carries negation."""
     if a.strip() == b.strip():
-        return 1.0 if a.strip() else 1.0
+        return 1.0
     if bool(_negations(a)) != bool(_negations(b)):
         return 0.0
     words_a, words_b = content_words(a), content_words(b)
@@ -218,3 +218,13 @@ def lexical_similarity(a: str, b: str) -> float:
     if not words_a or not words_b:
         return 0.0
     return SequenceMatcher(None, words_a, words_b, autojunk=False).ratio()
+
+
+def clip(text: str, n: int = 160) -> str:
+    """Shorten a display excerpt to n characters, including the ellipsis."""
+    return text if len(text) <= n else text[: n - 3] + "..."
+
+
+def normalized_text(text: str) -> str:
+    """Ignore case and whitespace differences when matching conditions or symptoms."""
+    return " ".join(text.lower().split())

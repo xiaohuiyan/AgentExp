@@ -28,6 +28,14 @@ Runner = Callable[[str, SituatedGuidance | None], Trajectory]
 """Runs the agent on a task with the given guidance (or none) and returns its trajectory."""
 
 
+def from_doc_or_skill(unit: ExperienceUnit) -> bool:
+    return (unit.source or "").startswith(("doc:", "skill:"))
+
+
+def unobserved_doc(unit: ExperienceUnit) -> bool:
+    return from_doc_or_skill(unit) and "not yet observed" in unit.reliability.notes
+
+
 def support_problems(store: GraphStore, unit: ExperienceUnit) -> list[str]:
     """Formation checks against the trajectories in the store. Legacy stored units, pack
     imports, and hand-constructed units without ``formed_by`` are allowed an empty ``goal``."""

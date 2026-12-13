@@ -16,6 +16,8 @@ from typing import Annotated, Any, Literal
 
 from pydantic import AliasChoices, BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from agentexp.text import clip
+
 Form = Literal["trajectory", "semantic", "procedural"]
 ExperienceType = Literal["success", "failure", "comparative", "corrective"]
 Granularity = Literal["task", "subtask", "step"]
@@ -193,19 +195,19 @@ class Trajectory(_Record):
         for i in range(max(start, 0), min(end, len(self.steps) - 1) + 1):
             step = self.steps[i]
             if step.thought:
-                lines.append(f"[{i}] thought: {_clip(step.thought, max_chars)}")
-            lines.append(f"[{i}] action: {_clip(step.action, max_chars)}")
-            lines.append(f"[{i}] observation: {_clip(step.observation, max_chars)}")
+                lines.append(f"[{i}] thought: {clip(step.thought, max_chars)}")
+            lines.append(f"[{i}] action: {clip(step.action, max_chars)}")
+            lines.append(f"[{i}] observation: {clip(step.observation, max_chars)}")
             if step.error:
-                lines.append(f"[{i}] error: {_clip(step.error, max_chars)}")
+                lines.append(f"[{i}] error: {clip(step.error, max_chars)}")
             lines.extend(
-                f"[{i}] feedback ({f.source}): {_clip(f.text, max_chars)}"
+                f"[{i}] feedback ({f.source}): {clip(f.text, max_chars)}"
                 for f in self.feedback
                 if f.text and f.step_span and f.step_span[1] == i
             )
         if span is None:
             if self.output:
-                lines.append(f"Output: {_clip(self.output, max_chars)}")
+                lines.append(f"Output: {clip(self.output, max_chars)}")
             lines.append(f"Outcome: {self.outcome}")
             lines.extend(
                 f"Feedback ({f.source}): {f.text}"
@@ -213,10 +215,6 @@ class Trajectory(_Record):
                 if f.text and f.step_span is None
             )
         return "\n".join(lines)
-
-
-def _clip(text: str, n: int) -> str:
-    return text if len(text) <= n else text[: n - 3] + "..."
 
 
 # --- experience units -----------------------------------------------------------------------

@@ -258,7 +258,8 @@ Return JSON with:
 # --- Helpers --------------------------------------------------------------------------
 
 
-def _in_project(units: list[ExperienceUnit], project: str | None) -> list[ExperienceUnit]:
+def in_project(units: list[ExperienceUnit], project: str | None) -> list[ExperienceUnit]:
+    """Filter by project, using general for unassigned units and no filter for all."""
     if not project:
         return units
     wanted = None if project == "general" else project
@@ -463,7 +464,7 @@ def register_maintenance_routes(
             statuses = ["candidate", "deferred"] if body.include_deferred else ["candidate"]
             with lock:
                 lib = _lib(body.library_id)
-                targets = _in_project(lib.units(status=statuses), body.project)
+                targets = in_project(lib.units(status=statuses), body.project)
                 if body.limit is not None:
                     targets = targets[: body.limit]
                 target_ids = [u.id for u in targets]
@@ -496,7 +497,7 @@ def register_maintenance_routes(
 
             with lock:
                 remaining = len(
-                    _in_project(_lib(body.library_id).units(status=statuses), body.project)
+                    in_project(_lib(body.library_id).units(status=statuses), body.project)
                 )
             return respond(
                 {
@@ -517,9 +518,9 @@ def register_maintenance_routes(
         with lock:
             lib = _lib(body.library_id)
             m = lib.maintainer
-            admitted = _in_project(lib.units(status="admitted"), body.project)
+            admitted = in_project(lib.units(status="admitted"), body.project)
             candidates = (
-                _in_project(lib.units(status=["candidate", "deferred"]), body.project)
+                in_project(lib.units(status=["candidate", "deferred"]), body.project)
                 if body.include_candidates
                 else []
             )
@@ -651,7 +652,7 @@ def register_maintenance_routes(
                 raise HTTPException(422, "LLM conflict detection needs a configured model")
             groups = candidate_groups(lib.store)
             if body.project:
-                allowed = {u.id for u in _in_project(lib.units(status="admitted"), body.project)}
+                allowed = {u.id for u in in_project(lib.units(status="admitted"), body.project)}
                 groups = [g for g in groups if any(uid in allowed for uid in g.unit_ids)]
             total_candidates = len(groups)
             if body.use_llm and len(groups) > body.max_groups:
@@ -776,7 +777,7 @@ def register_maintenance_routes(
     def refine_candidates(project: str | None = None, library_id: str | None = None):
         with lock:
             lib = _lib(library_id)
-            admitted = _in_project(lib.units(status="admitted"), project)
+            admitted = in_project(lib.units(status="admitted"), project)
             reviews = current_reviews(lib.store, admitted)
             findings = diagnose(
                 lib.store, lib.embedder, retriever_options=lib.retriever_options
@@ -1350,7 +1351,7 @@ def register_maintenance_routes(
             temp_m._retirement(plan)
 
             allowed_ids = (
-                {u.id for u in _in_project(lib.units(status="admitted"), body.project)}
+                {u.id for u in in_project(lib.units(status="admitted"), body.project)}
                 if body.project
                 else None
             )
@@ -1374,9 +1375,9 @@ def register_maintenance_routes(
                 else:
                     held.append(item)
 
-            active = _in_project(lib.units(status="admitted"), body.project)
+            active = in_project(lib.units(status="admitted"), body.project)
             active.sort(key=lambda u: (u.reliability.mean, -u.reliability.observations))
-            archived = _in_project(lib.units(status=["retired", "rejected"]), body.project)
+            archived = in_project(lib.units(status=["retired", "rejected"]), body.project)
             archived.sort(key=lambda u: u.updated_at, reverse=True)
 
             return respond(
@@ -1450,7 +1451,7 @@ def register_maintenance_routes(
             m = lib.maintainer
             found = regions.find_regions(m, set(), m._near_duplicates)
             allowed = (
-                {u.id for u in _in_project(lib.units(status="admitted"), project)}
+                {u.id for u in in_project(lib.units(status="admitted"), project)}
                 if project
                 else None
             )
@@ -1493,7 +1494,7 @@ def register_maintenance_routes(
                     )
             history.sort(key=lambda r: r.get("at") or "", reverse=True)
 
-            admitted = _in_project(lib.units(status="admitted"), project)
+            admitted = in_project(lib.units(status="admitted"), project)
             admitted.sort(key=lambda u: (u.task_family or "", u.id))
             return respond(
                 {

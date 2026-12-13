@@ -22,6 +22,7 @@ from typing import Any
 import yaml
 from pydantic import BaseModel, Field, field_validator, model_validator
 
+from agentexp._dotenv import ASSIGNMENT, load_env
 from agentexp.integrations.mcp_server import ExperienceTools
 from agentexp.library import ExperienceLibrary
 from agentexp.llm.base import LEXICAL, LLM, embedder_name
@@ -454,23 +455,12 @@ def apply_keys(keys: dict[str, str]) -> None:
 
 # --- the .env file ------------------------------------------------------------------------
 
-_ASSIGNMENT = re.compile(r"^\s*(?:export\s+)?([A-Za-z_]\w*)\s*=(.*)$")
 _BARE = re.compile(r"[\w.:/+=@-]+")
 
 
 def env_path(config: str | Path | None = None) -> Path:
     """The ``.env`` file beside the settings file."""
     return config_path(config).parent / ENV_FILE
-
-
-def _unquoted(text: str) -> str:
-    text = text.strip()
-    if text[:1] == "'":
-        return text[1:].partition("'")[0]
-    if text[:1] == '"':
-        quoted = re.match(r'"((?:\\.|[^"\\])*)"', text)
-        return re.sub(r"\\(.)", r"\1", quoted.group(1)) if quoted else text[1:]
-    return re.split(r"\s+#", text)[0].strip()
 
 
 def _quoted(value: str) -> str:
@@ -486,20 +476,9 @@ def load_keys(path: str | Path) -> list[str]:
     """Set the API keys the ``.env`` file at ``path`` holds and the environment lacks; a
     variable already set wins. Only API key variables are read. Returns the names set. A
     missing or unreadable file sets nothing."""
-    try:
-        lines = Path(path).read_text(encoding="utf-8-sig").splitlines()
-    except (OSError, UnicodeDecodeError):
-        return []
     names = set(key_status())
     names.update(other for others in _ALTERNATIVE_KEYS.values() for other in others)
-    found = {}
-    for line in lines:
-        match = _ASSIGNMENT.match(line)
-        if match and match.group(1) in names:
-            found[match.group(1)] = _unquoted(match.group(2))  # the last assignment holds
-    loaded = [name for name, value in found.items() if value and not os.environ.get(name)]
-    os.environ.update({name: found[name] for name in loaded})
-    return loaded
+    return load_env(path, names=names)
 
 
 def save_keys(keys: dict[str, str], path: str | Path) -> Path | None:
@@ -518,7 +497,7 @@ def save_keys(keys: dict[str, str], path: str | Path) -> Path | None:
     newline = "\r\n" if "\r\n" in text else "\n"
     lines, written = [], set()
     for line in text.splitlines():
-        match = _ASSIGNMENT.match(line)
+        match = ASSIGNMENT.match(line)
         name = match.group(1) if match else None
         if name in entered:
             prefix = "export " if line.lstrip().startswith("export ") else ""

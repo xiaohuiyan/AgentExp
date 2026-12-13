@@ -1667,8 +1667,7 @@ function renderExperience() {
   dash.replaceChildren(statusCard, splitRow, chartsRow, dimsRow);
 }
 
-// --- quality assessment: the library's health at a glance, the units with issues and what is
-// wrong with each, and (folded away) the audit against declared references (survey §7.2) -------
+// --- quality assessment: library health, reviews and issues --------------------------------
 
 async function loadQuality() {
   const libSel = $("#q-library");
@@ -3216,6 +3215,7 @@ function renderEval() {
   const stat = (label, value, bar) => h("div", { class: "stat" }, h("div", { class: "label" }, label),
     h("div", { class: "value" }, value), bar !== undefined ? h("div", { class: "bar" }, h("span", { style: `width:${Math.round(bar * 100)}%` })) : "");
   const tr = d.transitions;
+  const conditionLabel = (condition) => condition === "with" ? t("eval.withExperience") : t("eval.withoutExperience");
   const group = (key, label) => h("div", { class: "stat" }, h("div", { class: "label" }, `${label} (${tr[key].length})`),
     h("ul", {}, tr[key].map((x) => h("li", {}, short(x, 90)))));
   $("#ev-result").replaceChildren(
@@ -3229,11 +3229,11 @@ function renderEval() {
     h("div", { class: "card" }, h("h3", {}, t("eval.cost")),
       table(["", t("eval.llmCalls"), t("meta.tokens"), t("meta.seconds")], [
         ["with", d.cost_with], ["without", d.cost_without],
-      ].map(([name, c]) => h("tr", {}, h("td", {}, name === "with" ? t("compare.with") : t("compare.without")),
+      ].map(([name, c]) => h("tr", {}, h("td", {}, conditionLabel(name)),
         h("td", { class: "num" }, c.llm_calls), h("td", { class: "num" }, tokens(c)), h("td", { class: "num" }, fmt(c.seconds, 1)))))),
     h("div", { class: "card" }, h("h3", {}, t("eval.runs")),
       table([t("col.task"), "", t("col.success")], d.runs.map((r) => h("tr", {},
-        h("td", {}, short(r.task, 120)), h("td", {}, r.condition === "with" ? t("compare.with") : t("compare.without")),
+        h("td", {}, short(r.task, 120)), h("td", {}, conditionLabel(r.condition)),
         h("td", {}, tag("outcome", r.success ? "success" : "failure")))))),
   );
 }

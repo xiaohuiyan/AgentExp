@@ -19,6 +19,7 @@ from agentexp.model import (
     StepSpan,
     Trajectory,
 )
+from agentexp.text import clip
 
 
 @dataclass
@@ -219,10 +220,6 @@ _NUMBER = re.compile(r"\b\d+\b")
 def normalize_error(error: str) -> str:
     """Keep the error's kind and wording, drop the specifics that vary between occurrences."""
     return _NUMBER.sub("<n>", _QUOTED.sub("'<value>'", error)).strip()
-
-
-def clip(text: str, n: int = 160) -> str:
-    return text if len(text) <= n else text[: n - 3] + "..."
 
 
 _CODE_FENCE = re.compile(r"```.*?```", re.DOTALL)
