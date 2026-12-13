@@ -200,7 +200,7 @@ class ClaudeHookHandler:
         if event_name == "UserPromptSubmit":
             return self._on_prompt(session_id, cwd_str, payload)
         if event_name == "PreToolUse":
-            return self._on_pre_tool(session_id, cwd_str, payload)
+            return self._on_pre_tool(session_id, payload)
         if event_name in ("PostToolUse", "PostToolUseFailure"):
             return self._on_post_tool(session_id, cwd_str, event_name, payload)
         if event_name == "Stop":
@@ -265,9 +265,7 @@ class ClaudeHookHandler:
         self._save_state(session_id, state)
         return _hook_output("UserPromptSubmit", _render_hook_context(guidance))
 
-    def _on_pre_tool(
-        self, session_id: str, cwd: str | None, payload: Mapping[str, Any]
-    ) -> dict[str, Any]:
+    def _on_pre_tool(self, session_id: str, payload: Mapping[str, Any]) -> dict[str, Any]:
         state = self._load_state(session_id)
         if state is None:
             return {}

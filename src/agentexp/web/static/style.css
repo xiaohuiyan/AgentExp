@@ -139,8 +139,6 @@ input[type="file"] { padding: 6px; background: var(--subtle); }
 .actions { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
 .actions .primary { margin-left: auto; }
 .grid3 { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 0 12px; }
-.grid4 { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 0 12px; }
-.grid5 { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 0 12px; }
 details > summary { cursor: pointer; user-select: none; list-style: none; }
 details > summary::-webkit-details-marker { display: none; }
 
@@ -476,19 +474,19 @@ pre.block, .output pre {
 .review-criteria td.num.warn { color: var(--warn); }
 .review-criteria td.num.bad { color: var(--bad); }
 .folded { margin-top: 8px; }
-.folded > summary, .raw > summary, .xp-card details > summary {
+.folded > summary, .raw > summary {
   display: inline-flex; align-items: center; gap: 6px; font-size: 12.5px; color: var(--muted);
   padding: 3px 8px; margin-left: -8px; border-radius: var(--r-sm); transition: background .12s, color .12s;
 }
-.folded > summary:hover, .raw > summary:hover, .xp-card details > summary:hover {
+.folded > summary:hover, .raw > summary:hover {
   color: var(--text); background: var(--subtle);
 }
-.folded > summary::before, .raw > summary::before, .xp-card details > summary::before {
+.folded > summary::before, .raw > summary::before {
   content: ""; width: 6px; height: 6px; flex-shrink: 0;
   border-right: 1.6px solid currentColor; border-bottom: 1.6px solid currentColor;
   transform: rotate(-45deg); transition: transform .15s; margin-right: 1px;
 }
-.folded[open] > summary::before, .raw[open] > summary::before, .xp-card details[open] > summary::before {
+.folded[open] > summary::before, .raw[open] > summary::before {
   transform: rotate(45deg);
 }
 .folded-body { margin-top: 6px; }
@@ -691,19 +689,11 @@ pre.block, .output pre {
 .xp-bar-sub { font-size: 11.5px; }
 .xp-origin-block { margin-top: 14px; padding-top: 10px; border-top: 1px solid var(--line); }
 .xp-origin-block .label { font-size: 11.5px; color: var(--muted); margin-bottom: 4px; }
-.xp-group { margin-top: 26px; }
-.xp-group > h3 { font-size: 13px; font-weight: 600; margin: 0 0 10px; display: flex; align-items: center; gap: 8px; }
-.xp-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 330px), 1fr)); gap: 12px; }
 .xp-reviews { margin-bottom: 16px; }
 .xp-reviews-head { display: flex; align-items: baseline; flex-wrap: wrap; gap: 4px 10px; margin-bottom: 10px; }
 .xp-reviews-head h3 { margin: 0; }
 .xp-reviews-body { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.2fr) minmax(0, 1.6fr); gap: 24px; }
 .xp-reviews-col .label { font-size: 12px; color: var(--muted); margin-bottom: 4px; }
-.xp-reviews-score { font-size: 32px; font-weight: 650; letter-spacing: -.02em; font-variant-numeric: tabular-nums; }
-.xp-reviews-score small { font-size: 14px; color: var(--muted); font-weight: 500; margin-left: 2px; }
-.xp-reviews-score.lv-good { color: var(--good); }
-.xp-reviews-score.lv-warn { color: var(--warn); }
-.xp-reviews-score.lv-bad { color: var(--bad); }
 .xp-reviews .bands { display: flex; height: 8px; border-radius: 99px; overflow: hidden; background: var(--subtle); margin-bottom: 4px; }
 .xp-reviews .bands .lv-good, .xp-reviews .bar.lv-good span { background: var(--good); }
 .xp-reviews .bands .lv-warn, .xp-reviews .bar.lv-warn span { background: var(--warn); }
@@ -715,37 +705,14 @@ pre.block, .output pre {
 .xp-reviews .crit-row .num.lv-good { color: var(--good); }
 .xp-reviews .crit-row .num.lv-warn { color: var(--warn); }
 .xp-reviews .crit-row .num.lv-bad { color: var(--bad); }
-.xp-reviews .low-item {
-  display: block; width: 100%; text-align: left; border: 0; background: transparent;
-  padding: 6px 8px; border-radius: var(--r); cursor: pointer; font-size: 13px; font-weight: 400;
-}
-.xp-reviews .low-item:hover { background: var(--subtle); }
 #q-review-progress { flex-basis: 100%; margin-top: 4px; }
 #lib-count { font-size: 12.5px; white-space: nowrap; }
 .drawer-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin: 10px 0 4px; }
-.xp-card {
-  border: 1px solid var(--line); border-radius: var(--r-lg); background: var(--surface); padding: 14px 16px;
-  display: flex; flex-direction: column; gap: 10px; box-shadow: var(--shadow-sm); transition: border-color .12s, box-shadow .12s;
-}
-.xp-card:hover { border-color: var(--line-strong); box-shadow: var(--shadow); }
-.xp-card .head { display: flex; align-items: center; flex-wrap: wrap; gap: 2px; }
-.xp-card .head .link { margin-left: auto; }
-.xp-card .title { font-weight: 600; }
 .unit-title { font-weight: 600; }
 .unit-goal { color: var(--accent); }
-.xp-card .body { white-space: pre-wrap; }
-.xp-card ol { margin: 4px 0 0; padding-left: 20px; }
-.xp-card .label { font-size: 11px; font-weight: 600; color: var(--faint); text-transform: uppercase; letter-spacing: .05em; margin-bottom: 2px; }
-.xp-card .sub { font-size: 12.5px; }
-.metrics { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; padding-top: 10px; border-top: 1px solid var(--line); }
-.metrics .v { font-weight: 600; font-variant-numeric: tabular-nums; }
-.xp-card details > summary { font-size: 12.5px; color: var(--muted); }
-.source { margin-top: 8px; padding: 8px 10px; background: var(--subtle); border-radius: var(--r-sm); font-size: 12.5px; }
-.acts { margin-top: 4px; color: var(--muted); font-family: var(--mono); font-size: 11.5px; }
-.acts .err { color: var(--bad); }
 .transitions { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; }
 
-/* --- quality assessment: health, units with issues, then (folded) the reference audit ---- */
+/* --- quality assessment: library health, reviews and issues ---------------------------- */
 
 .q-part { margin-top: 6px; margin-bottom: 12px; }
 .q-part + .q-part, .q-actions + .q-part, .card + .q-part { margin-top: 28px; }
@@ -854,7 +821,6 @@ pre.block, .output pre {
 @media (max-width: 1100px) {
   .stats, .transitions { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .xp-reviews-body, .q-dist-body, .xp-split, .xp-charts, .xp-dims { grid-template-columns: minmax(0, 1fr); }
-  .grid5 { grid-template-columns: repeat(3, minmax(0, 1fr)); }
 }
 @media (max-width: 900px) {
   :root { --gutter: 14px; }
@@ -872,7 +838,7 @@ pre.block, .output pre {
   .thread { padding: 18px 14px 8px; }
   .composer-wrap { padding: 6px var(--gutter) max(12px, env(safe-area-inset-bottom)); }
   .answers { grid-template-columns: 1fr; }
-  .grid3, .grid4, .grid5 { grid-template-columns: 1fr 1fr; }
+  .grid3 { grid-template-columns: 1fr 1fr; }
   .filters { flex-wrap: wrap; }
   .banner { width: calc(100% - 28px); }
   .msg.user .bubble { max-width: 92%; }

@@ -24,8 +24,10 @@ from agentexp.maintenance.checks import (
     Comparison,
     Runner,
     compare,
+    from_doc_or_skill,
     judge_support,
     support_problems,
+    unobserved_doc,
 )
 from agentexp.maintenance.policy import (
     CheckTask,
@@ -57,7 +59,7 @@ from agentexp.organization import index_unit, link_provenance, link_similar, lin
 from agentexp.organization.keys import index_keys_batch
 from agentexp.organization.linker import link_judged
 from agentexp.store.base import GraphStore, IndexKey
-from agentexp.text import lexical_similarity
+from agentexp.text import lexical_similarity, normalized_text
 from agentexp.utilization.adaptation import Adapter, DirectUse, SituatedGuidance
 from agentexp.utilization.context import Query
 from agentexp.utilization.retrieval import Candidate, Retriever
@@ -363,7 +365,7 @@ class Maintainer:
         ]
         # Units learned from a document rest on its passages alone, like formed ones.
         unsupported = _precedent_of(unit) == trajectory_id or (
-            not remaining and (unit.origin == "agent_formed" or _from_document(unit))
+            not remaining and (unit.origin == "agent_formed" or from_doc_or_skill(unit))
         )
         if unsupported:
             op = "retire" if unit.status == "admitted" else "reject"
@@ -472,7 +474,7 @@ class Maintainer:
             "authored skill: admitted on its stated conditions"
             if authored
             else "cited document passages exist; not yet observed in execution"
-            if _from_document(unit)
+            if from_doc_or_skill(unit)
             else "cited trajectory segments exist"
         )
         if self.llm is not None and self.policy.judge_support and unit.evidence:
@@ -481,7 +483,7 @@ class Maintainer:
                 return decide("defer", "none", why)
             if not supported:
                 return decide("reject", "support", f"evidence does not support it: {why}")
-            reason = f"{why} (not yet observed in execution)" if _from_document(unit) else why
+            reason = f"{why} (not yet observed in execution)" if from_doc_or_skill(unit) else why
         comparisons: tuple[tuple[CheckLevel, Sequence[Any], Callable[..., Comparison]], ...] = (
             ("paired", self.policy.paired_tasks, self._paired),
             ("collection", self.policy.collection_tasks, self._collection),
@@ -1150,14 +1152,14 @@ class _Symptoms:
             for u in self.store.list_units(status="admitted"):
                 for key in self.store.keys(u.id):
                     if key.kind == "symptom":
-                        by_symptom.setdefault(_normal(key.text), set()).add(u.id)
+                        by_symptom.setdefault(normalized_text(key.text), set()).add(u.id)
             self._by_symptom = by_symptom
         return self._by_symptom
 
     def sole_cover(self, unit_id: str) -> str | None:
         by_symptom = self._index()
         for key in self.store.keys(unit_id):
-            if key.kind == "symptom" and by_symptom.get(_normal(key.text)) == {unit_id}:
+            if key.kind == "symptom" and by_symptom.get(normalized_text(key.text)) == {unit_id}:
                 return key.text
         return None
 
@@ -1167,14 +1169,6 @@ class _Symptoms:
             units.discard(unit_id)
 
 
-def _normal(text: str) -> str:
-    return " ".join(text.lower().split())
-
-
-def _unobserved_doc(unit: ExperienceUnit) -> bool:
-    return _from_document(unit) and "not yet observed" in unit.reliability.notes
-
-
 def _absorb(target: ExperienceUnit, source: ExperienceUnit) -> ExperienceUnit:
     """Add the source's new evidence to the target; each newly cited execution trajectory counts
     once, while reading passages of unobserved document units do not inflate reliability."""
@@ -1182,9 +1176,9 @@ def _absorb(target: ExperienceUnit, source: ExperienceUnit) -> ExperienceUnit:
     new = [e for e in source.evidence if (e.trajectory_id, e.step_span, e.role) not in seen]
     known = {e.trajectory_id for e in target.evidence}
     fresh = {e.trajectory_id for e in new if e.role == "supports"} - known
-    alpha_gain = 0 if _unobserved_doc(source) else len(fresh)
+    alpha_gain = 0 if unobserved_doc(source) else len(fresh)
     notes = target.reliability.notes
-    if _unobserved_doc(target) and not _unobserved_doc(source) and (
+    if unobserved_doc(target) and not unobserved_doc(source) and (
         fresh or source.reliability.observations > 0
     ):
         notes = ""
@@ -1310,7 +1304,3 @@ def _unit_vector(values) -> np.ndarray:
     v = np.asarray(values, dtype=np.float64)
     norm = np.linalg.norm(v)
     return v / norm if norm else v
-
-
-def _from_document(unit: ExperienceUnit) -> bool:
-    return (unit.source or "").startswith(("doc:", "skill:"))

@@ -37,7 +37,12 @@ from agentexp.formation.checks import check_candidate
 from agentexp.formation.document import NOT_OBSERVED
 from agentexp.io.documents import is_reading
 from agentexp.llm.base import LLMError, complete_json
-from agentexp.maintenance.checks import compare, support_problems
+from agentexp.maintenance.checks import (
+    compare,
+    from_doc_or_skill,
+    support_problems,
+    unobserved_doc,
+)
 from agentexp.maintenance.policy import CheckTask, MaintenanceDecision, MaintenancePlan
 from agentexp.model import (
     CheckLevel,
@@ -55,6 +60,7 @@ from agentexp.model import (
 )
 from agentexp.organization import index_unit, link_provenance, link_similar, link_variants
 from agentexp.store.base import GraphStore
+from agentexp.text import normalized_text
 from agentexp.utilization.adaptation import SituatedGuidance
 from agentexp.utilization.context import Context
 
@@ -314,18 +320,15 @@ def _render(units: list[ExperienceUnit]) -> str:
     return "\n".join(lines)
 
 
-def _norm(text: str) -> str:
-    return " ".join(text.lower().split())
-
-
 def _check_mapping(originals: list[ExperienceUnit], out: _RegionOut) -> str | None:
     """The fate of every original condition is stated, and checked against the new units
     rather than taken from the model's account."""
-    fates = {(f.source, _norm(f.statement)): f for f in out.conditions}
+    fates = {(f.source, normalized_text(f.statement)): f for f in out.conditions}
     n = len(out.units)
     for u in originals:
         for c in u.conditions.items:
-            fate = fates.get((u.id, _norm(c.statement)))
+            statement = normalized_text(c.statement)
+            fate = fates.get((u.id, statement))
             if fate is None:
                 return f"no stated fate for condition {c.statement!r} of {u.id}"
             if fate.fate == "omitted":
@@ -338,10 +341,10 @@ def _check_mapping(originals: list[ExperienceUnit], out: _RegionOut) -> str | No
                 return f"condition {c.statement!r} changed without a note"
             if fate.fate == "preserved":
                 target = out.units[fate.into]
-                kept = {_norm(x.statement) for x in target.conditions} | {
+                kept = {normalized_text(x.statement) for x in target.conditions} | {
                     x.key for x in target.conditions if x.key
                 }
-                if _norm(c.statement) not in kept and (c.key is None or c.key not in kept):
+                if statement not in kept and (c.key is None or c.key not in kept):
                     return f"condition {c.statement!r} said to be preserved but absent"
         indexes = out.sources.get(u.id) or []
         if not indexes or any(not 0 <= i < n for i in indexes):
@@ -352,14 +355,6 @@ def _check_mapping(originals: list[ExperienceUnit], out: _RegionOut) -> str | No
 def _common_project(units: list[ExperienceUnit]) -> str | None:
     projects = {u.project for u in units}
     return projects.pop() if len(projects) == 1 else None
-
-
-def _from_doc_or_skill(unit: ExperienceUnit) -> bool:
-    return (unit.source or "").startswith(("doc:", "skill:"))
-
-
-def _unobserved_doc(unit: ExperienceUnit) -> bool:
-    return _from_doc_or_skill(unit) and "not yet observed" in unit.reliability.notes
 
 
 def consolidated_provenance(
@@ -373,7 +368,7 @@ def consolidated_provenance(
     unobserved_tids = {
         e.trajectory_id
         for u in sources
-        if _unobserved_doc(u)
+        if unobserved_doc(u)
         for e in u.evidence
         if e.role == "supports"
     }
@@ -393,7 +388,7 @@ def consolidated_provenance(
 
     distinct_sources = list(dict.fromkeys(u.source for u in sources if u.source))
     source: str | None = None
-    if distinct_sources and (not exec_tids or all(_from_doc_or_skill(u) for u in sources)):
+    if distinct_sources and (not exec_tids or all(from_doc_or_skill(u) for u in sources)):
         if len(distinct_sources) == 1:
             source = distinct_sources[0]
         elif all(s.startswith("doc:") for s in distinct_sources):
@@ -405,7 +400,7 @@ def consolidated_provenance(
 
     notes = (
         NOT_OBSERVED
-        if sources and all(_unobserved_doc(u) for u in sources) and not exec_tids
+        if sources and all(unobserved_doc(u) for u in sources) and not exec_tids
         else ""
     )
     domains = {u.domain for u in sources if u.domain}
