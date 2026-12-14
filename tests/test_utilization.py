@@ -470,6 +470,17 @@ def test_llm_adapter_keeps_the_stored_text_for_an_over_long_rewrite(store, repai
     assert "Do not add sources, tools, commands" in llm.calls[0].prompt
 
 
+def test_adapter_falls_back_if_rewriting_would_exceed_the_total_budget(store):
+    unit = admit(store, lesson("Check ModuleNotFoundError.", "import failure"))
+    pool = Retriever(store, EMBEDDER).retrieve(IMPORT_QUERY)
+    selection = Selector(store).select(pool, Context())
+    llm = ScriptedLLM([json.dumps({"items": [{"unit_id": unit.id, "text": "y" * 200}]})])
+    adapter = adapter_from_name("guidance_specialization", llm, max_total_chars=100)
+    guidance = adapter.adapt(selection, IMPORT_QUERY, Context())
+    assert "fallback" in guidance.adapter
+    assert guidance.items[0].text == selection.items[0].text
+
+
 def test_adapter_from_name_resolves_and_validates():
     llm = ScriptedLLM([])
     assert adapter_from_name("direct").name == "direct"
@@ -819,7 +830,31 @@ def _ref_of(prompt: str, marker: str) -> str:
     raise AssertionError(f"{marker!r} is not among the candidates")
 
 
-def test_a_judged_unit_is_dropped_with_what_it_requires_over_the_budget(store):
+def test_candidate_pool_and_supply_limits_are_independent(store):
+    for i in range(9):
+        admit(store, lesson(f"ModuleNotFoundError check {i}", f"import failure {i}"))
+    pool = Retriever(store, EMBEDDER).retrieve(IMPORT_QUERY)
+    llm = ScriptedLLM([_reply(*({"ref": f"E{i}", "guidance": f"Step {i}"} for i in range(1, 10)))])
+    selector = Selector(store, max_candidates=8, max_units=6, judge=Judge(llm, limit=6))
+    selection = selector.select(pool, Context(), IMPORT_QUERY)
+    prompt = llm.calls[0].prompt
+    assert "[E8]" in prompt and "[E9]" not in prompt and "Choose at most 6" in prompt
+    assert len(selection.items) == 6
+
+
+@pytest.mark.parametrize("judging", [True, False])
+def test_strict_character_budget_applies_to_first_item(store, judging):
+    admit(store, lesson("Check ModuleNotFoundError.", "import failure"))
+    pool = Retriever(store, EMBEDDER).retrieve(IMPORT_QUERY)
+    llm = ScriptedLLM([_reply({"ref": "E1", "guidance": "Check the import."})])
+    selector = Selector(store, max_chars=5, strict_budget=True, judge=Judge(llm) if judging else None)
+    selection = selector.select(pool, Context(), IMPORT_QUERY)
+    assert not selection.items
+    assert selection.excluded[0][1] == "over the delivery budget"
+
+
+@pytest.mark.parametrize("max_units,max_chars", [(8, 120), (2, 8000)])
+def test_a_judged_unit_is_dropped_with_what_it_requires_over_the_budget(store, max_units, max_chars):
     first = admit(store, lesson("Read the traceback on ModuleNotFoundError.", "import failure"))
     main = admit(store, lesson("Use the deploy script on ModuleNotFoundError.", "deploying"))
     helper = admit(
@@ -834,7 +869,10 @@ def test_a_judged_unit_is_dropped_with_what_it_requires_over_the_budget(store):
             {"ref": _ref_of(prompt, "deploy script on"), "guidance": "Use the deploy script."},
         )
 
-    selector = Selector(store, max_units=8, max_chars=120, judge=Judge(ScriptedLLM(answer)))
+    selector = Selector(
+        store, max_candidates=8, max_units=max_units, max_chars=max_chars,
+        judge=Judge(ScriptedLLM(answer)),
+    )
     selection = selector.select(pool, Context(), IMPORT_QUERY)
     # The helper does not fit next to the first unit, and the unit that requires it does not
     # enter without it.

@@ -533,14 +533,6 @@
             <div class="setting-control"><label class="switch"><input type="checkbox" id="st-judge"><span></span></label></div>
           </div>
           <div class="setting-row">
-            <div class="setting-label"><span data-i18n="settings.judgeSelection"></span><small data-i18n="settings.judgeSelectionHint"></small></div>
-            <div class="setting-control"><label class="switch"><input type="checkbox" id="st-judge-selection"><span></span></label></div>
-          </div>
-          <div class="setting-row">
-            <div class="setting-label"><span data-i18n="settings.adapter"></span><small data-i18n="settings.adapterHint"></small></div>
-            <div class="setting-control"><select id="st-adapter"></select></div>
-          </div>
-          <div class="setting-row">
             <div class="setting-label"><span data-i18n="lib.manageTitle"></span><small data-i18n="lib.manageHint"></small></div>
             <div class="setting-control">
               <div id="st-libraries-list" class="lib-manage-list"></div>
@@ -552,6 +544,31 @@
               </div>
               <div class="setting-note" id="st-lib-note"></div>
             </div>
+          </div>
+        </div>
+
+        <div class="card setting-group">
+          <div class="group-head"><h3 data-i18n="settings.selection"></h3><p data-i18n="settings.selectionHint"></p></div>
+          <div id="st-selection-restart" class="warn hidden" data-i18n="settings.selectionRestart"></div>
+          <div class="setting-row">
+            <div class="setting-label"><span data-i18n="settings.judgeSelection"></span><small data-i18n="settings.judgeSelectionHint"></small></div>
+            <div class="setting-control"><label class="switch"><input type="checkbox" id="st-judge-selection"><span></span></label></div>
+          </div>
+          <div class="setting-row">
+            <label class="setting-label" for="st-selection-candidates"><span data-i18n="settings.selectionCandidates"></span><small data-i18n="settings.selectionCandidatesHint"></small></label>
+            <div class="setting-control"><input id="st-selection-candidates" type="number" min="1" max="100" step="1" required></div>
+          </div>
+          <div class="setting-row">
+            <label class="setting-label" for="st-selection-units"><span data-i18n="settings.selectionUnits"></span><small data-i18n="settings.selectionUnitsHint"></small></label>
+            <div class="setting-control"><input id="st-selection-units" type="number" min="1" max="100" step="1" required></div>
+          </div>
+          <div class="setting-row">
+            <label class="setting-label" for="st-selection-chars"><span data-i18n="settings.selectionChars"></span><small data-i18n="settings.selectionCharsHint"></small></label>
+            <div class="setting-control"><input id="st-selection-chars" type="number" min="1" max="100000" step="1" required></div>
+          </div>
+          <div class="setting-row">
+            <div class="setting-label"><span data-i18n="settings.adapter"></span><small data-i18n="settings.adapterHint"></small></div>
+            <div class="setting-control"><select id="st-adapter"></select></div>
           </div>
         </div>
 

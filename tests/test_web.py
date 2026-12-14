@@ -803,6 +803,35 @@ def test_saving_settings_switches_the_library_and_persists_them(tmp_path, monkey
     assert built[-1][0].db == second
 
 
+def test_selection_limits_are_validated_saved_and_shared_by_libraries(tmp_path, monkeypatch):
+    c, built, first = _settings_app(tmp_path, monkeypatch)
+    monkeypatch.setattr("agentexp.web.app.build_search", lambda _: FakeSearch())
+    body = c.get("/api/settings").json()["settings"]
+    for invalid in (
+        {"selection_max_units": 0}, {"selection_max_candidates": 101},
+        {"selection_max_chars": -1}, {"selection_max_chars": 1.5},
+        {"selection_max_candidates": 3, "selection_max_units": 4},
+    ):
+        assert c.post("/api/settings", json={"settings": body | invalid}).status_code == 422
+    assert not built
+    body.update(
+        selection_max_candidates=11, selection_max_units=4, selection_max_chars=2345,
+        library_dir=str(tmp_path), embedder_provider="bm25",
+        libraries=[
+            {"id": "default", "name": "first", "path": first},
+            {"id": "other", "name": "second", "path": str(tmp_path / "second.db")},
+        ],
+    )
+    res = c.post("/api/settings", json={"settings": body})
+    assert res.status_code == 200, res.text
+    saved = yaml.safe_load((tmp_path / "settings.yaml").read_text(encoding="utf-8"))
+    assert saved["selection"] == {"max_candidates": 11, "max_units": 4, "max_chars": 2345}
+    for ids in (["default"], ["other", "default"]):
+        data = c.post("/api/compare", json={"task": TASK, "library_ids": ids}).json()
+        limits = data["right"]["trace"]["selection"]
+        assert {k: limits[k] for k in saved["selection"]} == saved["selection"]
+
+
 def test_settings_refuse_unknown_variables_and_missing_folders(tmp_path, monkeypatch):
     c, _, _ = _settings_app(tmp_path, monkeypatch)
     monkeypatch.setenv("DEEPSEEK_API_KEY", "sk-test")

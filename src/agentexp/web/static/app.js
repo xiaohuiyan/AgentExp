@@ -1128,7 +1128,9 @@ function renderTrace(tr, g) {
   steps.push(step(++n, t("trace.selection"),
     [t("trace.selectedN", { n: s.selected.length }), t("trace.excludedN", { n: s.excluded.length }),
      s.judge ? t("trace.judge") : "", s.explored ? t("retrieval.explored") : ""].filter(Boolean).join(" · "),
-    [h("p", { class: "sub" }, t("trace.rankHint", { rel: wRel, relia: wRelia, gain: wGain, units: s.max_units, chars: s.max_chars })),
+    [h("p", { class: "sub" },
+       s.judge && s.max_candidates ? t("trace.candidateLimit", { n: s.max_candidates }) + " " : "",
+       t("trace.rankHint", { rel: wRel, relia: wRelia, gain: wGain, units: s.max_units, chars: s.max_chars })),
      s.reason ? h("p", {}, badge(label("retrieval", s.decision), s.decision === "use" ? "good" : "flag"), " ", s.reason) : "",
      s.selected.map((x, i) => h("div", { class: "item" },
        h("div", {}, badge(`#${i + 1}`, "accent"), " ", unitCell(x)),
@@ -3278,6 +3280,9 @@ function fillSettings() {
   $("#st-db").value = s.db;
   $("#st-judge").checked = s.judge_support;
   $("#st-judge-selection").checked = s.judge_selection;
+  $("#st-selection-candidates").value = s.selection_max_candidates ?? "";
+  $("#st-selection-units").value = s.selection_max_units ?? "";
+  $("#st-selection-chars").value = s.selection_max_chars ?? "";
   $("#st-adapter").value = s.adapter || "direct";
   $("#st-search-provider").value = s.search_provider || "tavily";
   $("#st-search-results").value = s.search_max_results;
@@ -3312,6 +3317,7 @@ function renderSettings() {
   $("#st-readonly").classList.toggle("hidden", editable);
   document.querySelectorAll("#tab-settings input, #tab-settings select, #st-save, #st-reset, #st-reindex-btn")
     .forEach((el) => { el.disabled = !editable; });
+  updateSelectionLimits();
   $("#st-library-dir-state").replaceChildren(
     ...(data.library_dir_resolved
       ? [
@@ -3357,6 +3363,23 @@ function markDirty(dirty = true) {
   $("#st-saved").className = "setting-note" + (dirty ? " warn-text" : "");
 }
 
+function updateSelectionLimits() {
+  const candidates = $("#st-selection-candidates");
+  const units = $("#st-selection-units");
+  const judge = $("#st-judge-selection").checked;
+  const supported = state.settings.settings.selection_max_candidates != null;
+  $("#st-selection-restart").classList.toggle("hidden", supported);
+  units.disabled = $("#st-selection-chars").disabled = !state.settings.editable || !supported;
+  candidates.disabled = units.disabled || !judge;
+  units.setCustomValidity(judge && units.valueAsNumber > candidates.valueAsNumber
+    ? t("settings.selectionOrder") : "");
+}
+
+function validSelectionLimits() {
+  updateSelectionLimits();
+  return ["candidates", "units", "chars"].every((key) => $("#st-selection-" + key).reportValidity());
+}
+
 function settingsBody(reindex = false) {
   const data = state.settings;
   const keys = {};
@@ -3386,6 +3409,11 @@ function settingsBody(reindex = false) {
       embedder_base_url: $("#st-emb-url").value.trim(),
       judge_support: $("#st-judge").checked,
       judge_selection: $("#st-judge-selection").checked,
+      ...($("#st-selection-units").disabled ? {} : {
+        selection_max_candidates: within("#st-selection-candidates", 100, data.settings.selection_max_candidates),
+        selection_max_units: $("#st-selection-units").valueAsNumber,
+        selection_max_chars: $("#st-selection-chars").valueAsNumber,
+      }),
       adapter: $("#st-adapter").value || "direct",
       search_provider: $("#st-search-provider").value,
       search_max_results: results >= 1 && results <= 10 ? results : 5,
@@ -3398,6 +3426,7 @@ function settingsBody(reindex = false) {
 }
 
 async function testModel() {
+  if (!validSelectionLimits()) return;
   const out = $("#st-test-result");
   out.className = "setting-note";
   out.textContent = t("settings.testing");
@@ -3415,6 +3444,7 @@ async function testModel() {
 }
 
 async function saveSettings(reindex) {
+  if (!validSelectionLimits()) return;
   const button = reindex ? $("#st-reindex-btn") : $("#st-save");
   button.disabled = true;
   $("#st-saved").textContent = t("settings.applying");
@@ -3701,7 +3731,9 @@ function init() {
   $("#st-search-provider").addEventListener("change", () => { renderKeyState(); markDirty(true); });
   document.querySelectorAll("#tab-settings input").forEach((el) => el.addEventListener("input", () => markDirty(true)));
   $("#st-judge").addEventListener("change", () => markDirty(true));
-  $("#st-judge-selection").addEventListener("change", () => markDirty(true));
+  $("#st-judge-selection").addEventListener("change", updateSelectionLimits);
+  $("#st-selection-candidates").addEventListener("input", updateSelectionLimits);
+  $("#st-selection-units").addEventListener("input", updateSelectionLimits);
   $("#st-db").addEventListener("input", () => { $("#st-reindex").classList.add("hidden"); });
   $("#st-test").addEventListener("click", testModel);
   $("#st-save").addEventListener("click", () => saveSettings(false));

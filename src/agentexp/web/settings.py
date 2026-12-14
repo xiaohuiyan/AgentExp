@@ -120,6 +120,9 @@ class UISettings(BaseModel):
     default: it is the only check that reads a unit's prose conditions against the request and
     may supply nothing, and similarity alone keeps supplying units on the right topic in the
     wrong setting (experiments/nlp_frontier)."""
+    selection_max_candidates: int = Field(default=20, ge=1, le=100)
+    selection_max_units: int = Field(default=6, ge=1, le=100)
+    selection_max_chars: int = Field(default=8000, ge=1, le=100000)
     adapter: str = "direct"
     """How selected experience is adapted for the current decision (``direct`` by default:
     supplied under the request's decision points; or ``contextual_grounding``,
@@ -162,6 +165,8 @@ class UISettings(BaseModel):
 
     @model_validator(mode="after")
     def _provider_defaults(self) -> UISettings:
+        if self.judge_selection and self.selection_max_units > self.selection_max_candidates:
+            raise ValueError("selection_max_units cannot exceed selection_max_candidates")
         defaults = LLM_DEFAULTS.get(self.llm_provider, {})
         if "llm_model" not in self.model_fields_set:
             self.llm_model = defaults.get("model", "")
@@ -236,6 +241,9 @@ class UISettings(BaseModel):
         """Best-effort settings for a library and model made elsewhere (embedding the app)."""
         model = getattr(llm, "model", None)
         policy = getattr(library, "policy", None)
+        options = library.selector_options
+        judge = options.get("judge")
+        units = options.get("max_units", 5)
         return cls(
             library_dir="",
             db=str(getattr(library.store, "path", "") or ""),
@@ -243,7 +251,10 @@ class UISettings(BaseModel):
             llm_model=model if isinstance(model, str) else "",
             embedder_provider=embedder_name(library.embedder).split(":", 1)[0],
             judge_support=bool(getattr(policy, "judge_support", False)),
-            judge_selection=library.selector_options.get("judge") is not None,
+            judge_selection=judge is not None,
+            selection_max_candidates=options.get("max_candidates") or (units if judge else 20),
+            selection_max_units=min(units, getattr(judge, "limit", units)),
+            selection_max_chars=options.get("max_chars", 4000),
             adapter=(
                 getattr(library.adapter, "name", "direct")
                 if getattr(library.adapter, "name", "direct") in ADAPTER_NAMES
@@ -332,6 +343,11 @@ def to_document(settings: UISettings) -> dict[str, Any]:
         },
         "judge_support": settings.judge_support,
         "judge_selection": settings.judge_selection,
+        "selection": {
+            "max_candidates": settings.selection_max_candidates,
+            "max_units": settings.selection_max_units,
+            "max_chars": settings.selection_max_chars,
+        },
         "adapter": settings.adapter,
         "search": {
             "provider": settings.search_provider,
@@ -363,10 +379,11 @@ def from_document(doc: Any) -> UISettings:
         raise ValueError("settings.yaml must hold a mapping of settings")
     llm = doc.get("llm") or {}
     embedder = doc.get("embedder") or {}
+    selection = doc.get("selection", {})
     search = doc.get("search") or {}
     reading = doc.get("reading") or {}
-    if not all(isinstance(part, dict) for part in (llm, embedder, search, reading)):
-        raise ValueError("llm, embedder, search, and reading must be mappings")
+    if not all(isinstance(part, dict) for part in (llm, embedder, selection, search, reading)):
+        raise ValueError("llm, embedder, selection, search, and reading must be mappings")
     pairs = {
         "library_dir": doc.get("library_dir"),
         "db": doc.get("db"),
@@ -379,6 +396,9 @@ def from_document(doc: Any) -> UISettings:
         "embedder_base_url": embedder.get("base_url"),
         "judge_support": doc.get("judge_support"),
         "judge_selection": doc.get("judge_selection"),
+        "selection_max_candidates": selection.get("max_candidates"),
+        "selection_max_units": selection.get("max_units"),
+        "selection_max_chars": selection.get("max_chars"),
         "adapter": doc.get("adapter"),
         "search_provider": search.get("provider"),
         "search_max_results": search.get("max_results"),
@@ -619,15 +639,26 @@ def open_library_for_settings(
     store = None
     try:
         store = SQLiteGraphStore(str(Path(db).expanduser()) if db != ":memory:" else db)
+        units = settings.selection_max_units
+        candidates = settings.selection_max_candidates if settings.judge_selection else units
+        # Let a single library fill larger candidate pools without narrowing normal retrieval.
+        pool_size = max(20, candidates)
         return ExperienceLibrary(
             store,
             llm=llm,
             embedder=embedder,
             policy=MaintenancePolicy(judge_support=settings.judge_support),
-            adapter=adapter_from_name(settings.adapter, llm),
-            selector_options=(
-                {"judge": Judge(llm, limit=3), "max_units": 12} if settings.judge_selection else {}
+            adapter=adapter_from_name(
+                settings.adapter, llm, max_total_chars=settings.selection_max_chars
             ),
+            retriever_options={"pool_size": pool_size, "search_budget": 2 * pool_size},
+            selector_options={
+                "judge": Judge(llm, limit=units) if settings.judge_selection else None,
+                "max_candidates": candidates,
+                "max_units": units,
+                "max_chars": settings.selection_max_chars,
+                "strict_budget": True,
+            },
             reindex=reindex,
         )
     except Exception as exc:  # sqlite errors: not a database, permission denied

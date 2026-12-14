@@ -50,11 +50,12 @@ not hold, when it does not bear on the request, or when the request asks for a d
 approach. A candidate whose basis is one paper's findings holds in that paper's setting (its \
 models, tasks, scale): skip it unless the request is in that setting, however close the topic. \
 Choosing none is a valid answer.
-2. Choose at most {limit}, most important first. The chosen items are used together and must \
-not contradict each other; when two conflict, keep the one that fits the request better. Do \
-not select two candidates that make the same core claim at the same decision point: keep only \
-the more informative one unless they are complementary or cover distinct conditions. Prefer \
-fewer items (or none) over padding to the limit.
+2. Choose at most {limit}, most important first. Cover the request's distinct decisions where \
+applicable evidence exists. At each decision, include complementary methods, checks, or \
+failure cases that would change the answer. Keep contrasting findings when both apply and \
+explain the conditions or evidence behind the disagreement in each rewrite. Never prescribe \
+incompatible actions together. For duplicate claims keep the most informative one. Stop \
+when further items add no value, even if that leaves room under the limit.
 3. Rewrite each chosen item for the current request in at most {max_chars} characters. Only \
 remove parts that do not bear on it, replace abstract references with entities, files, tools, \
 or values the request already names, and reorder. Do not add sources, tools, commands, steps, \
@@ -135,7 +136,7 @@ class Judged(BaseModel):
 class Judge:
     """Chooses among the selector's candidates and adapts them in the same call.
 
-    ``limit`` caps the supplied set; give the selector a wider ``max_units`` so the judge has
+    ``limit`` caps the model's choices. Give the selector a wider ``max_candidates`` so it has
     something to choose from. ``adapt=False`` keeps the choice but supplies stored guidance.
     A rewrite longer than ``max_chars`` drops its item rather than being cut, since a cut can
     lose a condition or a check.

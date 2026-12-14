@@ -35,6 +35,9 @@ def test_settings_round_trip_through_yaml_without_secrets(tmp_path):
         embedder_provider="st",
         embedder_model="m",
         judge_support=True,
+        selection_max_candidates=32,
+        selection_max_units=9,
+        selection_max_chars=12500,
         adapter="contextual_grounding",
         search_provider="tavily",
         search_max_results=7,
@@ -53,6 +56,7 @@ def test_settings_round_trip_through_yaml_without_secrets(tmp_path):
     }
     assert doc["embedder"]["provider"] == "st" and doc["judge_support"] is True
     assert doc["adapter"] == "contextual_grounding"
+    assert doc["selection"] == {"max_candidates": 32, "max_units": 9, "max_chars": 12500}
     assert doc["search"] == {"provider": "tavily", "max_results": 7}
     assert doc["reading"] == {"max_units": 20, "max_windows": 60}
     assert "sk-" not in text and "api_key:" not in text.lower()
@@ -68,6 +72,9 @@ def test_yaml_fields_left_out_keep_their_defaults(tmp_path):
     assert loaded.library_dir == "library"
     assert loaded.db == "library/agentexp.db" and loaded.embedder_provider == "auto"
     assert loaded.adapter == "direct"
+    assert loaded.selection_max_candidates == 20
+    assert loaded.selection_max_units == 6
+    assert loaded.selection_max_chars == 8000
     assert loaded.search_provider == "tavily" and loaded.search_max_results == 5
     assert (loaded.reading_max_units, loaded.reading_max_windows) == (12, 20)
     # Legacy empty or 'none' search_provider migrates to tavily.
@@ -75,6 +82,29 @@ def test_yaml_fields_left_out_keep_their_defaults(tmp_path):
     assert load_settings(file).search_provider == "tavily"
     file.write_text("search:\n  provider: none\n", encoding="utf-8")
     assert load_settings(file).search_provider == "tavily"
+
+
+@pytest.mark.parametrize("judge", [True, False])
+def test_selection_limits_reach_the_web_library(judge):
+    from agentexp.llm.base import ScriptedLLM
+    from agentexp.utilization import Selector
+
+    settings = UISettings(
+        embedder_provider="bm25",
+        judge_selection=judge,
+        selection_max_candidates=45,
+        selection_max_units=7,
+        selection_max_chars=1234,
+    )
+    lib = settings_module.open_library_for_settings(":memory:", settings, ScriptedLLM([]))
+    selector = Selector(lib.store, **lib.selector_options)
+    assert selector.max_units == 7 and selector.max_chars == 1234 and selector.strict_budget
+    if judge:
+        assert selector.max_candidates == 45 and selector.judge.limit == 7
+        assert lib._retriever().pool_size >= 45 and lib._retriever().search_budget >= 45
+    else:
+        assert selector.max_candidates == 7 and selector.judge is None
+    lib.store.close()
 
 
 def test_llm_max_concurrency_is_bounded():
