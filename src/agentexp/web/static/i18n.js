@@ -1575,6 +1575,14 @@ function t(key, vars) {
   return text;
 }
 
+// A field label with its English name in parentheses: "适用条件 (Conditions)". In English, or
+// when both read the same, the plain label. A trailing parenthetical in the English is dropped.
+function tb(key) {
+  const label = t(key);
+  const en = (MESSAGES.en[key] || key).replace(/\s*\(.*\)$/, "");
+  return LANG === "en" || label === en ? label : `${label} (${en})`;
+}
+
 function applyI18n(root = document) {
   document.documentElement.lang = LANG;
   root.querySelectorAll("[data-i18n]").forEach((el) => { el.textContent = t(el.dataset.i18n); });

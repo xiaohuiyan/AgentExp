@@ -235,8 +235,10 @@ stored in the library, so they survive a reload and can be judged and learned fr
      can be sorted by it. Library-wide scores, reviewing, and low-quality units are on the **Quality assessment** page.
 3. **All units**: a filterable table of every unit, in any status (deferred, rejected, and
    retired included), for checking what maintenance did.
-   - The detail drawer shows guidance, evidence linked to trajectory steps, version history
-     with the mechanism id, relations, index keys, usage, and gain.
+   - The detail drawer shows applicability conditions first, then the goal and guidance,
+     usage and gain, evidence linked to trajectory steps, index keys, relations, and version
+     history with the mechanism id. In Chinese, each field label carries its English name in
+     parentheses, e.g. 适用条件 (Conditions).
 4. **Quality assessment**: the library's overall quality and its low-quality units, built on
    `ExperienceLibrary.assess` and `evaluation/issues.py`; filterable by project.
    - *Overall quality*: four tiles (the mean review score with review coverage, reviewed units
