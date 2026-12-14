@@ -1865,13 +1865,15 @@ def create_app(
             current = {"stage": "plan"}
             started: dict[str, float] = {}
             calls: dict[int, int] = {}
+            call_count = 0
             titles: dict[str, str] = {}
 
             def watcher(call: ModelCall) -> None:
+                nonlocal call_count
                 if call.done:
                     emit(
                         "model",
-                        id=calls[id(call)],
+                        id=calls.pop(id(call)),
                         stage=current["stage"],
                         phase="end",
                         response=call.response,
@@ -1880,10 +1882,12 @@ def create_app(
                         seconds=call.seconds,
                     )
                     return
-                calls[id(call)] = len(calls) + 1
+                # Python can reuse a finished call's object id during this request.
+                call_count += 1
+                calls[id(call)] = call_count
                 emit(
                     "model",
-                    id=calls[id(call)],
+                    id=call_count,
                     stage=current["stage"],
                     phase="start",
                     model=call.model,
