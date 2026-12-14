@@ -3,6 +3,8 @@ selection decides what, if anything, is supplied."""
 
 from __future__ import annotations
 
+import math
+from collections import Counter
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Literal, TypeGuard
@@ -12,13 +14,38 @@ import numpy as np
 from agentexp.llm.base import Embedder, embed
 from agentexp.model import ExperienceUnit, RelationType
 from agentexp.store.base import GraphStore, IndexKey, KeyKind
-from agentexp.text import content_words
+from agentexp.text import content_words, situation_terms
 from agentexp.utilization.context import Query
 from agentexp.utilization.reranking import DecisionReranker
+from agentexp.utilization.rewriting import QueryRewriter, close_boundary, fuse_views
 
 RRF_K = 60
 
 QueryEmbeddings = dict[tuple[object, tuple[str, ...]], list[list[float]]]
+
+
+def _situation_offsets(
+    text: str, units: Sequence[ExperienceUnit], leaders: Sequence[str] = ()
+) -> np.ndarray:
+    """Bound the influence of distinctive applicability cues within a shortlist."""
+    terms = situation_terms(text)
+    matches = [terms & situation_terms(u.conditions.when) for u in units]
+    counts = Counter(term for match in matches for term in match)
+    if not counts:
+        return np.zeros(len(units))
+    weights = {t: math.log((len(units) + 1) / (n + 1)) for t, n in counts.items()}
+    raw = np.array([sum(weights[t] for t in sorted(match)) for match in matches])
+    std = raw.std()
+    if std < 1e-8:
+        return np.zeros(len(units))
+    offsets = np.clip((raw - raw.mean()) / std, -2, 2)
+    # Treat missing lexical evidence as neutral for semantic matches.
+    # Do not grant another positive vote for the model's own ordering.
+    if leaders:
+        for j, (unit, match) in enumerate(zip(units, matches, strict=True)):
+            if len(match) <= 2 and unit.id in leaders:
+                offsets[j] = max(offsets[j], 0.0)
+    return offsets
 
 TASK_KEY_WEIGHTS: dict[KeyKind, float] = {
     "goal": 1.2,
@@ -144,6 +171,7 @@ class Retriever:
         reranker: DecisionReranker | None = None,
         guided_recall: bool = False,
         cross_recall: bool = False,
+        rewriter: QueryRewriter | None = None,
     ) -> None:
         """``project`` is the project the request is made in: matches are weighed by scope
         (see ``scope_weight``) before the pool is cut, so the project's own units are not
@@ -186,6 +214,10 @@ class Retriever:
         if self.guided_recall and reranker and not reranker.compact:
             raise ValueError("guided recall requires compact mode when reranking")
         self.reranker = reranker
+        if rewriter and not (cross_recall and embedder and reranker):
+            raise ValueError("query rewriting requires cross recall, embeddings and reranking")
+        self.rewriter = rewriter
+        self._rewrite_slots = 12 if search_budget is None else min(12, max(0, search_budget - 60))
 
     def _usable(self, unit: ExperienceUnit | None) -> TypeGuard[ExperienceUnit]:
         if unit is None or unit.id in self.exclude:
@@ -394,12 +426,242 @@ class Retriever:
             )
         pool.sort(key=lambda c: c.score, reverse=True)
         if use_intents and self.reranker:
+            initial = {c.unit.id for c in pool[:10]}
             self._rerank(query, pool, self.reranker)
+            if (
+                self.rewriter and self._rewrite_slots and self.pool_size > 5 and len(pool) > 5
+                and len(parts) == 1 and vectors[0] is not None and self.embedder is not None
+                and self.rewriter.needed(
+                    initial, [c.unit.id for c in pool[:11]], [c.score for c in pool[:11]]
+                )
+            ):
+                routes = [self.rewriter]
+                if self.rewriter.supplement and self._rewrite_slots > 5:
+                    routes.append(self.rewriter.supplement)
+                groups = []
+                for route in routes:
+                    views = route.vectors(parts[0][0], vectors[0], self.embedder)
+                    hits = [
+                        independent_search(
+                            text, vector, limit=60, node_weight=self.node_weight,
+                            expand_nodes=self.expand_nodes, lexical=False,
+                        )
+                        for text, vector in views
+                    ]
+                    ids = fuse_views(
+                        hits, self.min_similarity, screen=route.on_demand, focused=route.focused,
+                    )
+                    groups.append(ids)
+                    # Preserve original relevance whenever available. A new
+                    # member can also match via the accepted paraphrases.
+                    for matches in hits:
+                        for uid, score, direct in matches:
+                            if score >= self.min_similarity and uid not in similarity:
+                                similarity[uid] = min(1.0, max(0.0, direct))
+                if any(groups):
+                    inspected += self._compare_views(
+                        query, pool, groups[0], self.reranker, initial,
+                        supplement=groups[1] if len(groups) == 2 else (),
+                    )
         pool = pool[: self.pool_size]
         if guided:
             for c in pool:
                 c.condition_fit, c.relevance = details(c.unit.id)
         return self._expand(pool, inspected, budget)
+
+    def _compare_views(
+        self, query: Query, pool: list[Candidate], ids: Sequence[str],
+        reranker: DecisionReranker, initial: set[str],
+        *, supplement: Sequence[str] = (),
+    ) -> int:
+        """Keep separate comparison lists and charge each unseen unit only once."""
+        existing = {c.unit.id for c in pool}
+        selective = self.rewriter is not None and self.rewriter.on_demand
+        limit = min(self._rewrite_slots, 5) if selective else self._rewrite_slots
+        inspected: set[str] = set()
+        fresh: dict[str, Candidate] = {}
+        tail = {c.unit.id: c for c in pool[18:]}
+
+        def shortlist(ranked: Sequence[str]) -> list[ExperienceUnit]:
+            unseen = [uid for uid in ranked if uid not in existing][:limit]
+            for uid in unseen:
+                if uid in inspected or len(inspected) >= self._rewrite_slots:
+                    continue
+                inspected.add(uid)
+                unit = self.store.get_unit(uid)
+                if self._usable(unit):
+                    fresh[uid] = Candidate(unit=unit, score=0.0)
+            extras = [fresh[uid] for uid in unseen if uid in fresh]
+            if not extras:
+                return []
+            supported = [tail[i] for i in ranked if i in tail][:6]
+            return [c.unit for c in pool[5:18] + supported + extras]
+
+        units = shortlist(ids)
+        direct = None
+        if not units:
+            order = []
+        elif self.rewriter and self.rewriter.focused:
+            match = reranker.match_guidance(query.text(), units)
+            if not match:
+                return len(inspected)
+            order, direct = match
+        else:
+            order = reranker.compare_guidance(query.text(), units)
+            if not order:
+                return len(inspected)
+        secondary = shortlist(supplement) if supplement else []
+        support = reranker.match_guidance(query.text(), secondary) if secondary else None
+        if not order and not support:
+            return len(inspected)
+        extras = list(fresh.values())
+        if selective:
+            self._insert_confirmed(
+                pool, extras, order, query.text(), initial,
+                reviewer=reranker if self.rewriter and self.rewriter.pairwise else None,
+                direct=direct, support=support,
+            )
+        else:
+            self._blend_views(pool, extras, ids, order, query.text())
+        return len(inspected)
+
+    def _insert_confirmed(
+        self, pool: list[Candidate], extras: list[Candidate], order: Sequence[str],
+        text: str, initial: set[str], *, reviewer: DecisionReranker | None = None,
+        direct: Sequence[str] | None = None,
+        support: tuple[list[str], list[str]] | None = None,
+    ) -> None:
+        """Insert only confirmed new members. Never reshuffle the original list."""
+        fresh = {c.unit.id: c for c in extras}
+        uncertain = (
+            close_boundary([c.score for c in pool[:11]])
+            and pool[9].unit.id not in initial
+            and len(situation_terms(text) & situation_terms(pool[9].unit.conditions.when)) > 2
+        )
+        vulnerable = (
+            uncertain and pool[9].unit.id not in order
+            and (direct is None or pool[9].unit.id not in direct)
+        )
+        # Direct matches outside the relative prefix can challenge tenth, but
+        # can never enter the tail on a single uncorroborated vote.
+        ranks = {uid: rank for rank, uid in enumerate(order)}
+        choices = order if direct is None else direct
+        shortlisted = [(ranks.get(uid, len(order)), uid) for uid in choices if uid in fresh]
+        challengers = [uid for _, uid in shortlisted] if vulnerable else []
+        if support:
+            relative, applicable = support
+            # Preserve original winners and tail slots. Only supplement with
+            # members confirmed by both the direct and relative judgments.
+            added = [i for i in relative[:8] if i in fresh and i in applicable and i not in ranks]
+            shortlisted.extend((relative.index(i), i) for i in added)
+            if uncertain:
+                tenth = pool[9].unit.id
+                if tenth not in order[:6] and tenth not in relative[:6]:
+                    for uid in relative[:5]:
+                        if uid in fresh and uid in applicable and uid not in challengers:
+                            challengers.append(uid)
+        winner = None
+        # Decide eligibility before spending a model call. A relative
+        # preference must never override the original confidence guards.
+        if reviewer and challengers and self.pool_size >= 10:
+            incumbent = pool[9].unit
+            incumbent_weight = scope_weight(incumbent, self.project, self.scope_weights)
+            kept = [c.unit.title for c in pool[:9]]
+            compared = 0
+            for uid in challengers:
+                unit = fresh[uid].unit
+                weight = scope_weight(unit, self.project, self.scope_weights)
+                if weight <= 0 or weight < incumbent_weight:
+                    continue
+                if compared >= 2:
+                    break
+                compared += 1
+                if reviewer.wins_pair(text, unit, incumbent, kept):
+                    winner = uid
+                    break
+        elif reviewer is None and vulnerable and order:
+            winner = order[0]
+        inserted = 0
+        # Reserve the first slot for a confirmed winner even when the initial
+        # listwise comparison placed it outside the first eight.
+        shortlisted.sort(key=lambda entry: (
+            entry[1] != winner, bool(support) and entry[1] not in ranks, entry[0],
+        ))
+        # A supplemental winner must not consume either of two confirmed
+        # primary insertions. Reserve a third place only for that collision.
+        reserve = (
+            support is not None and winner is not None and winner not in order[:8]
+            and len(fresh.keys() & set(order[:8])) >= 2
+        )
+        for rank, uid in shortlisted:
+            if rank >= 8 and uid != winner:
+                continue
+            candidate = fresh[uid]
+            place = 9 if uid == winner else 10 + rank
+            place = min(place, len(pool))
+            weight = scope_weight(candidate.unit, self.project, self.scope_weights)
+            if weight <= 0 or (place < len(pool) and weight < scope_weight(
+                pool[place].unit, self.project, self.scope_weights
+            )):
+                continue
+            # Interpolate only the new score. Existing scores remain comparable
+            # to searches that skipped or failed the optional comparison.
+            upper = pool[place - 1].score
+            lower = pool[place].score if place < len(pool) else 0.0
+            candidate.score = candidate._retriever_score = (upper + lower) / 2
+            candidate.raw_score = candidate.score / weight
+            pool.insert(place, candidate)
+            inserted += 1
+            if inserted == (3 if reserve else 2):
+                break
+
+    def _blend_views(
+        self, pool: list[Candidate], extras: list[Candidate], ids: Sequence[str],
+        order: Sequence[str], text: str,
+    ) -> None:
+        """Combine original rank, expression support and guidance below the protected prefix."""
+        positions = {uid: n for n, uid in enumerate(order)}
+        support = {uid: n for n, uid in enumerate(ids)}
+        ceiling = pool[4].score
+        tail = pool[5:] + extras
+        for n, c in enumerate(tail):
+            uid = c.unit.id
+            prior = min(n, 24)
+            vote = positions.get(uid, 12 + prior)
+            view = min(support.get(uid, 40), 40)
+            raw = ceiling * (
+                0.40 * 20 / (21 + prior) + 0.45 * 20 / (21 + vote) + 0.15 * 20 / (21 + view)
+            )
+            c.raw_score = raw
+            c.score = raw * scope_weight(c.unit, self.project, self.scope_weights)
+            c._retriever_score = c.score
+        ranked = sorted(tail, key=lambda c: c.score, reverse=True)
+        # A paraphrase can omit a constraint. Keep the original top ten
+        # unless a challenger also wins a strong vote on actual guidance.
+        # Protect semantic matches that have little surface evidence.
+        terms = situation_terms(text)
+        original = {c.unit.id for c in pool[:10]}
+        fused = {c.unit.id for c in ranked[:5]}
+        new = {c.unit.id for c in extras}
+        challenger = next(
+            (uid for uid in order[:3] if uid not in original and (
+                uid in fused or (uid in new and uid == order[0])
+            )), None,
+        )
+        if challenger and len(pool) >= 10:
+            for c in reversed(pool[5:10]):
+                if len(terms & situation_terms(c.unit.conditions.when)) > 2:
+                    original.remove(c.unit.id)
+                    original.add(challenger)
+                    break
+        # Keep scores monotonically aligned with the constrained order.
+        slots = [c.score for c in ranked]
+        ranked.sort(key=lambda c: c.unit.id not in original)
+        for c, score in zip(ranked, slots, strict=True):
+            weight = scope_weight(c.unit, self.project, self.scope_weights)
+            c.score = c._retriever_score = score
+            c.raw_score = score / weight if weight else 0.0
+        pool[5:] = ranked
 
     def _rerank(
         self, query: Query, pool: list[Candidate], reranker: DecisionReranker
@@ -412,10 +674,14 @@ class Retriever:
         # Blend raw reciprocal ranks on the same scale even for multi-part queries.
         # Preserve scope and the independent relevance/condition measurements.
         peak = max(c.raw_score or 0.0 for c in shortlist)
-        for c in shortlist:
+        offsets = np.zeros(len(shortlist))
+        if self.cross_recall and self.intent_lexical and len(shortlist) > 10:
+            offsets = _situation_offsets(query.text(), [c.unit for c in shortlist], order[:10])
+        for j, c in enumerate(shortlist):
             model_score = peak * (RRF_K + 1) / (RRF_K + positions[c.unit.id])
+            initial = (c.raw_score or 0.0) + 0.12 * peak * float(offsets[j])
             c.raw_score = (
-                (1 - reranker.weight) * (c.raw_score or 0.0) + reranker.weight * model_score
+                (1 - reranker.weight) * initial + reranker.weight * model_score
             )
         if reranker.needs_review(
             [c.unit.id for c in shortlist], order, [c.raw_score or 0.0 for c in shortlist], peak

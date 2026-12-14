@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import math
 import sqlite3
+from array import array
 from collections.abc import Sequence
 
 import numpy as np
 
-from agentexp.text import content_words
+from agentexp.text import content_words, situation_terms
 
 
 def _best(values: np.ndarray, limit: int) -> np.ndarray:
@@ -37,6 +39,7 @@ class MemberIndex:
         self.codes = {uid: i for i, uid in enumerate(self.ids)}
         self.matrix = np.zeros((len(self.ids), dimension), dtype=np.float32)
         self._guidance: np.ndarray | None = None
+        self._situations: dict[str, array] | None = None
         totals = np.zeros(len(self.ids), dtype=np.float32)
         weights = {"intent": 0.45, "guidance": 0.30, "condition": 0.25}
         for uid, kind, blob in conn.execute(
@@ -52,6 +55,7 @@ class MemberIndex:
                 self.matrix[i] += weights[kind] * (v / norm)
                 totals[i] += weights[kind]
         self.matrix /= np.where(totals > 0, totals, 1.0)[:, None]
+        self._member_norms = np.linalg.norm(self.matrix, axis=1)
         self.refresh_nodes(conn)
 
     def _guide_scores(self, conn: sqlite3.Connection, query: np.ndarray) -> np.ndarray:
@@ -91,26 +95,47 @@ class MemberIndex:
             if norm and np.isfinite(norm):
                 self.goals[positions[pid]] = v / norm
 
+    def _situation_scores(self, conn: sqlite3.Connection, text: str) -> np.ndarray:
+        """Accumulate IDF once per shared term, only for prepared, admitted members."""
+        values = np.zeros(len(self.ids), dtype=np.float32)
+        terms = situation_terms(text)
+        if not terms:
+            return values
+        if self._situations is None:
+            postings: dict[str, array] = {}
+            for uid, when in conn.execute(
+                "SELECT id, json_extract(data, '$.conditions.when') FROM units "
+                "WHERE status='admitted'"
+            ):
+                if uid not in self.codes or not when:
+                    continue
+                for term in situation_terms(when):
+                    if term not in postings:
+                        postings[term] = array("I")
+                    postings[term].append(self.codes[uid])
+            self._situations = postings
+        for term in sorted(terms):
+            if ids := self._situations.get(term):
+                values[np.asarray(ids)] += math.log((len(values) + 1) / (len(ids) + 1))
+        return values
+
     def _cross_candidates(
-        self, head: np.ndarray, direct: np.ndarray, scores: np.ndarray, n: int
+        self, conn: sqlite3.Connection, head: np.ndarray, direct: np.ndarray,
+        scores: np.ndarray, n: int, text: str,
     ) -> np.ndarray:
-        """Add distinct unseen parents using direct hits and feedback from leading nodes."""
+        """Keep the guided prefix and select one member per unseen decision point."""
         missing = len(self.pids)
         seen = set(self.parent[head].tolist())
         seen.add(missing)
         available = np.flatnonzero(~np.isin(self.parent, list(seen)))
         if not len(available):
             return head
-        # Use one vote per seed question, even when many answers share a label.
-        seeds = list(dict.fromkeys(int(i) for i in self.parent[head] if i != missing))[:6]
-        if not seeds or self._guidance is None:
-            return head
-        center = self.goals[seeds].mean(axis=0)
-        norm = np.linalg.norm(center)
         extra: list[int] = []
 
-        def take(values: np.ndarray, until: int) -> None:
-            for i in available[np.argsort(-values[available], kind="stable")]:
+        def take(values: np.ndarray, until: int, *, order: np.ndarray | None = None) -> None:
+            if order is None:
+                order = np.argsort(-values[available], kind="stable")
+            for i in available[order]:
                 if len(extra) >= until:
                     break
                 pid = int(self.parent[i])
@@ -119,6 +144,30 @@ class MemberIndex:
                     seen.add(pid)
                     scores[i] = max(scores[i], values[i])
 
+        if text:
+            # Bound long queries. Lexical evidence changes selection, never the
+            # semantic admission threshold or the direct relevance measurement.
+            evidence = self._situation_scores(conn, text)
+            if evidence[available].any():
+                # The average of intent, guidance and condition vectors is
+                # shorter when those fields express the task differently.
+                # Let cosine recover that signal without stacking bonuses.
+                cosine = np.divide(
+                    direct, self._member_norms, out=np.zeros_like(direct),
+                    where=self._member_norms > 1e-6,
+                )
+                bonus = np.maximum(0.004 * evidence, 0.5 * (cosine - direct))
+                priority = direct + np.minimum(bonus, 0.16)
+                # Keep lexical evidence as the tie-break for identical vectors.
+                order = np.lexsort((-evidence[available], -priority[available]))
+                take(direct, n, order=order)
+                return np.concatenate([head, np.asarray(extra, dtype=np.intp)])
+        # Use one vote per seed question, even when many answers share a label.
+        seeds = list(dict.fromkeys(int(i) for i in self.parent[head] if i != missing))[:6]
+        if not seeds or self._guidance is None:
+            return head
+        center = self.goals[seeds].mean(axis=0)
+        norm = np.linalg.norm(center)
         if norm:
             # Freeze the second route before adding any direct-score boosts.
             related = 0.55 * scores + 0.45 * (self._guidance @ (center / norm))
@@ -204,5 +253,7 @@ class MemberIndex:
         else:
             best = pool[_best(scores[pool], size)]
         if cross_recall and limit > 48 and len(best) == 48:
-            best = self._cross_candidates(best, direct, scores, min(limit - 48, 12))
+            best = self._cross_candidates(
+                conn, best, direct, scores, min(limit - 48, 12), text if lexical else ""
+            )
         return [(self.ids[i], float(scores[i]), float(direct[i])) for i in best]

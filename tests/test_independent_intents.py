@@ -37,7 +37,7 @@ def facts(n):
     )
 
 
-def add(lib, uid, *, project=None):
+def add(lib, uid, *, project=None, when="print"):
     u = ExperienceUnit(
         id=uid,
         title="chart export",
@@ -46,7 +46,7 @@ def add(lib, uid, *, project=None):
         status="admitted",
         project=project,
         conditions=Conditions(
-            when="print",
+            when=when,
             items=[
                 Condition(kind="task", statement="do not send", excludes=True),
             ],
@@ -434,7 +434,7 @@ def test_cross_recall_keeps_guided_ranks_and_adds_distinct_points(tmp_path):
         st = lib.store
         for j in range(76):
             uid = f"u{j:02}"
-            u = add(lib, uid)
+            u = add(lib, uid, when="低资源排版" if j == 75 else "print")
             pr = IntentProfile(
                 subject="data",
                 operation="export",
@@ -449,6 +449,35 @@ def test_cross_recall_keeps_guided_ranks_and_adds_distinct_points(tmp_path):
         nodes = [st.decision_point_for(uid).id for uid, _, _ in new]
         assert len(set(nodes[48:])) == 12 and not set(nodes[:48]) & set(nodes[48:])
         assert len(st.search_independent("chart", [1, 0], limit=51, cross_recall=True)) == 51
+
+        def search(text, lexical=True):
+            return st.search_independent(
+                text, [1, 0], limit=60, cross_recall=True, node_weight=0.2, lexical=lexical
+            )
+
+        matched = search("chart 低资源")
+        assert matched[:48] == old
+        assert matched[48][0] == "u75"
+        assert matched[48][1:] == pytest.approx(new[48][1:])
+        assert matched == search("chart 低资源 低资源")
+        assert search("chart 低资源", lexical=False) == search("chart", lexical=False)
+        assert "u75" not in {uid for uid, _, _ in new}
+        assert "u74" not in {uid for uid, _, _ in matched}
+        # Same raw affinity as u75, but the average vector for u73
+        # points more directly at the query despite no shared terminology.
+        st.put_keys(
+            "u73",
+            [
+                IndexKey(kind="goal", text="export u73", vector=[0, 1]),
+                IndexKey(kind="guidance", text="print", vector=[0, -1]),
+                IndexKey(kind="condition", text="print", vector=[0, 1]),
+            ],
+        )
+        semantic = search("chart 低资源")
+        assert semantic[:48] == old
+        assert [uid for uid, _, _ in semantic[48:50]] == ["u73", "u75"]
+        assert semantic[48][1:] == pytest.approx(matched[48][1:])
+        assert "u73" not in {uid for uid, _, _ in search("chart", lexical=False)}
         model = ScriptedLLM(['{"order":[1,2,3,4,5,6,7,8,9,10]}'])
         rr = DecisionReranker(model, weight=0.75, compact=True, review_weight=0.15, on_demand=True)
         ret = Retriever(
@@ -462,3 +491,38 @@ def test_cross_recall_keeps_guided_ranks_and_adds_distinct_points(tmp_path):
             Retriever(
                 st, Encoder(), independent=True, cross_recall=True, reranker=DecisionReranker(model)
             )
+
+
+def test_situation_reranking_promotes_a_close_match_only_after_valid_ballot(tmp_path):
+    with ExperienceLibrary.open(tmp_path / "situations.db", embedder=Encoder()) as lib:
+        for j in range(12):
+            uid = f"u{j:02}"
+            u = add(lib, uid, when="低资源排版" if j == 10 else "print")
+            profile = IntentProfile(
+                subject="data", operation="export", decision_variable="format",
+                source_hash=IntentProfile.fingerprint(u),
+            )
+            lib.store.put_intent(uid, profile, [1, 0])
+
+        def search(text, *, lexical=True, valid=True):
+            response = '{"order":[1,2,3,4,5,6,7,8,9,10]}' if valid else '{"order":[]}'
+            rr = DecisionReranker(ScriptedLLM([response]), weight=0.75, compact=True)
+            ret = Retriever(
+                lib.store, Encoder(), independent=True, cross_recall=True,
+                intent_lexical=lexical, reranker=rr,
+            )
+            return {c.unit.id: c for c in ret.retrieve(Query(task=text))}
+
+        base = search("chart")
+        new = search("chart 低资源")
+        assert list(base).index("u10") == 10
+        assert list(new).index("u10") < 10
+        assert new["u10"].relevance == base["u10"].relevance
+        assert new["u10"].score - base["u10"].score == pytest.approx(0.06 * base["u00"].score)
+        # The same semantic leader receives no penalty or extra vote
+        # when only other candidates share the query's terminology.
+        assert base["u00"].score == pytest.approx(1 / 61)
+        assert new["u00"].score == pytest.approx(base["u00"].score)
+        assert new["u11"].score < base["u11"].score
+        assert list(search("chart 低资源", lexical=False)) == list(base)
+        assert list(search("chart 低资源", valid=False)) == list(base)

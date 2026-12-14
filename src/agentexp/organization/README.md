@@ -131,6 +131,11 @@ No offline review or member record is changed.
 Use `--cross-recall` with `--independent` to keep the guided shortlist
 and include up to 12 more experiences from distinct decision points absent
 from the first 48. This uses the prepared vectors and enables guided recall.
+Distinctive words and Chinese character pairs shared with the applicability
+text (`conditions.when`) help select these extra candidates. Cosine similarity
+to the combined member vector can also surface paraphrases. The blended
+ranking limits lexical penalties for the model's first ten matches. The in-memory
+lookup is built on first use. No database rebuild is needed.
 With a positive review weight, `--review-on-demand` restricts second calls
 to queries where the two top tens share at most four hits and the blended
 scores at positions ten and eleven differ by at most 0.6% of the initial peak.
@@ -139,6 +144,29 @@ The two options can be enabled separately.
 ```sh
 agentexp search "chart export" --db exp.db --independent --node-weight 0.2 --cross-recall --rerank-weight 0.75 --review-weight 0.15 --review-on-demand --limit 20
 ```
+
+Add `--rewrite-query` to try technical and situational paraphrases when
+the original and reranked lists disagree. This opt-in path screens up
+to five additional members and compares their guidance with existing
+matches. The first nine stay in place. When the gate stays closed, it
+adds no calls. Rewriting and guidance comparison can add two model
+calls and one embedding batch. If rank ten is uncertain, up to two
+new matches compete with it directly. A win must hold in both
+presentation orders. This can add up to four more model calls.
+In Python pass `rewriter=QueryRewriter(llm)` from
+`agentexp.utilization.rewriting`. Use `on_demand=False` on the rewriter
+to reproduce the previous always-on strategy, `focused=True`
+(`--focused-rewrite` in place of `--rewrite-query`) to try verbatim
+decision and constraint extraction with direct applicability screening,
+or `pairwise=False`
+to keep on-demand rewriting without pairwise review.
+
+Use `--supplement-rewrite` or `QueryRewriter(llm, supplement=True)` to
+retain the original rewrite matches and add a second shortlist of up to
+five grounded matches. The original shortlist has first use of the search
+budget. Shared results count once. The combined mode keeps the first nine
+results and allows at most two pairwise challenges across both lists.
+It can add another rewrite, embedding batch and guidance comparison.
 
 In Python set `cross_recall=True` on the independent retriever and
 `on_demand=True` on the compact reranker above. Omit both review options
