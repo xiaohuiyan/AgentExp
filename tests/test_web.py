@@ -279,6 +279,28 @@ def test_search_streams_each_step_then_the_result(seeded, lib):
     assert len(lib.store.list_usage()) == before
 
 
+def test_search_stream_ids_stay_unique_when_call_identity_is_reused(seeded, monkeypatch):
+    from contextlib import contextmanager
+
+    from agentexp.llm.base import ModelCall
+
+    @contextmanager
+    def repeated_calls(watcher):
+        call = ModelCall("task", None, "test")
+        for _ in range(3):
+            call.done = False
+            watcher(call)
+            call.done = True
+            watcher(call)
+        yield
+
+    monkeypatch.setattr("agentexp.web.app.watch_calls", repeated_calls)
+    response = seeded.post("/api/search/stream", json={"query": TASK})
+    events = [json.loads(line) for line in response.text.splitlines() if line.strip()]
+    assert events[-1]["type"] == "result"
+    assert [e["id"] for e in events if e["type"] == "model"] == [1, 1, 2, 2, 3, 3]
+
+
 def test_search_stream_refuses_a_bad_request_before_streaming(seeded):
     response = seeded.post("/api/search/stream", json={"query": TASK, "library_ids": []})
     assert response.status_code == 422

@@ -18,6 +18,8 @@ from agentexp.utilization.reranking import DecisionReranker
 
 RRF_K = 60
 
+QueryEmbeddings = dict[tuple[object, tuple[str, ...]], list[list[float]]]
+
 TASK_KEY_WEIGHTS: dict[KeyKind, float] = {
     "goal": 1.2,
     "guidance": 1.15,
@@ -224,12 +226,20 @@ class Retriever:
             parts.append((query.task, task_weight, kw, False))
         return parts
 
-    def retrieve(self, query: Query) -> list[Candidate]:
+    def retrieve(
+        self, query: Query, *, embeddings: QueryEmbeddings | None = None
+    ) -> list[Candidate]:
         parts = self._query_parts(query)
         if parts and self.embedder is not None:
-            vectors: list[list[float] | None] = [
-                *embed(self.embedder, [text for text, _, _, _ in parts])
-            ]
+            texts = tuple(part[0] for part in parts)
+            key = (getattr(self.embedder, "query_cache_key", id(self.embedder)), texts)
+            if embeddings is not None and key in embeddings:
+                batch = embeddings[key]
+            else:
+                batch = embed(self.embedder, list(texts))
+                if embeddings is not None:
+                    embeddings[key] = batch
+            vectors: list[list[float] | None] = [*batch]
         else:
             vectors = [None] * len(parts)
         fused: dict[str, float] = {}
@@ -279,14 +289,19 @@ class Retriever:
             if combined:
                 fused_conditions.update(uid for uid, _ in similar)
             if vector is not None and not combined and not use_intents:
-                raw_vec_hits = (
-                    dict(self.store.search_vectors(vector, limit=limit))
-                    if kind_weights is not None
-                    else None
-                )
-                for unit_id, weighted_sim in _search_vectors(
-                    self.store, vector, limit=limit, kind_weights=kind_weights
-                ):
+                paired = getattr(self.store, "search_vectors_with_raw", None)
+                if kind_weights is not None and callable(paired):
+                    raw_hits, weighted_hits = paired(vector, limit=limit, kind_weights=kind_weights)
+                    raw_vec_hits = dict(raw_hits)
+                else:
+                    raw_vec_hits = (
+                        dict(self.store.search_vectors(vector, limit=limit))
+                        if kind_weights is not None else None
+                    )
+                    weighted_hits = _search_vectors(
+                        self.store, vector, limit=limit, kind_weights=kind_weights
+                    )
+                for unit_id, weighted_sim in weighted_hits:
                     raw_sim = (
                         raw_vec_hits.get(unit_id, min(1.0, weighted_sim))
                         if raw_vec_hits is not None

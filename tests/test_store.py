@@ -312,6 +312,96 @@ def _random_vector(rng, dim: int = 8) -> list[float]:
     return rng.normal(size=dim).tolist()
 
 
+def test_packed_vectors_survive_reopen_and_invalidate_only_on_key_changes(tmp_path, monkeypatch):
+    import numpy as np
+
+    from agentexp.store import vector_cache
+
+    monkeypatch.setattr(vector_cache, "MIN_BYTES", 1)
+    path = tmp_path / "packed.db"
+    first = SQLiteGraphStore(path, cache_vectors=True)
+    first.put_keys("a", [IndexKey(kind="goal", text="a", vector=[3, 4])])
+    first.put_keys("b", [IndexKey(kind="task", text="b", vector=[1, 0])])
+    first.put_keys("c", [IndexKey(kind="task", text="c", vector=[0, 0])])
+    query = [0, 1]
+    original = first.search_vectors(query)
+    assert isinstance(first._vectors()._base, np.memmap)
+    first.close()
+    writes = []
+    real_write = vector_cache._write
+
+    def record_write(*args):
+        writes.append(1)
+        return real_write(*args)
+
+    monkeypatch.setattr(vector_cache, "_write", record_write)
+    store = SQLiteGraphStore(path, cache_vectors=True)
+    peer = SQLiteGraphStore(path)
+    assert store.search_vectors(query) == original == peer.search_vectors(query)
+    peer.put_usage(UsageEvent(task="test"))
+    assert store.search_vectors(query) == original
+    assert not writes
+    peer.put_keys("b", [IndexKey(kind="task", text="b", vector=[0, 1])])
+    assert store.search_vectors(query)[0] == ("b", 1.0)
+    assert writes == [1]
+    # Local writes update a small in-memory tail without copying the mapped matrix.
+    for n in range(40):
+        store.put_keys(f"new{n}", [IndexKey(kind="tag", text="test", vector=[0, 1])])
+    store.delete_keys("a")
+    assert store.search_vectors(query, limit=50) == peer.search_vectors(query, limit=50)
+    assert isinstance(store._vectors()._base, np.memmap)
+    assert writes == [1]
+    store._vectors()._compact()
+    assert store.search_vectors(query, limit=50) == peer.search_vectors(query, limit=50)
+    store.close()
+    peer.close()
+
+
+def test_packed_vectors_preserve_rollback_and_handle_damaged_files(tmp_path, monkeypatch):
+    import pytest
+
+    from agentexp.store import vector_cache
+
+    monkeypatch.setattr(vector_cache, "MIN_BYTES", 1)
+    path = tmp_path / "test.db"
+    cache = tmp_path / "test.db.vectors"
+    store = SQLiteGraphStore(path, cache_vectors=True)
+    store.put_keys("a", [IndexKey(kind="goal", text="a", vector=[0, 1])])
+    assert store.search_vectors([0, 1]) == [("a", 1)]
+    with pytest.raises(RuntimeError), store.transaction():
+        store.delete_keys("a")
+        assert not store.search_vectors([0, 1])
+        raise RuntimeError("rollback")
+    assert store.search_vectors([0, 1]) == [("a", 1)]
+    store.close()
+    cache.write_bytes(b"unrelated file")
+    reopened = SQLiteGraphStore(path, cache_vectors=True)
+    assert reopened.search_vectors([0, 1]) == [("a", 1)]
+    assert cache.read_bytes() == b"unrelated file"
+    reopened.close()
+
+
+def test_shared_cosine_scan_matches_separate_rankings(store, monkeypatch):
+    import numpy as np
+
+    rng = np.random.default_rng(143)
+    for i in range(60):
+        store.put_keys(str(i), [
+            IndexKey(kind=kind, text=kind, vector=_random_vector(rng))
+            for kind in ("goal", "task", "tag")
+        ])
+    weights = {"task": 0.4, "goal": 1.2, "tag": 0}
+    query = _random_vector(rng)
+    raw = store.search_vectors(query)
+    weighted = store.search_vectors(query, kind_weights=weights)
+    index = store._vectors()
+    scans = []
+    compute = index.similarities
+    monkeypatch.setattr(index, "similarities", lambda q: scans.append(1) or compute(q))
+    assert store.search_vectors_with_raw(query, limit=20, kind_weights=weights) == (raw, weighted)
+    assert scans == [1]
+
+
 def test_vector_index_follows_own_writes_without_reloading(tmp_path, monkeypatch):
     """Writes update the loaded vector index in place: replacing, deleting and purging keys
     give the same hits as a fresh load, and none of them reloads every vector."""

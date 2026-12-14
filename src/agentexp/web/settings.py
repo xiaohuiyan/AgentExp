@@ -638,7 +638,9 @@ def open_library_for_settings(
         raise SettingsError(f"embedder: {exc}", "embedder") from exc
     store = None
     try:
-        store = SQLiteGraphStore(str(Path(db).expanduser()) if db != ":memory:" else db)
+        store = SQLiteGraphStore(
+            str(Path(db).expanduser()) if db != ":memory:" else db, cache_vectors=True
+        )
         units = settings.selection_max_units
         candidates = settings.selection_max_candidates if settings.judge_selection else units
         # Let a single library fill larger candidate pools without narrowing normal retrieval.

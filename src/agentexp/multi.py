@@ -37,6 +37,7 @@ from agentexp.utilization import (
     Selector,
     SituatedGuidance,
 )
+from agentexp.utilization.retrieval import QueryEmbeddings
 
 _SLUG_RE = re.compile(r"[^\w-]+", re.UNICODE)
 
@@ -574,6 +575,7 @@ class LibraryManager:
         *,
         exclude_by_lib: dict[str, set[str]] | None = None,
         double_budget: bool = False,
+        embeddings: QueryEmbeddings | None = None,
     ) -> tuple[list[Candidate], dict[str, tuple[str, str]]]:
         """Each library's pool, put on one scale and merged.
 
@@ -585,13 +587,15 @@ class LibraryManager:
         library with nothing close then sinks below one that answers the request, instead of
         taking every other place in the merged pool."""
         pools: dict[str, list[Candidate]] = {}
+        if embeddings is None:
+            embeddings = {}
         for lid in selected_ids:
             retriever = libs[lid]._retriever(context.project)
             if exclude_by_lib and lid in exclude_by_lib:
                 retriever.exclude |= exclude_by_lib[lid]
             if double_budget:
                 retriever.search_budget *= 2
-            pools[lid] = retriever.retrieve(query)
+            pools[lid] = retriever.retrieve(query, embeddings=embeddings)
         fit = {
             lid: max((c.relevance for c in pool if c.source == "match"), default=0.0)
             for lid, pool in pools.items()
@@ -640,7 +644,10 @@ class LibraryManager:
         stores = {lid: libs[lid].store for lid in selected_ids}
         primary_store = stores[selected_ids[0]]
         note("retrieve", None)
-        candidates, unit_libs = self._retrieve_pool(selected_ids, libs, query, context)
+        embeddings: QueryEmbeddings = {}
+        candidates, unit_libs = self._retrieve_pool(
+            selected_ids, libs, query, context, embeddings=embeddings
+        )
         note("retrieved", candidates)
         unit_owner = {uid: pair[0] for uid, pair in unit_libs.items()}
         view = FederatedStoreView(primary_store, stores, unit_owner)
@@ -657,7 +664,8 @@ class LibraryManager:
                 exclude_by_lib.setdefault(owner, set()).add(uid)
         note("retrieve", "again")
         more, more_libs = self._retrieve_pool(
-            selected_ids, libs, query, context, exclude_by_lib=exclude_by_lib, double_budget=True
+            selected_ids, libs, query, context, exclude_by_lib=exclude_by_lib, double_budget=True,
+            embeddings=embeddings,
         )
         note("retrieved", more)
         if not more:

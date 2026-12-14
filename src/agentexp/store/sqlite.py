@@ -36,6 +36,7 @@ from agentexp.model import (
 )
 from agentexp.store.base import Direction, IndexKey, KeyKind, TrajectorySummary, UnitFacets
 from agentexp.store.independent import MemberIndex
+from agentexp.store.vector_cache import Packed, packed_vectors
 from agentexp.text import content_words, segmenter_name
 
 SCHEMA_VERSION = "10"
@@ -223,6 +224,7 @@ class _VectorIndex:
         self.unit_ids: list[str] = []
         self._code: dict[str, int] = {}
         self.rows: dict[str, list[int]] = {}
+        self._base: np.ndarray | None = None
         self._allocate(max(len(keep), 16))
         self.size = len(keep)
         self.dead = 0
@@ -235,8 +237,23 @@ class _VectorIndex:
             self.kinds[row] = _KIND_CODE.get(kind, len(_KINDS))
             self.rows.setdefault(unit_id, []).append(row)
 
+    @classmethod
+    def from_packed(cls, packed: Packed) -> _VectorIndex:
+        matrix, labels = packed
+        index = cls([])
+        index.size, index.dim = matrix.shape
+        index._base = matrix
+        index._allocate(index.size + 16)
+        for row, (unit_id, kind) in enumerate(labels):
+            index.units[row] = index._unit_code(unit_id)
+            index.kinds[row] = _KIND_CODE.get(kind, len(_KINDS))
+            index.rows.setdefault(unit_id, []).append(row)
+        return index
+
     def _allocate(self, capacity: int) -> None:
-        self.matrix = np.zeros((capacity, self.dim), dtype=np.float32)
+        # The mapped prefix stays read-only. Only newly admitted keys need private memory.
+        self._offset = 0 if self._base is None else len(self._base)
+        self.matrix = np.zeros((capacity - self._offset, self.dim), dtype=np.float32)
         self.units = np.zeros(capacity, dtype=np.int64)
         self.kinds = np.zeros(capacity, dtype=np.int8)
         self.alive = np.ones(capacity, dtype=bool)
@@ -256,15 +273,15 @@ class _VectorIndex:
             self._allocate(16)
         if vector.shape[0] != self.dim:
             return False
-        if self.size == self.matrix.shape[0]:
+        if self.size == len(self.units):
             old = (self.matrix, self.units, self.kinds, self.alive)
-            next_cap = self.size * 2 if self.size < 32768 else self.size + max(self.size // 4, 4096)
-            self._allocate(next_cap)
+            extra = len(self.matrix)
+            self._allocate(self.size + (extra if extra < 32768 else extra // 4))
             for new, previous in zip((self.matrix, self.units, self.kinds, self.alive), old,
                                      strict=True):
-                new[: self.size] = previous[: self.size]
+                new[: len(previous)] = previous
         row = self.size
-        self.matrix[row] = _normalized(vector[None, :])[0]
+        self.matrix[row - self._offset] = _normalized(vector[None, :])[0]
         self.units[row] = self._unit_code(unit_id)
         self.kinds[row] = _KIND_CODE.get(kind, len(_KINDS))
         self.alive[row] = True
@@ -281,28 +298,43 @@ class _VectorIndex:
 
     def _compact(self) -> None:
         keep = np.flatnonzero(self.alive[: self.size])
-        old = (self.matrix, self.units, self.kinds)
+        base, offset = self._base, self._offset
+        matrix, units, kinds = self.matrix, self.units, self.kinds
+        self._base = None
         self._allocate(max(len(keep), 16))
-        for new, previous in zip((self.matrix, self.units, self.kinds), old, strict=True):
-            new[: len(keep)] = previous[keep]
+        split = np.searchsorted(keep, offset)
+        if base is not None:
+            self.matrix[:split] = base[keep[:split]]
+        self.matrix[split : len(keep)] = matrix[keep[split:] - offset]
+        self.units[: len(keep)] = units[keep]
+        self.kinds[: len(keep)] = kinds[keep]
         self.size = len(keep)
         self.dead = 0
         self.rows = {}
         for row, code in enumerate(self.units[: self.size].tolist()):
             self.rows.setdefault(self.unit_ids[code], []).append(row)
 
-    def search(
+    def similarities(self, query: np.ndarray) -> np.ndarray:
+        if not self.size or self.dim != query.shape[0]:
+            return np.empty(0)
+        scores = np.empty(self.size, dtype=np.float64)
+        if self._base is not None:
+            scores[: self._offset] = self._base @ query
+        if self.size > self._offset:
+            scores[self._offset :] = self.matrix[: self.size - self._offset] @ query
+        return scores
+
+    def rank(
         self,
-        query: np.ndarray,
+        scores: np.ndarray,
         limit: int,
         kind_weights: Mapping[KeyKind, float] | None,
     ) -> list[tuple[str, float]]:
         """Each unit's best weighted similarity over its live keys, highest first; ties keep
         the order of the units' first matching rows. A key whose kind weighs 0 is skipped."""
         n = self.size
-        if n == 0 or self.dim != query.shape[0]:
+        if not scores.size:
             return []
-        scores = (self.matrix[:n] @ query).astype(np.float64)
         valid = self.alive[:n].copy()
         if kind_weights is not None:
             table = np.array(
@@ -392,8 +424,9 @@ class _DecisionIndex:
 class SQLiteGraphStore:
     """``SQLiteGraphStore("exp.db")`` for a file, ``SQLiteGraphStore(":memory:")`` for tests."""
 
-    def __init__(self, path: str | Path = ":memory:") -> None:
+    def __init__(self, path: str | Path = ":memory:", *, cache_vectors: bool = False) -> None:
         self.path = str(path)
+        self._cache_vectors = cache_vectors and self.path != ":memory:"
         self._lock = threading.RLock()
         self._conn = sqlite3.connect(self.path, isolation_level=None, check_same_thread=False)
         self._conn.execute("PRAGMA foreign_keys = ON")
@@ -624,6 +657,7 @@ class SQLiteGraphStore:
 
     def close(self) -> None:
         with self._lock:
+            self._vector_cache = None
             self._conn.close()
 
     def get_meta(self, key: str) -> str | None:
@@ -1433,8 +1467,24 @@ class SQLiteGraphStore:
         # Under the lock: a write updates the index in place.
         with self._lock:
             # A unit may occupy two owner slots (itself and its point).
-            hits = self._vectors().search(query / norm, 2 * limit, kind_weights)
+            index = self._vectors()
+            hits = index.rank(index.similarities(query / norm), 2 * limit, kind_weights)
             return self._decision_hits(hits, limit)
+
+    def search_vectors_with_raw(
+        self, vector: Sequence[float], *, limit: int, kind_weights: Mapping[KeyKind, float]
+    ) -> tuple[list[tuple[str, float]], list[tuple[str, float]]]:
+        """Rank raw and field-weighted hits from the same cosine scan and snapshot."""
+        query = np.asarray(vector, dtype=np.float32)
+        norm = np.linalg.norm(query)
+        if norm == 0:
+            return [], []
+        with self._lock:
+            index = self._vectors()
+            scores = index.similarities(query / norm)
+            raw = self._decision_hits(index.rank(scores, 2 * limit, None), limit)
+            weighted = self._decision_hits(index.rank(scores, 2 * limit, kind_weights), limit)
+            return raw, weighted
 
     def search_decision_vectors(
         self,
@@ -1470,10 +1520,16 @@ class SQLiteGraphStore:
         this connection's own writes update it in place (``_index_keys``)."""
         data_version = self._conn.execute("PRAGMA data_version").fetchone()[0]
         if self._vector_cache is None or self._vector_data_version != data_version:
-            rows = self._conn.execute(
-                "SELECT unit_id, kind, vector FROM keys WHERE vector IS NOT NULL ORDER BY seq"
-            ).fetchall()
-            self._vector_cache = _VectorIndex(rows)
+            # Drop a stale mapping before replacing the file on Windows.
+            self._vector_cache = None
+            packed = packed_vectors(self._conn, self.path) if self._cache_vectors else None
+            if packed is not None:
+                self._vector_cache = _VectorIndex.from_packed(packed)
+            else:
+                rows = self._conn.execute(
+                    "SELECT unit_id, kind, vector FROM keys WHERE vector IS NOT NULL ORDER BY seq"
+                ).fetchall()
+                self._vector_cache = _VectorIndex(rows)
             self._vector_data_version = data_version
         return self._vector_cache
 

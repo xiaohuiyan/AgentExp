@@ -12,6 +12,8 @@ build/
 *.db-journal
 *.db-wal
 *.db-shm
+*.db.vectors
+*.db.vectors.*
 library/*.db*
 .env
 .env.*.tmp
