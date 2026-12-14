@@ -935,6 +935,8 @@ def backfill_goal(
         f"{u_verb} goal on {summary['updated_units']} units "
         f"({summary['pending_units']} pending)"
     )
+    if summary.get("failed_units"):
+        typer.echo(f"{summary['failed_units']} units got no goal from the model (rerun to retry)")
     cost = summary["cost"]
     if cost.llm_calls or cost.embed_calls:
         typer.echo(

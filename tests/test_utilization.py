@@ -499,6 +499,14 @@ def _reply(*choices: dict) -> str:
     return json.dumps({"selected": list(choices)})
 
 
+def test_judge_accepts_bracketed_refs(store, repair_trajectory):
+    # Models echo the prompt's "[E1]" label; the choice must still count.
+    check = admit(store, env_check_lesson(repair_trajectory.id))
+    admit(store, lesson("Retry flaky ModuleNotFoundError imports.", "network mounts"))
+    llm = ScriptedLLM([_reply({"ref": "[E1]", "guidance": "Check that yaml is declared."})])
+    assert [s.unit.id for s in _judged(store, llm).items] == [check.id]
+
+
 def test_judge_keeps_what_fits_and_restates_it_for_the_request(store, repair_trajectory):
     check = admit(store, env_check_lesson(repair_trajectory.id))
     other = admit(store, lesson("Retry flaky ModuleNotFoundError imports.", "network mounts"))

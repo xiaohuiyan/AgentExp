@@ -7,7 +7,7 @@ from helpers import admit
 from agentexp.model import Condition, Conditions, ExperienceUnit, Lesson
 from agentexp.store import SQLiteGraphStore
 from agentexp.store.sqlite import SCHEMA_VERSION
-from agentexp.text import content_words
+from agentexp.text import content_words, normalize_ref
 from agentexp.utilization.context import Query
 from agentexp.utilization.retrieval import Retriever
 
@@ -86,3 +86,7 @@ def test_fts_reindexes_automatically_when_segmenter_meta_changes(tmp_path):
         assert unit.id in [unit_id for unit_id, _ in reopened.search_lexical("依赖")]
     finally:
         reopened.close()
+
+
+def test_normalize_ref_strips_echoed_brackets():
+    assert [normalize_ref(r) for r in ("U1", "[U1]", " e3 ", "(N2)")] == ["U1", "U1", "E3", "N2"]
