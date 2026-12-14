@@ -228,3 +228,9 @@ def clip(text: str, n: int = 160) -> str:
 def normalized_text(text: str) -> str:
     """Ignore case and whitespace differences when matching conditions or symptoms."""
     return " ".join(text.lower().split())
+
+
+def normalize_ref(ref: str) -> str:
+    """A prompt label such as ``U1`` or ``E3`` as a model may echo it back (``[U1]``, `` e3 ``),
+    reduced to the canonical upper-case form the prompt used."""
+    return ref.strip().strip("[]()").strip().upper()

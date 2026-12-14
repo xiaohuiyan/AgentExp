@@ -11,7 +11,7 @@ from pydantic import BaseModel
 from agentexp.llm.base import LLM, Embedder, complete_json, embed
 from agentexp.model import ExperienceUnit, Relation, RelationType
 from agentexp.store.base import GraphStore
-from agentexp.text import lexical_similarity
+from agentexp.text import lexical_similarity, normalize_ref
 
 RRF_K = 60
 
@@ -238,7 +238,7 @@ def link_judged(
         return []
     added = []
     for judged in out.relations if out else []:
-        other = others.pop(judged.ref.strip().upper(), None)
+        other = others.pop(normalize_ref(judged.ref), None)
         if other is None:
             continue
         if judged.type == "required_by":

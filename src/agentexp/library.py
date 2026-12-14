@@ -94,6 +94,7 @@ from agentexp.organization.normalization import (
 )
 from agentexp.store.base import GraphStore, IndexKey
 from agentexp.store.sqlite import SQLiteGraphStore
+from agentexp.text import normalize_ref
 from agentexp.utilization import (
     Adapter,
     Candidate,
@@ -1286,19 +1287,21 @@ class ExperienceLibrary:
             return {
                 "updated_units": 0,
                 "pending_units": 0,
+                "failed_units": 0,
                 "cost": Cost(),
             }
         if dry_run:
             return {
                 "updated_units": len(pending),
                 "pending_units": total_pending,
+                "failed_units": 0,
                 "cost": Cost(),
             }
         if self.llm is None:
             raise ValueError("backfilling goals needs an LLM")
 
         wave_size = max(1, batch_size * max(1, max_concurrency))
-        updated_count = 0
+        updated_count = failed = 0
         total_cost = Cost()
         done_so_far = 0
 
@@ -1312,6 +1315,8 @@ class ExperienceLibrary:
                 max_concurrency=max_concurrency,
             )
             total_cost = total_cost + wave_cost
+            # A batch whose answer was malformed or named unknown refs yields no goal.
+            failed += sum(1 for u in wave if not synthesized.get(u.id))
 
             admitted_goals = list(
                 dict.fromkeys(
@@ -1358,6 +1363,7 @@ class ExperienceLibrary:
         return {
             "updated_units": updated_count,
             "pending_units": remaining,
+            "failed_units": failed,
             "cost": total_cost,
         }
 
@@ -2082,7 +2088,7 @@ def synthesize_goals(
             return {}, m.cost
         mapped: dict[str, str] = {}
         for item in out.items:
-            unit = by_ref.get(item.ref.strip().upper())
+            unit = by_ref.get(normalize_ref(item.ref))
             cleaned = " ".join(item.goal.split())
             if unit is not None and cleaned:
                 mapped[unit.id] = cleaned

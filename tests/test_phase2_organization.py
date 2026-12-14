@@ -263,7 +263,7 @@ def test_hybrid_link_judged_supports_vector_neighbors_and_required_by():
                     {
                         "relations": [
                             {
-                                "ref": "N1",
+                                "ref": "[N1]",  # models echo the prompt's bracketed label
                                 "type": "required_by",
                                 "why": "deploy needs schema upgraded first",
                             }

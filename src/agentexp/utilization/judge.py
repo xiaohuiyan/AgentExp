@@ -19,6 +19,7 @@ from collections.abc import Sequence
 from pydantic import BaseModel
 
 from agentexp.llm.base import LLM, complete_json
+from agentexp.text import normalize_ref
 from agentexp.utilization.context import Context, Query
 from agentexp.utilization.selection import JudgeError, Selected, evidence_basis
 
@@ -207,7 +208,7 @@ class Judge:
         chosen: list[Selected] = []
         unattached: list[str] = []
         for choice in out.selected:
-            item = by_ref.pop(choice.ref.strip().upper(), None)
+            item = by_ref.pop(normalize_ref(choice.ref), None)
             if item is None or len(chosen) >= self.limit:
                 continue
             point = at.get(choice.point) if choice.point is not None else None
