@@ -12,9 +12,11 @@ from pydantic import BaseModel, Field
 
 from agentexp.model import (
     CheckLevel,
+    DecisionPoint,
     ExperienceUnit,
     Form,
     HistoryRecord,
+    IntentProfile,
     Origin,
     Project,
     Relation,
@@ -182,6 +184,29 @@ class GraphStore(Protocol):
         types: Sequence[RelationType] | None = None,
         direction: Direction = "out",
     ) -> list[Relation]: ...
+
+    # decision points and membership edges
+    def bind_decision_point(self, unit_id: str, key: IndexKey) -> DecisionPoint: ...
+
+    def decision_point_for(self, unit_id: str) -> DecisionPoint | None: ...
+
+    def get_decision_point(self, point_id: str) -> DecisionPoint | None: ...
+
+    def list_decision_points(self) -> list[DecisionPoint]: ...
+
+    def decision_members(self, point_id: str) -> list[str]: ...
+
+    def get_intent(self, uid: str) -> IntentProfile | None: ...
+
+    def put_intent(
+        self, uid: str, profile: IntentProfile, vector: Sequence[float] | None
+    ) -> None: ...
+
+    def assign_decision(self, uid: str, name: str, key: IndexKey) -> DecisionPoint: ...
+
+    def revise_decision(
+        self, previous: DecisionPoint, updated: DecisionPoint, key: IndexKey
+    ) -> DecisionPoint: ...
 
     # index keys
     def put_keys(self, unit_id: str, keys: Sequence[IndexKey]) -> None: ...

@@ -13,8 +13,8 @@ its own wording; severity only orders the list, it is no score of the unit.
 - ``low_reliability``: enough observations and a reliability mean below ``low_reliability``
   (medium);
 - ``flagged``: maintenance marked the unit for review (a ``review:`` flag) (medium);
-- ``long``, ``bound``, ``unreachable``: the structural diagnostics (``bound`` and
-  ``unreachable`` medium, ``long`` low).
+- ``long``, ``bound``, ``goal_leak``, ``unreachable``: the structural diagnostics (``bound`` and
+  ``unreachable`` medium, ``long`` and ``goal_leak`` low).
 
 Units without a current review are counted in the health summary but not listed as issues: no
 review is no evidence of a problem. Nothing is written.
@@ -37,6 +37,7 @@ IssueKind = Literal[
     "flagged",
     "long",
     "bound",
+    "goal_leak",
     "unreachable",
 ]
 Severity = Literal["high", "medium", "low"]
@@ -50,6 +51,7 @@ SEVERITY: dict[IssueKind, Severity] = {
     "bound": "medium",
     "unreachable": "medium",
     "long": "low",
+    "goal_leak": "low",
 }
 _RANK: dict[Severity, int] = {"high": 0, "medium": 1, "low": 2}
 

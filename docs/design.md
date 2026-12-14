@@ -37,6 +37,10 @@ To prevent fields from collapsing into paraphrases of one another, three boundar
   the unit addresses (e.g., differential test generation across program variants), free of
   runtime state; `conditions` names *under what situational, environmental, or tool constraints*
   the guidance holds (`when` and positive `Condition` items) or must be skipped (`excludes=True`).
+  Formation and backfill prompts normalize goals as a task object plus an operation or
+  decision. Two ways to evaluate image captions should share a goal. Generating captions
+  needs a separate goal. A variable under decision belongs in the goal, while the value a
+  unit recommends belongs in its guidance. Labels guide retrieval and may recur across units.
 - **Directive vs. `analysis` vs. `decision_guide` vs. `excludes`.** Within semantic and
   procedural `guidance`, the directive (`Lesson.text` or `Procedure.steps`) states the action;
   `analysis` states the underlying problem mechanism (what goes wrong, why, and how it shows
@@ -459,8 +463,113 @@ goes through formation to reconstruct actionable experience from written researc
 
 ## 5. Organization: one typed property graph
 
-All retained knowledge lives in one typed property graph with two node kinds (`experience` and
-`trajectory`), typed `IndexKey` entries attached to admitted units, and typed `Relation` edges.
+The typed property graph contains experience, trajectory and decision point nodes.
+Running `normalize-goals --apply` attaches each selected admitted unit to a decision
+point through a membership edge. The point owns a single canonical goal key.
+Distinctive context extracted from a previous label goes into nonessential task
+conditions and shares the unit's condition index. Unprocessed units keep their
+own goal keys. The SQLite backend expands matching points into member IDs before
+rank fusion. Membership is stored separately from the typed `Relation` edges
+between units and trajectories, so a point never consumes a delivery slot.
+
+The optional SQLite member index is enabled with
+`retriever_options={"decision_fusion": True}` on the library or
+`Retriever(store, embedder, decision_fusion=True)`. For task and decision-point
+queries it scores each member once before taking the shortlist. The index averages
+unit-length vectors with weights 2 for the local or inherited goal, 1 for guidance,
+and `3 * condition_weight` for applicability. Missing fields do not enter the
+denominator. A query dot product with this mean gives the weighted cosine score.
+The mean stays unnormalized. The ranker backfills sparse results from lexical
+matches, omits the second condition boost and keeps the existing routing for
+symptoms, step queries and stores without this index. Without usable decision
+vectors it falls back to the usual retrieval path. The SQLite method
+`search_decision_vectors(query_vector, nodes=True)` returns stored point IDs
+directly for node search. Local changes, rollbacks and commits from other
+connections invalidate the derived index.
+
+SQLite schema 9 rebuilds the full-text table on the first open of an older
+library. Each FTS rowid now matches its key sequence number. The existing
+owner index locates affected postings during removal. Binding a member to
+a decision point preserves unrelated keys and their vectors.
+
+#### Independent member retrieval
+
+SQLite schema 10 stores a derived `IntentProfile` and embedding for each
+prepared member in `experience_intents`. The corresponding `intent_fts` row
+is keyed by its sequence number. Removing the projection also removes the
+posting. The title and positive task facets determine a versioned source hash.
+The projection is outside the reviewed content. Independent grouping changes
+membership edges without rewriting goal, conditions, guidance or review hashes.
+The node name and optional description provide its search text. Edits preserve
+the node ID and record its previous version. Membership moves are logged in
+`decision_changes`. A node without members is removed from the active graph.
+
+Intent extraction v2 asks for the user decision before an answer is known.
+Chinese questions combine the subject, an action verb and its decision
+variable. Applicability details remain in the separate condition channel.
+The profile version controls rendering independently of the input hash.
+Existing profiles without a version keep their original text until a new
+preparation replaces both the text and its embedding in one transaction.
+
+For task queries, set `retriever_options={"independent": True, "node_weight": 0.1}`.
+Three unit-length embeddings contribute to a member matrix with weights 0.45
+for the independent intent, 0.30 for guidance and 0.25 for applicability.
+The available weights are renormalized for missing fields. Scoring uses one
+query embedding for all channels. Search takes the top 60 direct candidates
+(or more for larger requests), members of the top 20 nodes, and up to 30
+lexical intent hits. It scores the union by member ID, blends node cosine
+with the direct score according to `node_weight` (zero by default), and adds
+at most 0.015 for lexical evidence. Up to 120 scored candidates can be
+returned to the existing retrieval budget. Conditions are not boosted twice.
+An optional `DecisionReranker` compares up to 30 candidates before the pool
+cut. The model sees numbered title, situation and guidance excerpts in stable
+ID order. Neither node labels nor initial ranks are in the prompt. Only a full
+permutation is accepted. At weight w the raw score becomes
+`(1-w) * raw + w * peak_raw * 61 / (60 + model_rank)`, with one-based ranks.
+Scope is applied once, and direct relevance and condition fit are preserved.
+The default search makes no reranking call.
+
+For vector task searches, `guided_recall=True` keeps the first 30 hits and
+fills the remaining slots from all prepared members by 0.60 guidance cosine
+and 0.40 first-pass score. This additional guidance matrix is loaded lazily.
+The default inspection budget becomes 48 on this path. Explicit smaller
+budgets still apply, including to edge traversal. The extra ranks use the
+stronger matching score for the similarity threshold, and retain the direct
+similarity for selection. Selection metadata is fetched after the final cut.
+The compact reranker compares short titles and situation excerpts and requests
+the best 18 references. Valid shorter prefixes are accepted. Unlisted units
+keep their initial relative order before rank blending. Repeated, invalid or
+empty references cause a fallback to the first pass. This mode also works
+without guided recall on the original 30 candidates.
+
+For independent vector searches, `cross_recall=True` enables guided recall
+and raises the default inspection budget to 60. It keeps the guided 48
+and adds up to 12 members from as many previously absent decision points,
+at most one per point. Half the slots favor direct similarity. The rest
+combine the original score (55%) with guidance similarity to the normalized
+mean vector of the first six distinct points (45%). Direct similarity can
+fill unused slots. This reuses the existing vectors and leaves membership
+and node rankings unchanged. Smaller explicit budgets still apply.
+
+An optional second ballot (`review_weight`, default zero) compares actual
+guidance for the first 18 items of the compact ordering, eight unselected
+initial hits and two additional challengers, prioritizing the supplementary
+guidance channel for the last two. References are assigned in reverse ID
+order. The model must return 12 distinct valid references or all records
+if fewer than 12 are available. The omitted records follow in the order of
+the first blend. The resulting reciprocal ranks are scaled to the original
+peak and mixed with that blend before applying project scope. A failed
+first ballot skips the second call, and a failed second ballot retains
+the first blend. With `on_demand=True`, a positive review weight is required.
+Review runs only when at most four of the initial top ten survive in the
+model's top ten and the score gap between positions ten and eleven after
+blending is at most 0.6% of the initial peak. Shortlists with ten or fewer
+items skip this call.
+
+Set `expand_nodes=False`, `node_weight=0`, and `intent_lexical=False` to
+measure the direct channel alone. Step and symptom routing use their original
+indexes. Preparation and examples are in the
+[organization guide](../src/agentexp/organization/README.md).
 The four organization patterns of the survey — flat, tree, graph, and hierarchical graph — are
 retrieval traversal policies over this single graph rather than separate stores.
 
@@ -473,10 +582,14 @@ admitted unit (`agentexp.organization.keys`) is indexed under up to six `KeyKind
 |---|---|---|
 | `goal` | `unit.goal` | High-weight primary intent anchor matching task focus and `Query.points`. |
 | `guidance` | `unit.guidance_text(decision_guide=False)` | Directive and `analysis` text (`decision_guide` is excluded so generic trade-off vocabulary does not match unrelated tasks). |
-| `condition` | `conditions.when` + positive `Condition` items | Trigger situations and prerequisites (`excludes=True` items are excluded so forbidden contexts never retrieve the unit). |
+| `condition` | Positive task context with runtime hints, or an explicitly extracted task profile | One key per unit. Exclusions and the document's evidence background stay out of the key. The selector checks the original conditions. |
 | `task` | Compacted source task prompts (`compact_task_key`, $\le 240$ chars, code fences stripped) or cited document section headings | Low-weight provenance context; generic `Read: <title>` headers on document records are skipped so every unit from a paper does not match mentions of its title. |
 | `symptom` | `step.error` strings inside cited trajectory spans | Boosted heavily on error-triggered consultations (`SYMPTOM_KEY_WEIGHTS`). |
 | `tag` | Plain `unit.tags` (without `:` namespace prefixes) + `unit.domain` | Subject-domain and user tag filtering/matching. |
+
+After rank fusion, the retriever scores the candidate's own condition key against
+the query parts. This helps distinguish experiences sharing a decision point.
+The default condition weight is 0.35. See [condition indexing and reranking](../src/agentexp/organization/README.md#applicability-and-retrieval).
 
 ### Typed relations
 
@@ -771,8 +884,9 @@ score:
   in `reviews` keyed by `ExperienceUnit.content_hash()` (covering `goal`, `guidance`, and
   `conditions`), remaining valid across status or scope updates until content changes.
 - **Structural diagnostics (`diagnostics.py`)** — deterministic checks flagging overly `long`
-  units, source-`bound` copy-paste leakage, and `unreachable` units over a representative query
-  set.
+  units, source-`bound` copy-paste leakage, `goal_leak` (goals that encode a proposed solution,
+  winning option, or exact parameter instead of the functional objective or decision point), and
+  `unreachable` units over a representative query set.
 
 In addition, **`AtomicityEvaluator` (`atomicity.py`)** performs blind standalone readability
 audits (presenting a unit *without* its source document or trajectory) to catch dangling

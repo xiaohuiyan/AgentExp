@@ -1699,7 +1699,7 @@ function renderQuality() {
 }
 
 const SEVERITY_LEVEL = { high: "bad", medium: "warn", low: "plain" };
-const ISSUE_KINDS = ["low_score", "failed_use", "weak_criterion", "low_reliability", "flagged", "bound", "unreachable", "long"];
+const ISSUE_KINDS = ["low_score", "failed_use", "weak_criterion", "low_reliability", "flagged", "bound", "unreachable", "long", "goal_leak"];
 
 // Four tiles: the mean review, how many reviewed units have no issue, how many have issues by
 // severity, and how many have neither a review nor an issue (not yet checked).

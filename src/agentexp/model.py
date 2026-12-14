@@ -14,7 +14,15 @@ import uuid
 from datetime import UTC, date, datetime
 from typing import Annotated, Any, Literal
 
-from pydantic import AliasChoices, BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import (
+    AliasChoices,
+    BaseModel,
+    ConfigDict,
+    Field,
+    field_validator,
+    model_serializer,
+    model_validator,
+)
 
 from agentexp.text import clip
 
@@ -301,9 +309,67 @@ class Condition(_Record):
         return f"not when {self.statement}" if self.excludes else self.statement
 
 
+class TaskProfile(_Record):
+    """Compact retrieval representation of the positive task context."""
+
+    subject: str = Field(min_length=1, max_length=100)
+    operation: str = Field(min_length=1, max_length=100)
+    qualifiers: list[str] = Field(default_factory=list, max_length=4)
+    source_hash: str
+
+    def text(self) -> str:
+        return "; ".join(dict.fromkeys([self.subject, self.operation, *self.qualifiers]))
+
+
+class ConditionFacets(_Record):
+    """Structured view. All original conditions are still available to the checker."""
+
+    task: list[str]
+    runtime: list[Condition]
+    exclusions: list[Condition]
+    evidence: list[Condition]
+
+    def task_hash(self) -> str:
+        return hashlib.sha256(json.dumps(self.task, ensure_ascii=False).encode()).hexdigest()[:16]
+
+
+EVIDENCE_SCOPE_PREFIX = {
+    "zh": "任务场景接近证据来源：",
+    "en": "the setting resembles the one the evidence comes from: ",
+}
+
+
 class Conditions(_Record):
     when: str
     items: list[Condition] = Field(default_factory=list)
+    task_profile: TaskProfile | None = None
+
+    @model_serializer(mode="wrap")
+    def _serialize(self, handler):
+        # Preserve the original serialized form of units without a projection.
+        data = handler(self)
+        if self.task_profile is None:
+            data.pop("task_profile", None)
+        return data
+
+    def facets(self) -> ConditionFacets:
+        facets = ConditionFacets(task=[self.when], runtime=[], exclusions=[], evidence=[])
+        for item in self.items:
+            if item.excludes:
+                facets.exclusions.append(item)
+            elif item.kind != "task" or item.key:
+                facets.runtime.append(item)
+            elif not item.essential and item.statement.startswith(
+                tuple(EVIDENCE_SCOPE_PREFIX.values())
+            ):
+                facets.evidence.append(item)
+            elif item.statement not in facets.task:
+                facets.task.append(item.statement)
+        return facets
+
+    def current_profile(self) -> TaskProfile | None:
+        profile = self.task_profile
+        return profile if profile and profile.source_hash == self.facets().task_hash() else None
 
 
 class EvidenceRef(_Record):
@@ -417,6 +483,8 @@ class ExperienceUnit(_Record):
     """Functional objective or decision intent this unit serves, matched to its ``granularity``
     (e.g. ``"程序变体差分测试用例生成"`` or ``"修复测试缺失第三方依赖"``), separated from runtime
     applicability constraints in ``conditions``."""
+    original_goal: str | None = None
+    """Legacy alias read only for migration to applicability details. Cleared on apply."""
     guidance: Guidance
     conditions: Conditions
     evidence: list[EvidenceRef] = Field(default_factory=list)
@@ -510,7 +578,7 @@ class ExperienceUnit(_Record):
             guidance["reasoning"] = guidance.pop("decision_guide")
         data: dict[str, Any] = {
             "guidance": guidance,
-            "conditions": self.conditions.model_dump(mode="json"),
+            "conditions": self.conditions.model_dump(mode="json", exclude={"task_profile"}),
         }
         if self.goal:
             data["goal"] = self.goal
@@ -548,6 +616,55 @@ class ExperienceUnit(_Record):
             if g.termination:
                 parts.append(f"Done when: {g.termination}")
         return "\n".join(parts)
+
+
+class IntentProfile(TaskProfile):
+    """A derived member-level question, independent of organizational labels."""
+
+    decision_variable: str = Field(min_length=1, max_length=100)
+    # Missing on existing rows. Keep their text identical to the indexed vector.
+    version: Literal[1, 2] = 1
+
+    def text(self) -> str:
+        if self.version == 2 and re.search(r"[\u4e00-\u9fff]", self.operation):
+            verb = self.operation.removeprefix("如何")
+            variable = self.decision_variable.rstrip("？?")
+            return f"{self.subject}，如何{verb}{variable}？"
+        terms = [self.subject, self.operation, self.decision_variable, *self.qualifiers]
+        return " ".join(dict.fromkeys(terms))
+
+    @staticmethod
+    def inputs(unit: ExperienceUnit) -> tuple[str, str]:
+        return unit.title, " ".join(unit.conditions.facets().task)
+
+    @classmethod
+    def fingerprint(cls, unit: ExperienceUnit) -> str:
+        payload = json.dumps(["intent-v1", *cls.inputs(unit)], ensure_ascii=False)
+        return hashlib.sha256(payload.encode()).hexdigest()
+
+
+class DecisionPoint(_Record):
+    """Shared question within one project and granularity, independent of its answers."""
+
+    id: str
+    goal: str
+    project: str | None
+    granularity: Granularity
+    description: str = ""
+    version: int = 1
+
+    def index_text(self) -> str:
+        return " ".join(filter(None, (self.goal, self.description)))
+
+    @classmethod
+    def for_unit(cls, unit: ExperienceUnit) -> DecisionPoint:
+        identity = json.dumps([unit.project, unit.granularity, unit.goal], ensure_ascii=False)
+        return cls(
+            id="dp_" + hashlib.sha256(identity.encode()).hexdigest()[:32],
+            goal=unit.goal,
+            project=unit.project,
+            granularity=unit.granularity,
+        )
 
 
 class Relation(_Record):

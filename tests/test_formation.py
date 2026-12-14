@@ -136,8 +136,56 @@ def test_procedure_former_uses_llm_to_parameterize(repair_trajectory: Trajectory
     assert unit.evidence[0].step_span == (0, 4)
     assert unit.evidence[0].derived  # parameterized content is derived, not observed
     assert '"decision_guide"' in llm.calls[0].prompt
+    assert "For procedures only" in llm.calls[0].prompt
+    assert 'Normalize each "goal"' in llm.calls[0].prompt
     assert unit.guidance.analysis.startswith("A declared dependency")
     assert unit.guidance.decision_guide.startswith("Confirm the module")
+
+
+def test_procedure_goal_backfill_separates_task_and_workflow():
+    from agentexp.library import synthesize_goals
+
+    unit = ExperienceUnit(
+        guidance=Procedure(
+            name="split_v1",
+            description="Hash records before splitting.",
+            analysis="Repeated rows leak into evaluation.",
+        ),
+        conditions=Conditions(when="Choose a training and evaluation split."),
+    )
+    lesson = ExperienceUnit(
+        guidance=Lesson(text="Check input types."), conditions=Conditions(when="Parsing input.")
+    )
+    llm = ScriptedLLM(
+        [
+            json.dumps(
+                {
+                    "items": [
+                        {
+                            "ref": "U1",
+                            "proposed_answer": "Hash records",
+                            "goal": "Prevent data leakage",
+                        }
+                    ]
+                }
+            ),
+            json.dumps({"items": [{"ref": "U1", "goal": "Validate input"}]}),
+        ]
+    )
+    goals, _ = synthesize_goals(llm, [unit, lesson], batch_size=1, max_concurrency=1)
+    assert goals == {unit.id: "Prevent data leakage", lesson.id: "Validate input"}
+    proc, semantic = llm.calls
+    for call in (proc, semantic):
+        assert (call.system or "").count('Normalize each "goal"') == 1
+        assert "specific task object + decision or operation" in call.system
+        assert "proposed_answer" in call.system
+    assert "For procedures only" in proc.system
+    assert unit.conditions.when in proc.prompt
+    assert "Repeated rows leak" in proc.prompt
+    assert "Proposed workflow (exclude its choices): Hash records" in proc.prompt
+    assert "split_v1" not in proc.prompt
+    assert "For procedures only" not in semantic.system
+    assert "Check input types." in semantic.prompt
 
 
 def test_reflective_former_maps_llm_lessons(repair_trajectory: Trajectory):

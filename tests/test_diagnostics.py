@@ -1,7 +1,7 @@
 from helpers import EMBEDDER, admit, env_check_lesson
 
 from agentexp.evaluation import diagnose
-from agentexp.evaluation.diagnostics import shared_run
+from agentexp.evaluation.diagnostics import goal_leak_reason, shared_run
 from agentexp.model import Conditions, EvidenceRef, ExperienceUnit, Lesson, Precedent
 
 QUERIES = ["Fix the import errors of the billing service tests: ModuleNotFoundError"]
@@ -71,3 +71,45 @@ def test_long_and_unreachable_units_are_reported(store):
     assert kinds(findings, unrelated.id) == {"unreachable"}
     # Without queries nothing can be called unreachable.
     assert "unreachable" not in {f.kind for f in diagnose(store, EMBEDDER)}
+
+
+def test_goal_leak_flags_prescriptive_goals_and_allows_objectives(store):
+    leaked_prefix = admit(
+        store,
+        lesson(
+            "Use float32 for RoPE.",
+            "long-context inference",
+            goal="强制 RoPE 计算使用 float32 避免长上下文精度丢失",
+        ),
+    )
+    leaked_option = admit(
+        store,
+        lesson(
+            "Prefer GReaTer for math prompt optimization.",
+            "optimizing math prompts",
+            goal="数学推理任务优先选 GReaTer 优化提示",
+        ),
+    )
+    leaked_param = admit(
+        store,
+        lesson(
+            "Set beta to 30%.",
+            "cross-lingual fine-tuning",
+            goal="将移位投影层比例β设为30%",
+        ),
+    )
+    clean = admit(
+        store,
+        lesson(
+            "Pick an uncertainty estimator suited to open vs. multiple-choice QA.",
+            "choosing QA uncertainty estimator",
+            goal="按问答任务类型选择合适的不确定性估计方法",
+        ),
+    )
+    findings = diagnose(store, EMBEDDER)
+    assert "goal_leak" in kinds(findings, leaked_prefix.id)
+    assert "goal_leak" in kinds(findings, leaked_option.id)
+    assert "goal_leak" in kinds(findings, leaked_param.id)
+    assert "goal_leak" not in kinds(findings, clean.id)
+    assert goal_leak_reason("Use Ring Attention for long sequence training") is not None
+    assert goal_leak_reason("Select parallelization strategy for long sequences") is None
