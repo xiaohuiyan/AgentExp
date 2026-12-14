@@ -2826,6 +2826,7 @@ def _trace(
             "judge": selector.judge is not None,
             "points": list(selection.points),
             "weights": list(selector.weights),
+            "max_candidates": selector.max_candidates,
             "max_units": selector.max_units,
             "max_chars": selector.max_chars,
             "selected": selected,

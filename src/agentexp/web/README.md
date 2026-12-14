@@ -53,6 +53,10 @@ embedder:
   base_url: ''
 judge_support: false
 judge_selection: true    # the model decides which retrieved experience fits (`ui --no-judge` to skip)
+selection:              # per question, shared across all selected libraries
+  max_candidates: 20    # candidates for model review after filtering (1–100)
+  max_units: 6          # supplied units including dependencies (1–100)
+  max_chars: 8000       # combined guidance text before prompt formatting (1–100000)
 adapter: direct          # experience under the request's decision points; or contextual_grounding, ...
 search:
   provider: tavily      # required for session comparisons
@@ -62,6 +66,12 @@ reading:                # learning from a document or skill
   max_windows: 20       # at most this many model calls to read one (1–200); longer is refused
 recent: []
 ```
+
+In **Settings → Experience selection**, set the candidate limit at least as high as the
+unit limit when model review is on. With review off, ranking uses the unit and character
+limits directly. The model can select fewer units or none. It looks for distinct decisions,
+complementary methods and contrasting evidence that applies to the question. A unit and
+its required dependencies must fit together. Saved limits apply to new consultations.
 
 A model or base URL left out takes the provider's default (GLM-5.4 on the BigModel Coding Plan
 endpoint for `glm`, `deepseek-chat` on `https://api.deepseek.com` for `deepseek`); the Settings

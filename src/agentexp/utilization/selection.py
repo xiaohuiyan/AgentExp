@@ -152,7 +152,7 @@ class Selector:
     units, and stops at the delivery budget. A unit enters together with everything it
     requires or not at all.
 
-    With a ``judge``, that set is a candidate pool (size it with ``max_units``): one model
+    With a ``judge``, that set is a candidate pool (size it with ``max_candidates``): one model
     call keeps the candidates whose conditions hold for the request and restates them, and a
     failed call supplies nothing.
 
@@ -171,6 +171,8 @@ class Selector:
         checker: ApplicabilityChecker | None = None,
         max_units: int = 5,
         max_chars: int = 4000,
+        max_candidates: int | None = None,
+        strict_budget: bool = False,
         weights: tuple[float, float, float] = (0.6, 0.2, 0.2),
         add_required: bool = True,
         judge: Judge | None = None,
@@ -181,7 +183,11 @@ class Selector:
         decision_guide_units: int | None = 1,
         recency_weight: float = 0.01,
     ) -> None:
-        """``min_relevance`` is a floor on ``Candidate.relevance`` for units found by
+        """``max_candidates`` allows a judge to consider a wider pool than ``max_units``,
+        which caps delivery including prerequisites. With ``strict_budget``, even the
+        first group must fit the character budget.
+
+        ``min_relevance`` is a floor on ``Candidate.relevance`` for units found by
         matching (units reached through a relation are exempt). Ranking only compares the
         candidates with each other, so without a floor or a judge the best of a poor pool is
         still supplied. Off by default: the right value depends on the embedder and on how
@@ -206,7 +212,9 @@ class Selector:
         self.store = store
         self.checker = checker or ApplicabilityChecker()
         self.max_units = max_units
+        self.max_candidates = max_candidates if judge is not None and max_candidates else max_units
         self.max_chars = max_chars
+        self.strict_budget = strict_budget
         self.decision_guide_units = decision_guide_units
         self.weights = weights
         self.add_required = add_required
@@ -261,7 +269,7 @@ class Selector:
         by_id = {s.unit.id: s for s in viable}
         judging = self.judge is not None
         for item in viable:
-            if len(chosen) >= self.max_units:
+            if len(chosen) >= self.max_candidates:
                 break
             chosen_ids = {s.unit.id for s in chosen}
             if item.unit.id in chosen_ids:
@@ -286,22 +294,21 @@ class Selector:
                 ):
                     group = [_condensed(s) for s in group]
                 size = _size(group)
-                if chosen and chars + size > self.max_chars and len(chosen) + len(group) <= (
-                    self.max_units
-                ):
+                check_chars = self.strict_budget or bool(chosen)
+                if check_chars and chars + size > self.max_chars:
                     # Rank first: a unit that does not fit in full goes in without its decision
                     # guide (or expanded precedent steps) before a shorter, lower-ranked
                     # unit takes its room.
                     group = [_condensed(s, drop_precedent_steps=True) for s in group]
                     size = _size(group)
                 if len(chosen) + len(group) > self.max_units or (
-                    chosen and chars + size > self.max_chars
+                    check_chars and chars + size > self.max_chars
                 ):
                     needs = " with what it requires" if len(group) > 1 else ""
                     excluded.append((item.unit.id, f"over the delivery budget{needs}"))
                     continue
                 chars += size
-            elif len(chosen) + len(group) > self.max_units:
+            elif len(chosen) + len(group) > self.max_candidates:
                 needs = " with what it requires" if len(group) > 1 else ""
                 excluded.append((item.unit.id, f"over the delivery budget{needs}"))
                 continue
@@ -404,7 +411,7 @@ class Selector:
                     item = _condensed(item)
                 item_size = len(item.adapted or item.text or item.unit.guidance_text())
                 if (
-                    (final_items or fitted)
+                    (self.strict_budget or final_items or fitted)
                     and chars + size + item_size > self.max_chars
                     and item.adapted is None
                 ):
@@ -412,7 +419,9 @@ class Selector:
                     item_size = len(item.text or item.unit.guidance_text())
                 fitted.append(item)
                 size += item_size
-            if final_items and chars + size > self.max_chars:
+            if len(final_items) + len(group) > self.max_units or (
+                (self.strict_budget or final_items) and chars + size > self.max_chars
+            ):
                 needs = " with what it requires" if len(group) > 1 else ""
                 over.update(s.unit.id for s in group)
                 dropped += [(s.unit.id, f"over the delivery budget{needs}") for s in group]
@@ -424,7 +433,10 @@ class Selector:
                 "decision": "use" if final_items else "none",
                 "items": final_items,
                 "excluded": selection.excluded + dropped,
-                "reason": "" if final_items else "the judge found no candidate that fits",
+                "reason": "" if final_items else (
+                    "no selected group fits the delivery budget" if groups
+                    else "the judge found no candidate that fits"
+                ),
                 "points": points,
             }
         )

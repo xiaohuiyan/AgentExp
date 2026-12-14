@@ -151,7 +151,11 @@ def test_ui_starts_from_saved_settings_and_options_override_them(tmp_path, monke
     config = tmp_path / "settings.yaml"
     saved_db = str(tmp_path / "saved.db")
     save_settings(
-        UISettings(db=saved_db, llm_provider="deepseek", llm_model="m1", llm_base_url="", llm_max_concurrency=1), config
+        UISettings(
+            db=saved_db, llm_provider="deepseek", llm_model="m1", llm_base_url="",
+            llm_max_concurrency=1, selection_max_candidates=25, selection_max_units=8,
+            selection_max_chars=9800,
+        ), config
     )
     served = []
     monkeypatch.setattr(uvicorn, "run", lambda app, **kw: served.append(app))
@@ -162,6 +166,10 @@ def test_ui_starts_from_saved_settings_and_options_override_them(tmp_path, monke
     assert result.exit_code == 0, result.output
     assert served[0].llm_spec == "deepseek:m1" and served[0].db == saved_db
     assert served[0].llm_max_concurrency == load_settings(config).llm_max_concurrency == 1
+    for settings in (served[0], load_settings(config)):
+        assert settings.selection_max_candidates == 25
+        assert settings.selection_max_units == 8
+        assert settings.selection_max_chars == 9800
     before = config.read_bytes()
     bad = runner.invoke(app, ["ui", "--config", str(config), "--adapter", "strategy_synthesis"])
     assert bad.exit_code == 2 and "unknown adapter" in bad.output

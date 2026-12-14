@@ -248,9 +248,12 @@ class _LLMAdapter:
     name = "llm"
     instruction = ""
 
-    def __init__(self, llm: LLM, *, max_chars: int = 600) -> None:
+    def __init__(
+        self, llm: LLM, *, max_chars: int = 600, max_total_chars: int | None = None
+    ) -> None:
         self.llm = llm
         self.max_chars = max_chars
+        self.max_total_chars = max_total_chars
 
     def adapt(self, selection: Selection, query: Query, context: Context) -> SituatedGuidance:
         base = DirectUse().adapt(selection, query, context)
@@ -300,6 +303,12 @@ class _LLMAdapter:
             else item
             for item in base.items
         ]
+        if (
+            self.max_total_chars is not None
+            and sum(len(i.text) for i in items) > self.max_total_chars
+        ):
+            # Preserve complete guidance and its dependencies when rewriting expands it.
+            return base.model_copy(update={"adapter": f"{self.name} (fallback: direct)"})
         return base.model_copy(update={"items": items, "adapter": self.name})
 
 
@@ -360,7 +369,9 @@ ADAPTER_NAMES: tuple[str, ...] = (
 )
 
 
-def adapter_from_name(name: str, llm: LLM | None = None) -> Adapter:
+def adapter_from_name(
+    name: str, llm: LLM | None = None, *, max_total_chars: int | None = None
+) -> Adapter:
     """Build a built-in adapter by name. LLM-backed adapters require ``llm``."""
     key = (name or "direct").strip().lower()
     if key == "direct":
@@ -372,7 +383,7 @@ def adapter_from_name(name: str, llm: LLM | None = None) -> Adapter:
     if llm is None:
         raise ValueError(f"adapter {key!r} needs an LLM")
     if key == "contextual_grounding":
-        return ContextualGrounding(llm)
+        return ContextualGrounding(llm, max_total_chars=max_total_chars)
     if key == "guidance_specialization":
-        return GuidanceSpecialization(llm)
-    return ProceduralReconfiguration(llm)
+        return GuidanceSpecialization(llm, max_total_chars=max_total_chars)
+    return ProceduralReconfiguration(llm, max_total_chars=max_total_chars)
