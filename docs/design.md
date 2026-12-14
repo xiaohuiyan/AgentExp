@@ -545,11 +545,117 @@ without guided recall on the original 30 candidates.
 For independent vector searches, `cross_recall=True` enables guided recall
 and raises the default inspection budget to 60. It keeps the guided 48
 and adds up to 12 members from as many previously absent decision points,
-at most one per point. Half the slots favor direct similarity. The rest
-combine the original score (55%) with guidance similarity to the normalized
-mean vector of the first six distinct points (45%). Direct similarity can
-fill unused slots. This reuses the existing vectors and leaves membership
-and node rankings unchanged. Smaller explicit budgets still apply.
+at most one per point. With lexical matching, a lazy in-memory index of
+admitted members' `conditions.when` adds up distinct shared words and CJK
+bigrams weighted by inverse document frequency. The weighted mean of the
+three unit vectors can have a smaller norm when the fields use different
+wording. To retain paraphrases, compare the lexical bonus with half the
+gap between cosine similarity to the mean vector and its original dot
+product. Use the larger bonus, capped at 0.16, to prioritize only the
+supplementary slots. Break ties by lexical evidence, then by stable ID.
+This bonus does not count toward the similarity threshold. With no matching cues
+or lexical matching disabled, half the slots favor direct similarity and
+the rest use feedback from the first six distinct points as before.
+Smaller explicit budgets still apply.
+
+After a valid first ballot with more than ten candidates, cross recall
+with lexical matching also measures this overlap within the shortlist.
+The initial rank score receives 0.12 times the peak score per standard
+deviation from the mean, clipped to two standard deviations in either
+direction, before blending with the model. Among the first ten of the model
+ordering, candidates sharing at most two distinct applicability terms
+with the query keep positive lexical evidence but incur no penalty for
+below-average overlap. At model weight 0.75 the
+adjustment is bounded by 6% of the peak. Tied evidence has no effect.
+The review gate uses the adjusted scores. This requires no index migration
+and leaves the shared nodes and their rankings unchanged.
+
+### Optional query rewriting
+
+With `cross_recall`, a compact reranker and a vector embedder, set
+`rewriter=QueryRewriter(llm)` to try alternative expressions of a single
+task or decision. Before calling the rewriter, compare the original and
+reranked top ten. With at most five common IDs, try rewriting. With six,
+try it only if the tenth and eleventh scores differ by at most 1% of the
+peak. A short list of 6–10 members is eligible too. With a stable list,
+skip the extra model and embedding calls.
+
+The rewriter sees only the query. It asks for a technical
+paraphrase and an application scenario. They are embedded in one batch.
+Exact duplicates, invalid vectors, and expressions with cosine similarity
+below 0.55 to the original are discarded. In the experimental
+`--focused-rewrite` mode the rewriter also extracts verbatim spans for the decision and
+constraints. Reject invented spans. Append missing spans and original
+clauses containing negation or numbers to both expressions before embedding.
+This cannot guarantee that a generated paraphrase is logically equivalent.
+
+The following describes `QueryRewriter(llm, focused=True)`.
+Each accepted expression retrieves up to 60 vector matches from the same
+independent index. Fuse the lists by summing reciprocal ranks with an
+offset of 10, weighting each contribution by similarity to the experience
+itself so a strong parent alone does not dominate. Require a top-24 match
+or top-40 support from both views.
+Inspect at most five unseen members beyond the original 60.
+An explicit search budget of 60 or less disables this extra path. With
+no usable new members, keep the original ranking.
+
+Freeze the first nine results, including their scores, after the ordinary
+search and any optional review. Compare ranks 6–18, up to six further
+members supported by the rewrites, and the new members on their guidance
+against the original query. One call returns a relative ranking and a
+separate ordered list of directly applicable results. The latter can
+be empty and can include members outside the ranked prefix. Skip
+pairwise review if the tenth result was in the initial top ten, appears
+in either model list, shares at
+most two query terms with its applicability text or leads the eleventh
+result by more than 1% of the peak score.
+
+Otherwise, take up to two directly applicable new members in order of
+usefulness, skipping lower scope weights before counting slots. Compare
+each directly with the tenth result. The model sees the query, the
+first nine titles and two unlabeled excerpts. A challenger must provide
+direct help (at least 2 out of 3) and score strictly higher. Confirm
+a win by swapping the two excerpts and repeating the comparison.
+Stop at the first confirmed win. Invalid, tied or inconsistent votes
+cannot promote a challenger. Preserve all original scores and their
+relative order. Insert at most two new results in total, using the
+first eight guidance choices that are also directly applicable for
+positions below ten. The default `--rewrite-query` option uses
+the original two-expression prompt, unweighted top-15 or shared top-40
+selection and rank-only shortlist with pairwise review.
+`QueryRewriter(llm, pairwise=False)` bypasses pairwise review and focused matching.
+With `QueryRewriter(llm, on_demand=False)` the previous unconditional
+12-member expansion and score blending remain available. On invalid
+comparison output, keep the original pool. This option adds at most one
+rewrite call, one embedding batch, one guidance comparison and up to
+four pairwise model calls per query.
+It requires no stored aliases or changes to node membership.
+
+### Supplemental query rewriting
+
+Use `--supplement-rewrite` or `QueryRewriter(llm, supplement=True)` to run both
+rewrite strategies on the same uncertain query. This mode requires on-demand
+rewriting and pairwise review. Each route keeps a separate shortlist of up
+to five additional members. The original route consumes the search budget
+first. Shared members appear on both comparison lists and count once against
+the budget. A budget of 65 or less skips the supplemental route.
+
+The original guidance ranking keeps priority for both pairwise review and
+tail slots. A new supplemental contender must be directly applicable and
+in the top five of the second guidance ranking to challenge tenth. A direct
+applicability judgment alone cannot lock tenth. A top-six guidance rank in
+either list blocks supplemental challenges. Initial top-ten membership,
+low term overlap and a clear score lead remain hard protections. Original
+challenges use the original rule. Up to two comparisons are attempted in
+total, each requiring a win under both presentation orders. The supplemental
+tail requires direct applicability and a top-eight relative rank. Allow two
+insertions overall, with one exception. If an additional winner takes tenth
+and two primary matches already qualify for the tail, retain both primary
+matches as well. A failed supplemental ballot leaves the primary
+ranking available. This mode can add a second rewrite, embedding batch and
+guidance ballot to the original on-demand path.
+
+### Optional review
 
 An optional second ballot (`review_weight`, default zero) compares actual
 guidance for the first 18 items of the compact ordering, eight unselected

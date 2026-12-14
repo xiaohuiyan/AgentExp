@@ -520,6 +520,9 @@ def search(
     cross_recall: Annotated[
         bool, typer.Option("--cross-recall", help="Add matches from other decision points.")
     ] = False,
+    rewrite_query: Annotated[
+        bool, typer.Option("--rewrite-query", help="Try paraphrases on uncertain results.")
+    ] = False,
     compact_rerank: Annotated[
         bool, typer.Option("--compact-rerank", help="Rank a prefix from shorter excerpts.")
     ] = False,
@@ -530,6 +533,16 @@ def search(
         bool, typer.Option("--review-on-demand", help="Only recheck contested top-ten results.")
     ] = False,
     llm: LlmSpec = None,
+    focused_rewrite: Annotated[
+        bool, typer.Option(
+            "--focused-rewrite", help="Try grounded rewrites and screen for direct applicability."
+        )
+    ] = False,
+    supplement_rewrite: Annotated[
+        bool, typer.Option(
+            "--supplement-rewrite", help="Keep the original rewrite pool and add grounded matches."
+        )
+    ] = False,
 ) -> None:
     """Show what retrieval finds for a request (records no usage)."""
     if sum((nodes, decision_fusion, independent)) > 1:
@@ -540,6 +553,14 @@ def search(
         raise typer.BadParameter("--review-on-demand requires a positive --review-weight")
     if cross_recall and not independent:
         raise typer.BadParameter("--cross-recall requires --independent")
+    if supplement_rewrite and focused_rewrite:
+        raise typer.BadParameter("choose either --supplement-rewrite or --focused-rewrite")
+    rewrite_query = rewrite_query or focused_rewrite or supplement_rewrite
+    if rewrite_query and not (cross_recall and rerank_weight):
+        flag = "--focused-rewrite" if focused_rewrite else "--rewrite-query"
+        if supplement_rewrite:
+            flag = "--supplement-rewrite"
+        raise typer.BadParameter(f"{flag} requires --cross-recall and --rerank-weight")
     guided_recall = guided_recall or cross_recall
     if guided_recall and not independent:
         raise typer.BadParameter("--guided-recall requires --independent")
@@ -568,6 +589,12 @@ def search(
             model, weight=rerank_weight, compact=compact_rerank or guided_recall,
             review_weight=review_weight, on_demand=review_on_demand,
         )
+        if rewrite_query:
+            from agentexp.utilization.rewriting import QueryRewriter
+
+            options["rewriter"] = QueryRewriter(
+                model, focused=focused_rewrite, supplement=supplement_rewrite,
+            )
     elif llm:
         raise typer.BadParameter("--llm requires a positive --rerank-weight")
     with _open(

@@ -163,6 +163,17 @@ def _bigrams(run: str) -> list[str]:
     return out
 
 
+def situation_terms(text: str) -> set[str]:
+    """Distinct words and overlapping CJK bigrams for matching positive situations."""
+    terms: set[str] = set()
+    for token in _TOKEN.findall(text.lower()):
+        if _CJK_RUN.fullmatch(token):
+            terms.update(token[i : i + 2] for i in range(len(token) - 1))
+        elif len(token) > 1 and token not in STOPWORDS:
+            terms.add(token)
+    return terms
+
+
 def content_words(text: str) -> list[str]:
     """Lowercased word tokens without stopwords, in order. CJK runs are segmented into words."""
     segment = _jieba_segmenter()
