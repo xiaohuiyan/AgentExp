@@ -114,6 +114,11 @@ class OpenAICompatEmbedder:
         self.dimensions = dimensions
         self.batch_size = batch_size
         self.name = f"openai-compat:{model}"
+        # Only share a query within one federated request. Custom clients may implement
+        # different embedding spaces even when their display names match.
+        if client is None:
+            endpoint = getattr(self.client, "base_url", base_url)
+            self.query_cache_key = (type(self), str(endpoint), model, dimensions)
 
     def embed(self, texts: Sequence[str]) -> list[list[float]]:
         items = list(texts)

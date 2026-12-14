@@ -121,6 +121,16 @@ files are served with `Cache-Control: no-cache`, so an upgrade shows on the next
     fits, so a library with nothing close does not take half the pool) into one unified
     selection pass, tagged with their source
     library, and outcome/applied stats are recorded back to each source library.
+  - **Vector cache.** The web UI can create a `.db.vectors` file beside a large SQLite
+    library. The first vector search builds it in batches. Subsequent searches and
+    restarts can map the normalized float32 vectors directly. This uses about four bytes
+    per dimension per key plus row labels. Protect the cache like the database. It can
+    be removed while the service is stopped and need not be backed up. SQLite triggers
+    invalidate the cached snapshot on changes to the keys table, including changes from
+    other connections. Session and feedback writes alone do not invalidate it.
+    If space is insufficient or the directory is unwritable, retrieval uses the original
+    in-memory index. Both paths perform exact cosine scoring. Within one request, libraries
+    using the same compatible embedding endpoint, model and dimensions reuse query vectors.
   - **Acquisition:** *Learn* (on a comparison turn), *Learn from materials* (single or directory
     batch), *Distill from trajectories*, and *Distill from skills* all let you choose an existing
     library or create a new `.db` library inline.

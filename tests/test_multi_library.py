@@ -73,6 +73,34 @@ def test_settings_yaml_multi_library_roundtrip_and_compat():
     assert restored.db == "acl2025.db"
 
 
+def test_federated_query_embeds_once_per_compatible_model_per_request(monkeypatch):
+    from types import SimpleNamespace
+
+    from agentexp.llm import openai_compat
+
+    calls = []
+
+    def create(**kw):
+        calls.append(kw["input"])
+        return SimpleNamespace(data=[SimpleNamespace(embedding=[1, 0]) for _ in kw["input"]])
+
+    def client(*args, **kwargs):
+        return SimpleNamespace(base_url=args[1], embeddings=SimpleNamespace(create=create))
+
+    monkeypatch.setattr(openai_compat, "_client", client)
+    libs = {}
+    for lid, url in [("a", "host1"), ("b", "host1"), ("c", "host2")]:
+        encoder = openai_compat.OpenAICompatEmbedder(base_url=url)
+        libs[lid] = ExperienceLibrary.open(":memory:", embedder=encoder)
+    manager = LibraryManager(
+        [LibraryConfig(id=k, name=k, path=f"{k}.db") for k in libs],
+        default_id="a", opened=libs,
+    )
+    for _ in range(2):
+        manager.inspect_multi(list(libs), "task", points=["decision"])
+    assert calls == [["decision", "task"]] * 4
+
+
 def test_library_manager_crud_and_federated_consult(tmp_path: Path):
     db_a = tmp_path / "lib_a.db"
     db_b = tmp_path / "lib_b.db"
