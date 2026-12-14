@@ -360,7 +360,8 @@ A `Project` groups trajectories, sessions, and experience associated with one co
 service. `path` lets CLI/IDE lifecycle hooks map `cwd` automatically while core retrieval and
 maintenance remain path-agnostic. Units formed from a project's episodes inherit its `project`
 id; units with `project=None` are *general*. `Session` persists interactive web UI turns
-(paired responses, supplied guidance, blind/human verdicts, and learned units) across reloads.
+(paired responses, supplied guidance, blind/human verdicts, learned units, and the turn's steps
+with each model call's prompt, reasoning and reply) across reloads.
 
 ## 4. Formation
 

@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+import contextvars
 import json
 import math
 import queue
@@ -21,6 +22,8 @@ from collections import Counter, OrderedDict
 from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Literal
@@ -85,7 +88,7 @@ from agentexp.utilization import ADAPTER_NAMES, Context, SituatedGuidance
 from agentexp.utilization.retrieval import scope_of
 from agentexp.utilization.selection import Selector
 from agentexp.web import seed
-from agentexp.web.agent import Answer, Contrast, Lookup
+from agentexp.web.agent import Answer, AnswerAgent, Contrast, Lookup
 from agentexp.web.maintenance import in_project, register_maintenance_routes
 from agentexp.web.settings import (
     EMBEDDER_KEYS,
@@ -420,6 +423,140 @@ class AssessIn(BaseModel):
     """Representative requests for the unreachable diagnostic."""
 
 
+_STEP: ContextVar[str] = ContextVar("agentexp_web_step", default="")
+"""The step a thread's model calls belong to (``_Steps.begin`` sets it)."""
+
+
+class _Steps:
+    """A request's steps as events, for the page to show while it runs: ``stage`` (a step
+    starting, or done with what it found) and ``model`` (a model call starting with its
+    prompt, then done with its reasoning and reply). Model calls are told apart by the step
+    of the thread that made them, so steps may run side by side: run each in ``task(fn)``.
+    ``log`` keeps every event in order (for the session); ``stream`` also queues them."""
+
+    def __init__(self, stream: bool = True) -> None:
+        self.events: queue.Queue[dict[str, Any] | None] | None = (
+            queue.Queue() if stream else None
+        )
+        self.log: list[dict[str, Any]] = []
+        self._lock = threading.Lock()
+        self._calls: dict[int, int] = {}
+        self._started: dict[str, float] = {}
+        self._titles: dict[str, str] = {}
+
+    def emit(self, kind: str, **data: Any) -> None:
+        event = _finite({"type": kind, **data})
+        with self._lock:
+            if kind in ("stage", "model"):
+                self.log.append(event)
+            if self.events is not None:
+                self.events.put(event)
+
+    def close(self) -> None:
+        if self.events is not None:
+            self.events.put(None)
+
+    def lines(self) -> Iterator[str]:
+        assert self.events is not None
+        while (item := self.events.get()) is not None:
+            yield json.dumps(item, ensure_ascii=False) + "\n"
+
+    @staticmethod
+    def task(fn: Callable[..., Any]) -> Callable[..., Any]:
+        """``fn`` to run on another thread in a copy of this context: its model calls are
+        watched and its step is its own."""
+        ctx = contextvars.copy_context()
+        return lambda *args, **kwargs: ctx.run(fn, *args, **kwargs)
+
+    def watcher(self, call: ModelCall) -> None:
+        step = _STEP.get()
+        if call.done:
+            with self._lock:
+                n = self._calls.get(id(call))
+            self.emit(
+                "model",
+                id=n,
+                stage=step.split(":")[0],
+                step=step,
+                phase="end",
+                response=call.response,
+                reasoning=call.reasoning,
+                error=call.error,
+                seconds=call.seconds,
+            )
+            return
+        with self._lock:
+            n = self._calls[id(call)] = len(self._calls) + 1
+        self.emit(
+            "model",
+            id=n,
+            stage=step.split(":")[0],
+            step=step,
+            phase="start",
+            model=call.model,
+            system=call.system,
+            prompt=call.prompt,
+        )
+
+    def begin(self, stage: str, again: bool = False, **data: Any) -> None:
+        step = f"{stage}:again" if again else stage
+        _STEP.set(step)
+        with self._lock:
+            self._started[step] = time.perf_counter()
+        self.emit("stage", stage=stage, step=step, status="start", again=again, **data)
+
+    def end(self, stage: str, again: bool = False, **data: Any) -> None:
+        step = f"{stage}:again" if again else stage
+        with self._lock:
+            started = self._started.get(step, time.perf_counter())
+        seconds = time.perf_counter() - started
+        self.emit(
+            "stage", stage=stage, step=step, status="done", again=again, seconds=seconds, **data
+        )
+
+    def on_stage(self, stage: str, data: Any) -> None:
+        """The ``on_stage`` hook of a consultation (``StageHook``)."""
+        again = data == "again"
+        if stage == "query":
+            self.emit("stage", stage="query", step="query", status="done",
+                      query=data.model_dump(mode="json"))
+        elif stage in ("retrieve", "select", "adapt"):
+            self.begin(stage, again=again)
+        elif stage == "retrieved":
+            for c in data:
+                self._titles[c.unit.id] = c.unit.title or c.unit.guidance_text()[:80]
+            again = self._started.get("retrieve:again") is not None
+            self.end(
+                "retrieve",
+                again=again,
+                count=len(data),
+                sources=dict(Counter(c.source.split(" ")[0] for c in data)),
+            )
+        elif stage == "selected":
+            again = self._started.get("select:again") is not None
+            self.end(
+                "select",
+                again=again,
+                decision=data.decision,
+                reason=data.reason,
+                selected=[
+                    {
+                        "id": s.unit.id,
+                        "title": self._titles.get(s.unit.id, s.unit.title),
+                        "adapted": s.adapted,
+                    }
+                    for s in data.items
+                ],
+                excluded=[
+                    {"id": uid, "title": self._titles.get(uid, uid), "why": why}
+                    for uid, why in data.excluded
+                ],
+                not_reached=max(0, len(data.retrieved) - len(data.items) - len(data.excluded)),
+            )
+        elif stage == "adapted":
+            self.end("adapt", adapter=data.adapter, items=len(data.items))
+
+
 class _AssessmentCancelled(Exception):
     """Raised inside an assessment background worker when the user cancels the job."""
 
@@ -491,6 +628,13 @@ def create_app(
 
     def respond(data: Any) -> JSONResponse:
         return JSONResponse(_finite(data))
+
+    def ndjson(steps: _Steps) -> StreamingResponse:
+        return StreamingResponse(
+            steps.lines(),
+            media_type="application/x-ndjson",
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        )
 
     def turn_of(compare_id: str, session_id: str | None) -> tuple[Session, dict[str, Any]]:
         """The stored session and the turn of a comparison; call under the lock."""
@@ -824,24 +968,26 @@ def create_app(
                 }
             )
 
-    @app.post("/api/compare")
-    def compare(body: CompareIn) -> JSONResponse:
-        # Search and generation run outside the lock. Library IDs can be reused after
-        # switching settings, so check the actual owners before consulting and committing.
-        def current_session() -> Session | None:
-            if rt.manager is not manager or rt.library is not owner:
-                raise HTTPException(409, "the active library changed during comparison")
-            if not body.session_id:
-                return None
-            session = owner.store.get_session(body.session_id)
-            if session is None:
-                raise HTTPException(404, f"no session {body.session_id}")
-            return session
+    @dataclass
+    class ComparePlan:
+        """What a comparison runs with, checked before it starts (under the lock)."""
 
+        manager: LibraryManager
+        owner: ExperienceLibrary
+        project: str | None
+        selected_ids: list[str]
+        agent: AnswerAgent
+        searcher: WebSearch
+        max_results: int
+
+    def compare_plan(body: CompareIn) -> ComparePlan:
+        """Check a comparison can run; refusals are raised here, before anything starts."""
         with lock:
             manager, owner = rt.manager, rt.library
-            sess = current_session()
-            if sess is not None:
+            if body.session_id:
+                sess = owner.store.get_session(body.session_id)
+                if sess is None:
+                    raise HTTPException(404, f"no session {body.session_id}")
                 project = sess.project
                 sess_libs = list(sess.libraries)
             else:
@@ -866,18 +1012,86 @@ def create_app(
                         "message": "web search is required; set TAVILY_API_KEY in Settings",
                     },
                 )
-            agent = rt.agent
-            searcher, max_results = rt.search, rt.settings.search_max_results
+            return ComparePlan(
+                manager=manager,
+                owner=owner,
+                project=project,
+                selected_ids=selected_ids,
+                agent=rt.agent,
+                searcher=rt.search,
+                max_results=rt.settings.search_max_results,
+            )
+
+    def run_compare(body: CompareIn, plan: ComparePlan, steps: _Steps) -> dict[str, Any]:
+        """Search, consult, answer both sides, and store the turn with its steps."""
+        manager, owner, agent = plan.manager, plan.owner, plan.agent
+        project, selected_ids = plan.project, plan.selected_ids
+
+        # Search and generation run outside the lock. Library IDs can be reused after
+        # switching settings, so check the actual owners before consulting and committing.
+        def current_session() -> Session | None:
+            if rt.manager is not manager or rt.library is not owner:
+                raise HTTPException(409, "the active library changed during comparison")
+            if not body.session_id:
+                return None
+            session = owner.store.get_session(body.session_id)
+            if session is None:
+                raise HTTPException(404, f"no session {body.session_id}")
+            return session
+
+        def search() -> Lookup:
+            steps.begin("search")
+            found = agent.lookup(plan.searcher, body.task, plan.max_results)
+            steps.end(
+                "search",
+                query=found.query,
+                results=[{"title": r.title, "url": r.url} for r in found.results],
+                error=found.error,
+            )
+            return found
+
+        def analyze() -> tuple[list[str], Cost]:
+            steps.begin("plan")
+            found, cost = agent.analyze(body.task)
+            steps.end("plan", points=found)
+            return found, cost
+
+        def answer_left(sources: str | None) -> Answer:
+            steps.begin("left")
+            out = agent.answer(body.task, None, sources)
+            steps.end("left", error=out.error)
+            return out
+
+        def answer_right(guidance_text: str | None, sources: str | None) -> Answer:
+            steps.begin("right")
+            if not body.staged:
+                out = agent.answer(body.task, guidance_text, sources)
+                steps.end("right", error=out.error, applied=out.applied)
+                return out
+            checking: list[bool] = []
+
+            def on_check(draft: Answer) -> None:
+                steps.end("right", error=draft.error, applied=draft.applied)
+                checking.append(True)
+                steps.begin("check")
+
+            out = agent.answer_checked(body.task, guidance_text, sources, on_check=on_check)
+            if checking:
+                steps.end("check", revised=out.revised, applied=out.applied)
+            else:
+                steps.end("right", error=out.error, applied=out.applied)
+            return out
+
         points: list[str] = []
         analysis_cost = Cost()
         if body.staged:
             with ThreadPoolExecutor(max_workers=2) as pool:
-                lookup_fut = pool.submit(agent.lookup, searcher, body.task, max_results)
-                analyze_fut = pool.submit(agent.analyze, body.task)
+                lookup_fut = pool.submit(steps.task(search))
+                analyze_fut = pool.submit(steps.task(analyze))
                 lookup = lookup_fut.result()
                 points, analysis_cost = analyze_fut.result()
         else:
-            lookup = agent.lookup(searcher, body.task, max_results)
+            lookup = search()
         if lookup.error:
             raise HTTPException(502, f"web search failed: {lookup.error}")
         rendered_sources = render_sources(lookup.results) or None
@@ -885,7 +1099,8 @@ def create_app(
         with lock:
             current_session()
             fed = manager.consult_inspected(
-                selected_ids, body.task, context=context, points=points
+                selected_ids, body.task, context=context, points=points,
+                on_stage=steps.on_stage,
             )
             inspection = fed.inspection
             guidance = inspection.guidance
@@ -925,13 +1140,8 @@ def create_app(
             )
         rendered_guidance = guidance.render() or None
         with ThreadPoolExecutor(max_workers=2) as pool:
-            left_fut = pool.submit(agent.answer, body.task, None, rendered_sources)
-            right_fut = pool.submit(
-                agent.answer_checked if body.staged else agent.answer,
-                body.task,
-                rendered_guidance,
-                rendered_sources,
-            )
+            left_fut = pool.submit(steps.task(answer_left), rendered_sources)
+            right_fut = pool.submit(steps.task(answer_right), rendered_guidance, rendered_sources)
             left = left_fut.result()
             right = right_fut.result()
         right.cost = right.cost + analysis_cost
@@ -957,7 +1167,7 @@ def create_app(
                     applied_by_library.setdefault(owner_id, []).append(item.unit_id)
         trace["answer"] = {"applied": applied, "revised": right.revised, "error": right.error}
         compare_id = new_id("cmp")
-        search_view = _lookup(lookup, getattr(searcher, "name", None))
+        search_view = _lookup(lookup, getattr(plan.searcher, "name", None))
         consulted_libs = [{"id": c.id, "name": c.name} for c in fed.libraries]
         data = {
             "id": compare_id,
@@ -1012,18 +1222,55 @@ def create_app(
                     "judgements": {},
                     "verdicts": {side: {} for side in answers},
                     "learned": None,
+                    "steps": list(steps.log),
                     "created_at": utcnow().isoformat(),
                 }
             )
             save_session(sess)
-        return respond(
-            {
-                **data,
-                "session_id": sess.id,
-                "project": sess.project,
-                "library_ids": selected_ids,
-            }
-        )
+        return {
+            **data,
+            "session_id": sess.id,
+            "project": sess.project,
+            "library_ids": selected_ids,
+        }
+
+    @app.post("/api/compare")
+    def compare(body: CompareIn) -> JSONResponse:
+        plan = compare_plan(body)
+        return respond(run_compare(body, plan, _Steps(stream=False)))
+
+    @app.post("/api/compare/stream")
+    def compare_stream(body: CompareIn) -> StreamingResponse:
+        """``/api/compare`` step by step, as newline-delimited JSON events while it runs:
+        ``stage`` and ``model`` events (see ``_Steps``; the steps are ``search``, ``plan``,
+        ``query``, ``retrieve``, ``select``, ``adapt``, ``left``, ``right`` and ``check``),
+        and finally ``result`` (the ``/api/compare`` view) or ``error``. A request that
+        cannot run is refused before streaming, like ``/api/compare``."""
+        plan = compare_plan(body)
+        steps = _Steps()
+
+        def work() -> None:
+            try:
+                with watch_calls(steps.watcher):
+                    data = run_compare(body, plan, steps)
+                steps.emit("result", data=data)
+            except HTTPException as exc:
+                detail = exc.detail
+                coded = isinstance(detail, dict)
+                steps.emit(
+                    "error",
+                    message=detail.get("message") if coded else str(detail),
+                    code=detail.get("code") if coded else None,
+                    status=exc.status_code,
+                )
+            except Exception as exc:  # reported to the page
+                steps.emit("error", message=f"{type(exc).__name__}: {exc}")
+            finally:
+                steps.close()
+
+        threading.Thread(target=work, name="compare-stream", daemon=True).start()
+        return ndjson(steps)
+
 
     def record_judgement(
         s: dict[str, Any], side: str, success: bool, feedback: str, source: str
@@ -1856,121 +2103,29 @@ def create_app(
             context, selected_ids = search_ids(body)
             agent = rt.agent
             manager = rt.manager
-        events: queue.Queue[dict[str, Any] | None] = queue.Queue()
-
-        def emit(kind: str, **data: Any) -> None:
-            events.put(_finite({"type": kind, **data}))
+        steps = _Steps()
 
         def work() -> None:
-            current = {"stage": "plan"}
-            started: dict[str, float] = {}
-            calls: dict[int, int] = {}
-            call_count = 0
-            titles: dict[str, str] = {}
-
-            def watcher(call: ModelCall) -> None:
-                nonlocal call_count
-                if call.done:
-                    emit(
-                        "model",
-                        id=calls.pop(id(call)),
-                        stage=current["stage"],
-                        phase="end",
-                        response=call.response,
-                        reasoning=call.reasoning,
-                        error=call.error,
-                        seconds=call.seconds,
-                    )
-                    return
-                # Python can reuse a finished call's object id during this request.
-                call_count += 1
-                calls[id(call)] = call_count
-                emit(
-                    "model",
-                    id=call_count,
-                    stage=current["stage"],
-                    phase="start",
-                    model=call.model,
-                    system=call.system,
-                    prompt=call.prompt,
-                )
-
-            def begin(stage: str, **data: Any) -> None:
-                current["stage"] = stage
-                started[stage] = time.perf_counter()
-                emit("stage", stage=stage, status="start", **data)
-
-            def end(stage: str, **data: Any) -> None:
-                seconds = time.perf_counter() - started.get(stage, time.perf_counter())
-                emit("stage", stage=stage, status="done", seconds=seconds, **data)
-
-            def on_stage(stage: str, data: Any) -> None:
-                again = data == "again"
-                if stage == "query":
-                    emit("stage", stage="query", status="done", query=data.model_dump(mode="json"))
-                elif stage in ("retrieve", "select", "adapt"):
-                    begin(stage, again=again)
-                elif stage == "retrieved":
-                    for c in data:
-                        titles[c.unit.id] = c.unit.title or c.unit.guidance_text()[:80]
-                    end(
-                        "retrieve",
-                        count=len(data),
-                        sources=dict(Counter(c.source.split(" ")[0] for c in data)),
-                    )
-                elif stage == "selected":
-                    end(
-                        "select",
-                        decision=data.decision,
-                        reason=data.reason,
-                        selected=[
-                            {
-                                "id": s.unit.id,
-                                "title": titles.get(s.unit.id, s.unit.title),
-                                "adapted": s.adapted,
-                            }
-                            for s in data.items
-                        ],
-                        excluded=[
-                            {"id": uid, "title": titles.get(uid, uid), "why": why}
-                            for uid, why in data.excluded
-                        ],
-                        not_reached=max(
-                            0, len(data.retrieved) - len(data.items) - len(data.excluded)
-                        ),
-                    )
-                elif stage == "adapted":
-                    end("adapt", adapter=data.adapter, items=len(data.items))
-
             try:
-                with watch_calls(watcher):
+                with watch_calls(steps.watcher):
                     points: list[str] = []
                     if body.plan:
-                        begin("plan")
+                        steps.begin("plan")
                         points = agent.analyze(body.query)[0]
-                        end("plan", points=points)
+                        steps.end("plan", points=points)
                     fed = manager.inspect_multi(
                         selected_ids, body.query, context=context, points=points,
-                        on_stage=on_stage,
+                        on_stage=steps.on_stage,
                     )
                     view = search_view(fed, selected_ids, manager)
-                emit("result", data=view)
+                steps.emit("result", data=view)
             except Exception as exc:  # reported to the page; nothing was written
-                emit("error", message=f"{type(exc).__name__}: {exc}")
+                steps.emit("error", message=f"{type(exc).__name__}: {exc}")
             finally:
-                events.put(None)
+                steps.close()
 
         threading.Thread(target=work, name="search-stream", daemon=True).start()
-
-        def lines() -> Iterator[str]:
-            while (item := events.get()) is not None:
-                yield json.dumps(item, ensure_ascii=False) + "\n"
-
-        return StreamingResponse(
-            lines(),
-            media_type="application/x-ndjson",
-            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
-        )
+        return ndjson(steps)
 
     @app.post("/api/eval")
     def evaluate(body: EvalIn) -> JSONResponse:
@@ -2516,7 +2671,7 @@ def _turn_view(turn: dict[str, Any]) -> dict[str, Any]:
     """A stored turn as the page shows it again: what the user saw, not the bookkeeping."""
     return {
         k: turn.get(k)
-        for k in ("id", "task", "data", "judgements", "learned", "comparison")
+        for k in ("id", "task", "data", "judgements", "learned", "comparison", "steps")
     }
 
 

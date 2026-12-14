@@ -423,9 +423,10 @@ class LibraryManager:
         context: Context | None = None,
         *,
         points: Sequence[str] = (),
+        on_stage: StageHook | None = None,
     ) -> FederatedInspection:
         """Consult one or more libraries, returning unified selection/guidance and per-library
-        usage ids."""
+        usage ids; ``on_stage`` as in ``ExperienceLibrary.inspect``."""
         selected_ids = self._resolve_ids(library_ids)
         context = context or Context()
         configs = [self._configs[lid] for lid in selected_ids]
@@ -434,7 +435,7 @@ class LibraryManager:
             lid = selected_ids[0]
             cfg = configs[0]
             lib = self.get(lid)
-            insp = lib.consult_inspected(task, context=context, points=points)
+            insp = lib.consult_inspected(task, context=context, points=points, on_stage=on_stage)
             tagged = _tag_inspection(insp, lid, cfg.name)
             unit_libs = _unit_map(tagged, lid, cfg.name)
             usage_ids = {lid: tagged.guidance.usage_id} if tagged.guidance.usage_id else {}
@@ -448,11 +449,15 @@ class LibraryManager:
         query = Query(task=task, points=[p.strip() for p in points if p.strip()])
         primary = self.get(selected_ids[0])
         libs = {lid: self.get(lid) for lid in selected_ids}
+        note = on_stage or _quiet
+        note("query", query)
         with meter() as metered:
             candidates, selection, unit_libs = self._select_multi(
-                selected_ids, libs, query, context, primary.selector_options
+                selected_ids, libs, query, context, primary.selector_options, note
             )
+            note("adapt", None)
             guidance = primary.adapter.adapt(selection, query, context)
+            note("adapted", guidance)
 
         # Record one UsageEvent per consulted library containing only its own units.
         usage_ids: dict[str, str] = {}
