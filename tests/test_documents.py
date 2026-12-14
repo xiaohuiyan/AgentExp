@@ -222,6 +222,8 @@ def test_items_carry_analysis_and_optional_decision_guide_for_documents():
     assert "How to decide:" not in procedure.guidance_text()
     system = llm.calls[0].system or ""
     assert '"analysis"' in system and '"decision_guide"' in system
+    assert "For procedures only" in system
+    assert system.count('Normalize each "goal"') == 1
     schema_json = system.split("JSON schema:")[1]
     assert '"decision_guide":' in schema_json
     assert '"reasoning":' not in schema_json
@@ -232,6 +234,7 @@ def test_items_carry_analysis_and_optional_decision_guide_for_documents():
     skill_llm = reader([guided], [])
     skill_res = form(skill_traj, [DocumentFormer(skill_llm)], FormationContext())
     assert len(skill_res.units) == 1
+    assert (skill_llm.calls[0].system or "").count('Normalize each "goal"') == 1
     assert skill_res.units[0].guidance.decision_guide == guided["decision_guide"]
     assert "How to decide: Check pyproject.toml" in skill_res.units[0].guidance_text()
 

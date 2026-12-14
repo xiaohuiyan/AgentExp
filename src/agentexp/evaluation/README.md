@@ -16,7 +16,7 @@ them:
 | Reading | Module | What it is |
 |---|---|---|
 | Review | `review.py` | A model reads each unit next to the evidence it cites and scores it 1–5, with a comment each, on `evidential_support`, `actionability`, `applicability` (the §7.2 questions readable without a reference), plus `reasoning` and `generality`, with feedback on what to fix. |
-| Diagnostics | `diagnostics.py` | Deterministic structural checks: `long` guidance, `bound` units that copy a long run from their source task or a held-out query, and `unreachable` units no query brings into the candidate pool. |
+| Diagnostics | `diagnostics.py` | Deterministic structural checks: `long` guidance, `bound` units that copy a long run from their source task or a held-out query, `goal_leak` goals that prescribe a solution/option/parameter instead of naming the objective or decision point, and `unreachable` units no query brings into the candidate pool. |
 | Audit | `intrinsic.py`, `unit_quality.py`, `repo_quality.py`, `models.py` | The seven §7.2 / Table 17 questions (correctness, evidential support, actionability, applicability; coverage, validity, coherence), each only against a `QualityReference` declared beforehand. A question without a reference is not audited, and the report says so. |
 
 Assessing changes no unit. The only records it writes are `Review`s, kept apart from the units
@@ -29,7 +29,7 @@ consult reviews. An `unreachable` unit is a reason to check its index keys, not 
 the readings and the library's own records say is wrong: a review mean below 3 (`low_score`) or
 unreviewed failed uses (`failed_use`) are high; a criterion scored ≤ 2 (`weak_criterion`), low
 reliability over enough observations, a `review:` flag, `bound`, and `unreachable` are medium;
-`long` is low. Severity only orders the list; it is no score. An unreviewed unit without
+`long` and `goal_leak` are low. Severity only orders the list; it is no score. An unreviewed unit without
 findings is not an issue: `health()` counts it as `unchecked`, apart from the reviewed
 `healthy` ones. Nothing is written. The web UI's quality page is built on it.
 

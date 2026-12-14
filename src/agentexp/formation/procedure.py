@@ -8,6 +8,7 @@ from agentexp.formation.base import (
     CONDITION_KEY_HELP,
     DECISION_GUIDE_HELP,
     DEFAULT_LANGUAGE,
+    PROCEDURE_GOAL_HELP,
     ConditionOut,
     FormationContext,
     FormationResult,
@@ -156,7 +157,7 @@ class ProcedureFormer:
             trajectory=trajectory.render(),
             existing=existing_help(context.existing),
             key_help=CONDITION_KEY_HELP,
-            decision_guide_help=DECISION_GUIDE_HELP,
+            decision_guide_help=f"{DECISION_GUIDE_HELP}\n{PROCEDURE_GOAL_HELP}",
         )
         prompt += f"\n\n{language_help(self.language)}"
         out = complete_json(self.llm, prompt, _ProcedureOut)

@@ -17,9 +17,11 @@ import numpy as np
 from agentexp.model import (
     CheckLevel,
     CriterionScore,
+    DecisionPoint,
     ExperienceUnit,
     Form,
     HistoryRecord,
+    IntentProfile,
     Origin,
     Project,
     Relation,
@@ -29,12 +31,14 @@ from agentexp.model import (
     Status,
     Trajectory,
     UsageEvent,
+    new_id,
     utcnow,
 )
 from agentexp.store.base import Direction, IndexKey, KeyKind, TrajectorySummary, UnitFacets
+from agentexp.store.independent import MemberIndex
 from agentexp.text import content_words, segmenter_name
 
-SCHEMA_VERSION = "7"
+SCHEMA_VERSION = "10"
 
 def recorded_embedder(path: str | Path) -> str | None:
     """The embedder a library file was indexed with (its ``embedder`` meta), read without
@@ -67,6 +71,27 @@ CREATE TABLE IF NOT EXISTS units (
     id TEXT PRIMARY KEY, status TEXT, form TEXT, origin TEXT, version INTEGER, data TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS units_status_form ON units (status, form);
+CREATE TABLE IF NOT EXISTS decision_points (id TEXT PRIMARY KEY, data TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS decision_members (
+    unit_id TEXT PRIMARY KEY REFERENCES units(id) ON DELETE CASCADE,
+    point_id TEXT NOT NULL REFERENCES decision_points(id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS members_by_point ON decision_members (point_id, unit_id);
+CREATE UNIQUE INDEX IF NOT EXISTS decision_names ON decision_points (
+    json_extract(data,'$.goal'), json_extract(data,'$.granularity'),
+    json_quote(json_extract(data,'$.project'))
+);
+CREATE TABLE IF NOT EXISTS experience_intents (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT, unit_id TEXT UNIQUE NOT NULL
+    REFERENCES units(id) ON DELETE CASCADE, data TEXT NOT NULL, vector BLOB
+);
+CREATE VIRTUAL TABLE IF NOT EXISTS intent_fts USING fts5(text, unit_id UNINDEXED);
+CREATE TRIGGER IF NOT EXISTS remove_intent_posting AFTER DELETE ON experience_intents
+BEGIN DELETE FROM intent_fts WHERE rowid=old.seq; END;
+CREATE TABLE IF NOT EXISTS decision_changes (
+    seq INTEGER PRIMARY KEY, point_id TEXT NOT NULL, unit_id TEXT, operation TEXT NOT NULL,
+    data TEXT NOT NULL, changed_at TEXT DEFAULT CURRENT_TIMESTAMP
+);
 CREATE TABLE IF NOT EXISTS trajectories (id TEXT PRIMARY KEY, data TEXT NOT NULL, tags TEXT);
 CREATE TABLE IF NOT EXISTS relations (
     id TEXT PRIMARY KEY, type TEXT, src TEXT, dst TEXT, data TEXT NOT NULL
@@ -308,6 +333,62 @@ def _normalized(matrix: np.ndarray) -> np.ndarray:
     return (matrix / np.where(norms == 0, np.float32(1.0), norms)).astype(np.float32)
 
 
+class _DecisionIndex:
+    """One weighted mean of unit-length fields per member, plus independent node rows.
+
+    A dot product against the mean equals the weighted mean of cosine scores.
+    Do not normalize the mean: that would favor units with disagreeing fields.
+    """
+
+    def __init__(self, conn: sqlite3.Connection, dim: int, condition_weight: float):
+        self.key = (conn.execute("PRAGMA data_version").fetchone()[0], dim, condition_weight)
+        members: dict[str, list[str]] = {}
+        for uid, pid in conn.execute("SELECT unit_id,point_id FROM decision_members"):
+            members.setdefault(pid, []).append(uid)
+        self.points = sorted(members)
+        positions = {pid: i for i, pid in enumerate(self.points)}
+        self.goals = np.zeros((len(self.points), dim), dtype=np.float32)
+        owners = conn.execute(
+            "SELECT unit_id FROM keys WHERE kind IN ('goal','guidance','condition') "
+            "AND vector IS NOT NULL UNION SELECT unit_id FROM decision_members ORDER BY 1"
+        )
+        self.units = [uid for (uid,) in owners if uid not in members]
+        codes = {uid: i for i, uid in enumerate(self.units)}
+        self.matrix = np.zeros((len(codes), dim), dtype=np.float32)
+        totals = np.zeros(len(codes), dtype=np.float32)
+        weights = {"goal": 2.0, "guidance": 1.0, "condition": 3.0 * condition_weight}
+        rows = conn.execute(
+            "SELECT unit_id,kind,vector FROM keys WHERE kind IN ('goal','guidance','condition') "
+            "AND vector IS NOT NULL AND length(vector)=? ORDER BY seq",
+            (dim * 4,),
+        )
+        for owner, kind, blob in rows:
+            weight = weights[kind]
+            if not weight:
+                continue
+            vector = np.frombuffer(blob, dtype=np.float32)
+            norm = np.linalg.norm(vector)
+            if not norm or not np.isfinite(norm):
+                continue
+            vector = vector / norm
+            if owner in positions:
+                self.goals[positions[owner]] = vector
+            contribution = weight * vector
+            for uid in members.get(owner, (owner,)):
+                code = codes[uid]
+                self.matrix[code] += contribution
+                totals[code] += weight
+        self.matrix /= np.where(totals == 0, 1.0, totals)[:, None]
+
+    def search(
+        self, query: np.ndarray, limit: int, *, nodes: bool
+    ) -> list[tuple[str, float]]:
+        matrix, ids = (self.goals, self.points) if nodes else (self.matrix, self.units)
+        values = matrix @ query
+        order = np.argsort(-values, kind="stable")
+        return [(ids[i], float(values[i])) for i in order[values[order] > 0][:limit]]
+
+
 class SQLiteGraphStore:
     """``SQLiteGraphStore("exp.db")`` for a file, ``SQLiteGraphStore(":memory:")`` for tests."""
 
@@ -322,6 +403,9 @@ class SQLiteGraphStore:
         self._depth = 0
         self.mechanism_id: str | None = None
         self._vector_cache: _VectorIndex | None = None
+        self._decision_cache: _DecisionIndex | None = None
+        self._member_cache: MemberIndex | None = None
+        self._nodes_dirty = False
         self._vector_data_version: int | None = None
         self._conn.executescript(_SCHEMA)
         self._ensure_usage_episode_index()
@@ -421,7 +505,10 @@ class SQLiteGraphStore:
         ``usage.episode_id`` and removes stale index keys left on retired or rejected units.
         Version 6 adds ``kind`` to ``keys_fts`` for field-weighted lexical search. Version 7
         adds ``unit_index``, ``review_index``, and ``trajectory_index``: review and trajectory
-        rows are filled on open, unit rows on first read."""
+        rows are filled on open, unit rows on first read. Version 8 adds decision points
+        and membership tables. Version 9 aligns FTS rowids with key sequence numbers
+        so replacing one owner's keys no longer scans the entire full-text table.
+        Version 10 adds independent intents and node revisions through the schema."""
         before = int(version) if version and version.isdigit() else 1
         with self.transaction():
             if before < 3:
@@ -432,8 +519,9 @@ class SQLiteGraphStore:
                     "(SELECT id FROM units WHERE status IN ('retired', 'rejected'))"
                 )
                 self._vector_cache = None
-            if before < 6:
+            if before < 9:
                 self._rebuild_fts()
+                self.set_meta("fts_segmenter", segmenter_name())
             self.set_meta("schema_version", SCHEMA_VERSION)
 
     def _rebuild_fts(self) -> None:
@@ -441,12 +529,19 @@ class SQLiteGraphStore:
         self._conn.execute(
             "CREATE VIRTUAL TABLE keys_fts USING fts5 (text, unit_id UNINDEXED, kind UNINDEXED)"
         )
-        rows = self._conn.execute("SELECT unit_id, kind, text FROM keys ORDER BY seq").fetchall()
-        for unit_id, kind, text in rows:
+        rows = self._conn.execute("SELECT seq, unit_id, kind, text FROM keys ORDER BY seq")
+        for seq, unit_id, kind, text in rows:
             self._conn.execute(
-                "INSERT INTO keys_fts (text, unit_id, kind) VALUES (?, ?, ?)",
-                (" ".join(content_words(text)), unit_id, kind),
+                "INSERT INTO keys_fts (rowid, text, unit_id, kind) VALUES (?, ?, ?, ?)",
+                (seq, " ".join(content_words(text)), unit_id, kind),
             )
+
+    def _remove_key_rows(self, unit_id: str) -> None:
+        self._conn.execute(
+            "DELETE FROM keys_fts WHERE rowid IN (SELECT seq FROM keys WHERE unit_id = ?)",
+            (unit_id,),
+        )
+        self._conn.execute("DELETE FROM keys WHERE unit_id = ?", (unit_id,))
 
     def _move_inline_reviews(self) -> None:
         for (raw,) in self._conn.execute("SELECT data FROM units").fetchall():
@@ -513,6 +608,8 @@ class SQLiteGraphStore:
                     self._conn.execute(f"RELEASE {savepoint}")
                 self._vector_cache = None
                 self._vector_data_version = None
+                self._decision_cache = None
+                self._member_cache = None
                 raise
             else:
                 self._depth = depth
@@ -553,6 +650,35 @@ class SQLiteGraphStore:
         reason: str = "",
     ) -> ExperienceUnit:
         with self.transaction():
+            if unit.id.startswith("dp_") and self.get_decision_point(unit.id):
+                raise ValueError("a decision point already owns this ID")
+            point = self.decision_point_for(unit.id)
+            intent = self.get_intent(unit.id)
+            if intent and (
+                unit.status != "admitted" or intent.source_hash != IntentProfile.fingerprint(unit)
+            ):
+                self._conn.execute("DELETE FROM experience_intents WHERE unit_id=?", (unit.id,))
+                self._member_cache = None
+            goal_changed = bool(
+                point and point.goal != unit.goal
+                and (previous_unit := self.get_unit(unit.id))
+                and previous_unit.goal != unit.goal
+            )
+            if point and (
+                unit.status != "admitted"
+                or point.project != unit.project
+                or point.granularity != unit.granularity
+                or goal_changed
+            ):
+                previous = self.keys(point.id)[0]
+                self._unbind_decision(unit.id, point.id)
+                if unit.status == "admitted" and not goal_changed:
+                    target = self._point_named(unit, point.goal)
+                    if target is None:
+                        target = DecisionPoint.for_unit(
+                            unit.model_copy(update={"goal": point.goal})
+                        ).model_copy(update={"description": point.description})
+                    self._attach_decision(unit, previous, target)
             self._conn.execute(
                 """INSERT INTO units (id, status, form, origin, version, data)
                    VALUES (?, ?, ?, ?, ?, ?)
@@ -757,10 +883,13 @@ class SQLiteGraphStore:
                 )
                 if erased != event:
                     self.put_usage(erased)
+            point = self.decision_point_for(unit_id)
+            if point:
+                self._unbind_decision(unit_id, point.id)
             self._conn.execute("DELETE FROM units WHERE id = ?", (unit_id,))
+            self._conn.execute("DELETE FROM decision_changes WHERE unit_id=?", (unit_id,))
             self._conn.execute("DELETE FROM history WHERE unit_id = ?", (unit_id,))
-            self._conn.execute("DELETE FROM keys WHERE unit_id = ?", (unit_id,))
-            self._conn.execute("DELETE FROM keys_fts WHERE unit_id = ?", (unit_id,))
+            self._remove_key_rows(unit_id)
             self._conn.execute("DELETE FROM relations WHERE src = ? OR dst = ?", (unit_id, unit_id))
             self._conn.execute("DELETE FROM reviews WHERE unit_id = ?", (unit_id,))
             self._conn.execute(
@@ -925,38 +1054,311 @@ class SQLiteGraphStore:
 
     # --- index keys -----------------------------------------------------------------------
 
+    def get_intent(self, uid: str) -> IntentProfile | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT data FROM experience_intents WHERE unit_id=?", (uid,)
+            ).fetchone()
+            return IntentProfile.model_validate_json(row[0]) if row else None
+
+    def put_intent(
+        self, uid: str, profile: IntentProfile, vector: Sequence[float] | None
+    ) -> None:
+        """Write a derived index projection without changing unit or review versions."""
+        with self.transaction():
+            unit = self.get_unit(uid)
+            if not unit or unit.status != "admitted":
+                raise ValueError("intent needs an admitted unit")
+            if profile.source_hash != IntentProfile.fingerprint(unit):
+                raise ValueError("stale intent input")
+            blob = None
+            if vector is not None:
+                item = np.asarray(vector, dtype=np.float32)
+                if item.ndim != 1 or not item.any() or not np.isfinite(item).all():
+                    raise ValueError("invalid intent vector")
+                blob = item.tobytes()
+            self._conn.execute("DELETE FROM experience_intents WHERE unit_id=?", (uid,))
+            cursor = self._conn.execute(
+                "INSERT INTO experience_intents(unit_id,data,vector) VALUES(?,?,?)",
+                (uid, profile.model_dump_json(), blob),
+            )
+            self._conn.execute(
+                "INSERT INTO intent_fts(rowid,text,unit_id) VALUES(?,?,?)",
+                (cursor.lastrowid, " ".join(content_words(profile.text())), uid),
+            )
+            self._member_cache = None
+
+    def search_independent(
+        self,
+        text: str,
+        vector: Sequence[float] | None,
+        *,
+        limit: int = 40,
+        node_weight: float = 0.0,
+        expand_nodes: bool = True,
+        lexical: bool = True,
+        guided_recall: bool = False,
+        cross_recall: bool = False,
+    ) -> list[tuple[str, float, float]]:
+        """Return member ID, ranking score and direct semantic affinity."""
+        if not 0 <= node_weight <= 1:
+            raise ValueError("node_weight must be between zero and one")
+        if limit <= 0:
+            return []
+        with self._lock:
+            if vector is None:
+                ids = MemberIndex.lexical(self._conn, text, limit) if lexical else []
+                return [(uid, 1.0 / (1 + rank), 0.0) for rank, uid in enumerate(ids)]
+            version = self._conn.execute("PRAGMA data_version").fetchone()[0]
+            if self._member_cache is None or self._member_cache.key != (len(vector), version):
+                if not self._conn.execute(
+                    "SELECT 1 FROM experience_intents WHERE length(vector)=? LIMIT 1",
+                    (len(vector) * 4,),
+                ).fetchone():
+                    return []
+                self._member_cache = MemberIndex(self._conn, len(vector), version)
+                self._nodes_dirty = False
+            elif self._nodes_dirty:
+                self._member_cache.refresh_nodes(self._conn)
+                self._nodes_dirty = False
+            return self._member_cache.search(
+                self._conn, text, vector, limit=limit, node_weight=node_weight,
+                expand_nodes=expand_nodes, lexical=lexical, guided_recall=guided_recall,
+                cross_recall=cross_recall,
+            )
+
+    def _point_named(self, unit: ExperienceUnit, name: str) -> DecisionPoint | None:
+        row = self._conn.execute(
+            "SELECT data FROM decision_points WHERE json_extract(data,'$.goal')=? "
+            "AND json_extract(data,'$.granularity')=? "
+            "AND json_quote(json_extract(data,'$.project'))=json_quote(?)",
+            (name, unit.granularity, unit.project),
+        ).fetchone()
+        return DecisionPoint.model_validate_json(row[0]) if row else None
+
+    def revise_decision(
+        self, previous: DecisionPoint, updated: DecisionPoint, key: IndexKey
+    ) -> DecisionPoint:
+        """Rename a node in place. Its ID, memberships and member indexes stay fixed."""
+        with self.transaction():
+            if self.get_decision_point(previous.id) != previous:
+                raise ValueError("stale decision point")
+            expected = previous.model_copy(update={
+                "goal": updated.goal, "description": updated.description,
+                "version": previous.version + 1,
+            })
+            if (
+                updated != expected or not updated.goal.strip()
+                or key.kind != "goal" or key.text != updated.index_text()
+            ):
+                raise ValueError("invalid decision revision")
+            member = self.get_unit(self.decision_members(previous.id)[0])
+            if (
+                member and (other := self._point_named(member, updated.goal))
+                and other.id != previous.id
+            ):
+                raise ValueError("decision name already in use")
+            self._conn.execute(
+                "INSERT INTO decision_changes(point_id,operation,data) VALUES(?,?,?)",
+                (previous.id, "revise", previous.model_dump_json()),
+            )
+            self._conn.execute(
+                "UPDATE decision_points SET data=? WHERE id=?",
+                (updated.model_dump_json(), previous.id),
+            )
+            self._replace_keys(previous.id, [key])
+            return updated
+
+    def assign_decision(self, uid: str, name: str, key: IndexKey) -> DecisionPoint:
+        """Move a member between questions without rewriting the experience."""
+        with self.transaction():
+            unit = self.get_unit(uid)
+            if not unit or unit.status != "admitted" or not self.get_intent(uid):
+                raise ValueError("prepare the independent intent before assignment")
+            if not name.strip() or key.kind != "goal":
+                raise ValueError("invalid decision assignment")
+            current = self.decision_point_for(uid)
+            point = self._point_named(unit, name)
+            if point is None:
+                point = DecisionPoint.for_unit(unit.model_copy(update={"goal": name}))
+            if current == point:
+                return current
+            if key.text not in (point.goal, point.index_text()):
+                raise ValueError("decision key differs from its label")
+            if current:
+                self._unbind_decision(uid, current.id)
+            point = self._attach_decision(unit, key, point)
+            self._drop_local_goal(uid)
+            self._conn.execute(
+                "INSERT INTO decision_changes(point_id,unit_id,operation,data) VALUES(?,?,?,?)",
+                (point.id, uid, "assign", current.model_dump_json() if current else "null"),
+            )
+            return point
+
+    def decision_point_for(self, unit_id: str) -> DecisionPoint | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT p.data FROM decision_members m JOIN decision_points p ON p.id=m.point_id "
+                "WHERE m.unit_id=?",
+                (unit_id,),
+            ).fetchone()
+            return DecisionPoint.model_validate_json(row[0]) if row else None
+
+    def get_decision_point(self, point_id: str) -> DecisionPoint | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT data FROM decision_points WHERE id=?", (point_id,)
+            ).fetchone()
+            return DecisionPoint.model_validate_json(row[0]) if row else None
+
+    def list_decision_points(self) -> list[DecisionPoint]:
+        with self._lock:
+            return [
+                DecisionPoint.model_validate_json(row[0])
+                for row in self._conn.execute("SELECT data FROM decision_points ORDER BY id")
+            ]
+
+    def decision_members(self, point_id: str) -> list[str]:
+        with self._lock:
+            return [
+                row[0]
+                for row in self._conn.execute(
+                    "SELECT unit_id FROM decision_members WHERE point_id=? ORDER BY unit_id",
+                    (point_id,),
+                )
+            ]
+
+    def _unbind_decision(self, uid: str, pid: str) -> None:
+        self._decision_cache = None
+        self._nodes_dirty = True
+        self._conn.execute("DELETE FROM decision_members WHERE unit_id=?", (uid,))
+        if not self._conn.execute(
+            "SELECT 1 FROM decision_members WHERE point_id=? LIMIT 1", (pid,)
+        ).fetchone():
+            self._conn.execute("DELETE FROM decision_points WHERE id=?", (pid,))
+            self._replace_keys(pid, [])
+
+    def _attach_decision(
+        self, unit: ExperienceUnit, key: IndexKey, point: DecisionPoint | None = None
+    ) -> DecisionPoint:
+        self._decision_cache = None
+        self._nodes_dirty = True
+        point = point or self._point_named(unit, key.text) or DecisionPoint.for_unit(unit)
+        if (existing := self.get_decision_point(point.id)) and existing != point:
+            point = point.model_copy(update={"id": new_id("dp")})
+        if self.get_unit(point.id):
+            raise ValueError("a unit already owns this decision point ID")
+        created = self._conn.execute(
+            "INSERT OR IGNORE INTO decision_points(id,data) VALUES (?,?)",
+            (point.id, point.model_dump_json()),
+        ).rowcount
+        if created:
+            self._replace_keys(point.id, [key], new=True)
+        self._conn.execute(
+            "INSERT INTO decision_members(unit_id,point_id) VALUES (?,?)", (unit.id, point.id)
+        )
+        return point
+
+    def bind_decision_point(self, unit_id: str, key: IndexKey) -> DecisionPoint:
+        """Move goal indexing to the scoped node. Members keep only non-goal keys."""
+        with self.transaction():
+            unit = self.get_unit(unit_id)
+            if (
+                not unit
+                or unit.status != "admitted"
+                or not unit.goal
+                or (key.kind != "goal" or key.text != unit.goal)
+            ):
+                raise ValueError("expected the current goal of an admitted unit")
+            existing = self.decision_point_for(unit_id)
+            if existing:
+                return existing
+            point = self._attach_decision(unit, key)
+            self._drop_local_goal(unit_id)
+            return point
+
+    def _drop_local_goal(self, unit_id: str) -> None:
+        if self._conn.execute(
+            "SELECT 1 FROM keys WHERE unit_id=? AND kind='goal' LIMIT 1", (unit_id,)
+        ).fetchone():
+            # Preserve the sequence, FTS postings and vector blobs of unrelated keys.
+            self._conn.execute(
+                "DELETE FROM keys_fts WHERE rowid IN "
+                "(SELECT seq FROM keys WHERE unit_id=? AND kind='goal')",
+                (unit_id,),
+            )
+            removed = self._conn.execute(
+                "DELETE FROM keys WHERE unit_id=? AND kind='goal'", (unit_id,)
+            ).rowcount
+            if removed and self._vector_cache is not None:
+                kept = self._conn.execute(
+                    "SELECT kind,vector FROM keys WHERE unit_id=? AND vector IS NOT NULL "
+                    "ORDER BY seq",
+                    (unit_id,),
+                )
+                self._index_keys(
+                    unit_id, [(k, np.frombuffer(v, dtype=np.float32)) for k, v in kept]
+                )
+
     def put_keys(self, unit_id: str, keys: Sequence[IndexKey]) -> None:
         with self.transaction():
-            self._conn.execute("DELETE FROM keys WHERE unit_id = ?", (unit_id,))
-            self._conn.execute("DELETE FROM keys_fts WHERE unit_id = ?", (unit_id,))
-            vectors: list[tuple[str, np.ndarray]] = []
-            for key in keys:
-                blob = None
-                if key.vector is not None:
-                    array = np.asarray(key.vector, dtype=np.float32)
-                    vectors.append((key.kind, array))
-                    blob = array.tobytes()
-                self._conn.execute(
-                    "INSERT INTO keys (unit_id, kind, text, vector) VALUES (?, ?, ?, ?)",
-                    (unit_id, key.kind, key.text, blob),
-                )
-                self._conn.execute(
-                    "INSERT INTO keys_fts (text, unit_id, kind) VALUES (?, ?, ?)",
-                    (" ".join(content_words(key.text)), unit_id, key.kind),
-                )
-            self._index_keys(unit_id, vectors)
+            if unit_id.startswith("dp_") and self.get_decision_point(unit_id):
+                raise ValueError("reindex a decision point through its members")
+            point = self.decision_point_for(unit_id)
+            if point:
+                local = []
+                for key in keys:
+                    if key.kind == "goal" and key.text == point.index_text():
+                        if self.keys(point.id)[0] != key:
+                            self._replace_keys(point.id, [key])
+                    elif key.kind != "goal":
+                        local.append(key)
+                keys = local
+            self._replace_keys(unit_id, keys)
+
+    def _replace_keys(self, unit_id: str, keys: Sequence[IndexKey], *, new: bool = False) -> None:
+        if not new:
+            self._remove_key_rows(unit_id)
+        vectors: list[tuple[str, np.ndarray]] = []
+        for key in keys:
+            blob = None
+            if key.vector is not None:
+                array = np.asarray(key.vector, dtype=np.float32)
+                vectors.append((key.kind, array))
+                blob = array.tobytes()
+            cursor = self._conn.execute(
+                "INSERT INTO keys (unit_id, kind, text, vector) VALUES (?, ?, ?, ?)",
+                (unit_id, key.kind, key.text, blob),
+            )
+            self._conn.execute(
+                "INSERT INTO keys_fts (rowid, text, unit_id, kind) VALUES (?, ?, ?, ?)",
+                (cursor.lastrowid, " ".join(content_words(key.text)), unit_id, key.kind),
+            )
+        self._index_keys(unit_id, vectors)
 
     def delete_keys(self, unit_id: str) -> None:
         with self.transaction():
-            self._conn.execute("DELETE FROM keys WHERE unit_id = ?", (unit_id,))
-            self._conn.execute("DELETE FROM keys_fts WHERE unit_id = ?", (unit_id,))
-            self._index_keys(unit_id, [])
+            if unit_id.startswith("dp_") and self.get_decision_point(unit_id):
+                raise ValueError("remove decision point memberships first")
+            point = self.decision_point_for(unit_id)
+            if point:
+                self._unbind_decision(unit_id, point.id)
+            self._conn.execute("DELETE FROM experience_intents WHERE unit_id=?", (unit_id,))
+            self._replace_keys(unit_id, [])
 
     def keys(self, unit_id: str) -> list[IndexKey]:
+        """Effective keys include the inherited decision key for existing consumers."""
         with self._lock:
             rows = self._conn.execute(
-                "SELECT kind, text, vector FROM keys WHERE unit_id = ? ORDER BY seq", (unit_id,)
+                "SELECT kind,text,vector FROM keys WHERE unit_id="
+                "(SELECT point_id FROM decision_members WHERE unit_id=?)",
+                (unit_id,),
             ).fetchall()
+            rows.extend(
+                self._conn.execute(
+                    "SELECT kind, text, vector FROM keys WHERE unit_id = ? ORDER BY seq", (unit_id,)
+                )
+            )
         return [
             IndexKey(
                 kind=kind,
@@ -965,6 +1367,31 @@ class SQLiteGraphStore:
             )
             for kind, text, blob in rows
         ]
+
+    def _decision_hits(self, hits: list[tuple[str, float]], limit: int) -> list[tuple[str, float]]:
+        """Expand point hits before rank fusion. Direct member matches break score ties."""
+        points = [uid for uid, _ in hits if uid.startswith("dp_")]
+        if not points:
+            return hits[:limit]
+        members: dict[str, list[str]] = {}
+        with self._lock:
+            for start in range(0, len(points), 500):
+                batch = points[start : start + 500]
+                slots = ",".join("?" * len(batch))
+                for pid, uid in self._conn.execute(
+                    f"SELECT point_id,unit_id FROM decision_members WHERE point_id IN ({slots}) "
+                    "ORDER BY point_id,unit_id",
+                    batch,
+                ):
+                    members.setdefault(pid, []).append(uid)
+        direct = dict(hits)
+        best: dict[str, float] = {}
+        for uid, score in hits:
+            for member in members.get(uid, [uid]):
+                best[member] = max(best.get(member, float("-inf")), score)
+        return sorted(
+            best.items(), key=lambda x: (x[1], direct.get(x[0], float("-inf"))), reverse=True
+        )[:limit]
 
     def search_lexical(
         self,
@@ -990,7 +1417,7 @@ class SQLiteGraphStore:
                 continue
             weighted = (-score) * weight
             best[unit_id] = max(best.get(unit_id, float("-inf")), weighted)
-        return sorted(best.items(), key=lambda kv: kv[1], reverse=True)[:limit]
+        return self._decision_hits(sorted(best.items(), key=lambda kv: -kv[1]), limit)
 
     def search_vectors(
         self,
@@ -1005,7 +1432,37 @@ class SQLiteGraphStore:
             return []
         # Under the lock: a write updates the index in place.
         with self._lock:
-            return self._vectors().search(query / norm, limit, kind_weights)
+            # A unit may occupy two owner slots (itself and its point).
+            hits = self._vectors().search(query / norm, 2 * limit, kind_weights)
+            return self._decision_hits(hits, limit)
+
+    def search_decision_vectors(
+        self,
+        vector: Sequence[float],
+        *,
+        limit: int = 20,
+        condition_weight: float = 0.35,
+        nodes: bool = False,
+    ) -> list[tuple[str, float]]:
+        """Return independent decision IDs or members scored before truncation."""
+        if not 0 <= condition_weight <= 1:
+            raise ValueError("condition_weight must be between zero and one")
+        query = np.asarray(vector, dtype=np.float32)
+        norm = np.linalg.norm(query)
+        if limit <= 0 or query.ndim != 1 or not norm or not np.isfinite(norm):
+            return []
+        with self._lock:
+            version = self._conn.execute("PRAGMA data_version").fetchone()[0]
+            key = (version, len(query), condition_weight)
+            if self._decision_cache is None or self._decision_cache.key != key:
+                if not self._conn.execute(
+                    "SELECT 1 FROM keys WHERE kind IN ('goal','condition','guidance') "
+                    "AND length(vector)=? LIMIT 1",
+                    (len(query) * 4,),
+                ).fetchone():
+                    return []
+                self._decision_cache = _DecisionIndex(self._conn, len(query), condition_weight)
+            return self._decision_cache.search(query / norm, limit, nodes=nodes)
 
     def _vectors(self) -> _VectorIndex:
         """The vector index, loaded from the database when there is none or another
@@ -1023,6 +1480,11 @@ class SQLiteGraphStore:
     def _index_keys(self, unit_id: str, vectors: Sequence[tuple[str, np.ndarray]]) -> None:
         """Replace a unit's rows in a loaded vector index after writing its keys. Nothing is
         loaded when there is no index yet: the next search loads one."""
+        self._decision_cache = None
+        if unit_id.startswith("dp_"):
+            self._nodes_dirty = True
+        else:
+            self._member_cache = None
         index = self._vector_cache
         if index is None:
             return

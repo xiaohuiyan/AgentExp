@@ -13,7 +13,7 @@ from collections.abc import Sequence
 
 from agentexp.io.documents import is_reading, passage_section
 from agentexp.llm.base import Embedder, embed
-from agentexp.model import ExperienceUnit, Precedent, StepSpan
+from agentexp.model import Conditions, ExperienceUnit, Precedent, StepSpan
 from agentexp.store.base import GraphStore, IndexKey, KeyKind
 
 MAX_TASK_KEY_CHARS = 240
@@ -36,16 +36,22 @@ def compact_task_key(task: str, max_chars: int = MAX_TASK_KEY_CHARS) -> str:
     return (cut[:space] if space > max_chars // 2 else cut).rstrip(" ,:;，、：；")
 
 
+def condition_key_text(conditions: Conditions) -> str:
+    """Index a compact task profile when available. Omit evidence and exclusions."""
+    profile = conditions.current_profile()
+    if profile:
+        return profile.text()
+    parts = conditions.facets()
+    return "; ".join([*parts.task, *(c.statement for c in parts.runtime)])
+
+
 def index_key_texts(store: GraphStore, unit: ExperienceUnit) -> list[tuple[KeyKind, str]]:
     """``(kind, text)`` pairs for ``unit`` before embedding."""
     # Decision guides ("How to decide") and excluded situations are delivered but not keyed:
     # the first uses general trade-off words that match unrelated requests, the second names
     # exactly the requests the unit should not reach.
     texts: list[tuple[KeyKind, str]] = [("guidance", unit.guidance_text(decision_guide=False))]
-    condition = "; ".join(
-        [unit.conditions.when] + [c.statement for c in unit.conditions.items if not c.excludes]
-    )
-    texts.append(("condition", condition))
+    texts.append(("condition", condition_key_text(unit.conditions)))
 
     cited: list[tuple[str, StepSpan | None]] = [
         (e.trajectory_id, e.step_span) for e in unit.evidence if e.role == "supports"

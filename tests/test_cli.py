@@ -380,3 +380,60 @@ def test_backfill_goal_prepends_goal_key_and_preserves_section_task_keys_and_rev
         assert all(k.vector is not None for k in keys)
         assert lib.review_of(unit.id) is not None
         assert lib.review_of(unit.id).score == 4.0
+
+
+def test_backfill_goal_overwrite_replaces_goal_key_and_feeds_analysis(tmp_path, monkeypatch):
+    from helpers import FakeEmbedder
+
+    from agentexp import ExperienceLibrary, cli
+    from agentexp.llm.base import ScriptedLLM
+    from agentexp.model import Conditions, ExperienceUnit, Lesson
+    from agentexp.store.base import IndexKey
+
+    db = str(tmp_path / "overwrite.db")
+    embedder = FakeEmbedder()
+    with ExperienceLibrary.open(db, embedder=embedder) as lib:
+        unit = ExperienceUnit(
+            title="RoPE 计算必须强制 float32 以避免长上下文精度丢失",
+            goal="强制 RoPE 计算使用 float32 避免长上下文精度丢失",
+            guidance=Lesson(
+                text="将 RoPE 位置编码计算强制保持在 float32。",
+                analysis="bfloat16 尾数位不足会导致长上下文位置索引精度丢失。",
+            ),
+            conditions=Conditions(when="长上下文推理出现位置相关召回退化时"),
+            status="admitted",
+            origin="imported",
+            source="doc:ACL2025",
+        )
+        lib.store.put_unit(unit)
+        lib.store.put_keys(
+            unit.id,
+            [
+                IndexKey(kind="goal", text=unit.goal, vector=embedder.embed([unit.goal])[0]),
+                IndexKey(kind="task", text="RoPE", vector=embedder.embed(["RoPE"])[0]),
+            ],
+        )
+        lib.store.set_meta("embedder", embedder.name)
+
+    scripted = ScriptedLLM(
+        [json.dumps({"items": [{"ref": "U1", "goal": "保障长上下文 RoPE 位置编码数值精度"}]})]
+    )
+    monkeypatch.setattr(cli, "_llm", lambda spec: scripted)
+    monkeypatch.setattr(cli, "_resolved", lambda _db, _spec: embedder)
+
+    out = invoke(
+        "backfill-goal", "--db", db, "--llm", "scripted", "--embedder", "fake", "--overwrite"
+    )
+    assert "backfilled goal on 1 units (0 pending)" in out
+    # Prompt should feed analysis and avoid anchoring on the prescriptive title.
+    prompt_text = scripted.calls[0].prompt
+    assert "Problem/analysis:" in prompt_text
+    assert "Title:" not in prompt_text
+
+    with ExperienceLibrary.open(db, embedder=embedder) as lib:
+        updated = lib.get(unit.id)
+        assert updated.goal == "保障长上下文 RoPE 位置编码数值精度"
+        goal_keys = [k for k in lib.store.keys(unit.id) if k.kind == "goal"]
+        assert len(goal_keys) == 1
+        assert goal_keys[0].text == "保障长上下文 RoPE 位置编码数值精度"
+        assert goal_keys[0].vector is not None

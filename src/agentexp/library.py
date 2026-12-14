@@ -33,7 +33,12 @@ from agentexp.formation import (
     default_formers,
     form,
 )
-from agentexp.formation.base import clip, language_name
+from agentexp.formation.base import (
+    GOAL_NORMALIZATION_HELP,
+    PROCEDURE_GOAL_HELP,
+    clip,
+    language_name,
+)
 from agentexp.io.documents import (
     DOCUMENT_EXTENSIONS,
     Document,
@@ -52,14 +57,19 @@ from agentexp.llm.base import LLM, Embedder, LLMError, complete_json, embed, emb
 from agentexp.maintenance import Maintainer, MaintenancePlan, MaintenancePolicy, Runner
 from agentexp.mechanism import Provenance
 from agentexp.model import (
+    Condition,
+    Conditions,
     Cost,
+    DecisionPoint,
     EpisodeEnd,
     Executor,
     ExperienceUnit,
     Feedback,
     Form,
     HistoryRecord,
+    Lesson,
     Outcome,
+    Procedure,
     Project,
     Relation,
     RelationCheck,
@@ -74,6 +84,14 @@ from agentexp.model import (
     parse_source_time,
 )
 from agentexp.organization import index_keys, index_unit
+from agentexp.organization.applicability import ProfileReport, plan_profiles
+from agentexp.organization.intents import IntentReport, apply_intents, plan_intents
+from agentexp.organization.keys import condition_key_text
+from agentexp.organization.normalization import (
+    GoalNormalization,
+    plan_condition_details,
+    plan_normalization,
+)
 from agentexp.store.base import GraphStore, IndexKey
 from agentexp.store.sqlite import SQLiteGraphStore
 from agentexp.utilization import (
@@ -232,8 +250,21 @@ class ExperienceLibrary:
         """Rebuild the index keys of admitted units with the current embedder (none: lexical)."""
         units = self.store.list_units(status="admitted")
         with meter() as metered, self.store.transaction():
+            indexed_points: set[str] = set()
+            projections = IntentReport(considered=len(units))
             for unit in units:
+                if profile := getattr(self.store, "get_intent", lambda _: None)(unit.id):
+                    projections.profiles[unit.id] = profile
+                point = self.store.decision_point_for(unit.id)
+                if point and point.id in indexed_points:
+                    # The first member already rebuilt the point's shared vector.
+                    unit = unit.model_copy(update={"goal": ""})
+                elif point:
+                    indexed_points.add(point.id)
+                    unit = unit.model_copy(update={"goal": point.index_text()})
                 index_unit(self.store, self.embedder, unit)
+            if projections.profiles:
+                apply_intents(self.store, projections, self.embedder)
             self.store.set_meta("embedder", embedder_name(self.embedder))
         self._spend("maintenance", metered.cost)
         return len(units)
@@ -900,21 +931,354 @@ class ExperienceLibrary:
                         )
         return found
 
+    def _write_goal(
+        self,
+        current: ExperienceUnit,
+        goal: str,
+        vector: list[float] | None,
+        *,
+        normalize: bool,
+        conditions: Conditions | None = None,
+        condition_vector: list[float] | None = None,
+    ) -> None:
+        """Replace the goal and any enriched applicability key in one transaction."""
+        revised = current.model_copy(
+            update={
+                "goal": goal,
+                "original_goal": None,
+                "conditions": conditions or current.conditions,
+            }
+        )
+        written = self.store.update_unit(
+            revised,
+            operation="normalize_goal" if normalize else "backfill_goal",
+            reason=(
+                f"normalized decision point: {current.original_goal or current.goal} -> {goal}"
+                if normalize
+                else f"backfilled target goal: {goal}"
+            ),
+        )
+        rebind = getattr(self.store, "rebind_review_hash", None)
+        if callable(rebind) and current.conditions == written.conditions:
+            rebind(written.id, current.content_hash(), written.content_hash())
+        if written.status == "admitted":
+            existing = self.store.keys(written.id)
+            if existing:
+                kept = [k for k in existing if k.kind != "goal"]
+                key = IndexKey(kind="goal", text=goal, vector=vector)
+                if conditions is not None:
+                    kept = [k for k in kept if k.kind != "condition"]
+                    kept.append(
+                        IndexKey(
+                            kind="condition",
+                            text=condition_key_text(conditions),
+                            vector=condition_vector,
+                        )
+                    )
+                self.store.put_keys(written.id, [key, *kept])
+            else:
+                self.store.put_keys(written.id, index_keys(self.store, self.embedder, written))
+
+    def structure_conditions(
+        self,
+        *,
+        unit_ids: Sequence[str] | None = None,
+        limit: int | None = None,
+        max_concurrency: int = 4,
+        extract: bool = False,
+        overwrite: bool = False,
+        dry_run: bool = True,
+    ) -> ProfileReport:
+        """Refresh condition keys, optionally extracting profiles with the configured LLM.
+
+        Existing current profiles are retained unless overwrite is requested. Without
+        extraction, overwrite switches the selected units back to the regular text.
+        """
+        if extract and self.llm is None:
+            raise ValueError("structuring conditions needs an LLM")
+        if unit_ids is None:
+            selected = self.store.list_units(status="admitted")
+        else:
+            selected = [
+                unit
+                for uid in dict.fromkeys(unit_ids)
+                if (unit := self.store.get_unit(uid)) is not None and unit.status == "admitted"
+            ]
+        units = []
+        dimension = None
+        for unit in selected:
+            if limit is not None and len(units) >= limit:
+                break
+            if unit.form not in ("semantic", "procedural") or not unit.conditions.when.strip():
+                continue
+            if not overwrite and unit.conditions.current_profile():
+                continue
+            keys = self.store.keys(unit.id)
+            if not extract and not overwrite:
+                expected = condition_key_text(unit.conditions)
+                current = [k for k in keys if k.kind == "condition"]
+                if (
+                    len(current) == 1
+                    and current[0].text == expected
+                    and (self.embedder is None or current[0].vector)
+                ):
+                    continue
+            if dimension is None:
+                dimension = next((len(k.vector) for k in keys if k.vector), None)
+            units.append(unit)
+        report = (
+            plan_profiles(self.llm, units, max_concurrency)
+            if extract and self.llm is not None
+            else ProfileReport(considered=len(units))
+        )
+        updates = {}
+        for unit in units:
+            revised = unit.conditions.model_copy(
+                update={"task_profile": report.profiles.get(unit.id)}
+            )
+            updates[unit.id] = revised
+            report.condition_texts[unit.id] = condition_key_text(revised)
+        if dry_run or not units:
+            return report
+
+        with meter() as usage:
+            vectors = report.vectors(self.embedder, dimension)
+            with self.store.transaction():
+                for unit in units:
+                    if self.store.get_unit(unit.id) != unit:
+                        raise ValueError(f"unit {unit.id} changed during condition structuring")
+                    revised = updates[unit.id]
+                    written = unit
+                    if revised != unit.conditions:
+                        written = self.store.update_unit(
+                            unit.model_copy(update={"conditions": revised}),
+                            operation="structure_conditions",
+                            reason="structured task context for retrieval",
+                        )
+                    keys = self.store.keys(unit.id)
+                    if keys:
+                        text = report.condition_texts[unit.id]
+                        index = IndexKey(kind="condition", text=text, vector=vectors.get(text))
+                        keys = [k for k in keys if k.kind != "condition"] + [index]
+                    else:
+                        keys = index_keys(self.store, self.embedder, written)
+                    self.store.put_keys(unit.id, keys)
+                    report.updated_units += 1
+        report.cost += usage.cost
+        self._spend("maintenance",report.cost)
+        return report
+
+    def prepare_intents(
+        self, *, unit_ids: Sequence[str] | None = None, limit: int | None = None,
+        overwrite: bool = False, max_concurrency: int = 4, dry_run: bool = True,
+    ) -> IntentReport:
+        """Extract intents before organization. Skip projections whose input is current."""
+        if max_concurrency < 1:
+            raise ValueError("max_concurrency must be positive")
+        units = self.store.list_units(status="admitted") if unit_ids is None else [
+            unit for uid in dict.fromkeys(unit_ids)
+            if (unit := self.store.get_unit(uid)) and unit.status == "admitted"
+        ]
+        units = [u for u in units if u.form in ("semantic", "procedural")]
+        if limit is not None:
+            units = units[:max(0, limit)]
+        report = plan_intents(
+            self.store, units, self.llm, overwrite=overwrite, max_concurrency=max_concurrency
+        )
+        if not dry_run:
+            apply_intents(self.store, report, self.embedder)
+            self._spend("maintenance", report.cost)
+        return report
+
+    def rename_decision_point(
+        self, point_id: str, goal: str, *, description: str | None = None
+    ) -> DecisionPoint:
+        """Revise the organization label while preserving member-level content."""
+        point = self.store.get_decision_point(point_id)
+        if not point or not goal.strip():
+            raise ValueError("expected an existing point and a nonempty goal")
+        updated = point.model_copy(update={
+            "goal": goal.strip(), "version": point.version + 1,
+            "description": point.description if description is None else description.strip(),
+        })
+        text = updated.index_text()
+        vector = embed(self.embedder, [text])[0] if self.embedder else None
+        return self.store.revise_decision(
+            point, updated, IndexKey(kind="goal", text=text, vector=vector)
+        )
+
+    def assign_decision_point(self, unit_id: str, goal: str) -> DecisionPoint:
+        """Assign one prepared member to a new or existing scoped node."""
+        unit = self.store.get_unit(unit_id)
+        if not unit or not goal.strip():
+            raise ValueError("expected a member and a nonempty decision label")
+        goal = goal.strip()
+        existing = next((
+            p for p in self.store.list_decision_points()
+            if (p.goal, p.project, p.granularity) == (goal, unit.project, unit.granularity)
+        ), None)
+        if existing:
+            key = self.store.keys(existing.id)[0]
+        else:
+            vector = embed(self.embedder, [goal])[0] if self.embedder else None
+            key = IndexKey(kind="goal", text=goal, vector=vector)
+        return self.store.assign_decision(unit_id, goal, key)
+
+    def normalize_goals(
+        self,
+        *,
+        unit_ids: Sequence[str] | None = None,
+        limit: int | None = None,
+        neighbors: int = 4,
+        min_similarity: float = 0.55,
+        contextual: bool = False,
+        independent: bool = False,
+        max_concurrency: int = 4,
+        dry_run: bool = True,
+        migrate_aliases_only: bool = False,
+    ) -> GoalNormalization:
+        """Compare admitted lessons and procedures within the selected set.
+
+        Preview runs the model but writes nothing. Applying links each selected unit to
+        a scoped decision point. Specific context goes into nonessential task conditions.
+        Migration mode keeps existing goals and processes only legacy aliases.
+        """
+        if self.llm is None or self.embedder is None:
+            raise ValueError("normalizing goals needs an LLM and a vector embedder")
+        if unit_ids is None:
+            units = self.store.list_units(status="admitted")
+        else:
+            units = [
+                unit
+                for uid in dict.fromkeys(unit_ids)
+                if (unit := self.store.get_unit(uid)) is not None and unit.status == "admitted"
+            ]
+        units = [u for u in units if u.form in ("semantic", "procedural") and u.goal.strip()]
+        if migrate_aliases_only:
+            units = [u for u in units if u.original_goal]
+        if limit is not None:
+            units = units[: max(0, limit)]
+        if independent:
+            if migrate_aliases_only or any(u.original_goal for u in units):
+                raise ValueError("migrate legacy aliases separately before independent grouping")
+            snapshots = {u.id: (u, self.store.decision_point_for(u.id)) for u in units}
+            projections = plan_intents(
+                self.store, units, self.llm, overwrite=False, max_concurrency=max_concurrency
+            )
+            units = [
+                u.model_copy(update={"goal": point.goal}) if point else u
+                for u, point in snapshots.values()
+            ]
+        if migrate_aliases_only:
+            report = GoalNormalization(
+                considered=len(units),
+                decision_points=len({(u.project, u.granularity, u.goal) for u in units}),
+            )
+        else:
+            report = plan_normalization(
+                self.store,
+                self.llm,
+                self.embedder,
+                units,
+                language=self.language,
+                neighbors=neighbors,
+                min_similarity=min_similarity,
+                contextual=contextual,
+                max_concurrency=max_concurrency,
+            )
+        if independent:
+            report.prepared_intents = len(projections.profiles)
+            if dry_run:
+                report.cost += projections.cost
+                return report
+            goals = {uid: g.goal for g in report.groups for uid in g.members}
+            with meter() as usage:
+                vectors = report.embed_labels(self.store, self.embedder, units, [])
+            with self.store.transaction():
+                apply_intents(self.store, projections, self.embedder)
+                for u in units:
+                    original, point = snapshots[u.id]
+                    if (
+                        original != self.store.get_unit(u.id)
+                        or point != self.decision_point_for(u.id)
+                    ):
+                        raise ValueError(f"unit {u.id} changed during normalization")
+                    goal = goals.get(u.id, u.goal)
+                    if point and point.goal == goal:
+                        continue
+                    key = IndexKey(kind="goal", text=goal, vector=vectors[goal])
+                    self.store.assign_decision(u.id, goal, key)
+                    report.linked_units += 1
+            report.cost += usage.cost
+            report.cost += projections.cost
+            self._spend("maintenance", report.cost)
+            return report
+        plan_condition_details(report, self.llm, units, max_concurrency)
+        if dry_run:
+            return report
+
+        goals = {uid: g.goal for g in report.groups for uid in g.members}
+        enriched = {}
+        for unit in units:
+            if details := report.condition_details.get(unit.id):
+                extra = [Condition(kind="task", statement=s, essential=False) for s in details]
+                enriched[unit.id] = unit.conditions.model_copy(
+                    update={"items": [*unit.conditions.items, *extra]}
+                )
+        with meter() as usage:
+            vectors = report.embed_labels(
+                self.store, self.embedder, units, [condition_key_text(c) for c in enriched.values()]
+            )
+            with self.store.transaction():
+                for snapshot in units:
+                    uid = snapshot.id
+                    current = self.store.get_unit(uid)
+                    if current is None or current != snapshot:
+                        raise ValueError(f"unit {uid} changed during normalization")
+                    goal = goals.get(uid, current.goal)
+                    if current.goal != goal or current.original_goal:
+                        conditions = enriched.get(uid)
+                        self._write_goal(
+                            current,
+                            goal,
+                            vectors[goal],
+                            normalize=True,
+                            conditions=conditions,
+                            condition_vector=vectors[condition_key_text(conditions)]
+                            if conditions
+                            else None,
+                        )
+                        report.updated_units += 1
+                    if not self.store.decision_point_for(uid):
+                        key = IndexKey(kind="goal", text=goal, vector=vectors[goal])
+                        self.store.bind_decision_point(uid, key)
+                        report.linked_units += 1
+        report.cost += usage.cost
+        self._spend("maintenance", report.cost)
+        return report
+
     def backfill_goals(
         self,
         *,
         batch_size: int = 10,
         max_concurrency: int = 4,
         limit: int | None = None,
+        overwrite: bool = False,
+        unit_ids: Sequence[str] | None = None,
         dry_run: bool = False,
         progress: Callable[[int, int], None] | None = None,
     ) -> dict[str, Any]:
-        """Populate ``goal`` on units stored before the dimension existed.
+        """Populate ``goal`` on units stored before the dimension existed, or re-synthesize
+        existing goals when ``overwrite=True``.
 
         Processes units in checkpoint waves so an interrupted run resumes where it left off;
-        admitted units prepend one embedded ``goal`` key while keeping their existing vectors
-        and current reviews intact."""
-        pending = [u for u in self.store.list_units() if not u.goal.strip()]
+        admitted units replace any prior ``goal`` key with one embedded ``goal`` key while
+        keeping their existing non-goal vectors and current reviews intact."""
+        all_units = self.store.list_units()
+        if unit_ids is not None:
+            wanted = set(unit_ids)
+            all_units = [u for u in all_units if u.id in wanted]
+        pending = all_units if overwrite else [u for u in all_units if not u.goal.strip()]
         total_pending = len(pending)
         if limit is not None:
             pending = pending[: max(0, limit)]
@@ -933,7 +1297,6 @@ class ExperienceLibrary:
         if self.llm is None:
             raise ValueError("backfilling goals needs an LLM")
 
-        rebind_fn = getattr(self.store, "rebind_review_hash", None)
         wave_size = max(1, batch_size * max(1, max_concurrency))
         updated_count = 0
         total_cost = Cost()
@@ -954,7 +1317,9 @@ class ExperienceLibrary:
                 dict.fromkeys(
                     goal
                     for u in wave
-                    if u.status == "admitted" and (goal := synthesized.get(u.id, ""))
+                    if u.status == "admitted"
+                    and (goal := synthesized.get(u.id, ""))
+                    and goal != u.goal
                 )
             )
             vec_by_goal: dict[str, list[float]] = {}
@@ -972,42 +1337,24 @@ class ExperienceLibrary:
                     if not goal:
                         continue
                     current = self.store.get_unit(u.id)
-                    if current is None or current.goal.strip():
+                    if current is None:
                         continue
-                    old_hash = current.content_hash()
-                    revised = current.model_copy(update={"goal": goal})
-                    written = self.store.update_unit(
-                        revised,
-                        operation="backfill_goal",
-                        reason=f"backfilled target goal: {goal}",
-                    )
-                    if callable(rebind_fn):
-                        rebind_fn(written.id, old_hash, written.content_hash())
-                    if written.status == "admitted":
-                        existing = self.store.keys(written.id)
-                        if existing:
-                            kept = [
-                                k
-                                for k in existing
-                                if not (k.kind == "goal" and k.text == goal)
-                            ]
-                            goal_key = IndexKey(
-                                kind="goal",
-                                text=goal,
-                                vector=vec_by_goal.get(goal),
-                            )
-                            self.store.put_keys(written.id, [goal_key, *kept])
-                        else:
-                            self.store.put_keys(
-                                written.id, index_keys(self.store, self.embedder, written)
-                            )
+                    if not overwrite and current.goal.strip():
+                        continue
+                    if goal == current.goal:
+                        continue
+                    self._write_goal(current, goal, vec_by_goal.get(goal), normalize=False)
                     updated_count += 1
             done_so_far += len(wave)
             if progress is not None:
                 progress(done_so_far, len(pending))
 
         self._spend("maintenance", total_cost)
-        remaining = sum(1 for u in self.store.list_units() if not u.goal.strip())
+        remaining = (
+            max(0, total_pending - len(pending))
+            if overwrite
+            else sum(1 for u in self.store.list_units() if not u.goal.strip())
+        )
         return {
             "updated_units": updated_count,
             "pending_units": remaining,
@@ -1407,6 +1754,29 @@ class ExperienceLibrary:
         """Raw retrieval for inspection; records no usage."""
         return self._retriever().retrieve(Query(task=text))[:limit]
 
+    def search_decision_points(
+        self, text: str, *, limit: int = 10
+    ) -> list[tuple[DecisionPoint, float]]:
+        """Rank stored decision points by cosine without expanding their members."""
+        if not text.strip() or limit <= 0:
+            return []
+        search = getattr(self.store, "search_decision_vectors", None)
+        if not callable(search) or self.embedder is None:
+            raise ValueError("decision point search requires a vector embedder and node index")
+        vector = embed(self.embedder, [text])[0]
+        hits = search(
+            vector,
+            limit=limit,
+            nodes=True,
+            condition_weight=self.retriever_options.get("condition_weight", 0.35),
+        )
+        threshold = self.retriever_options.get("min_similarity", 0.3)
+        return [
+            (point, score)
+            for pid, score in hits
+            if score >= threshold and (point := self.store.get_decision_point(pid)) is not None
+        ]
+
     def utility(self, unit_id: str, *, executor: str | None = None) -> UtilityEstimate:
         """Success rate of episodes that applied the unit (used for ranking)."""
         return utility(self.store, unit_id, executor=executor)
@@ -1438,6 +1808,15 @@ class ExperienceLibrary:
 
     def get(self, unit_id: str) -> ExperienceUnit | None:
         return self.store.get_unit(unit_id)
+
+    def decision_points(self) -> list[DecisionPoint]:
+        return self.store.list_decision_points()
+
+    def decision_point_for(self, unit_id: str) -> DecisionPoint | None:
+        return self.store.decision_point_for(unit_id)
+
+    def decision_members(self, point_id: str) -> list[str]:
+        return self.store.decision_members(point_id)
 
     def units(
         self, *, status: Status | list[Status] | None = None, form: Form | None = None
@@ -1617,6 +1996,8 @@ class Episode:
 
 class _BackfillGoalItem(BaseModel):
     ref: str
+    # Extract the recommendation separately so it stays out of the indexed goal.
+    proposed_answer: str = ""
     goal: str = ""
 
 
@@ -1627,13 +2008,25 @@ class _BackfillGoalsOut(BaseModel):
 _BACKFILL_GOAL_SYSTEM = """You synthesize concise functional target goals ("goal") for stored \
 experience units of an LLM agent.
 
-For each unit [U1], [U2], ..., return its "goal":
-- State WHAT functional objective or decision intent the unit serves, matched to its granularity \
-(<=12 English words or ~25 Chinese chars, e.g., "修复测试缺失第三方依赖").
-- Use plain, self-contained functional terms; omit instance-specific repository/benchmark names \
-and omit environment preconditions or exclusions (those stay in "when"/conditions).
-- Write every "goal" in {language} (keeping code identifiers, tool names, and technical acronyms \
-as written). Return every requested ref."""
+For each unit [U1], [U2], ..., put the specific recommended method, value or procedure in \
+"proposed_answer" (a few words only). Then return the neutral "goal" that this answer serves. \
+The same goal must work for a different answer. Do not copy proposed_answer into goal.
+- State WHAT functional objective, problem, or decision point the unit serves, matched to its \
+granularity (<=12 English words or ~25 Chinese chars, e.g., "修复测试缺失第三方依赖", \
+"长序列分布式训练并行策略选择", "自动提示优化方法选择").
+- NEVER encode the unit's proposed solution, method, winning/prohibited option, parameter value, \
+or paper-coined acronym in "goal". Two units arguing for different options at the same decision \
+point must share the same "goal":
+  * BAD: "强制 RoPE 使用 float32 避免精度丢失" -> GOOD: "保障长上下文 RoPE 位置编码数值精度"
+  * BAD: "优先选用 Ring Attention" / "超过 64K 禁用张量并行" -> GOOD: "长序列分布式训练并行策略选择"
+  * BAD: "数学推理任务优先选 GReaTer 优化提示" -> GOOD: "自动提示优化方法选择"
+  * BAD: "将移位投影层比例β设为30%" -> GOOD: "选择非主导语言微调中移位投影的层比例"
+- Avoid prescriptive/method prefixes ("用/使用/采用/通过/基于/利用/优先/强制/禁用/改用", \
+"use/using/via/by/prefer/force/avoid using").
+- Use plain, self-contained functional terms; omit instance-specific repository, model, or \
+benchmark names and omit environment preconditions or exclusions (those stay in "when"/conditions).
+- Write every "goal" in {language} (keeping standard technical acronyms as written). Return every \
+requested ref."""
 
 
 def synthesize_goals(
@@ -1648,24 +2041,41 @@ def synthesize_goals(
     if not units:
         return {}, Cost()
     lang = language_name(language or "zh")
-    system = _BACKFILL_GOAL_SYSTEM.format(language=lang)
+    system = _BACKFILL_GOAL_SYSTEM.format(language=lang) + "\n" + GOAL_NORMALIZATION_HELP
     batches = [list(units[i : i + batch_size]) for i in range(0, len(units), batch_size)]
 
     def run_batch(batch: list[ExperienceUnit]) -> tuple[dict[str, str], Cost]:
+        batch_system = system
+        if any(isinstance(u.guidance, Procedure) for u in batch):
+            batch_system += "\n" + PROCEDURE_GOAL_HELP
         by_ref = {f"U{idx}": u for idx, u in enumerate(batch, 1)}
         blocks = []
         for ref, u in by_ref.items():
-            directive = clip(u.guidance_text(decision_guide=False).splitlines()[0], 280)
-            blocks.append(
-                f"[{ref}] ({u.form}, granularity={u.granularity})\n"
-                f"Title: {u.title}\n"
-                f"Applies when: {clip(u.conditions.when, 220)}\n"
-                f"Directive: {directive}"
+            analysis = (
+                clip(" ".join(u.guidance.analysis.split()), 260)
+                if isinstance(u.guidance, (Lesson, Procedure)) and u.guidance.analysis.strip()
+                else ""
             )
+            lines = [
+                f"[{ref}] ({u.form}, granularity={u.granularity})",
+                f"Applies when: {clip(u.conditions.when, 220)}",
+            ]
+            if analysis:
+                lines.append(f"Problem/analysis: {analysis}")
+            if isinstance(u.guidance, Procedure):
+                # A workflow name alone is often just a method acronym.
+                workflow = u.guidance.description.strip() or u.guidance.name
+                lines.append(f"Proposed workflow (exclude its choices): {clip(workflow, 220)}")
+            else:
+                directive = u.guidance_text(decision_guide=False).partition("\n")[0]
+                lines.append(
+                    f"Guidance (do not copy the solution into goal): {clip(directive, 220)}"
+                )
+            blocks.append("\n".join(lines))
         prompt = "\n\n".join(blocks)
         with meter() as m:
             try:
-                out = complete_json(llm, prompt, _BackfillGoalsOut, system=system)
+                out = complete_json(llm, prompt, _BackfillGoalsOut, system=batch_system)
             except Exception:
                 out = None
         if out is None:

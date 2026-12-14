@@ -501,9 +501,91 @@ def search(
     db: Db = "agentexp.db",
     limit: int = 10,
     embedder: EmbedderSpec = AUTO,
+    decision_fusion: Annotated[
+        bool, typer.Option("--decision-fusion", help="Combine goal, guidance and context vectors.")
+    ] = False,
+    nodes: Annotated[
+        bool, typer.Option("--nodes", help="Show decision points ranked by cosine.")
+    ] = False,
+    independent: Annotated[
+        bool, typer.Option("--independent", help="Search prepared member intents.")
+    ] = False,
+    node_weight: Annotated[float, typer.Option(min=0, max=1)] = 0.0,
+    rerank_weight: Annotated[
+        float, typer.Option(min=0, max=1, help="Use an LLM to reorder independent candidates.")
+    ] = 0.0,
+    guided_recall: Annotated[
+        bool, typer.Option("--guided-recall", help="Supplement 30 candidates with advice matches.")
+    ] = False,
+    cross_recall: Annotated[
+        bool, typer.Option("--cross-recall", help="Add matches from other decision points.")
+    ] = False,
+    compact_rerank: Annotated[
+        bool, typer.Option("--compact-rerank", help="Rank a prefix from shorter excerpts.")
+    ] = False,
+    review_weight: Annotated[
+        float, typer.Option(min=0, max=1, help="Recheck actual advice in a second ranking call.")
+    ] = 0.0,
+    review_on_demand: Annotated[
+        bool, typer.Option("--review-on-demand", help="Only recheck contested top-ten results.")
+    ] = False,
+    llm: LlmSpec = None,
 ) -> None:
     """Show what retrieval finds for a request (records no usage)."""
-    with _open(db, embedder=embedder, register_mechanism=False) as lib:
+    if sum((nodes, decision_fusion, independent)) > 1:
+        raise typer.BadParameter("choose one of --nodes, --decision-fusion or --independent")
+    if node_weight and not independent:
+        raise typer.BadParameter("--node-weight requires --independent")
+    if review_on_demand and not review_weight:
+        raise typer.BadParameter("--review-on-demand requires a positive --review-weight")
+    if cross_recall and not independent:
+        raise typer.BadParameter("--cross-recall requires --independent")
+    guided_recall = guided_recall or cross_recall
+    if guided_recall and not independent:
+        raise typer.BadParameter("--guided-recall requires --independent")
+    if compact_rerank and not rerank_weight:
+        raise typer.BadParameter("--compact-rerank requires a positive --rerank-weight")
+    if review_weight and not (rerank_weight and (compact_rerank or guided_recall)):
+        raise typer.BadParameter(
+            "--review-weight requires a positive --rerank-weight and "
+            "--guided-recall or --compact-rerank"
+        )
+    options: dict = dict(
+        decision_fusion=decision_fusion, independent=independent, node_weight=node_weight,
+        guided_recall=guided_recall, cross_recall=cross_recall,
+    )
+    if rerank_weight:
+        from agentexp.utilization.reranking import DecisionReranker
+        from agentexp.web.settings import load_settings
+
+        if not independent:
+            raise typer.BadParameter("--rerank-weight requires --independent")
+        saved = load_settings() if not llm else None
+        model = _llm(llm or (saved.llm_spec if saved else None))
+        if model is None:
+            raise typer.BadParameter("configure a model or supply --llm for reranking")
+        options["reranker"] = DecisionReranker(
+            model, weight=rerank_weight, compact=compact_rerank or guided_recall,
+            review_weight=review_weight, on_demand=review_on_demand,
+        )
+    elif llm:
+        raise typer.BadParameter("--llm requires a positive --rerank-weight")
+    with _open(
+        db,
+        embedder=embedder,
+        register_mechanism=False,
+        retriever_options=options,
+    ) as lib:
+        if nodes:
+            try:
+                points = lib.search_decision_points(query, limit=limit)
+            except ValueError as exc:
+                raise typer.BadParameter(str(exc)) from exc
+            for point, score in points:
+                typer.echo(f"{point.id}  {score:.4f}  {point.goal}")
+            if not points:
+                typer.echo("no matching decision points")
+            return
         hits = lib.search(query, limit=limit)
     for c in hits:
         typer.echo(
@@ -657,6 +739,146 @@ def backfill_source_time(
     typer.echo(f"{left} document units have no publication time in their source")
 
 
+@app.command("decision-points")
+def decision_points(
+    db: Db = "agentexp.db",
+    unit_id: Annotated[str | None, typer.Option("--unit-id")] = None,
+) -> None:
+    """List decision point nodes and member IDs, optionally for one experience."""
+    from contextlib import closing
+
+    from agentexp.store.sqlite import SQLiteGraphStore
+
+    with closing(SQLiteGraphStore(db)) as store:
+        if unit_id is None:
+            points = store.list_decision_points()
+        else:
+            point = store.decision_point_for(unit_id)
+            points = [point] if point else []
+        _echo_json(
+            [{**p.model_dump(mode="json"), "members": store.decision_members(p.id)} for p in points]
+        )
+
+
+@app.command("structure-conditions")
+def structure_conditions(
+    db: Db = "agentexp.db",
+    llm: LlmSpec = None,
+    embedder: EmbedderSpec = AUTO,
+    unit_ids: Annotated[list[str] | None, typer.Option("--unit-id")] = None,
+    limit: Annotated[int | None, typer.Option(min=1)] = None,
+    concurrency: Annotated[int | None, typer.Option(min=1)] = None,
+    extract: Annotated[
+        bool,
+        typer.Option(
+            "--extract", help="Use the LLM to extract task profiles, also during preview."
+        ),
+    ] = False,
+    overwrite: Annotated[bool, typer.Option("--overwrite")] = False,
+    apply: Annotated[bool, typer.Option("--apply/--dry-run")] = False,
+) -> None:
+    """Refresh applicability keys. By default no LLM is needed."""
+    from agentexp.web.settings import DEFAULT_LLM_CONCURRENCY, load_settings
+
+    saved = load_settings()
+    spec = llm or (saved.llm_spec if saved else None)
+    if extract and not spec:
+        raise typer.BadParameter("configure a model or supply --llm", param_hint="--llm")
+    workers = concurrency or (saved.llm_max_concurrency if saved else DEFAULT_LLM_CONCURRENCY)
+    with _open(
+        db, llm=spec if extract else None, embedder=embedder, register_mechanism=False
+    ) as lib:
+        report = lib.structure_conditions(
+            extract=extract,
+            unit_ids=unit_ids,
+            limit=limit,
+            max_concurrency=workers,
+            overwrite=overwrite,
+            dry_run=not apply,
+        )
+    _echo_json(report.model_dump(mode="json"))
+
+
+@app.command("prepare-intents")
+def prepare_intents(
+    db: Db = "agentexp.db",
+    llm: LlmSpec = None,
+    embedder: EmbedderSpec = AUTO,
+    unit_ids: Annotated[list[str] | None, typer.Option("--unit-id")] = None,
+    limit: Annotated[int | None, typer.Option(min=1)] = None,
+    concurrency: Annotated[int, typer.Option(min=1)] = 4,
+    overwrite: bool = False,
+    apply: Annotated[bool, typer.Option("--apply/--dry-run")] = False,
+) -> None:
+    """Extract member-level decision intents from titles and positive applicability."""
+    from agentexp.web.settings import load_settings
+
+    saved = load_settings()
+    spec = llm or (saved.llm_spec if saved else None)
+    if not spec:
+        raise typer.BadParameter("configure a model or supply --llm")
+    with _open(db, llm=spec, embedder=embedder, register_mechanism=False) as lib:
+        result = lib.prepare_intents(
+            unit_ids=unit_ids, limit=limit, max_concurrency=concurrency,
+            overwrite=overwrite, dry_run=not apply,
+        )
+    _echo_json(result.model_dump(mode="json"))
+
+
+@app.command("normalize-goals")
+def normalize_goals(
+    db: Db = "agentexp.db",
+    llm: LlmSpec = None,
+    embedder: EmbedderSpec = AUTO,
+    unit_ids: Annotated[
+        list[str] | None, typer.Option("--unit-id", help="Restrict comparison to these IDs.")
+    ] = None,
+    limit: Annotated[int | None, typer.Option(min=1, help="Limit the comparison set.")] = None,
+    neighbors: Annotated[int, typer.Option(min=1)] = 4,
+    independent: Annotated[
+        bool, typer.Option("--independent", help="Prepare intents and update membership only.")
+    ] = False,
+    contextual: Annotated[
+        bool,
+        typer.Option("--contextual", help="Use applicability and verify missing group pairs."),
+    ] = False,
+    min_similarity: Annotated[float, typer.Option(min=0.0, max=1.0)] = 0.55,
+    concurrency: Annotated[int | None, typer.Option(min=1)] = None,
+    migrate_aliases_only: Annotated[
+        bool,
+        typer.Option(
+            "--migrate-aliases-only", help="Move legacy alias details without regrouping."
+        ),
+    ] = False,
+    apply: Annotated[
+        bool, typer.Option("--apply/--dry-run", help="Write shared goals. Default previews only.")
+    ] = False,
+) -> None:
+    """Group goals into decision point nodes. Preview and apply both use the model."""
+    from agentexp.web.settings import DEFAULT_LLM_CONCURRENCY, load_settings
+
+    saved = load_settings()
+    spec = llm or (saved.llm_spec if saved else None)
+    if not spec:
+        raise typer.BadParameter("configure a model or supply --llm", param_hint="--llm")
+    workers = concurrency or (saved.llm_max_concurrency if saved else DEFAULT_LLM_CONCURRENCY)
+    with _open(db, llm=spec, embedder=embedder, register_mechanism=False) as lib:
+        if lib.embedder is None:
+            raise typer.BadParameter("requires a vector index", param_hint="--embedder")
+        report = lib.normalize_goals(
+            unit_ids=unit_ids,
+            limit=limit,
+            neighbors=neighbors,
+            min_similarity=min_similarity,
+            contextual=contextual,
+            independent=independent,
+            max_concurrency=workers,
+            migrate_aliases_only=migrate_aliases_only,
+            dry_run=not apply,
+        )
+    _echo_json(report.model_dump(mode="json"))
+
+
 @app.command("backfill-goal")
 def backfill_goal(
     db: Db = "agentexp.db",
@@ -672,6 +894,12 @@ def backfill_goal(
     limit: Annotated[
         int | None, typer.Option("--limit", min=1, help="Backfill at most this many units.")
     ] = None,
+    overwrite: Annotated[
+        bool,
+        typer.Option(
+            "--overwrite", help="Re-synthesize goals even for units that already have one."
+        ),
+    ] = False,
     dry_run: Annotated[
         bool, typer.Option("--dry-run", help="Report what would be updated; change nothing.")
     ] = False,
@@ -698,6 +926,7 @@ def backfill_goal(
             batch_size=batch_size,
             max_concurrency=workers,
             limit=limit,
+            overwrite=overwrite,
             dry_run=dry_run,
             progress=lambda done, total: typer.echo(f"[goal {done}/{total}]", err=True),
         )

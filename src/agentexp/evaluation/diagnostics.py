@@ -7,6 +7,9 @@ reuse, found by deterministic checks without a model or a reference.
   that copies an evaluation query has leaked that query into the library. A step list the
   procedure former records without an LLM is bound by construction: it is filed under its
   source task and transfers only to near-identical ones;
+- ``goal_leak``: a target ``goal`` that prescribes a method, winning/prohibited option, or exact
+  parameter instead of stating the functional objective or decision point, weakening retrieval
+  alignment and decision-point clustering;
 - ``unreachable``: a unit that no query of a representative set brings into the candidate pool.
   Disuse is a reason to check its index keys, not to retire it: retrieval may never have
   offered it.
@@ -32,11 +35,39 @@ from agentexp.text import STOPWORDS
 from agentexp.utilization.context import Query
 from agentexp.utilization.retrieval import Retriever
 
-FindingKind = Literal["long", "bound", "unreachable"]
+FindingKind = Literal["long", "bound", "goal_leak", "unreachable"]
 
 # One token per CJK character, one per word elsewhere. A word weighs two characters, so the
 # default threshold of 8 is four shared words or eight shared CJK characters.
 _TOKEN = re.compile(r"[぀-ヿ㐀-鿿豈-﫿가-힯]|[^\W_]+")
+
+_GOAL_SOLUTION_PREFIX = re.compile(
+    r"^(?:用|使用|采用|通过|基于|利用|借助|结合|引入|加入|强制|优先|改用|禁用|禁止|"
+    r"避免使用|不要|勿|必须|应当|应该|"
+    r"(?:将|把).{1,16}(?:设为|设置为|改为|转为|替换)|"
+    r"(?:use|using|adopt|apply|via|by|force|prefer|must|should|"
+    r"avoid\s+using|do\s+not|don't|switch\s+to|replace)\b)",
+    re.IGNORECASE,
+)
+_GOAL_SOLUTION_MID = re.compile(
+    r"(?:优先(?:选用|选|采用|使用|用)|改用|替代|代替|而非|而不是|不直接|避免使用|"
+    r"禁用|禁止|设为|设置为|[αβγτλ]\s*[=＝<>≤≥]|\b\d+(?:\.\d+)?%\b)"
+)
+
+
+def goal_leak_reason(goal: str) -> str | None:
+    """Return a concise diagnostic reason when ``goal`` prescribes a solution, option, or exact
+    parameter instead of naming the functional objective or decision point; ``None`` otherwise."""
+    text = goal.strip()
+    if not text:
+        return None
+    if _GOAL_SOLUTION_PREFIX.search(text):
+        return f"goal {text!r} prescribes a method/solution rather than stating the objective"
+    if _GOAL_SOLUTION_MID.search(text):
+        return (
+            f"goal {text!r} encodes a specific option or parameter rather than the decision point"
+        )
+    return None
 
 
 @dataclass(frozen=True)
@@ -90,6 +121,8 @@ def diagnose(
         text = unit.guidance_text()
         if len(text) > max_chars:
             findings.append(Finding(unit.id, "long", f"guidance has {len(text)} chars"))
+        if reason := goal_leak_reason(unit.goal):
+            findings.append(Finding(unit.id, "goal_leak", reason))
         # A precedent is a kept trajectory: naming its case is the point of it.
         if unit.form == "trajectory":
             continue

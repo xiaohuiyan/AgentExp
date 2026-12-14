@@ -104,15 +104,37 @@ TITLE_HELP = """Give each item a "title": what it is about, like a web page's ti
 most twelve words (or about thirty Chinese characters), naming the problem or decision rather
 than repeating the whole directive. Write it in the language of the item."""
 
-GOAL_HELP = """Give each item a "goal" (required): the concise functional objective or decision
-intent this item serves, matched to its granularity (<=12 words / ~25 Chinese characters, e.g.
-"修复测试运行时的缺失第三方依赖", "降低长上下文推理的首字延迟"). State WHAT to achieve in general
-functional terms without instance-specific names or environment constraints, and do NOT repeat
-"goal" verbatim inside "when" (keep "when" for trigger state and preconditions)."""
+GOAL_HELP = """Give each item a "goal" (required): the concise functional objective, problem, or
+decision point this item serves, matched to its granularity (<=12 words / ~25 Chinese characters,
+e.g. "修复测试运行时的缺失第三方依赖", "长序列分布式训练并行策略选择").
+State WHAT to achieve or decide in plain functional terms — NEVER encode the proposed solution,
+method, winning/prohibited option, parameter value, or paper-coined acronym in "goal" (two
+units arguing for different options at the same decision point should share the same "goal"; avoid
+prescriptive starts like "用/采用/通过/基于/优先/强制/禁用/改用" or "use/via/prefer/force").
+Omit instance-specific names and environment preconditions, and do NOT repeat "goal" verbatim
+inside "when" (keep "when" for trigger state and preconditions)."""
+
+
+GOAL_NORMALIZATION_HELP = """Normalize each "goal" to the question shared by alternative
+answers. Use a noun phrase: specific task object + decision or operation. Start with the
+standard task name. Name the variable being chosen, never its recommended value or the
+rule for choosing it. If no choice is involved, name the intended outcome or failure to
+prevent. Keep the defining distinction between nearby tasks (e.g. constructing a benchmark
+vs evaluating its quality). Drop incidental settings, secondary benefits and implementation
+details. Use the same terms across domains when the decision is unchanged. Examples:
+"increase the forecast horizon" and "limit the horizon to a week" -> "预测时间跨度选择".
+"use MAE for forecasts" -> "预测误差指标选择". Use the requested language."""
+
+PROCEDURE_GOAL_HELP = """For procedures only, keep the end-to-end task from "when" and
+its defining choices. Use analysis to disambiguate the objective. Exclude the sequence
+of steps and intermediate artifacts. Would an entirely different workflow for the same
+need still fit this goal? Keep linked decision variables such as window size and overlap
+in "文档切分的窗口长度与重叠量选择"."""
 
 
 DECISION_GUIDE_HELP = f"""{TITLE_HELP}
 {GOAL_HELP}
+{GOAL_NORMALIZATION_HELP}
 Besides the directive itself, include:
 - "analysis" (required): 1-3 sentences grounded in the evidence: what goes wrong or what is at
   stake, why (cause or mechanism), and how it shows up, so an agent can recognize the same

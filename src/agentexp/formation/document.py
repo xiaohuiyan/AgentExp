@@ -36,6 +36,8 @@ from agentexp.formation.base import (
     CONDITION_KEY_HELP,
     DECISION_GUIDE_HELP,
     DEFAULT_LANGUAGE,
+    GOAL_NORMALIZATION_HELP,
+    PROCEDURE_GOAL_HELP,
     ConditionOut,
     FormationContext,
     FormationResult,
@@ -45,6 +47,7 @@ from agentexp.formation.base import (
 from agentexp.io.documents import section_path
 from agentexp.llm.base import LLM, complete_json
 from agentexp.model import (
+    EVIDENCE_SCOPE_PREFIX,
     Condition,
     ConditionKind,
     Conditions,
@@ -199,9 +202,13 @@ class _SkillReadOut(BaseModel):
 
 _DOC_ANALYSIS_BLOCK = """- "title": concise, self-contained problem/decision title (<=12 words /
   ~30 Chinese chars; no undefined symbols or "this method").
-- "goal": concise functional objective or decision intent this item serves, matched to its
-  granularity (<=12 words / ~25 Chinese chars, e.g. "程序变体差分测试用例生成"), written BEFORE
-  "text"/"steps" to anchor context; do NOT repeat it verbatim in "when".
+- "goal": concise functional objective, problem, or decision point this item serves, matched to its
+  granularity (<=12 words / ~25 Chinese chars, e.g. "程序变体差分测试用例生成",
+  "自动提示优化方法选择"), written BEFORE "text"/"steps" to anchor context. State WHAT to achieve
+  or decide — NEVER put the proposed method, winning/prohibited option, hyperparameter value,
+  benchmark/model name, or paper-coined acronym in "goal" (avoid
+  "用/采用/通过/基于/优先/强制/禁用/改用"); two competing solutions to the same problem should
+  share the same "goal". Do NOT repeat "goal" verbatim in "when".
 - "analysis": 1-3 sentences grounded strictly in "evidence_spans": what goes wrong or is at
   stake, why, and the empirical result/comparison shown. Name compared approaches functionally
   using only facts in "evidence_spans"; never write "in the table", "in the figure", "this
@@ -394,10 +401,14 @@ class DocumentFormer:
         domain_help = _DOMAIN_HELP if (not domain and kind != "skill") else ""
         lang_help = language_help(self.language)
         schema = _SkillReadOut if kind == "skill" else _ReadOut
-        analysis_block = DECISION_GUIDE_HELP if kind == "skill" else _DOC_ANALYSIS_BLOCK
+        analysis_block = (
+            DECISION_GUIDE_HELP
+            if kind == "skill"
+            else f"{_DOC_ANALYSIS_BLOCK}\n- {GOAL_NORMALIZATION_HELP}"
+        )
         condition_block = _SKILL_CONDITION_BLOCK if kind == "skill" else _DOC_CONDITION_BLOCK
         system = _SYSTEM_PROMPT.format(
-            analysis_block=analysis_block,
+            analysis_block=f"{analysis_block}\n- {PROCEDURE_GOAL_HELP}",
             condition_block=condition_block,
             domain_help=domain_help,
             published_help=published_help,
@@ -511,18 +522,12 @@ class DocumentFormer:
         )
 
 
-_SCOPE_STATEMENT = {
-    "zh": "任务场景接近证据来源：{scope}",
-    "en": "the setting resembles the one the evidence comes from: {scope}",
-}
-
-
 def scope_condition(scope: str, language: str = DEFAULT_LANGUAGE) -> Condition:
     """The setting a document's evidence comes from, as a condition: not essential, since
     guidance may well hold beyond it, and without a key, so it is left to the agent to judge."""
-    template = _SCOPE_STATEMENT.get(language, _SCOPE_STATEMENT["en"])
+    prefix = EVIDENCE_SCOPE_PREFIX.get(language, EVIDENCE_SCOPE_PREFIX["en"])
     return Condition(
-        kind="task", statement=template.format(scope=scope.strip()), essential=False
+        kind="task", statement=prefix + scope.strip(), essential=False
     )
 
 
