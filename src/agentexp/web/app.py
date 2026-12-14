@@ -441,6 +441,7 @@ class _Steps:
         self.log: list[dict[str, Any]] = []
         self._lock = threading.Lock()
         self._calls: dict[int, int] = {}
+        self._call_count = 0
         self._started: dict[str, float] = {}
         self._titles: dict[str, str] = {}
 
@@ -472,7 +473,7 @@ class _Steps:
         step = _STEP.get()
         if call.done:
             with self._lock:
-                n = self._calls.get(id(call))
+                n = self._calls.pop(id(call), None)
             self.emit(
                 "model",
                 id=n,
@@ -486,7 +487,9 @@ class _Steps:
             )
             return
         with self._lock:
-            n = self._calls[id(call)] = len(self._calls) + 1
+            # Python can reuse a finished call's object id during this request.
+            self._call_count += 1
+            n = self._calls[id(call)] = self._call_count
         self.emit(
             "model",
             id=n,

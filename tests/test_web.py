@@ -165,6 +165,20 @@ def stream_events(response):
     return [json.loads(line) for line in response.text.splitlines() if line.strip()]
 
 
+def test_model_event_ids_stay_unique_when_call_identity_is_reused():
+    from agentexp.llm.base import ModelCall
+    from agentexp.web.app import _Steps
+
+    steps = _Steps(stream=False)
+    call = ModelCall("task", None, "test")
+    for _ in range(3):
+        call.done = False
+        steps.watcher(call)
+        call.done = True
+        steps.watcher(call)
+    assert [event["id"] for event in steps.log] == [1, 1, 2, 2, 3, 3]
+
+
 def test_compare_streams_each_step_and_reasoning_then_the_result(lib, search):
     client = TestClient(create_app(lib, ThinkingModel(model), provider="scripted", search=search))
     assert client.post("/api/seed").json()["formed"] > 0
