@@ -64,6 +64,7 @@ from agentexp.model import (
     EpisodeEnd,
     Executor,
     ExperienceUnit,
+    IntentProfile,
     Feedback,
     Form,
     HistoryRecord,
@@ -1090,6 +1091,21 @@ class ExperienceLibrary:
             self._spend("maintenance", report.cost)
         return report
 
+    def edit_intent(self, unit_id: str, intent: IntentProfile, *, version: int) -> ExperienceUnit:
+        """A semantic edit invalidates current reviews. Organization is a separate operation."""
+        vector = embed(self.embedder, [intent.text()])[0] if self.embedder else None
+        with self.store.transaction():
+            current = self.get(unit_id)
+            if not current or current.version != version:
+                raise ValueError("missing or stale unit")
+            if current.intent == intent:
+                return current
+            unit = self.store.update_unit(current.model_copy(update={"intent": intent}),
+                                          operation="edit_intent")
+            if unit.status == "admitted":
+                self.store.put_intent(unit_id, intent, vector)
+            return unit
+
     def rename_decision_point(
         self, point_id: str, goal: str, *, description: str | None = None
     ) -> DecisionPoint:
@@ -1775,11 +1791,14 @@ class ExperienceLibrary:
         return self._retriever().retrieve(Query(task=text))[:limit]
 
     def search_decision_points(
-        self, text: str, *, limit: int = 10
+        self, text: str, *, limit: int = 10, members: bool | None = None
     ) -> list[tuple[DecisionPoint, float]]:
-        """Rank stored decision points by cosine without expanding their members."""
+        """Aggregate best member evidence without rewarding large nodes, or use name only."""
         if not text.strip() or limit <= 0:
             return []
+        if members if members is not None else self.retriever_options.get("intent_first"):
+            hits = self.search(text, limit=60)
+            return self.member_points(hits)[:limit]
         search = getattr(self.store, "search_decision_vectors", None)
         if not callable(search) or self.embedder is None:
             raise ValueError("decision point search requires a vector embedder and node index")
@@ -1796,6 +1815,14 @@ class ExperienceLibrary:
             for pid, score in hits
             if score >= threshold and (point := self.store.get_decision_point(pid)) is not None
         ]
+
+    def member_points(self, candidates: Sequence[Candidate]) -> list[tuple[DecisionPoint, float]]:
+        best = {}
+        for c in candidates:
+            point = self.decision_point_for(c.unit.id)
+            if point and (point.id not in best or c.score > best[point.id][1]):
+                best[point.id] = (point, c.score)
+        return sorted(best.values(), key=lambda pair: -pair[1])
 
     def utility(self, unit_id: str, *, executor: str | None = None) -> UtilityEstimate:
         """Success rate of episodes that applied the unit (used for ranking)."""
