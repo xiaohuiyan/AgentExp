@@ -239,7 +239,9 @@ const short = (text, n = 160) => (text.length > n ? text.slice(0, n) + "…" : t
 
 // A unit's target goal as one line under its title; nothing when the unit has none.
 function goalLine(u, n = 160) {
-  return u && u.goal ? h("div", { class: "sub unit-goal", title: u.goal }, `${t("drawer.goal")}: ${short(u.goal, n)}`) : "";
+  const text = typeof u?.intent === "string" ? u.intent : u?.goal;
+  const label = t(typeof u?.intent === "string" ? "drawer.intent" : "drawer.goal");
+  return text ? h("div", { class: "sub unit-goal", title: text }, label + " · " + short(text, n)) : "";
 }
 function shortExpandable(text, n = 240) {
   const s = String(text || "");
@@ -275,6 +277,8 @@ async function refreshStatus() {
     const qs = activeLib ? `?library_id=${encodeURIComponent(activeLib)}` : "";
     const s = await api(`/api/status${qs}`);
     state.status = s;
+    $("#cmp-staged").disabled = !!s.intent_first;
+    if (s.intent_first) $("#cmp-staged").checked = false;
     if (Array.isArray(s.libraries) && s.libraries.length) {
       state.libraries = s.libraries;
       state.defaultLibraryId = s.default_library || s.libraries[0].id;
@@ -1120,7 +1124,7 @@ function renderTrace(tr, g) {
     h("p", { class: "muted" }, t("trace.triggerHint"))));
 
   const a = tr.analysis || {};
-  if (a.staged) {
+  if (a.staged || a.mode === "intent_first") {
     steps.push(step(++n, t("trace.analysis"),
       a.points.length ? t("trace.pointsN", { n: a.points.length }) : t("trace.pointsNone"),
       [a.points.length ? h("ol", { class: "plain-list" }, a.points.map((p) => h("li", {}, p)))

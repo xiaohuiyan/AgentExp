@@ -646,7 +646,7 @@ class Maintainer:
         if self.llm is None or trajectory is None or protected:
             return failed
         prompt = _REFINE_PROMPT.format(
-            goal=unit.goal or "-",
+            goal=unit.intent.text() if unit.intent else unit.goal or "-",
             guidance=unit.guidance_text(),
             when=unit.conditions.when,
             conditions="; ".join(c.statement for c in unit.conditions.items) or "-",
@@ -1293,6 +1293,10 @@ def _same_conditions(a: ExperienceUnit, b: ExperienceUnit, threshold: float = 0.
             for c in u.conditions.items
         }
 
+    if (a.intent or b.intent) and (
+        not a.intent or not b.intent or a.intent.semantic_fields() != b.intent.semantic_fields()
+    ):
+        return False
     if items(a) != items(b):
         return False
     if _normalize(a.conditions.when) == _normalize(b.conditions.when):

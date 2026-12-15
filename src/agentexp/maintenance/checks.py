@@ -70,7 +70,8 @@ def judge_support(
         trajectory = store.get_trajectory(ref.trajectory_id)
         if trajectory is not None:
             segments.append(f"({ref.role})\n{trajectory.render(ref.step_span)}")
-    goal_line = f"Goal: {unit.goal}\n" if unit.goal else ""
+    goal = unit.intent.text() if unit.intent else unit.goal
+    goal_line = f"Goal: {goal}\n" if goal else ""
     prompt = (
         "Do these trajectory segments support the guidance under its stated goal and conditions? "
         "Judge support only, not whether following it would help.\n\n"

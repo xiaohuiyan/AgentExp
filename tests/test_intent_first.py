@@ -56,6 +56,8 @@ def test_upgrade_hash_preservation_idempotency_and_future_guard(tmp_path):
         assert lib.store.get_intent("a").decision_variable == "resolution"
         with pytest.raises(ValueError, match="stale"):
             lib.edit_intent("a", profile(), version=1)
+        assert lib.rollback("a", 1).intent.decision_variable == "format"
+        assert lib.review_of("a").score == 4
         lib.store.set_meta("schema_version", "12")
     with pytest.raises(ValueError, match="unsupported"):
         SQLiteGraphStore(path)
@@ -78,7 +80,7 @@ def test_atomic_projection_and_independent_labels(tmp_path):
         lib.retire("a", "old")
         assert not lib.search("chart")
         lib.rollback("a", 1)
-        assert lib.decision_point_for("a").goal=="graphics encoding"
+        assert lib.decision_point_for("a").goal == "graphics encoding"
         assert lib.store.get_intent("a") == profile()
         assert lib.search("chart")
         lib.export_pack(tmp_path / "out.jsonl")
@@ -172,3 +174,153 @@ def test_web_plans_once_and_never_checks_an_answer():
             assert reply.status_code == 200, reply.text
             assert len(llm.calls) == 3
             assert reply.json()["right"]["trace"]["analysis"]["mode"] == "intent_first"
+
+
+def test_rejected_can_be_backfilled_without_joining_retrieval():
+    payload = dict(items=[dict(ref=1, **profile().semantic_fields())])
+    llm = ScriptedLLM([json.dumps(payload)])
+    with ExperienceLibrary.open(":memory:", llm=llm, intent_first=True) as lib:
+        u = ExperienceUnit(
+            status="rejected",
+            guidance=Lesson(text="bad advice"),
+            conditions=Conditions(when="export"),
+        )
+        lib.store.put_unit(u)
+        assert lib.prepare_intents().considered == 0
+        report = lib.prepare_intents(include_inactive=True, dry_run=False)
+        assert report.inactive == 1 and not report.indexed
+        assert lib.get(u.id).status == "rejected" and lib.get(u.id).intent
+        assert not lib.store.get_intent(u.id) and not lib.search("chart")
+        assert not lib.prepare_intents(include_inactive=True, dry_run=False).profiles
+
+
+def test_pending_and_prepared_members_share_vector_recall():
+    class Encoder:
+        name = "unit-test"
+
+        def embed(self, texts):
+            return [[1, 0] for _ in texts]
+
+    with ExperienceLibrary.open(":memory:", intent_first=True, embedder=Encoder()) as lib:
+        add(lib, "pending", intent=False)
+        add(lib, "ready")
+        assert {c.unit.id for c in lib.search("different vocabulary")} == {"pending", "ready"}
+        assert [r[0] for r in lib.store.search_independent("different", [1, 0])] == ["ready"]
+        lib.retire("pending", "withdrawn")
+        assert [c.unit.id for c in lib.search("different vocabulary")] == ["ready"]
+
+
+def test_same_legacy_hint_different_variables():
+    with ExperienceLibrary.open(":memory:", intent_first=True) as lib:
+        a = add(lib)
+        b = a.model_copy(update={"id": "b", "intent": profile("resolution")})
+        lib.store.put_unit(b)
+        index_unit(lib.store, None, b)
+        assert lib.decision_point_for("a") != lib.decision_point_for("b")
+        with pytest.raises(ValueError, match="stale"):
+            lib.rename_decision_point(lib.decision_point_for("a").id, "x", version=2)
+
+
+def test_semantic_hash_excludes_index_metadata_and_parent():
+    with ExperienceLibrary.open(":memory:") as lib:
+        unit = add(lib)
+        metadata = unit.intent.model_copy(update={"source_hash": "other", "version": 1})
+        assert (
+            unit.content_hash()
+            == unit.model_copy(update={"goal": "shared", "intent": metadata}).content_hash()
+        )
+        assert (
+            unit.content_hash()
+            != unit.model_copy(update={"intent": profile("resolution")}).content_hash()
+        )
+
+
+def test_rule_formers_supply_intent_without_revealing_the_fix(repair_trajectory):
+    from agentexp.formation import form
+    from agentexp.model import Procedure
+
+    units = form(repair_trajectory).units
+    assert {u.form for u in units} >= {"trajectory", "semantic"}
+    for u in units:
+        assert u.intent and "pip install" not in u.intent.text()
+    with ExperienceLibrary.open(":memory:", intent_first=True) as lib:
+        lib.store.put_trajectory(repair_trajectory)
+        for u in units:
+            u.status = "admitted"
+            lib.store.put_unit(u)
+            index_unit(lib.store, None, u)
+            assert lib.store.get_intent(u.id) == u.intent
+        proc = ExperienceUnit(
+            status="admitted",
+            guidance=Procedure(name="render", steps=["print"]),
+            conditions=Conditions(when="export"),
+            intent=profile(),
+        )
+        lib.store.put_unit(proc)
+        index_unit(lib.store, None, proc)
+        assert lib.decision_point_for(proc.id).goal == proc.intent.text()
+        assert any(c.unit.id == proc.id for c in lib.search("chart"))
+        result = lib.inspect("test", history=repair_trajectory.steps[:2])
+        assert result.query.symptoms and result.candidates
+
+
+def test_version_guard_before_ddl_and_pending_report(tmp_path):
+    path = tmp_path / "old.db"
+    with ExperienceLibrary.open(path) as lib:
+        add(lib, intent=False)
+        lib.store.set_meta("schema_version", "10")
+    r = upgrade(path, apply=True)
+    assert r["failures"] == {"a": "missing_projection"}
+    with ExperienceLibrary.open(path) as lib:
+        assert lib.store.get_meta("schema_version") == "10"
+        assert lib.get("a").status == "admitted"
+        with pytest.raises(ValueError, match="embedder"):
+            upgrade(path, apply=True, model="wrong")
+
+
+def test_web_member_and_node_edits_are_distinct():
+    from fastapi.testclient import TestClient
+
+    from agentexp.web import create_app
+
+    with ExperienceLibrary.open(":memory:", intent_first=True) as lib:
+        u = add(lib)
+        with TestClient(create_app(lib, ScriptedLLM([]), provider="scripted")) as web:
+            point = web.get("/api/units/a").json()["decision_point"]
+            url = "/api/decisions/" + point["id"]
+            patch = {"goal": "shared", "version": point["version"]}
+            assert web.patch(url, json=patch).status_code == 200
+            assert web.patch(url, json=patch).status_code == 409
+            assert lib.get("a") == u
+            r = web.patch(
+                "/api/units/a/intent",
+                json={"version": u.version, "intent": profile("resolution").model_dump()},
+            )
+            assert r.status_code == 200
+            assert lib.decision_point_for("a").goal == "shared"
+            assert lib.get("a").intent.decision_variable == "resolution"
+
+
+def test_invalid_formation_intent_does_not_drop_other_fields():
+    from agentexp.formation.base import ReasonedOut
+
+    draft = ReasonedOut(goal="chart", intent={"subject": "bad"})
+    assert draft.intent is None and draft.goal == "chart"
+    valid = ReasonedOut(intent={**profile().semantic_fields(), "source_hash": "invented"})
+    assert valid.intent == profile()
+
+
+def test_repair_missing_vectors_from_persisted_intent_without_llm():
+    class Encoder:
+        name = "local"
+
+        def embed(self, texts):
+            return [[1, 0] for _ in texts]
+
+    with ExperienceLibrary.open(":memory:", embedder=Encoder()) as lib:
+        u = add(lib)
+        lib.store.put_intent(u.id, u.intent, None)
+        assert lib.prepare_intents(dry_run=False).indexed == 1
+        assert lib.get(u.id) == u
+        assert lib.store.intent_vector(u.id, u.intent.text()) == [1, 0]
+        assert lib.prepare_intents(dry_run=False).indexed == 0

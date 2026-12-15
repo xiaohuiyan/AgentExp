@@ -170,7 +170,8 @@ class ProcedureFormer:
         return (
             ExperienceUnit(
                 title=out.title,
-                goal=out.goal.strip(), intent=out.intent,
+                goal=out.goal.strip(),
+                intent=out.intent,
                 guidance=Procedure(
                     name=out.name,
                     description=out.description,

@@ -26,14 +26,25 @@ def _best(values: np.ndarray, limit: int) -> np.ndarray:
 class MemberIndex:
     """The member score matrix never includes the parent question."""
 
-    def __init__(self, conn: sqlite3.Connection, dimension: int, version: int):
-        self.key = (dimension, version)
+    def __init__(
+        self, conn: sqlite3.Connection, dimension: int, version: int, *, pending: bool = False
+    ):
+        self.key = (dimension, version, pending)
+        # A partially upgraded library can still serve guidance and positive conditions.
+        # Do not expand unindexed records through a parent label alone.
+        sources = "SELECT unit_id FROM experience_intents WHERE length(vector)=?"
+        args = [dimension * 4]
+        if pending:
+            sources += (
+                " UNION SELECT unit_id FROM keys WHERE kind IN ('guidance','condition') "
+                "AND length(vector)=?"
+            )
+            args.append(dimension * 4)
         self.ids = [
             uid
             for (uid,) in conn.execute(
-                "SELECT i.unit_id FROM experience_intents i JOIN units u ON i.unit_id=u.id "
-                "WHERE u.status='admitted' AND length(i.vector)=? ORDER BY i.unit_id",
-                (dimension * 4,),
+                f"SELECT id FROM units WHERE status='admitted' AND id IN ({sources}) ORDER BY id",
+                args,
             )
         ]
         self.codes = {uid: i for i, uid in enumerate(self.ids)}

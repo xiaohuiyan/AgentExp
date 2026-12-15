@@ -34,10 +34,11 @@ app = typer.Typer(
     cls=_DotenvGroup,
 )
 
+
 @app.command("upgrade-intents")
 def upgrade_intents(
     copy: Annotated[Path, typer.Argument(exists=True, dir_okay=False)],
-    apply: bool = False,
+    apply: Annotated[bool, typer.Option("--apply/--dry-run")] = False,
     expected_model: str | None = None,
 ):
     """Audit a SQLite copy. --apply promotes verified intents in resumable batches."""
@@ -850,6 +851,7 @@ def structure_conditions(
 
 @app.command("prepare-intents")
 def prepare_intents(
+    include_inactive: bool = False,
     db: Db = "agentexp.db",
     llm: LlmSpec = None,
     embedder: EmbedderSpec = AUTO,
@@ -868,6 +870,7 @@ def prepare_intents(
         raise typer.BadParameter("configure a model or supply --llm")
     with _open(db, llm=spec, embedder=embedder, register_mechanism=False) as lib:
         result = lib.prepare_intents(
+            include_inactive=include_inactive,
             unit_ids=unit_ids, limit=limit, max_concurrency=concurrency,
             overwrite=overwrite, dry_run=not apply,
         )

@@ -33,6 +33,7 @@ from agentexp.utilization import (
     Candidate,
     Context,
     Query,
+    Retriever,
     Selection,
     Selector,
     SituatedGuidance,
@@ -157,7 +158,7 @@ class ScopedView:
     @staticmethod
     def split(key):
         size, rest = key.split(":", 1)
-        return rest[:int(size)], rest[int(size):]
+        return rest[: int(size)], rest[int(size) :]
 
     def get_unit(self, key):
         lid, uid = self.split(key)
@@ -174,15 +175,19 @@ class ScopedView:
 
     def relations(self, key, **options):
         lid, uid = self.split(key)
-        return [r.model_copy(update={"src": self.key(lid, r.src), "dst": self.key(lid, r.dst)})
-                for r in self.stores[lid].relations(uid, **options)]
+        return [
+            r.model_copy(update={"src": self.key(lid, r.src), "dst": self.key(lid, r.dst)})
+            for r in self.stores[lid].relations(uid, **options)
+        ]
 
     def select(self, candidates, options, context, query):
-        scoped = [replace(c,unit=c.unit.model_copy(
-            update={"id": self.key(c.library_id,c.unit.id)})) for c in candidates]
-        result = Selector(self, **options).select(scoped,context,query)
+        scoped = [
+            replace(c, unit=c.unit.model_copy(update={"id": self.key(c.library_id, c.unit.id)}))
+            for c in candidates
+        ]
+        result = Selector(self, **options).select(scoped, context, query)
         for item in result.items:
-            item.unit = item.unit.model_copy(update={"id":self.split(item.unit.id)[1]})
+            item.unit = item.unit.model_copy(update={"id": self.split(item.unit.id)[1]})
             item.requires = [self.split(k)[1] for k in item.requires]
         result.retrieved = [self.split(k)[1] for k in result.retrieved]
         return result
@@ -640,8 +645,18 @@ class LibraryManager:
         pools: dict[str, list[Candidate]] = {}
         if embeddings is None:
             embeddings = {}
+        primary = libs[selected_ids[0]]
         for lid in selected_ids:
-            retriever = libs[lid]._retriever(context.project)
+            if primary.intent_first and not libs[lid].intent_first:
+                # A legacy secondary must not introduce a second model path.
+                retriever = Retriever(
+                    libs[lid].store,
+                    libs[lid].embedder,
+                    project=context.project,
+                    **primary.retriever_options,
+                )
+            else:
+                retriever = libs[lid]._retriever(context.project)
             if exclude_by_lib and lid in exclude_by_lib:
                 retriever.exclude |= exclude_by_lib[lid]
             if double_budget:
@@ -712,8 +727,8 @@ class LibraryManager:
         note("retrieved", candidates)
         if primary.intent_first:
             note("select", None)
-            selection = ScopedView(stores).select(candidates,options,context,query)
-            note("selected",selection)
+            selection = ScopedView(stores).select(candidates, options, context, query)
+            note("selected", selection)
             return candidates, selection, unit_libs
         unit_owner = {uid: pair[0] for uid, pair in unit_libs.items()}
         view = FederatedStoreView(primary_store, stores, unit_owner)

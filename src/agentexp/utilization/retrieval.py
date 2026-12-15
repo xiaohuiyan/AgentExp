@@ -304,7 +304,7 @@ class Retriever:
         )
         if guided:
             limit = max(limit, min(self._guided_limit, budget))
-        best_point: dict[str, tuple[float,int]] = {}
+        best_point: dict[str, tuple[float, int]] = {}
         for (text, weight, kind_weights, take_best), vector in zip(parts, vectors, strict=True):
             similar = []
             member_route = use_intents and kind_weights is TASK_KEY_WEIGHTS
@@ -312,6 +312,7 @@ class Retriever:
                 independent_hits = independent_search(
                     text, vector, limit=limit, node_weight=self.node_weight,
                     expand_nodes=self.expand_nodes, lexical=self.intent_lexical,
+                    **({"include_pending": True} if self.intent_first else {}),
                     **({"guided_recall": True} if guided else {}),
                     **({"cross_recall": True} if guided and self.cross_recall else {}),
                 )
@@ -353,8 +354,9 @@ class Retriever:
                         similarity[unit_id] = max(similarity.get(unit_id, 0.0), min(1.0, raw_sim))
             this: dict[str, float] = {}
             lexical = []
-            if (not member_route or self.intent_first) and (not combined or len(similar) < limit
-                    or (self.intent_first and self.store.has_pending_intents())):
+            if (not member_route or self.intent_first) and (
+                not combined or len(similar) < limit or (self.intent_first and vector is None)
+            ):
                 lexical = _search_lexical(self.store, text, limit=limit, kind_weights=kind_weights)
                 if combined:
                     # Sparse stores can contain units without vectors. Backfill those
@@ -372,7 +374,7 @@ class Retriever:
                     )
             if self.intent_first and take_best and text in query.points:
                 for uid, value in this.items():
-                    if value > best_point.get(uid, (0,0))[0]:
+                    if value > best_point.get(uid, (0, 0))[0]:
                         best_point[uid] = value, query.points.index(text)
             if take_best:
                 # Decision points (or multi-facet step focus): a unit counts by the focus facet
@@ -389,7 +391,7 @@ class Retriever:
         weights = [p[1] for p in parts]
 
         def details(uid: str) -> tuple[float, float]:
-            if self.intent_first and similarity.get(uid,0) > 0:
+            if self.intent_first and similarity.get(uid, 0) > 0:
                 # All three independent fields already entered the vector score.
                 # Avoid decoding unrelated vector blobs for each candidate.
                 return 0.0, similarity[uid]
@@ -442,7 +444,7 @@ class Retriever:
                     raw_score=score,
                     _retriever_score=weighted,
                     condition_fit=fit,
-                    demand=best_point.get(unit_id,(0,None))[1],
+                    demand=best_point.get(unit_id, (0, None))[1],
                 )
             )
         pool.sort(key=lambda c: c.score, reverse=True)

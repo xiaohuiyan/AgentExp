@@ -275,9 +275,11 @@ class Selector:
             if self.complementary and chosen:
                 covered = {s.point for s in chosen}
                 sources = {s.unit.source for s in chosen if s.unit.source}
+
                 def marginal(s: Selected, covered=covered, sources=sources) -> float:
                     coverage = 0.12 if s.point is not None and s.point not in covered else 0
                     return s.score + coverage - (0.08 if s.unit.source in sources else 0)
+
                 item = max(remaining, key=marginal)
                 remaining.remove(item)
             else:
@@ -657,8 +659,11 @@ def _precedent_text(
     """Summary plus key observed steps from the cited trajectory segment so a precedent carries
     concrete actions, errors, and observations rather than an action-name list alone."""
     scoped = getattr(store, "get_trajectory_for", None)
-    trajectory: Trajectory | None = (scoped(unit_id,precedent.trajectory_id) if scoped
-                  else store.get_trajectory(precedent.trajectory_id))
+    trajectory: Trajectory | None = (
+        scoped(unit_id, precedent.trajectory_id)
+        if scoped
+        else store.get_trajectory(precedent.trajectory_id)
+    )
     if trajectory is None or not trajectory.steps:
         return precedent.summary
     start, end = precedent.step_span if precedent.step_span else (0, len(trajectory.steps) - 1)

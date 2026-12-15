@@ -166,8 +166,11 @@ class UISettings(BaseModel):
 
     @model_validator(mode="after")
     def _provider_defaults(self) -> UISettings:
-        if (not self.intent_first and self.judge_selection
-                and self.selection_max_units > self.selection_max_candidates):
+        if (
+            not self.intent_first
+            and self.judge_selection
+            and self.selection_max_units > self.selection_max_candidates
+        ):
             raise ValueError("selection_max_units cannot exceed selection_max_candidates")
         defaults = LLM_DEFAULTS.get(self.llm_provider, {})
         if "llm_model" not in self.model_fields_set:

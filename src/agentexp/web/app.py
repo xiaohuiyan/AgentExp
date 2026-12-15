@@ -949,6 +949,7 @@ def create_app(
                         "provider": rt.provider or getattr(rt.llm, "name", None),
                         "model": rt.agent.model,
                     },
+                    "intent_first": lib.intent_first,
                     "embedder": embedder_name(lib.embedder),
                     "search": rt.search.name if rt.search else None,
                     "mechanism": lib.mechanism.id,
@@ -1145,6 +1146,8 @@ def create_app(
                 owner_id, owner_name = fed.unit_libraries.get(
                     uid, (selected_ids[0], fed.libraries[0].name)
                 )
+                if intent_first and len(selected_ids) > 1:
+                    uid = ScopedView.split(uid)[1]
                 excluded.append(
                     {
                         "unit_id": uid,
@@ -1861,19 +1864,16 @@ def create_app(
             try:
                 return lib.edit_intent(unit_id, body.intent, version=body.version)
             except ValueError as exc:
-                raise HTTPException(409,str(exc)) from exc
+                raise HTTPException(409, str(exc)) from exc
 
     @app.patch("/api/decisions/{point_id}")
     def edit_goal(point_id: str, body: GoalIn):
         with lock:
             _, lib, _ = library_of(body.library_id)
-            point = lib.store.get_decision_point(point_id)
-            if not point or point.version != body.version:
-                raise HTTPException(409,"missing or stale decision point")
             try:
-                return lib.rename_decision_point(point_id,body.goal)
+                return lib.rename_decision_point(point_id, body.goal, version=body.version)
             except ValueError as exc:
-                raise HTTPException(409,str(exc)) from exc
+                raise HTTPException(409, str(exc)) from exc
 
     @app.get("/api/units/{unit_id}")
     def unit(unit_id: str, library_id: str | None = None) -> JSONResponse:
@@ -2098,15 +2098,16 @@ def create_app(
         mgr = manager or rt.manager
         inspection = fed.inspection
         selection = inspection.selection
-        selected = {(s.library_id,s.unit.id): s for s in selection.items}
+        selected = {(s.library_id, s.unit.id): s for s in selection.items}
         excluded = dict(selection.excluded)
 
         def why(c):
-            scoped = ScopedView.key(c.library_id or selected_ids[0],c.unit.id)
-            return excluded.get(scoped,excluded.get(c.unit.id))
+            scoped = ScopedView.key(c.library_id or selected_ids[0], c.unit.id)
+            return excluded.get(scoped, excluded.get(c.unit.id))
 
-        shown = [c for c in inspection.candidates
-                 if (c.library_id,c.unit.id) in selected or why(c)]
+        shown = [
+            c for c in inspection.candidates if (c.library_id, c.unit.id) in selected or why(c)
+        ]
         reviews = {}
         by_lib: dict[str, list[ExperienceUnit]] = {}
         for c in shown:
@@ -2128,11 +2129,13 @@ def create_app(
                     "library_name": c.library_name,
                     "score": c.score,
                     "source": c.source,
-                    "outcome": "selected" if (c.library_id,c.unit.id) in selected else "excluded",
-                    "selection_score": selected[c.library_id,c.unit.id].score
-                    if (c.library_id,c.unit.id) in selected else None,
-                    "adapted": selected[c.library_id,c.unit.id].adapted
-                    if (c.library_id,c.unit.id) in selected else None,
+                    "outcome": "selected" if (c.library_id, c.unit.id) in selected else "excluded",
+                    "selection_score": selected[c.library_id, c.unit.id].score
+                    if (c.library_id, c.unit.id) in selected
+                    else None,
+                    "adapted": selected[c.library_id, c.unit.id].adapted
+                    if (c.library_id, c.unit.id) in selected
+                    else None,
                     "why": why(c),
                 }
                 for c in shown
@@ -2781,6 +2784,7 @@ def _summary(u: ExperienceUnit, review: Review | None = None) -> dict[str, Any]:
         "task_family": u.task_family,
         "domain": u.domain,
         "goal": u.goal,
+        "intent": u.intent.text() if u.intent else None,
         "project": u.project,
         "reliability": u.reliability.mean,
         "check_level": u.reliability.check_level,
@@ -2956,9 +2960,9 @@ def _trace(
     prompt text and the answer step are added by the caller."""
     query, selection, guidance = inspection.query, inspection.selection, inspection.guidance
     selector = Selector(library.store, **library.selector_options)
-    chosen = {(s.library_id,s.unit.id) for s in selection.items}
+    chosen = {(s.library_id, s.unit.id) for s in selection.items}
     excluded = dict(selection.excluded)
-    delivered = {(i.library_id,i.unit_id): i for i in guidance.items}
+    delivered = {(i.library_id, i.unit_id): i for i in guidance.items}
     unit_libs = fed.unit_libraries if fed else {}
     consulted_libs = [{"id": c.id, "name": c.name} for c in fed.libraries] if fed else []
 
@@ -2979,8 +2983,14 @@ def _trace(
             "reliability": unit.reliability.mean,
         }
 
+    def local_id(uid: str) -> str:
+        if library.intent_first and len(consulted_libs) > 1:
+            return ScopedView.split(uid)[1]
+        return uid
+
     def title_for(uid: str) -> str:
         owner = unit_libs.get(uid)
+        uid = local_id(uid)
         if owner and manager is not None:
             return _title_of(manager.get(owner[0]), uid)
         return _title_of(library, uid)
@@ -2989,13 +2999,15 @@ def _trace(
     for c in inspection.candidates:
         uid = c.unit.id
         reason = excluded.get(ScopedView.key(c.library_id or "", uid), excluded.get(uid))
-        outcome = ("selected" if (c.library_id,uid) in chosen else
-                   "excluded" if reason else "not_reached")
+        outcome = (
+            "selected" if (c.library_id, uid) in chosen else "excluded" if reason else "not_reached"
+        )
         candidates.append(
             {
                 **unit_row(c.unit, c.library_id, c.library_name),
                 "score": c.score,
                 "relevance": c.relevance,
+                "demand": c.demand,
                 "source": c.source,
                 "outcome": outcome,
                 "reason": reason,
@@ -3003,7 +3015,7 @@ def _trace(
         )
     selected = []
     for s in selection.items:
-        item = delivered.get((s.library_id,s.unit.id))
+        item = delivered.get((s.library_id, s.unit.id))
         selected.append(
             {
                 **unit_row(s.unit, s.library_id, s.library_name),
@@ -3053,7 +3065,7 @@ def _trace(
             "selected": selected,
             "excluded": [
                 {
-                    "unit_id": uid,
+                    "unit_id": local_id(uid),
                     "library_id": unit_libs.get(uid, (None, None))[0],
                     "library_name": unit_libs.get(uid, (None, None))[1],
                     "reason": reason,

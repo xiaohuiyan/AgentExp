@@ -217,15 +217,24 @@ class ExperienceLibrary:
         self.selector_options = selector_options or {}
         self.intent_first = intent_first
         if intent_first:
+            incompatible = ("reranker", "rewriter", "decision_fusion")
+            if any(self.retriever_options.get(k) for k in incompatible):
+                raise ValueError("intent-first search requires local ranking")
             self.adapter = DirectUse(intent_first=True)
             self.retriever_options = {
-                **self.retriever_options, "intent_first": True, "independent": True,
-                "pool_size": 60, "search_budget": 60,
+                **self.retriever_options,
+                "intent_first": True,
+                "independent": True,
+                "pool_size": 60,
+                "search_budget": 60,
                 "node_weight": self.retriever_options.get("node_weight", 0.15),
             }
             self.selector_options = {
-                **self.selector_options, "judge": None, "strict_budget": True,
-                "explore_every": 0, "complementary": True,
+                **self.selector_options,
+                "judge": None,
+                "strict_budget": True,
+                "explore_every": 0,
+                "complementary": True,
             }
         self.sweep_every = max(1, sweep_every)
         self.maintainer = Maintainer(
@@ -1089,19 +1098,35 @@ class ExperienceLibrary:
     def prepare_intents(
         self, *, unit_ids: Sequence[str] | None = None, limit: int | None = None,
         overwrite: bool = False, max_concurrency: int = 4, dry_run: bool = True,
+        include_inactive: bool = False,
     ) -> IntentReport:
         """Extract intents before organization. Skip projections whose input is current."""
         if max_concurrency < 1:
             raise ValueError("max_concurrency must be positive")
-        units = self.store.list_units(status="admitted") if unit_ids is None else [
-            unit for uid in dict.fromkeys(unit_ids)
-            if (unit := self.store.get_unit(uid)) and unit.status == "admitted"
-        ]
+        if unit_ids is None:
+            units = self.store.list_units(status=None if include_inactive else "admitted")
+        else:
+            units = [
+                unit
+                for uid in dict.fromkeys(unit_ids)
+                if (unit := self.store.get_unit(uid))
+                and (include_inactive or unit.status == "admitted")
+            ]
         if limit is not None:
             units = units[:max(0, limit)]
         report = plan_intents(
             self.store, units, self.llm, overwrite=overwrite, max_concurrency=max_concurrency
         )
+        if self.embedder and self.store.has_pending_intents():
+            for unit in units:
+                if (
+                    unit.status == "admitted"
+                    and unit.intent
+                    and unit.id not in report.profiles
+                    and self.store.intent_vector(unit.id, unit.intent.text()) is None
+                ):
+                    report.profiles[unit.id] = unit.intent
+                    report.versions[unit.id] = unit.version
         if not dry_run:
             apply_intents(self.store, report, self.embedder, persist=True)
             self._spend("maintenance", report.cost)
@@ -1116,19 +1141,27 @@ class ExperienceLibrary:
                 raise ValueError("missing or stale unit")
             if current.intent == intent:
                 return current
-            unit = self.store.update_unit(current.model_copy(update={"intent": intent}),
-                                          operation="edit_intent")
+            unit = self.store.update_unit(
+                current.model_copy(update={"intent": intent}), operation="edit_intent"
+            )
             if unit.status == "admitted":
                 self.store.put_intent(unit_id, intent, vector)
             return unit
 
     def rename_decision_point(
-        self, point_id: str, goal: str, *, description: str | None = None
+        self,
+        point_id: str,
+        goal: str,
+        *,
+        description: str | None = None,
+        version: int | None = None,
     ) -> DecisionPoint:
         """Revise the organization label while preserving member-level content."""
         point = self.store.get_decision_point(point_id)
         if not point or not goal.strip():
             raise ValueError("expected an existing point and a nonempty goal")
+        if version is not None and point.version != version:
+            raise ValueError("stale decision point")
         updated = point.model_copy(update={
             "goal": goal.strip(), "version": point.version + 1,
             "description": point.description if description is None else description.strip(),
@@ -1833,8 +1866,9 @@ class ExperienceLibrary:
             members = self.intent_first
         if members:
             if not self.intent_first:
-                retriever = Retriever(self.store, self.embedder, independent=True,
-                                      pool_size=60, search_budget=60)
+                retriever = Retriever(
+                    self.store, self.embedder, independent=True, pool_size=60, search_budget=60
+                )
                 hits = retriever.retrieve(Query(task=text))
             else:
                 hits = self.search(text, limit=60)

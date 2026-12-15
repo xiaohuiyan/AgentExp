@@ -507,8 +507,7 @@ class IntentProfile(TaskProfile):
 
 
 class ExperienceUnit(_Record):
-    """E = <o, g, c, e, r>: target goal, guidance, applicability conditions, execution evidence,
-    and reliability."""
+    """A member's intent, guidance, applicability conditions, evidence and reliability."""
 
     id: str = Field(default_factory=lambda: new_id("exp"))
     title: str = ""
@@ -569,6 +568,13 @@ class ExperienceUnit(_Record):
     created_at: datetime = Field(default_factory=utcnow)
     updated_at: datetime = Field(default_factory=utcnow)
 
+    @model_serializer(mode="wrap")
+    def _serialize(self, handler):
+        data = handler(self)
+        if self.intent is None:
+            data.pop("intent", None)
+        return data
+
     @field_validator("goal", mode="before")
     @classmethod
     def _clean_goal(cls, value: Any) -> str:
@@ -605,8 +611,9 @@ class ExperienceUnit(_Record):
         return _FORM_OF_KIND[self.guidance.kind]
 
     def content_hash(self) -> str:
-        """A digest of the goal, guidance, and conditions: what a review reads, and what a rewrite
-        changes. Status, reliability, evidence, and version do not enter it.
+        """Hash the independent intent, guidance and conditions. Without a persisted
+        intent, retain the original goal-based hash for legacy reviews. Organization,
+        index fingerprints, status, reliability, evidence and version do not enter v2.
 
         ``decision_guide`` was renamed from ``reasoning``; serialize it under the original key
         so reviews stored before the rename remain valid. An empty ``goal`` is omitted so reviews

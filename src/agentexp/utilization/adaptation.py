@@ -199,10 +199,16 @@ def _item(
         origin_title=_document_title(unit),
         domain=unit.domain,
         goal=unit.intent.text() if intent_first and unit.intent else unit.goal,
-        basis="; ".join(filter(None, [
-            evidence_basis(unit),
-            *(c.statement for c in unit.conditions.facets().evidence if intent_first),
-        ])) or None,
+        basis="; ".join(
+            filter(
+                None,
+                [
+                    evidence_basis(unit),
+                    *(c.statement for c in unit.conditions.facets().evidence if intent_first),
+                ],
+            )
+        )
+        or None,
         library_id=selected.library_id,
         library_name=selected.library_name,
         point=point,

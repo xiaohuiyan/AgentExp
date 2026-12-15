@@ -8,12 +8,13 @@ from pathlib import Path
 import numpy as np
 
 from agentexp.model import ExperienceUnit, IntentProfile
-from agentexp.store.sqlite import SCHEMA_VERSION
+from agentexp.store.sqlite import _INTENT_HISTORY, SCHEMA_VERSION
 
 
 def upgrade(path: Path, *, apply: bool = False, model: str | None = None) -> dict:
     uri = path.resolve().as_uri() + ("?mode=rw" if apply else "?mode=ro")
     with closing(sqlite3.connect(uri, uri=True)) as db:
+        db.execute("PRAGMA foreign_keys=ON")
         meta = dict(
             db.execute("SELECT key,value FROM meta WHERE key IN ('embedder','schema_version')")
         )
@@ -26,6 +27,8 @@ def upgrade(path: Path, *, apply: bool = False, model: str | None = None) -> dic
         width = db.execute(
             "SELECT length(vector) FROM keys WHERE vector IS NOT NULL AND kind='guidance' LIMIT 1"
         ).fetchone()
+        if apply:
+            db.execute(_INTENT_HISTORY)
         counts = Counter()
         problems = {}
         last = 0
@@ -44,10 +47,17 @@ def upgrade(path: Path, *, apply: bool = False, model: str | None = None) -> dic
                     break
                 last = rows[-1][0]
                 for _, uid, raw, projected, blob, posting in rows:
-                    u = ExperienceUnit.model_validate_json(raw)
+                    try:
+                        u = ExperienceUnit.model_validate_json(raw)
+                        profile = (
+                            IntentProfile.model_validate_json(projected) if projected else None
+                        )
+                    except ValueError:
+                        counts["malformed"] += 1
+                        problems[uid] = "malformed"
+                        continue
                     active = u.status == "admitted"
                     counts[u.status] += 1
-                    profile = IntentProfile.model_validate_json(projected) if projected else None
                     reason = None
                     if not active:
                         if not u.intent:
@@ -88,6 +98,11 @@ def upgrade(path: Path, *, apply: bool = False, model: str | None = None) -> dic
                     u.intent = profile
                     new = u.content_hash()
                     db.execute(
+                        "INSERT OR IGNORE INTO intent_at_upgrade(unit_id,version,data) "
+                        "VALUES (?,?,?)",
+                        (uid, u.version, projected),
+                    )
+                    db.execute(
                         "UPDATE units SET data=json_set(data,'$.intent',json(?)) WHERE id=?",
                         (projected, uid),
                     )
@@ -103,6 +118,9 @@ def upgrade(path: Path, *, apply: bool = False, model: str | None = None) -> dic
                     counts["promoted"] += 1
         if apply and not problems:
             with db:
-                db.execute("UPDATE meta SET value=? WHERE key='schema_version'", (SCHEMA_VERSION,))
-                db.execute("INSERT OR REPLACE INTO meta VALUES ('intent_layout','v2')")
+                db.execute(
+                    "UPDATE meta SET value=? WHERE key='schema_version' AND value<>?",
+                    (SCHEMA_VERSION, SCHEMA_VERSION),
+                )
+                db.execute("INSERT OR IGNORE INTO meta VALUES ('intent_layout','v2')")
         return {**meta, "apply": apply, "counts": dict(counts), "failures": problems}
