@@ -19,6 +19,8 @@ class IntentReport(BaseModel):
     considered: int
     profiles: dict[str, IntentProfile] = Field(default_factory=dict)
     indexed: int = 0
+    inactive: int = 0
+    versions: dict[str, int] = Field(default_factory=dict, exclude=True)
     cost: Cost = Field(default_factory=Cost)
 
 
@@ -99,14 +101,21 @@ def plan_intents(
     max_concurrency: int,
 ) -> IntentReport:
     report = IntentReport(considered=len(units))
-    pending = [
-        u
-        for u in units
-        if overwrite
-        or not (profile := store.get_intent(u.id))
-        or profile.version < 2
-        or profile.source_hash != IntentProfile.fingerprint(u)
-    ]
+    pending = []
+    for u in units:
+        if u.intent and u.status != "admitted" and not overwrite:
+            continue
+        projection = store.get_intent(u.id)
+        if u.intent and not overwrite:
+            if projection != u.intent:
+                report.profiles[u.id] = u.intent
+        elif (
+            overwrite
+            or not projection
+            or projection.version < 2
+            or projection.source_hash != IntentProfile.fingerprint(u)
+        ):
+            pending.append(u)
     if pending and llm is None:
         raise ValueError("missing independent intents require an LLM")
     if llm and pending:
@@ -118,6 +127,7 @@ def plan_intents(
                 profiles, cost = job.result()
                 report.profiles.update(profiles)
                 report.cost += cost
+    report.versions = {u.id: u.version for u in units if u.id in report.profiles}
     return report
 
 
@@ -125,8 +135,15 @@ def apply_intents(
     store: GraphStore,
     report: IntentReport,
     embedder: Embedder | None,
+    *,
+    persist: bool = False,
 ) -> None:
-    texts = list(dict.fromkeys(item.text() for item in report.profiles.values()))
+    active = {
+        uid for uid in report.profiles if (u := store.get_unit(uid)) and u.status == "admitted"
+    }
+    texts = list(
+        dict.fromkeys(item.text() for uid, item in report.profiles.items() if uid in active)
+    )
     vectors = {}
     dimension = None
     if embedder and texts:
@@ -143,5 +160,23 @@ def apply_intents(
         report.cost += usage.cost
     with store.transaction():
         for uid, profile in report.profiles.items():
-            store.put_intent(uid, profile, vectors.get(profile.text()))
-    report.indexed = len(report.profiles)
+            if persist:
+                unit = store.get_unit(uid)
+                if (
+                    not unit
+                    or (unit.status == "admitted") != (uid in active)
+                    or unit.version != report.versions.get(uid, unit.version)
+                ):
+                    raise ValueError("stale intent input")
+                if unit.intent != profile:
+                    if profile.source_hash != IntentProfile.fingerprint(unit):
+                        raise ValueError("stale intent input")
+                    store.update_unit(
+                        unit.model_copy(update={"intent": profile}), operation="edit_intent"
+                    )
+            if uid in active:
+                store.put_intent(uid, profile, vectors.get(profile.text()))
+            elif not persist:
+                raise ValueError("intent needs an admitted unit")
+    report.indexed = len(active)
+    report.inactive = len(report.profiles) - len(active)

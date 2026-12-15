@@ -12,7 +12,7 @@ import re
 import uuid
 from collections.abc import Callable, Sequence
 from contextlib import AbstractContextManager, suppress
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -33,6 +33,7 @@ from agentexp.utilization import (
     Candidate,
     Context,
     Query,
+    Retriever,
     Selection,
     Selector,
     SituatedGuidance,
@@ -142,6 +143,54 @@ class FederatedStoreView:
 
     def transaction(self) -> AbstractContextManager[None]:
         return self._primary.transaction()
+
+
+class ScopedView:
+    """Namespace all graph references during local selection, including prerequisites."""
+
+    def __init__(self, stores):
+        self.stores = stores
+
+    @staticmethod
+    def key(lid, uid):
+        return f"{len(lid)}:{lid}{uid}"
+
+    @staticmethod
+    def split(key):
+        size, rest = key.split(":", 1)
+        return rest[: int(size)], rest[int(size) :]
+
+    def get_unit(self, key):
+        lid, uid = self.split(key)
+        unit = self.stores[lid].get_unit(uid)
+        return unit.model_copy(update={"id": key}) if unit else None
+
+    def get_meta(self, key):
+        lid, uid = self.split(key.removeprefix("gain:"))
+        return self.stores[lid].get_meta(f"gain:{uid}")
+
+    def get_trajectory_for(self, key, trajectory_id):
+        lid, _ = self.split(key)
+        return self.stores[lid].get_trajectory(trajectory_id)
+
+    def relations(self, key, **options):
+        lid, uid = self.split(key)
+        return [
+            r.model_copy(update={"src": self.key(lid, r.src), "dst": self.key(lid, r.dst)})
+            for r in self.stores[lid].relations(uid, **options)
+        ]
+
+    def select(self, candidates, options, context, query):
+        scoped = [
+            replace(c, unit=c.unit.model_copy(update={"id": self.key(c.library_id, c.unit.id)}))
+            for c in candidates
+        ]
+        result = Selector(self, **options).select(scoped, context, query)
+        for item in result.items:
+            item.unit = item.unit.model_copy(update={"id": self.split(item.unit.id)[1]})
+            item.requires = [self.split(k)[1] for k in item.requires]
+        result.retrieved = [self.split(k)[1] for k in result.retrieved]
+        return result
 
 
 LibraryOpener = Callable[[str, bool], ExperienceLibrary]
@@ -467,6 +516,8 @@ class LibraryManager:
             lib_retrieved = [
                 uid for uid in selection.retrieved if unit_libs.get(uid, ("", ""))[0] == lid
             ]
+            if primary.intent_first:
+                lib_retrieved = [c.unit.id for c in candidates if c.library_id == lid]
             lib_selected = [s.unit.id for s in selection.items if s.library_id == lid]
             lib_items = [i for i in guidance.items if i.library_id == lid]
             event = UsageEvent(
@@ -594,8 +645,18 @@ class LibraryManager:
         pools: dict[str, list[Candidate]] = {}
         if embeddings is None:
             embeddings = {}
+        primary = libs[selected_ids[0]]
         for lid in selected_ids:
-            retriever = libs[lid]._retriever(context.project)
+            if primary.intent_first and not libs[lid].intent_first:
+                # A legacy secondary must not introduce a second model path.
+                retriever = Retriever(
+                    libs[lid].store,
+                    libs[lid].embedder,
+                    project=context.project,
+                    **primary.retriever_options,
+                )
+            else:
+                retriever = libs[lid]._retriever(context.project)
             if exclude_by_lib and lid in exclude_by_lib:
                 retriever.exclude |= exclude_by_lib[lid]
             if double_budget:
@@ -621,6 +682,8 @@ class LibraryManager:
                 norm_score = cand.score * factor
                 tagged = Candidate(
                     unit=cand.unit,
+                    demand=cand.demand,
+                    condition_fit=cand.condition_fit,
                     score=norm_score,
                     source=cand.source,
                     relevance=cand.relevance,
@@ -629,6 +692,12 @@ class LibraryManager:
                     library_id=lid,
                     library_name=cfg.name,
                 )
+                if libs[selected_ids[0]].intent_first:
+                    key = ScopedView.key(lid, cand.unit.id)
+                    merged[key] = tagged
+                    unit_libs[key] = (lid, cfg.name)
+                    unit_libs.setdefault(cand.unit.id, (lid, cfg.name))
+                    continue
                 prev = merged.get(cand.unit.id)
                 if prev is None or tagged.score > prev.score:
                     merged[cand.unit.id] = tagged
@@ -648,12 +717,19 @@ class LibraryManager:
         note = note or _quiet
         stores = {lid: libs[lid].store for lid in selected_ids}
         primary_store = stores[selected_ids[0]]
+        primary = libs[selected_ids[0]]
+        primary.plan_query(query, context)
         note("retrieve", None)
         embeddings: QueryEmbeddings = {}
         candidates, unit_libs = self._retrieve_pool(
             selected_ids, libs, query, context, embeddings=embeddings
         )
         note("retrieved", candidates)
+        if primary.intent_first:
+            note("select", None)
+            selection = ScopedView(stores).select(candidates, options, context, query)
+            note("selected", selection)
+            return candidates, selection, unit_libs
         unit_owner = {uid: pair[0] for uid, pair in unit_libs.items()}
         view = FederatedStoreView(primary_store, stores, unit_owner)
         note("select", None)
@@ -702,6 +778,8 @@ def _tag_inspection(inspection: Inspection, library_id: str, library_name: str) 
     candidates = [
         Candidate(
             unit=c.unit,
+            demand=c.demand,
+            condition_fit=c.condition_fit,
             score=c.score,
             source=c.source,
             relevance=c.relevance,

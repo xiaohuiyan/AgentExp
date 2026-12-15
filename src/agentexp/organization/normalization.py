@@ -62,6 +62,9 @@ class GoalNormalization(BaseModel):
         vectors: dict[str, list[float]] = {}
         for unit in units:
             if unit.goal not in vectors:
+                if unit.intent and (cached := store.intent_vector(unit.id, unit.goal)):
+                    vectors[unit.goal] = cached
+                    continue
                 for key in store.keys(unit.id):
                     if key.kind == "goal" and key.text == unit.goal and key.vector:
                         vectors[unit.goal] = key.vector
@@ -459,6 +462,10 @@ def plan_normalization(
         contexts = []
         for unit in representatives:
             wanted = {"goal": unit.goal}
+            if unit.intent and (cached := store.intent_vector(unit.id, unit.goal)):
+                vectors[unit.goal] = np.asarray(cached, dtype=np.float32)
+                if not contextual:
+                    continue
             if contextual:
                 context = condition_key_text(unit.conditions).strip() or unit.goal
                 contexts.append(context)

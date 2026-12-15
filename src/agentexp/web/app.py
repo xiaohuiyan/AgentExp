@@ -30,6 +30,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field, ValidationError
 
+from agentexp.cost import meter
 from agentexp.evaluation.diagnostics import Finding, diagnose
 from agentexp.evaluation.downstream import EvalTask, compare_access
 from agentexp.evaluation.issues import UnitIssues, find_issues, health
@@ -73,6 +74,7 @@ from agentexp.model import (
     ExperienceUnit,
     Feedback,
     Form,
+    IntentProfile,
     Project,
     Review,
     Session,
@@ -81,10 +83,11 @@ from agentexp.model import (
     new_id,
     utcnow,
 )
-from agentexp.multi import FederatedInspection, LibraryConfig, LibraryManager
+from agentexp.multi import FederatedInspection, LibraryConfig, LibraryManager, ScopedView
 from agentexp.search import SearchResult, WebSearch, render_sources
 from agentexp.store import UnitFacets
 from agentexp.utilization import ADAPTER_NAMES, Context, SituatedGuidance
+from agentexp.utilization.context import understand
 from agentexp.utilization.retrieval import scope_of
 from agentexp.utilization.selection import Selector
 from agentexp.web import seed
@@ -190,6 +193,18 @@ class SessionPatch(BaseModel):
     libraries: list[str] | None = None
     move: bool = False
     """Set ``project`` (``None`` moves the session outside any project)."""
+
+
+class IntentIn(BaseModel):
+    intent: IntentProfile
+    version: int
+    library_id: str | None = None
+
+
+class GoalIn(BaseModel):
+    goal: str
+    version: int
+    library_id: str | None = None
 
 
 class UnitProjectIn(BaseModel):
@@ -934,6 +949,7 @@ def create_app(
                         "provider": rt.provider or getattr(rt.llm, "name", None),
                         "model": rt.agent.model,
                     },
+                    "intent_first": lib.intent_first,
                     "embedder": embedder_name(lib.embedder),
                     "search": rt.search.name if rt.search else None,
                     "mechanism": lib.mechanism.id,
@@ -1053,9 +1069,18 @@ def create_app(
             )
             return found
 
+        intent_first = manager.get(selected_ids[0]).intent_first
+        context = Context(project=project)
+
         def analyze() -> tuple[list[str], Cost]:
             steps.begin("plan")
-            found, cost = agent.analyze(body.task)
+            if intent_first:
+                with meter() as usage:
+                    context.plan = understand(body.task, agent.llm)
+                found = [d.text() for d in context.plan.demands]
+                cost = usage.cost
+            else:
+                found, cost = agent.analyze(body.task)
             steps.end("plan", points=found)
             return found, cost
 
@@ -1067,7 +1092,7 @@ def create_app(
 
         def answer_right(guidance_text: str | None, sources: str | None) -> Answer:
             steps.begin("right")
-            if not body.staged:
+            if intent_first or not body.staged:
                 out = agent.answer(body.task, guidance_text, sources)
                 steps.end("right", error=out.error, applied=out.applied)
                 return out
@@ -1087,7 +1112,7 @@ def create_app(
 
         points: list[str] = []
         analysis_cost = Cost()
-        if body.staged:
+        if intent_first or body.staged:
             with ThreadPoolExecutor(max_workers=2) as pool:
                 lookup_fut = pool.submit(steps.task(search))
                 analyze_fut = pool.submit(steps.task(analyze))
@@ -1098,7 +1123,6 @@ def create_app(
         if lookup.error:
             raise HTTPException(502, f"web search failed: {lookup.error}")
         rendered_sources = render_sources(lookup.results) or None
-        context = Context(project=project)
         with lock:
             current_session()
             fed = manager.consult_inspected(
@@ -1122,6 +1146,8 @@ def create_app(
                 owner_id, owner_name = fed.unit_libraries.get(
                     uid, (selected_ids[0], fed.libraries[0].name)
                 )
+                if intent_first and len(selected_ids) > 1:
+                    uid = ScopedView.split(uid)[1]
                 excluded.append(
                     {
                         "unit_id": uid,
@@ -1135,11 +1161,15 @@ def create_app(
                 primary_lib,
                 inspection,
                 context,
-                staged=body.staged,
+                staged=body.staged and not intent_first,
                 analysis_cost=analysis_cost,
                 consult_cost=event.cost if event else None,
                 fed=fed,
                 manager=rt.manager,
+            )
+        if intent_first:
+            trace["analysis"].update(
+                mode="intent_first", plan=context.plan.model_dump(), cost=analysis_cost.model_dump()
             )
         rendered_guidance = guidance.render() or None
         with ThreadPoolExecutor(max_workers=2) as pool:
@@ -1183,7 +1213,8 @@ def create_app(
                 **_answer(right),
                 "guidance": _guidance(guidance),
                 "consult_cost": event.cost.model_dump() if event and event.cost else None,
-                "staged": body.staged,
+                "staged": body.staged and not intent_first,
+                "intent_first": intent_first,
                 "points": points,
                 "revised": right.revised,
                 "applied": applied,
@@ -1826,6 +1857,24 @@ def create_app(
             }
         )
 
+    @app.patch("/api/units/{unit_id}/intent")
+    def edit_intent(unit_id: str, body: IntentIn):
+        with lock:
+            _, lib, _ = library_of(body.library_id)
+            try:
+                return lib.edit_intent(unit_id, body.intent, version=body.version)
+            except ValueError as exc:
+                raise HTTPException(409, str(exc)) from exc
+
+    @app.patch("/api/decisions/{point_id}")
+    def edit_goal(point_id: str, body: GoalIn):
+        with lock:
+            _, lib, _ = library_of(body.library_id)
+            try:
+                return lib.rename_decision_point(point_id, body.goal, version=body.version)
+            except ValueError as exc:
+                raise HTTPException(409, str(exc)) from exc
+
     @app.get("/api/units/{unit_id}")
     def unit(unit_id: str, library_id: str | None = None) -> JSONResponse:
         with lock:
@@ -2049,15 +2098,22 @@ def create_app(
         mgr = manager or rt.manager
         inspection = fed.inspection
         selection = inspection.selection
-        selected = {s.unit.id: s for s in selection.items}
+        selected = {(s.library_id, s.unit.id): s for s in selection.items}
         excluded = dict(selection.excluded)
-        shown = [c for c in inspection.candidates if c.unit.id in selected or c.unit.id in excluded]
-        reviews: dict[str, Review] = {}
+
+        def why(c):
+            scoped = ScopedView.key(c.library_id or selected_ids[0], c.unit.id)
+            return excluded.get(scoped, excluded.get(c.unit.id))
+
+        shown = [
+            c for c in inspection.candidates if (c.library_id, c.unit.id) in selected or why(c)
+        ]
+        reviews = {}
         by_lib: dict[str, list[ExperienceUnit]] = {}
         for c in shown:
             by_lib.setdefault(c.library_id or selected_ids[0], []).append(c.unit)
         for lid, lib_units in by_lib.items():
-            reviews.update(current_reviews(mgr.get(lid).store, lib_units))
+            reviews[lid] = current_reviews(mgr.get(lid).store, lib_units)
         return {
             "query": inspection.query.model_dump(mode="json"),
             "libraries": [{"id": c.id, "name": c.name} for c in fed.libraries],
@@ -2068,16 +2124,19 @@ def create_app(
             "not_reached": len(inspection.candidates) - len(shown),
             "candidates": [
                 {
-                    **_summary(c.unit, reviews.get(c.unit.id)),
+                    **_summary(c.unit, reviews[c.library_id or selected_ids[0]].get(c.unit.id)),
                     "library_id": c.library_id,
                     "library_name": c.library_name,
                     "score": c.score,
                     "source": c.source,
-                    "outcome": "selected" if c.unit.id in selected else "excluded",
-                    "selection_score": selected[c.unit.id].score
-                    if c.unit.id in selected else None,
-                    "adapted": selected[c.unit.id].adapted if c.unit.id in selected else None,
-                    "why": excluded.get(c.unit.id),
+                    "outcome": "selected" if (c.library_id, c.unit.id) in selected else "excluded",
+                    "selection_score": selected[c.library_id, c.unit.id].score
+                    if (c.library_id, c.unit.id) in selected
+                    else None,
+                    "adapted": selected[c.library_id, c.unit.id].adapted
+                    if (c.library_id, c.unit.id) in selected
+                    else None,
+                    "why": why(c),
                 }
                 for c in shown
             ],
@@ -2090,7 +2149,8 @@ def create_app(
             context, selected_ids = search_ids(body)
             agent = rt.agent
             manager = rt.manager
-        points = agent.analyze(body.query)[0] if body.plan else []
+        planned = body.plan and not manager.get(selected_ids[0]).intent_first
+        points = agent.analyze(body.query)[0] if planned else []
         fed = manager.inspect_multi(
             selected_ids, body.query, context=context, points=points
         )
@@ -2112,7 +2172,7 @@ def create_app(
             try:
                 with watch_calls(steps.watcher):
                     points: list[str] = []
-                    if body.plan:
+                    if body.plan and not manager.get(selected_ids[0]).intent_first:
                         steps.begin("plan")
                         points = agent.analyze(body.query)[0]
                         steps.end("plan", points=points)
@@ -2724,6 +2784,7 @@ def _summary(u: ExperienceUnit, review: Review | None = None) -> dict[str, Any]:
         "task_family": u.task_family,
         "domain": u.domain,
         "goal": u.goal,
+        "intent": u.intent.text() if u.intent else None,
         "project": u.project,
         "reliability": u.reliability.mean,
         "check_level": u.reliability.check_level,
@@ -2899,9 +2960,9 @@ def _trace(
     prompt text and the answer step are added by the caller."""
     query, selection, guidance = inspection.query, inspection.selection, inspection.guidance
     selector = Selector(library.store, **library.selector_options)
-    chosen = {s.unit.id: s for s in selection.items}
+    chosen = {(s.library_id, s.unit.id) for s in selection.items}
     excluded = dict(selection.excluded)
-    delivered = {i.unit_id: i for i in guidance.items}
+    delivered = {(i.library_id, i.unit_id): i for i in guidance.items}
     unit_libs = fed.unit_libraries if fed else {}
     consulted_libs = [{"id": c.id, "name": c.name} for c in fed.libraries] if fed else []
 
@@ -2922,8 +2983,14 @@ def _trace(
             "reliability": unit.reliability.mean,
         }
 
+    def local_id(uid: str) -> str:
+        if library.intent_first and len(consulted_libs) > 1:
+            return ScopedView.split(uid)[1]
+        return uid
+
     def title_for(uid: str) -> str:
         owner = unit_libs.get(uid)
+        uid = local_id(uid)
         if owner and manager is not None:
             return _title_of(manager.get(owner[0]), uid)
         return _title_of(library, uid)
@@ -2931,20 +2998,24 @@ def _trace(
     candidates = []
     for c in inspection.candidates:
         uid = c.unit.id
-        outcome = "selected" if uid in chosen else "excluded" if uid in excluded else "not_reached"
+        reason = excluded.get(ScopedView.key(c.library_id or "", uid), excluded.get(uid))
+        outcome = (
+            "selected" if (c.library_id, uid) in chosen else "excluded" if reason else "not_reached"
+        )
         candidates.append(
             {
                 **unit_row(c.unit, c.library_id, c.library_name),
                 "score": c.score,
                 "relevance": c.relevance,
+                "demand": c.demand,
                 "source": c.source,
                 "outcome": outcome,
-                "reason": excluded.get(uid),
+                "reason": reason,
             }
         )
     selected = []
     for s in selection.items:
-        item = delivered.get(s.unit.id)
+        item = delivered.get((s.library_id, s.unit.id))
         selected.append(
             {
                 **unit_row(s.unit, s.library_id, s.library_name),
@@ -2994,7 +3065,7 @@ def _trace(
             "selected": selected,
             "excluded": [
                 {
-                    "unit_id": uid,
+                    "unit_id": local_id(uid),
                     "library_id": unit_libs.get(uid, (None, None))[0],
                     "library_name": unit_libs.get(uid, (None, None))[1],
                     "reason": reason,

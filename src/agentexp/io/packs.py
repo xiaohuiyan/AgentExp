@@ -38,7 +38,11 @@ def export_pack(
     reviews = [r for r in store.reviews() if r.unit_id in exported]
 
     lines = [_line("trajectory", t) for t in trajectories]
-    lines += [_line("unit", u) for u in units]
+    for unit in units:
+        # Carry the current organizational label as a compatibility hint for admission.
+        if unit.intent and (point := store.decision_point_for(unit.id)):
+            unit = unit.model_copy(update={"goal": point.goal})
+        lines.append(_line("unit", unit))
     lines += [_line("relation", r) for r in relations.values()]
     lines += [_line("review", r) for r in reviews]
     Path(path).write_text("".join(lines), encoding="utf-8")

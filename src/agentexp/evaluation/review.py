@@ -165,7 +165,13 @@ class Reviewer:
             evidence=_evidence(unit, trajectories) or "(none cited)",
             form=unit.form,
             origin=unit.origin.replace("_", " "),
-            goal_line=f"Goal: {unit.goal}\n" if unit.goal else "",
+            goal_line=(
+                f"Intent: {unit.intent.text()}\n"
+                if unit.intent
+                else f"Goal: {unit.goal}\n"
+                if unit.goal
+                else ""
+            ),
             guidance=unit.guidance_text(),
             when=unit.conditions.when or "(not stated)",
             conditions="\n".join(

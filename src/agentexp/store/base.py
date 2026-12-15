@@ -28,7 +28,7 @@ from agentexp.model import (
     UsageEvent,
 )
 
-KeyKind = Literal["goal", "task", "condition", "symptom", "guidance", "tag"]
+KeyKind = Literal["intent", "goal", "task", "condition", "symptom", "guidance", "tag"]
 Direction = Literal["out", "in", "both"]
 
 
@@ -197,6 +197,12 @@ class GraphStore(Protocol):
     def decision_members(self, point_id: str) -> list[str]: ...
 
     def get_intent(self, uid: str) -> IntentProfile | None: ...
+
+    def intent_vector(self, unit_id: str, text: str) -> list[float] | None: ...
+
+    def archived_decision(self, unit: ExperienceUnit) -> DecisionPoint | None: ...
+
+    def has_pending_intents(self) -> bool: ...
 
     def put_intent(
         self, uid: str, profile: IntentProfile, vector: Sequence[float] | None

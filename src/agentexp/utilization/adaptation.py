@@ -170,7 +170,9 @@ def _document_title(unit: ExperienceUnit) -> str | None:
     return title or None
 
 
-def _item(selected: Selected, points: list[str] | None = None) -> GuidanceItem:
+def _item(
+    selected: Selected, points: list[str] | None = None, *, intent_first: bool = False
+) -> GuidanceItem:
     unit: ExperienceUnit = selected.unit
     point = None
     if points and selected.point is not None and 0 <= selected.point < len(points):
@@ -196,8 +198,17 @@ def _item(selected: Selected, points: list[str] | None = None) -> GuidanceItem:
         condensed=selected.condensed,
         origin_title=_document_title(unit),
         domain=unit.domain,
-        goal=unit.goal,
-        basis=evidence_basis(unit),
+        goal=unit.intent.text() if intent_first and unit.intent else unit.goal,
+        basis="; ".join(
+            filter(
+                None,
+                [
+                    evidence_basis(unit),
+                    *(c.statement for c in unit.conditions.facets().evidence if intent_first),
+                ],
+            )
+        )
+        or None,
         library_id=selected.library_id,
         library_name=selected.library_name,
         point=point,
@@ -213,10 +224,15 @@ class DirectUse:
 
     name = "direct"
 
+    def __init__(self, *, intent_first: bool = False):
+        self.intent_first = intent_first
+
     def adapt(self, selection: Selection, query: Query, context: Context) -> SituatedGuidance:
         return SituatedGuidance(
             decision=selection.decision,
-            items=[_item(s, selection.points) for s in selection.items],
+            items=[
+                _item(s, selection.points, intent_first=self.intent_first) for s in selection.items
+            ],
             reason=selection.reason,
             adapter=self.name,
             points=selection.points if query.points else [],

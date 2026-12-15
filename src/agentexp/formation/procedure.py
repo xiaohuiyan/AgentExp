@@ -13,6 +13,7 @@ from agentexp.formation.base import (
     FormationContext,
     FormationResult,
     ReasonedOut,
+    episode_intent,
     existing_help,
     fallback_goal,
     language_help,
@@ -129,6 +130,7 @@ class ProcedureFormer:
             conditions.append(write_permission(True, self.language))
         return ExperienceUnit(
             goal=fallback_goal(trajectory.task),
+            intent=episode_intent(trajectory.task, zh),
             guidance=Procedure(
                 name=trajectory.task,
                 description="按顺序完成该任务的步骤。"
@@ -169,6 +171,7 @@ class ProcedureFormer:
             ExperienceUnit(
                 title=out.title,
                 goal=out.goal.strip(),
+                intent=out.intent,
                 guidance=Procedure(
                     name=out.name,
                     description=out.description,

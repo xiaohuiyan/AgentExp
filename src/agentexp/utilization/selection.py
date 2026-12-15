@@ -168,6 +168,7 @@ class Selector:
         self,
         store: GraphStore,
         *,
+        complementary: bool = False,
         checker: ApplicabilityChecker | None = None,
         max_units: int = 5,
         max_chars: int = 4000,
@@ -210,6 +211,7 @@ class Selector:
         compared by day: units of the same day count as equally new. Exact ties go to the
         newer unit regardless; 0 turns the term off."""
         self.store = store
+        self.complementary = complementary
         self.checker = checker or ApplicabilityChecker()
         self.max_units = max_units
         self.max_candidates = max_candidates if judge is not None and max_candidates else max_units
@@ -268,7 +270,20 @@ class Selector:
         chars = 0
         by_id = {s.unit.id: s for s in viable}
         judging = self.judge is not None
-        for item in viable:
+        remaining = viable.copy()
+        while remaining:
+            if self.complementary and chosen:
+                covered = {s.point for s in chosen}
+                sources = {s.unit.source for s in chosen if s.unit.source}
+
+                def marginal(s: Selected, covered=covered, sources=sources) -> float:
+                    coverage = 0.12 if s.point is not None and s.point not in covered else 0
+                    return s.score + coverage - (0.08 if s.unit.source in sources else 0)
+
+                item = max(remaining, key=marginal)
+                remaining.remove(item)
+            else:
+                item = remaining.pop(0)
             if len(chosen) >= self.max_candidates:
                 break
             chosen_ids = {s.unit.id for s in chosen}
@@ -316,7 +331,7 @@ class Selector:
 
         if not chosen:
             return Selection(
-                decision="renew_search",
+                decision="none" if self.complementary else "renew_search",
                 retrieved=retrieved,
                 excluded=excluded,
                 conflicts=conflicts,
@@ -456,13 +471,19 @@ class Selector:
         (newest); it adds ``recency_weight`` times that to the score."""
         checks = self.checker.check(c.unit, context)
         for check in checks:
-            if check.status == "contradicted" and check.condition.essential:
+            if check.status == "contradicted" and (
+                check.condition.essential or (self.complementary and check.condition.excludes)
+            ):
                 return f"contradicted: {check.condition.describe()}"
         open_checks = [ch.condition.describe() for ch in checks if ch.status == "unresolved"]
         unmet = [ch.condition.describe() for ch in checks if ch.status == "contradicted"]
         u = gain_weight(self.store, c.unit.id, context.executor)
         raw = _match_score(c)
         score = w_rel * (raw / top) + w_reliability * c.unit.reliability.mean + w_utility * u
+        if self.complementary:
+            unknown = sum(ch.condition.essential and ch.status == "unresolved" for ch in checks)
+            score -= min(0.12, 0.04 * unknown)
+            score += 0.06 * c.relevance + 0.04 * c.condition_fit
         score += self.recency_weight * recency
         score *= scope_weight(c.unit, context.project, self.scope_weights)
         return Selected(
@@ -474,6 +495,7 @@ class Selector:
             unmet=unmet,
             utility=u,
             scope=scope_of(c.unit, context.project),
+            point=c.demand,
             text=self._delivered_text(c.unit),
             library_id=c.library_id,
             library_name=c.library_name,
@@ -481,7 +503,7 @@ class Selector:
 
     def _delivered_text(self, unit: ExperienceUnit) -> str:
         if isinstance(unit.guidance, Precedent):
-            return _precedent_text(self.store, unit.guidance)
+            return _precedent_text(self.store, unit.guidance, unit_id=unit.id)
         return unit.guidance_text(decision_guide=self.deliver_decision_guide, details=True)
 
     def _explore_turn(self) -> bool:
@@ -507,6 +529,11 @@ class Selector:
         near = self._related(
             item.unit.id, chosen_ids, ("similar_to", "merged_into", "supersedes")
         )
+        if self.complementary:
+            # Different advice or applicability can add evidence even from the same paper.
+            same = _advice(item.unit)
+            duplicate = next((s.unit.id for s in chosen if _advice(s.unit) == same), None)
+            return f"duplicate of {duplicate}" if duplicate else None
         if near is None:
             # Similarity links need an embedder; identical wording needs none.
             same = _advice(item.unit)
@@ -626,10 +653,17 @@ def _size(group: Sequence[Selected]) -> int:
     return sum(len(s.text or s.unit.guidance_text()) for s in group)
 
 
-def _precedent_text(store: GraphStore, precedent: Precedent, max_steps: int = 6) -> str:
+def _precedent_text(
+    store: GraphStore, precedent: Precedent, max_steps: int = 6, *, unit_id: str = ""
+) -> str:
     """Summary plus key observed steps from the cited trajectory segment so a precedent carries
     concrete actions, errors, and observations rather than an action-name list alone."""
-    trajectory: Trajectory | None = store.get_trajectory(precedent.trajectory_id)
+    scoped = getattr(store, "get_trajectory_for", None)
+    trajectory: Trajectory | None = (
+        scoped(unit_id, precedent.trajectory_id)
+        if scoped
+        else store.get_trajectory(precedent.trajectory_id)
+    )
     if trajectory is None or not trajectory.steps:
         return precedent.summary
     start, end = precedent.step_span if precedent.step_span else (0, len(trajectory.steps) - 1)

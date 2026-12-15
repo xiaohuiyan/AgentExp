@@ -39,7 +39,7 @@ from agentexp.store.independent import MemberIndex
 from agentexp.store.vector_cache import Packed, packed_vectors
 from agentexp.text import content_words, segmenter_name
 
-SCHEMA_VERSION = "10"
+SCHEMA_VERSION = "11"
 
 def recorded_embedder(path: str | Path) -> str | None:
     """The embedder a library file was indexed with (its ``embedder`` meta), read without
@@ -66,7 +66,14 @@ def recorded_embedder(path: str | Path) -> str | None:
 _RUBRIC_1 = {"faithfulness": "evidential_support"}
 """Criteria renamed when the review rubric was aligned with the survey's §7.2 questions."""
 
-_SCHEMA = """
+_INTENT_HISTORY = """
+CREATE TABLE IF NOT EXISTS intent_at_upgrade (
+    unit_id TEXT PRIMARY KEY REFERENCES units(id) ON DELETE CASCADE,
+    version INTEGER NOT NULL, data TEXT NOT NULL
+);
+"""
+
+_SCHEMA = _INTENT_HISTORY + """
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT);
 CREATE TABLE IF NOT EXISTS units (
     id TEXT PRIMARY KEY, status TEXT, form TEXT, origin TEXT, version INTEGER, data TEXT NOT NULL
@@ -93,6 +100,7 @@ CREATE TABLE IF NOT EXISTS decision_changes (
     seq INTEGER PRIMARY KEY, point_id TEXT NOT NULL, unit_id TEXT, operation TEXT NOT NULL,
     data TEXT NOT NULL, changed_at TEXT DEFAULT CURRENT_TIMESTAMP
 );
+CREATE INDEX IF NOT EXISTS changes_by_member ON decision_changes(unit_id, operation, seq);
 CREATE TABLE IF NOT EXISTS trajectories (id TEXT PRIMARY KEY, data TEXT NOT NULL, tags TEXT);
 CREATE TABLE IF NOT EXISTS relations (
     id TEXT PRIMARY KEY, type TEXT, src TEXT, dst TEXT, data TEXT NOT NULL
@@ -189,7 +197,15 @@ def _facet_row(unit: ExperienceUnit) -> tuple[Any, ...]:
         json.dumps(evidence),
         precedent,
         unit.content_hash(),
-        "\n".join(p for p in (unit.title, unit.goal, unit.guidance_text()) if p).lower(),
+        "\n".join(
+            p
+            for p in (
+                unit.title,
+                unit.intent.text() if unit.intent else unit.goal,
+                unit.guidance_text(),
+            )
+            if p
+        ).lower(),
     )
 
 
@@ -429,6 +445,14 @@ class SQLiteGraphStore:
         self._cache_vectors = cache_vectors and self.path != ":memory:"
         self._lock = threading.RLock()
         self._conn = sqlite3.connect(self.path, isolation_level=None, check_same_thread=False)
+        # Reject future layouts before changing the journal, schema or metadata.
+        if self._conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='meta'"
+        ).fetchone():
+            version = self.get_meta("schema_version")
+            if version and (not version.isdigit() or int(version) > int(SCHEMA_VERSION)):
+                self._conn.close()
+                raise ValueError(f"unsupported schema version {version}")
         self._conn.execute("PRAGMA foreign_keys = ON")
         self._conn.execute("PRAGMA busy_timeout = 5000")
         if self.path != ":memory:":
@@ -439,6 +463,7 @@ class SQLiteGraphStore:
         self._decision_cache: _DecisionIndex | None = None
         self._member_cache: MemberIndex | None = None
         self._nodes_dirty = False
+        self._coverage_revision = None
         self._vector_data_version: int | None = None
         self._conn.executescript(_SCHEMA)
         self._ensure_usage_episode_index()
@@ -448,7 +473,7 @@ class SQLiteGraphStore:
             (SCHEMA_VERSION,),
         )
         version = self.get_meta("schema_version")
-        if version != SCHEMA_VERSION:
+        if version not in ("10", SCHEMA_VERSION):
             self._migrate(version)
         self._fill_review_index()
         self._fill_trajectory_index()
@@ -643,6 +668,7 @@ class SQLiteGraphStore:
                 self._vector_data_version = None
                 self._decision_cache = None
                 self._member_cache = None
+                self._coverage_revision = None
                 raise
             else:
                 self._depth = depth
@@ -688,13 +714,19 @@ class SQLiteGraphStore:
                 raise ValueError("a decision point already owns this ID")
             point = self.decision_point_for(unit.id)
             intent = self.get_intent(unit.id)
+            previous = self.get_unit(unit.id) if intent else None
             if intent and (
-                unit.status != "admitted" or intent.source_hash != IntentProfile.fingerprint(unit)
+                unit.status != "admitted"
+                or (unit.intent is not None and unit.intent != intent)
+                or (unit.intent is None and previous and previous.intent)
+                or (not unit.intent and intent.source_hash != IntentProfile.fingerprint(unit))
             ):
                 self._conn.execute("DELETE FROM experience_intents WHERE unit_id=?", (unit.id,))
                 self._member_cache = None
             goal_changed = bool(
-                point and point.goal != unit.goal
+                not unit.intent
+                and point
+                and point.goal != unit.goal
                 and (previous_unit := self.get_unit(unit.id))
                 and previous_unit.goal != unit.goal
             )
@@ -705,6 +737,12 @@ class SQLiteGraphStore:
                 or goal_changed
             ):
                 previous = self.keys(point.id)[0]
+                if unit.intent and unit.status != "admitted":
+                    self._conn.execute(
+                        "INSERT INTO decision_changes(point_id,unit_id,operation,data) "
+                        "VALUES(?,?,?,?)",
+                        (point.id, unit.id, "archive", point.model_dump_json()),
+                    )
                 self._unbind_decision(unit.id, point.id)
                 if unit.status == "admitted" and not goal_changed:
                     target = self._point_named(unit, point.goal)
@@ -728,6 +766,7 @@ class SQLiteGraphStore:
                     unit.model_dump_json(),
                 ),
             )
+            self._coverage_revision = None
             self._conn.execute(_INSERT_FACETS, _facet_row(unit))
             record = HistoryRecord(
                 unit_id=unit.id,
@@ -742,6 +781,8 @@ class SQLiteGraphStore:
                 "INSERT INTO history (unit_id, version, data) VALUES (?, ?, ?)",
                 (unit.id, unit.version, record.model_dump_json()),
             )
+            if unit.status == "admitted" and unit.intent and unit.intent != intent:
+                self.put_intent(unit.id, unit.intent, None)
         return unit
 
     def update_unit(
@@ -885,7 +926,17 @@ class SQLiteGraphStore:
             rows = self._conn.execute(
                 "SELECT data FROM history WHERE unit_id = ? ORDER BY seq", (unit_id,)
             ).fetchall()
-        return [HistoryRecord.model_validate_json(r[0]) for r in rows]
+            promotion = self._conn.execute(
+                "SELECT version,data FROM intent_at_upgrade WHERE unit_id=?", (unit_id,)
+            ).fetchone()
+        records = [HistoryRecord.model_validate_json(r[0]) for r in rows]
+        if promotion:
+            # A metadata-only promotion did not create a new unit version. Restore the
+            # semantic snapshot even if a later edit replaced the searchable projection.
+            for record in records:
+                if record.version == promotion[0] and not record.snapshot.get("intent"):
+                    record.snapshot["intent"] = json.loads(promotion[1])
+        return records
 
     def purge_unit(self, unit_id: str, reason: str) -> HistoryRecord:
         """Erase a unit: its content, history snapshots, index keys, relations, reviews, and the
@@ -1095,15 +1146,32 @@ class SQLiteGraphStore:
             ).fetchone()
             return IntentProfile.model_validate_json(row[0]) if row else None
 
-    def put_intent(
-        self, uid: str, profile: IntentProfile, vector: Sequence[float] | None
-    ) -> None:
+    def intent_vector(self, unit_id: str, text: str) -> list[float] | None:
+        """Reuse an existing projection only when its serialized question still matches."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT data, vector FROM experience_intents WHERE unit_id=?", (unit_id,)
+            ).fetchone()
+            if (
+                row
+                and row[1]
+                and not len(row[1]) % 4
+                and IntentProfile.model_validate_json(row[0]).text() == text
+            ):
+                vector = np.frombuffer(row[1], dtype=np.float32)
+                if vector.any() and np.isfinite(vector).all():
+                    return vector.tolist()
+        return None
+
+    def put_intent(self, uid: str, profile: IntentProfile, vector: Sequence[float] | None) -> None:
         """Write a derived index projection without changing unit or review versions."""
         with self.transaction():
             unit = self.get_unit(uid)
             if not unit or unit.status != "admitted":
                 raise ValueError("intent needs an admitted unit")
-            if profile.source_hash != IntentProfile.fingerprint(unit):
+            if (unit.intent and unit.intent != profile) or (
+                not unit.intent and profile.source_hash != IntentProfile.fingerprint(unit)
+            ):
                 raise ValueError("stale intent input")
             blob = None
             if vector is not None:
@@ -1121,6 +1189,21 @@ class SQLiteGraphStore:
                 (cursor.lastrowid, " ".join(content_words(profile.text())), uid),
             )
             self._member_cache = None
+            self._coverage_revision = None
+
+    def has_pending_intents(self) -> bool:
+        with self._lock:
+            revision = self._conn.execute("PRAGMA data_version").fetchone()[0]
+            if self._coverage_revision != revision:
+                self._sparse = bool(
+                    self._conn.execute(
+                        "SELECT 1 FROM units u LEFT JOIN experience_intents i ON u.id=i.unit_id "
+                        "WHERE u.status='admitted' AND (i.unit_id IS NULL OR i.vector IS NULL) "
+                        "LIMIT 1"
+                    ).fetchone()
+                )
+                self._coverage_revision = revision
+            return self._sparse
 
     def search_independent(
         self,
@@ -1133,6 +1216,7 @@ class SQLiteGraphStore:
         lexical: bool = True,
         guided_recall: bool = False,
         cross_recall: bool = False,
+        include_pending: bool = False,
     ) -> list[tuple[str, float, float]]:
         """Return member ID, ranking score and direct semantic affinity."""
         if not 0 <= node_weight <= 1:
@@ -1144,20 +1228,31 @@ class SQLiteGraphStore:
                 ids = MemberIndex.lexical(self._conn, text, limit) if lexical else []
                 return [(uid, 1.0 / (1 + rank), 0.0) for rank, uid in enumerate(ids)]
             version = self._conn.execute("PRAGMA data_version").fetchone()[0]
-            if self._member_cache is None or self._member_cache.key != (len(vector), version):
-                if not self._conn.execute(
-                    "SELECT 1 FROM experience_intents WHERE length(vector)=? LIMIT 1",
-                    (len(vector) * 4,),
-                ).fetchone():
+            pending = include_pending and self.has_pending_intents()
+            cache_key = (len(vector), version, pending)
+            if self._member_cache is None or self._member_cache.key != cache_key:
+                if (
+                    not pending
+                    and not self._conn.execute(
+                        "SELECT 1 FROM experience_intents WHERE length(vector)=? LIMIT 1",
+                        (len(vector) * 4,),
+                    ).fetchone()
+                ):
                     return []
-                self._member_cache = MemberIndex(self._conn, len(vector), version)
+                self._member_cache = MemberIndex(self._conn, len(vector), version, pending=pending)
                 self._nodes_dirty = False
             elif self._nodes_dirty:
                 self._member_cache.refresh_nodes(self._conn)
                 self._nodes_dirty = False
             return self._member_cache.search(
-                self._conn, text, vector, limit=limit, node_weight=node_weight,
-                expand_nodes=expand_nodes, lexical=lexical, guided_recall=guided_recall,
+                self._conn,
+                text,
+                vector,
+                limit=limit,
+                node_weight=node_weight,
+                expand_nodes=expand_nodes,
+                lexical=lexical,
+                guided_recall=guided_recall,
                 cross_recall=cross_recall,
             )
 
@@ -1334,10 +1429,61 @@ class SQLiteGraphStore:
                     unit_id, [(k, np.frombuffer(v, dtype=np.float32)) for k, v in kept]
                 )
 
+    def _bind_initial_intent(
+        self, unit: ExperienceUnit, projection: IndexKey, hint: IndexKey | None
+    ) -> None:
+        """A legacy label alone cannot merge two distinct decision variables."""
+        if hint and hint.text == unit.goal:
+            point = self._point_named(unit, hint.text)
+            if not point:
+                self.bind_decision_point(unit.id, hint)
+                return
+            row = self._conn.execute(
+                "SELECT i.data FROM decision_members m JOIN experience_intents i "
+                "ON i.unit_id=m.unit_id WHERE m.point_id=? ORDER BY m.unit_id LIMIT 1",
+                (point.id,),
+            ).fetchone()
+            if row and IntentProfile.model_validate_json(row[0]).text() == projection.text:
+                self.bind_decision_point(unit.id, hint)
+                return
+        key = projection.model_copy(update={"kind": "goal"})
+        self.assign_decision(unit.id, key.text, key)
+
+    def archived_decision(self, unit: ExperienceUnit) -> DecisionPoint | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT data FROM decision_changes WHERE unit_id=? AND operation='archive' "
+                "ORDER BY seq DESC LIMIT 1",
+                (unit.id,),
+            ).fetchone()
+            if row:
+                old = DecisionPoint.model_validate_json(row[0])
+                point = self.get_decision_point(old.id) or old
+                if (point.project, point.granularity) == (unit.project, unit.granularity):
+                    return point
+        return None
+
     def put_keys(self, unit_id: str, keys: Sequence[IndexKey]) -> None:
         with self.transaction():
             if unit_id.startswith("dp_") and self.get_decision_point(unit_id):
                 raise ValueError("reindex a decision point through its members")
+            # Intent travels in the same embedding batch, but has its own postings.
+            projection = next((k for k in keys if k.kind == "intent"), None)
+            if projection:
+                unit = self.get_unit(unit_id)
+                if not unit or not unit.intent or unit.intent.text() != projection.text:
+                    raise ValueError("stale intent key")
+                if unit.status == "admitted":
+                    self.put_intent(unit_id, unit.intent, projection.vector)
+                keys = [k for k in keys if k.kind != "intent"]
+                goal = next((k for k in keys if k.kind == "goal"), None)
+                if unit.status == "admitted" and not self.decision_point_for(unit_id):
+                    archived = self.archived_decision(unit)
+                    if archived and goal and goal.text == archived.index_text():
+                        target = self._point_named(unit, archived.goal) or archived
+                        self._attach_decision(unit, goal, target)
+                    else:
+                        self._bind_initial_intent(unit, projection, goal)
             point = self.decision_point_for(unit_id)
             if point:
                 local = []
@@ -1541,6 +1687,7 @@ class SQLiteGraphStore:
             self._nodes_dirty = True
         else:
             self._member_cache = None
+            self._coverage_revision = None
         index = self._vector_cache
         if index is None:
             return

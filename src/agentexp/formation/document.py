@@ -37,10 +37,12 @@ from agentexp.formation.base import (
     DECISION_GUIDE_HELP,
     DEFAULT_LANGUAGE,
     GOAL_NORMALIZATION_HELP,
+    INTENT_HELP,
     PROCEDURE_GOAL_HELP,
     ConditionOut,
     FormationContext,
     FormationResult,
+    IntentOut,
     Spans,
     language_help,
 )
@@ -146,6 +148,7 @@ class _LessonOut(BaseModel):
 
     title: str = ""
     goal: str = ""
+    intent: IntentOut = None
     text: str
     analysis: str = ""
     decision_guide: str = ""
@@ -163,6 +166,7 @@ class _ProcedureOut(BaseModel):
 
     title: str = ""
     goal: str = ""
+    intent: IntentOut = None
     name: str
     description: str = ""
     steps: list[str]
@@ -404,7 +408,7 @@ class DocumentFormer:
         analysis_block = (
             DECISION_GUIDE_HELP
             if kind == "skill"
-            else f"{_DOC_ANALYSIS_BLOCK}\n- {GOAL_NORMALIZATION_HELP}"
+            else f"{_DOC_ANALYSIS_BLOCK}\n- {INTENT_HELP}\n- {GOAL_NORMALIZATION_HELP}"
         )
         condition_block = _SKILL_CONDITION_BLOCK if kind == "skill" else _DOC_CONDITION_BLOCK
         system = _SYSTEM_PROMPT.format(
@@ -495,6 +499,7 @@ class DocumentFormer:
         return ExperienceUnit(
             title=item.title,
             goal=item.goal.strip(),
+            intent=item.intent,
             guidance=guidance,
             conditions=Conditions(
                 when=item.when,

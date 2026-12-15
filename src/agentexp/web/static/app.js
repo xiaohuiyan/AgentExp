@@ -239,7 +239,9 @@ const short = (text, n = 160) => (text.length > n ? text.slice(0, n) + "…" : t
 
 // A unit's target goal as one line under its title; nothing when the unit has none.
 function goalLine(u, n = 160) {
-  return u && u.goal ? h("div", { class: "sub unit-goal", title: u.goal }, `${t("drawer.goal")}: ${short(u.goal, n)}`) : "";
+  const text = typeof u?.intent === "string" ? u.intent : u?.goal;
+  const label = t(typeof u?.intent === "string" ? "drawer.intent" : "drawer.goal");
+  return text ? h("div", { class: "sub unit-goal", title: text }, label + " · " + short(text, n)) : "";
 }
 function shortExpandable(text, n = 240) {
   const s = String(text || "");
@@ -275,6 +277,8 @@ async function refreshStatus() {
     const qs = activeLib ? `?library_id=${encodeURIComponent(activeLib)}` : "";
     const s = await api(`/api/status${qs}`);
     state.status = s;
+    $("#cmp-staged").disabled = !!s.intent_first;
+    if (s.intent_first) $("#cmp-staged").checked = false;
     if (Array.isArray(s.libraries) && s.libraries.length) {
       state.libraries = s.libraries;
       state.defaultLibraryId = s.default_library || s.libraries[0].id;
@@ -1120,7 +1124,7 @@ function renderTrace(tr, g) {
     h("p", { class: "muted" }, t("trace.triggerHint"))));
 
   const a = tr.analysis || {};
-  if (a.staged) {
+  if (a.staged || a.mode === "intent_first") {
     steps.push(step(++n, t("trace.analysis"),
       a.points.length ? t("trace.pointsN", { n: a.points.length }) : t("trace.pointsNone"),
       [a.points.length ? h("ol", { class: "plain-list" }, a.points.map((p) => h("li", {}, p)))
@@ -2389,6 +2393,29 @@ async function reviewSingleUnit(id, button, libraryId = null) {
   if (state.tab === "library") loadLibrary();
 }
 
+async function editDecision(d, libraryId, shared) {
+  const u = d.unit;
+  const point = d.decision_point;
+  try {
+    if (shared) {
+      const goal = window.prompt(t("drawer.editGoal"), point.goal);
+      if (!goal?.trim() || goal.trim() === point.goal) return;
+      await api("/api/decisions/" + encodeURIComponent(point.id),
+        { library_id: libraryId, goal, version: point.version }, "PATCH");
+    } else {
+      const intent = { version: 2, qualifiers: u.intent?.qualifiers || [] };
+      for (const key of ["subject", "operation", "decision_variable"]) {
+        const value = window.prompt(t("drawer.editIntent") + " · " + key, u.intent?.[key] || "");
+        if (!value?.trim()) return;
+        intent[key] = value.trim();
+      }
+      await api("/api/units/" + encodeURIComponent(u.id) + "/intent",
+        { library_id: libraryId, intent, version: u.version }, "PATCH");
+    }
+    await openUnit(u.id, libraryId);
+  } catch (err) { toast(err.message, true); }
+}
+
 function renderDrawer() {
   const d = state.drawer;
   if (!d) return;
@@ -2417,7 +2444,12 @@ function renderDrawer() {
     h("p", {}, u.conditions.when),
     u.conditions.items.length ? table([tb("col.condition"), tb("drawer.key"), ""], u.conditions.items.map((c) => h("tr", {},
       h("td", {}, c.excludes ? `${t("xp.notWhen")} ` : "", c.statement), h("td", { class: "mono" }, c.key || "–"), h("td", {}, c.essential ? badge(t("drawer.essential"), "bad") : "")))) : "",
-    ...(u.goal ? [h("h4", {}, tb("drawer.goal")), h("p", { class: "unit-goal" }, u.goal)] : []),
+    h("h4", {}, tb("drawer.intent")),
+    u.intent ? h("p", {}, [u.intent.subject, u.intent.operation, u.intent.decision_variable].join(" · ")) : "–",
+    h("button", { type: "button", class: "small", onclick: () => editDecision(d, libId, false) }, t("drawer.editIntent")),
+    ...(d.decision_point || u.goal ? [h("h4", {}, tb("drawer.goal")),
+      h("p", { class: "unit-goal" }, d.decision_point?.goal || u.goal)] : []),
+    d.decision_point ? h("button", { type: "button", class: "small", onclick: () => editDecision(d, libId, true) }, t("drawer.editGoal")) : "",
     h("h4", {}, tb("drawer.guidance")), renderText(d.text),
     h("h4", {}, tb("drawer.usage")),
     kv([
@@ -3348,6 +3380,7 @@ function fillSettings() {
   $("#st-library-dir").value = s.library_dir || "library";
   $("#st-db").value = s.db;
   $("#st-judge").checked = s.judge_support;
+  $("#st-intent-first").checked = !!s.intent_first;
   $("#st-judge-selection").checked = s.judge_selection;
   $("#st-selection-candidates").value = s.selection_max_candidates ?? "";
   $("#st-selection-units").value = s.selection_max_units ?? "";
@@ -3435,7 +3468,9 @@ function markDirty(dirty = true) {
 function updateSelectionLimits() {
   const candidates = $("#st-selection-candidates");
   const units = $("#st-selection-units");
-  const judge = $("#st-judge-selection").checked;
+  const local = $("#st-intent-first").checked;
+  const judge = !local && $("#st-judge-selection").checked;
+  $("#st-judge-selection").disabled = !state.settings.editable || local;
   const supported = state.settings.settings.selection_max_candidates != null;
   $("#st-selection-restart").classList.toggle("hidden", supported);
   units.disabled = $("#st-selection-chars").disabled = !state.settings.editable || !supported;
@@ -3477,6 +3512,7 @@ function settingsBody(reindex = false) {
       embedder_model: $("#st-emb-model").value.trim(),
       embedder_base_url: $("#st-emb-url").value.trim(),
       judge_support: $("#st-judge").checked,
+      intent_first: $("#st-intent-first").checked,
       judge_selection: $("#st-judge-selection").checked,
       ...($("#st-selection-units").disabled ? {} : {
         selection_max_candidates: within("#st-selection-candidates", 100, data.settings.selection_max_candidates),
@@ -3800,6 +3836,7 @@ function init() {
   $("#st-search-provider").addEventListener("change", () => { renderKeyState(); markDirty(true); });
   document.querySelectorAll("#tab-settings input").forEach((el) => el.addEventListener("input", () => markDirty(true)));
   $("#st-judge").addEventListener("change", () => markDirty(true));
+  $("#st-intent-first").addEventListener("change", updateSelectionLimits);
   $("#st-judge-selection").addEventListener("change", updateSelectionLimits);
   $("#st-selection-candidates").addEventListener("input", updateSelectionLimits);
   $("#st-selection-units").addEventListener("input", updateSelectionLimits);

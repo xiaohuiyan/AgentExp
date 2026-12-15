@@ -34,6 +34,22 @@ app = typer.Typer(
     cls=_DotenvGroup,
 )
 
+
+@app.command("upgrade-intents")
+def upgrade_intents(
+    copy: Annotated[Path, typer.Argument(exists=True, dir_okay=False)],
+    apply: Annotated[bool, typer.Option("--apply/--dry-run")] = False,
+    expected_model: str | None = None,
+):
+    """Audit a SQLite copy. --apply promotes verified intents in resumable batches."""
+    from agentexp.store.upgrade import upgrade
+
+    result = upgrade(copy, apply=apply, model=expected_model)
+    typer.echo(json.dumps(result, ensure_ascii=False))
+    if result["failures"]:
+        raise typer.Exit(1)
+
+
 Db = Annotated[str, typer.Option("--db", envvar="AGENTEXP_DB", help="Library file.")]
 LlmSpec = Annotated[
     str | None,
@@ -498,6 +514,7 @@ def maintain(
 @app.command()
 def search(
     query: str,
+    intent_first: bool = False,
     db: Db = "agentexp.db",
     limit: int = 10,
     embedder: EmbedderSpec = AUTO,
@@ -595,13 +612,19 @@ def search(
             options["rewriter"] = QueryRewriter(
                 model, focused=focused_rewrite, supplement=supplement_rewrite,
             )
-    elif llm:
+    elif llm and not intent_first:
         raise typer.BadParameter("--llm requires a positive --rerank-weight")
+    if intent_first:
+        if independent or decision_fusion or rerank_weight:
+            raise typer.BadParameter("choose --intent-first alone or with --nodes")
+        options = {}
     with _open(
         db,
         embedder=embedder,
         register_mechanism=False,
         retriever_options=options,
+        llm=llm if intent_first else None,
+        intent_first=intent_first,
     ) as lib:
         if nodes:
             try:
@@ -828,6 +851,7 @@ def structure_conditions(
 
 @app.command("prepare-intents")
 def prepare_intents(
+    include_inactive: bool = False,
     db: Db = "agentexp.db",
     llm: LlmSpec = None,
     embedder: EmbedderSpec = AUTO,
@@ -846,6 +870,7 @@ def prepare_intents(
         raise typer.BadParameter("configure a model or supply --llm")
     with _open(db, llm=spec, embedder=embedder, register_mechanism=False) as lib:
         result = lib.prepare_intents(
+            include_inactive=include_inactive,
             unit_ids=unit_ids, limit=limit, max_concurrency=concurrency,
             overwrite=overwrite, dry_run=not apply,
         )
@@ -996,6 +1021,7 @@ def reindex(db: Db = "agentexp.db", embedder: EmbedderSpec = AUTO) -> None:
 
 @app.command()
 def mcp(
+    intent_first: bool = False,
     db: Db = "agentexp.db",
     llm: LlmSpec = None,
     embedder: EmbedderSpec = AUTO,
@@ -1052,6 +1078,7 @@ def mcp(
         db,
         llm=model,
         embedder=_resolved(db, embedder),
+        intent_first=intent_first,
         adapter=chosen_adapter,
         selector_options=selection,
     )

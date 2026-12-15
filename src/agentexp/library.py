@@ -67,6 +67,7 @@ from agentexp.model import (
     Feedback,
     Form,
     HistoryRecord,
+    IntentProfile,
     Lesson,
     Outcome,
     Procedure,
@@ -179,6 +180,7 @@ class ExperienceLibrary:
         adapter: Adapter | None = None,
         policy: MaintenancePolicy | None = None,
         runner: Runner | None = None,
+        intent_first: bool = False,
         retriever_options: dict[str, Any] | None = None,
         selector_options: dict[str, Any] | None = None,
         reindex: bool = False,
@@ -213,6 +215,27 @@ class ExperienceLibrary:
         self.adapter = adapter or DirectUse()
         self.retriever_options = retriever_options or {}
         self.selector_options = selector_options or {}
+        self.intent_first = intent_first
+        if intent_first:
+            incompatible = ("reranker", "rewriter", "decision_fusion")
+            if any(self.retriever_options.get(k) for k in incompatible):
+                raise ValueError("intent-first search requires local ranking")
+            self.adapter = DirectUse(intent_first=True)
+            self.retriever_options = {
+                **self.retriever_options,
+                "intent_first": True,
+                "independent": True,
+                "pool_size": 60,
+                "search_budget": 60,
+                "node_weight": self.retriever_options.get("node_weight", 0.15),
+            }
+            self.selector_options = {
+                **self.selector_options,
+                "judge": None,
+                "strict_budget": True,
+                "explore_every": 0,
+                "complementary": True,
+            }
         self.sweep_every = max(1, sweep_every)
         self.maintainer = Maintainer(
             store,
@@ -254,7 +277,9 @@ class ExperienceLibrary:
             indexed_points: set[str] = set()
             projections = IntentReport(considered=len(units))
             for unit in units:
-                if profile := getattr(self.store, "get_intent", lambda _: None)(unit.id):
+                if not unit.intent and (
+                    profile := getattr(self.store, "get_intent", lambda _: None)(unit.id)
+                ):
                     projections.profiles[unit.id] = profile
                 point = self.store.decision_point_for(unit.id)
                 if point and point.id in indexed_points:
@@ -314,6 +339,7 @@ class ExperienceLibrary:
             "adapter": self.adapter,
             "policy": self.policy,
             "runner": self.runner,
+            "intent_first": self.intent_first,
             "retriever_options": self.retriever_options,
             "selector_options": self.selector_options,
             "sweep_every": self.sweep_every,
@@ -1072,32 +1098,70 @@ class ExperienceLibrary:
     def prepare_intents(
         self, *, unit_ids: Sequence[str] | None = None, limit: int | None = None,
         overwrite: bool = False, max_concurrency: int = 4, dry_run: bool = True,
+        include_inactive: bool = False,
     ) -> IntentReport:
         """Extract intents before organization. Skip projections whose input is current."""
         if max_concurrency < 1:
             raise ValueError("max_concurrency must be positive")
-        units = self.store.list_units(status="admitted") if unit_ids is None else [
-            unit for uid in dict.fromkeys(unit_ids)
-            if (unit := self.store.get_unit(uid)) and unit.status == "admitted"
-        ]
-        units = [u for u in units if u.form in ("semantic", "procedural")]
+        if unit_ids is None:
+            units = self.store.list_units(status=None if include_inactive else "admitted")
+        else:
+            units = [
+                unit
+                for uid in dict.fromkeys(unit_ids)
+                if (unit := self.store.get_unit(uid))
+                and (include_inactive or unit.status == "admitted")
+            ]
         if limit is not None:
             units = units[:max(0, limit)]
         report = plan_intents(
             self.store, units, self.llm, overwrite=overwrite, max_concurrency=max_concurrency
         )
+        if self.embedder and self.store.has_pending_intents():
+            for unit in units:
+                if (
+                    unit.status == "admitted"
+                    and unit.intent
+                    and unit.id not in report.profiles
+                    and self.store.intent_vector(unit.id, unit.intent.text()) is None
+                ):
+                    report.profiles[unit.id] = unit.intent
+                    report.versions[unit.id] = unit.version
         if not dry_run:
-            apply_intents(self.store, report, self.embedder)
+            apply_intents(self.store, report, self.embedder, persist=True)
             self._spend("maintenance", report.cost)
         return report
 
+    def edit_intent(self, unit_id: str, intent: IntentProfile, *, version: int) -> ExperienceUnit:
+        """A semantic edit invalidates current reviews. Organization is a separate operation."""
+        vector = embed(self.embedder, [intent.text()])[0] if self.embedder else None
+        with self.store.transaction():
+            current = self.get(unit_id)
+            if not current or current.version != version:
+                raise ValueError("missing or stale unit")
+            if current.intent == intent:
+                return current
+            unit = self.store.update_unit(
+                current.model_copy(update={"intent": intent}), operation="edit_intent"
+            )
+            if unit.status == "admitted":
+                self.store.put_intent(unit_id, intent, vector)
+            return unit
+
     def rename_decision_point(
-        self, point_id: str, goal: str, *, description: str | None = None
+        self,
+        point_id: str,
+        goal: str,
+        *,
+        description: str | None = None,
+        version: int | None = None,
     ) -> DecisionPoint:
         """Revise the organization label while preserving member-level content."""
         point = self.store.get_decision_point(point_id)
         if not point or not goal.strip():
             raise ValueError("expected an existing point and a nonempty goal")
+        if version is not None and point.version != version:
+            raise ValueError("stale decision point")
         updated = point.model_copy(update={
             "goal": goal.strip(), "version": point.version + 1,
             "description": point.description if description is None else description.strip(),
@@ -1154,7 +1218,9 @@ class ExperienceLibrary:
                 for uid in dict.fromkeys(unit_ids)
                 if (unit := self.store.get_unit(uid)) is not None and unit.status == "admitted"
             ]
-        units = [u for u in units if u.form in ("semantic", "procedural") and u.goal.strip()]
+        independent = independent or (any(u.intent for u in units) and not migrate_aliases_only)
+        if not independent:
+            units = [u for u in units if u.form in ("semantic", "procedural") and u.goal.strip()]
         if migrate_aliases_only:
             units = [u for u in units if u.original_goal]
         if limit is not None:
@@ -1166,10 +1232,14 @@ class ExperienceLibrary:
             projections = plan_intents(
                 self.store, units, self.llm, overwrite=False, max_concurrency=max_concurrency
             )
-            units = [
-                u.model_copy(update={"goal": point.goal}) if point else u
-                for u, point in snapshots.values()
-            ]
+            units = []
+            for u, point in snapshots.values():
+                profile = u.intent
+                if not profile and not u.goal:
+                    profile = projections.profiles.get(u.id) or self.store.get_intent(u.id)
+                # Never let an inherited label hide different member variables.
+                label = profile.text() if profile else (point.goal if point else u.goal)
+                units.append(u.model_copy(update={"goal": label}))
         if migrate_aliases_only:
             report = GoalNormalization(
                 considered=len(units),
@@ -1566,7 +1636,7 @@ class ExperienceLibrary:
         adapter: Adapter | None = None,
         on_stage: StageHook | None = None,
     ) -> Inspection:
-        active_adapter = adapter or self.adapter
+        active_adapter = self.adapter if self.intent_first else adapter or self.adapter
         note = on_stage or _quiet
         note("query", query)
         with meter() as metered:
@@ -1643,6 +1713,7 @@ class ExperienceLibrary:
         """Retrieve and select. When every candidate of the pool is excluded, search once
         more past it, so that something applicable ranked below can still be found."""
         note = note or _quiet
+        self.plan_query(query, context)
         retriever = self._retriever(context.project)
         note("retrieve", None)
         candidates = retriever.retrieve(query)
@@ -1650,7 +1721,7 @@ class ExperienceLibrary:
         note("select", None)
         selection = Selector(self.store, **options).select(candidates, context, query)
         note("selected", selection)
-        if selection.decision != "renew_search":
+        if self.intent_first or selection.decision != "renew_search":
             return candidates, selection
         retriever = self._retriever(context.project)
         retriever.exclude |= set(selection.retrieved)
@@ -1767,16 +1838,41 @@ class ExperienceLibrary:
             self.store.put_usage(event)
             return event
 
+    def plan_query(self, query: Query, context: Context) -> None:
+        if not self.intent_first:
+            return
+        if query.points:
+            query.plan = context.plan
+            query.points = list(dict.fromkeys(query.points))[:4]
+            return
+        from agentexp.utilization.context import understand
+
+        query.plan = context.plan or understand(query.task, self.llm)
+        query.points = [d.text() for d in query.plan.demands]
+
     def search(self, text: str, *, limit: int = 10) -> list[Candidate]:
         """Raw retrieval for inspection; records no usage."""
-        return self._retriever().retrieve(Query(task=text))[:limit]
+        query = Query(task=text)
+        self.plan_query(query, Context())
+        return self._retriever().retrieve(query)[:limit]
 
     def search_decision_points(
-        self, text: str, *, limit: int = 10
+        self, text: str, *, limit: int = 10, members: bool | None = None
     ) -> list[tuple[DecisionPoint, float]]:
-        """Rank stored decision points by cosine without expanding their members."""
+        """Aggregate best member evidence without rewarding large nodes, or use name only."""
         if not text.strip() or limit <= 0:
             return []
+        if members is None:
+            members = self.intent_first
+        if members:
+            if not self.intent_first:
+                retriever = Retriever(
+                    self.store, self.embedder, independent=True, pool_size=60, search_budget=60
+                )
+                hits = retriever.retrieve(Query(task=text))
+            else:
+                hits = self.search(text, limit=60)
+            return self.member_points(hits)[:limit]
         search = getattr(self.store, "search_decision_vectors", None)
         if not callable(search) or self.embedder is None:
             raise ValueError("decision point search requires a vector embedder and node index")
@@ -1793,6 +1889,14 @@ class ExperienceLibrary:
             for pid, score in hits
             if score >= threshold and (point := self.store.get_decision_point(pid)) is not None
         ]
+
+    def member_points(self, candidates: Sequence[Candidate]) -> list[tuple[DecisionPoint, float]]:
+        best = {}
+        for c in candidates:
+            point = self.decision_point_for(c.unit.id)
+            if point and (point.id not in best or c.score > best[point.id][1]):
+                best[point.id] = (point, c.score)
+        return sorted(best.values(), key=lambda pair: -pair[1])
 
     def utility(self, unit_id: str, *, executor: str | None = None) -> UtilityEstimate:
         """Success rate of episodes that applied the unit (used for ranking)."""

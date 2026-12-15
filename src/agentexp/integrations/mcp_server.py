@@ -331,6 +331,11 @@ class ExperienceTools:
         review = self.library.review_of(unit_id)
         return {
             "unit": unit.model_dump(mode="json"),
+            "decision_point": (
+                point.model_dump(mode="json")
+                if (point := self.library.decision_point_for(unit.id))
+                else None
+            ),
             "history": [
                 {
                     "version": h.version,

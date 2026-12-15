@@ -19,7 +19,7 @@ def check_candidate(
     problems: list[str] = []
     if unit.status != "candidate":
         problems.append(f"formation must produce candidates, got status {unit.status!r}")
-    if require_goal and not unit.goal.strip():
+    if require_goal and not unit.intent and not unit.goal.strip():
         problems.append("missing target goal")
     if not unit.conditions.when.strip():
         problems.append("missing applicability conditions")

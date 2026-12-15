@@ -32,7 +32,7 @@ from typing import TYPE_CHECKING, Any, Literal
 
 from pydantic import BaseModel
 
-from agentexp.formation.base import ConditionOut
+from agentexp.formation.base import ConditionOut, IntentOut
 from agentexp.formation.checks import check_candidate
 from agentexp.formation.document import NOT_OBSERVED
 from agentexp.io.documents import is_reading
@@ -97,6 +97,7 @@ class _NewUnit(BaseModel):
     form: Literal["lesson", "procedure"] = "lesson"
     title: str = ""
     goal: str = ""
+    intent: IntentOut = None
     name: str = ""
     text: str = ""
     steps: list[str] = []
@@ -140,7 +141,9 @@ Units:
 {title_help}
 
 Return JSON with:
-- "units": the new units, each {{"form": "lesson" | "procedure", "title", "goal" (concise
+- "units": the new units, each {{"form": "lesson" | "procedure", "title",
+  "intent" (subject, operation verb, decision_variable without the recommended value,
+  version 2; preserve one concrete decision), "goal" (concise
   functional objective or decision intent), "text" (directive for a lesson, or description for a
   procedure), "name", "steps", "params", "preconditions",
   "termination", "analysis", "decision_guide", "when", "conditions":
@@ -312,7 +315,8 @@ def _render(units: list[ExperienceUnit]) -> str:
         conditions = "; ".join(
             f"{c.describe()}{' (essential)' if c.essential else ''}" for c in u.conditions.items
         )
-        goal_line = f"\n  goal: {u.goal}" if u.goal else ""
+        goal = u.intent.text() if u.intent else u.goal
+        goal_line = f"\n  goal: {goal}" if goal else ""
         lines.append(
             f"- id {u.id}{goal_line}\n  guidance: {u.guidance_text()}\n"
             f"  when: {u.conditions.when}\n  conditions: {conditions or '-'}"
@@ -458,6 +462,7 @@ def _build(
             ExperienceUnit(
                 title=new.title,
                 goal=goal,
+                intent=new.intent,
                 guidance=carrier,
                 conditions=Conditions(
                     when=new.when, items=[c.to_condition() for c in new.conditions]
