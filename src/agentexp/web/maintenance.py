@@ -444,7 +444,7 @@ def register_maintenance_routes(
 ) -> None:
     from fastapi import HTTPException
 
-    from agentexp.web.settings import SettingsError
+    from agentexp.settings import SettingsError
 
     def _lib(library_id: str | None = None):
         try:

@@ -446,19 +446,24 @@ app = create_app(ExperienceLibrary.open("demo.db", llm=llm), llm, provider="deep
 ```
 
 Embedded this way the settings page is read-only. Pass `settings=` and `factory=` (for example
-`agentexp.web.settings.default_factory`) to let it switch libraries and models.
+`agentexp.settings.default_factory`) to let it switch libraries and models.
 
 ## Code layout
 
 ```
 web/
-  app.py      FastAPI app and endpoints (one lock serializes library access)
-  agent.py    single-turn answer agent (optionally with web search), LLM judge, blind pairwise
-              comparison, run → Trajectory
-  seed.py     example trajectories for an empty library
-  settings.py settings model, saving (keys to .env), factory that opens a setup
-  static/     index.html, app.js, i18n.js (zh/en strings), style.css
+  app.py         FastAPI app and endpoints (one lock serializes library access)
+  maintenance.py maintenance endpoints (dedup, conflicts, refine, merge, retire, distill)
+  runtime.py     what the app is serving: libraries, model, answer agent, MCP tools
+  seed.py        example trajectories for an empty library
+  static/        index.html, app.js, i18n.js (zh/en strings), style.css
 ```
+
+The UI is a leaf layer: the library never imports `agentexp.web`, and only `agentexp ui` loads
+it. What the UI shares with the CLI lives in the library — `agentexp/settings.py` (settings
+model, saving keys to `.env`, factory that opens a setup) and `agentexp/agent.py` (single-turn
+answer agent, optionally with web search; LLM judge; blind pairwise comparison; run →
+`Trajectory`). `tests/test_ui_boundary.py` checks that the library imports without FastAPI.
 
 Tests are in `tests/test_web.py`. They use `ScriptedLLM` and an in-memory library, so they run
 offline: `uv run pytest tests/test_web.py`.

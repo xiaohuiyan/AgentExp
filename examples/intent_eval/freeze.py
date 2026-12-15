@@ -11,7 +11,7 @@ from pydantic import BaseModel, Field
 from agentexp._dotenv import load_env
 from agentexp.llm.base import complete_json
 from agentexp.llm.specs import llm_from_spec
-from agentexp.web.settings import load_settings
+from agentexp.settings import load_settings
 
 TOPICS = [
     "低资源方言转写",

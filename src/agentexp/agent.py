@@ -1,7 +1,8 @@
-"""A single-turn answer agent for the web UI: the same model answers the same task with web
-search results alone and with situated guidance from the library plus the same web search
-results, so the two answers can be shown side by side. Every call goes through
-``llm.base.complete`` (and every search through ``search.web_search``) inside a cost meter."""
+"""A single-turn answer agent, used by the web UI and evaluation scripts: the same model
+answers the same task with web search results alone and with situated guidance from the
+library plus the same web search results, so the two answers can be shown side by side.
+Every call goes through ``llm.base.complete`` (and every search through
+``search.web_search``) inside a cost meter."""
 
 from __future__ import annotations
 

@@ -13,10 +13,10 @@ pytest.importorskip("fastapi")
 from fastapi.testclient import TestClient  # noqa: E402
 
 from agentexp import ExperienceLibrary  # noqa: E402
+from agentexp.agent import AnswerAgent, split_applied  # noqa: E402
 from agentexp.llm.base import PerThreadUsage, ScriptedLLM  # noqa: E402
 from agentexp.model import Trajectory  # noqa: E402
 from agentexp.web import create_app  # noqa: E402
-from agentexp.web.agent import AnswerAgent, split_applied  # noqa: E402
 
 TASK = (
     "Make the failing tests of the inventory service pass: pytest fails with "
@@ -313,7 +313,7 @@ def test_contrast_keeps_a_persons_verdict_and_feeds_learning(seeded, lib):
 
 
 def test_contrast_is_blind_and_maps_a_swapped_order_back():
-    from agentexp.web.agent import AnswerAgent
+    from agentexp.agent import AnswerAgent
 
     llm = ScriptedLLM(model)
     agent = AnswerAgent(llm)
@@ -848,7 +848,7 @@ def test_unloadable_skills_are_refused(reading_client, tmp_path):
 
 
 def _settings_app(tmp_path, monkeypatch):
-    from agentexp.web.settings import UISettings, key_status
+    from agentexp.settings import Settings, key_status
 
     for name in key_status():  # keys the page sets are restored after the test
         monkeypatch.setenv(name, "")
@@ -856,16 +856,16 @@ def _settings_app(tmp_path, monkeypatch):
     built = []
 
     def factory(settings, reindex):
-        from agentexp.web.settings import default_factory
+        from agentexp.settings import default_factory
 
-        monkeypatch.setattr("agentexp.web.settings.build_llm", lambda s: Model(model))
+        monkeypatch.setattr("agentexp.settings.build_llm", lambda s: Model(model))
         lib, llm = default_factory(settings, reindex)
         built.append((settings, reindex))
         return lib, llm
 
     first = str(tmp_path / "first.db")
     lib = ExperienceLibrary.open(first)
-    settings = UISettings(db=first, llm_provider="deepseek").opened()
+    settings = Settings(db=first, llm_provider="deepseek").opened()
     app = create_app(
         lib,
         Model(model),
@@ -1002,16 +1002,16 @@ def test_an_embedded_app_has_read_only_settings(client):
 
 
 def test_a_missing_key_is_named_before_any_client_is_built(tmp_path, monkeypatch):
-    from agentexp.web.settings import SettingsError, UISettings, default_factory
+    from agentexp.settings import Settings, SettingsError, default_factory
 
     monkeypatch.delenv("DEEPSEEK_API_KEY", raising=False)
     with pytest.raises(SettingsError, match="DEEPSEEK_API_KEY") as caught:
-        default_factory(UISettings(db=str(tmp_path / "x.db"), llm_provider="deepseek"))
+        default_factory(Settings(db=str(tmp_path / "x.db"), llm_provider="deepseek"))
     assert caught.value.code == "llm_key"
     monkeypatch.setenv("DEEPSEEK_API_KEY", "sk-test")
     with pytest.raises(SettingsError, match="DASHSCOPE_API_KEY"):
         default_factory(
-            UISettings(db=str(tmp_path / "x.db"), llm_provider="deepseek", embedder_provider="aliyun")
+            Settings(db=str(tmp_path / "x.db"), llm_provider="deepseek", embedder_provider="aliyun")
         )
 
 
@@ -1328,7 +1328,7 @@ def test_batch_documents_endpoint_uses_settings_concurrency(tmp_path):
 
     from test_documents import ARTICLE, reader
 
-    from agentexp.web.settings import UISettings
+    from agentexp.settings import Settings
 
     docs = tmp_path / "docs"
     docs.mkdir()
@@ -1339,7 +1339,7 @@ def test_batch_documents_endpoint_uses_settings_concurrency(tmp_path):
 
     llm = reader()
     lib = ExperienceLibrary.open(":memory:", llm=llm)
-    app = create_app(lib, llm, settings=UISettings(db=":memory:", llm_max_concurrency=3))
+    app = create_app(lib, llm, settings=Settings(db=":memory:", llm_max_concurrency=3))
     client = TestClient(app)
 
     bad = client.post("/api/documents/batch", json={"path": str(tmp_path / "missing")})
@@ -1378,7 +1378,7 @@ def test_running_assessment_can_be_listed_and_cancelled(repair_trajectory):
     from helpers import env_check_lesson
     from test_review import REVIEW
 
-    from agentexp.web.settings import UISettings
+    from agentexp.settings import Settings
 
     first_done = threading.Event()
     second_started = threading.Event()
@@ -1406,7 +1406,7 @@ def test_running_assessment_can_be_listed_and_cancelled(repair_trajectory):
     for u in units:
         lib.store.put_unit(u)
 
-    app = create_app(lib, llm, settings=UISettings(db=":memory:", llm_max_concurrency=1))
+    app = create_app(lib, llm, settings=Settings(db=":memory:", llm_max_concurrency=1))
     client = TestClient(app)
 
     html = client.get("/").text

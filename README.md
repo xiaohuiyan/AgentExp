@@ -189,6 +189,9 @@ The same library is available without the browser:
   [`docs/packs/agentExp-paper.jsonl`](docs/packs/agentExp-paper.jsonl) holds 231 units learned
   from reading the survey.
 
+**Library only.** `pip install agentexp` installs the library and CLI without the web UI's
+dependencies; `import agentexp` never loads `agentexp.web`, which only `agentexp ui` imports.
+
 The design, data model, and invariants are in [docs/design.md](docs/design.md). The web UI's
 full reference (options, endpoints, `settings.yaml`) is in
 [`src/agentexp/web/README.md`](src/agentexp/web/README.md).

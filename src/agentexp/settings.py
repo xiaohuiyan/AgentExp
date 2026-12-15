@@ -1,5 +1,6 @@
-"""Settings of the web UI: which model answers, judges, and forms experience, which embedder
-indexes it, which web search serves comparisons, and which library file is open.
+"""Saved settings, shared by the CLI and the web UI: which model answers, judges, and forms
+experience, which embedder indexes it, which web search serves comparisons, and which library
+file is open. Part of the library: nothing here imports :mod:`agentexp.web` or FastAPI.
 
 They live in ``settings.yaml`` in the working directory (or the file named by ``--config`` or
 ``AGENTEXP_SETTINGS``). The web UI reads that file at start-up, and saving on the Settings page
@@ -23,16 +24,14 @@ import yaml
 from pydantic import BaseModel, Field, field_validator, model_validator
 
 from agentexp._dotenv import ASSIGNMENT, load_env
-from agentexp.integrations.mcp_server import ExperienceTools
 from agentexp.library import ExperienceLibrary
 from agentexp.llm.base import LEXICAL, LLM, embedder_name
 from agentexp.llm.deepseek import DEEPSEEK_BASE_URL, DEFAULT_DEEPSEEK_MODEL
 from agentexp.llm.glm import DEFAULT_GLM_MODEL, GLM_CODING_BASE_URL
 from agentexp.llm.specs import AUTO
-from agentexp.multi import LibraryConfig, LibraryManager, LibraryOpener, new_library_id
+from agentexp.multi import LibraryConfig, new_library_id
 from agentexp.search import SearchError, WebSearch, search_from_spec
 from agentexp.utilization import ADAPTER_NAMES, adapter_from_name
-from agentexp.web.agent import AnswerAgent
 
 CONFIG_ENV = "AGENTEXP_SETTINGS"
 CONFIG_FILE = "settings.yaml"  # in the working directory, unless a path is given
@@ -93,7 +92,7 @@ class SettingsError(ValueError):
         self.code = code
 
 
-class UISettings(BaseModel):
+class Settings(BaseModel):
     library_dir: str = DEFAULT_LIBRARY_DIR
     """Default directory for experience library ``.db`` files; all ``.db`` files inside are
     automatically loaded as candidate libraries by the web UI."""
@@ -165,7 +164,7 @@ class UISettings(BaseModel):
         return LEXICAL if not value or value == "hash" else value
 
     @model_validator(mode="after")
-    def _provider_defaults(self) -> UISettings:
+    def _provider_defaults(self) -> Settings:
         if (
             not self.intent_first
             and self.judge_selection
@@ -194,7 +193,7 @@ class UISettings(BaseModel):
     def _sync_libraries(self) -> None:
         db = self.db.strip() or self._default_db_path()
         if not self.libraries:
-            name = _library_label(db)
+            name = library_label(db)
             lid = self.default_library or "default"
             self.libraries = [LibraryConfig(id=lid, name=name, path=db)]
             self.default_library = lid
@@ -227,7 +226,7 @@ class UISettings(BaseModel):
         return _spec(self.embedder_provider, self.embedder_model, self.embedder_base_url)
 
     @classmethod
-    def from_specs(cls, db: str, llm: str, embedder: str = AUTO, **kw: Any) -> UISettings:
+    def from_specs(cls, db: str, llm: str, embedder: str = AUTO, **kw: Any) -> Settings:
         lp, lm, lu = _parse(llm)
         ep, em, eu = _parse(embedder)
         return cls(
@@ -242,7 +241,7 @@ class UISettings(BaseModel):
         )
 
     @classmethod
-    def describe(cls, library: ExperienceLibrary, llm: LLM, provider: str | None) -> UISettings:
+    def describe(cls, library: ExperienceLibrary, llm: LLM, provider: str | None) -> Settings:
         """Best-effort settings for a library and model made elsewhere (embedding the app)."""
         model = getattr(llm, "model", None)
         policy = getattr(library, "policy", None)
@@ -268,12 +267,12 @@ class UISettings(BaseModel):
             ),
         )
 
-    def opened(self) -> UISettings:
+    def opened(self) -> Settings:
         """The same settings with ``db`` first among the recent libraries."""
         recent = [self.db, *(r for r in self.recent if r != self.db)][:MAX_RECENT]
         return self.model_copy(update={"recent": recent})
 
-    def with_db_selected(self, db: str) -> UISettings:
+    def with_db_selected(self, db: str) -> Settings:
         """Return settings with ``db`` as the active default library (registering it if new)."""
         clean = db.strip() or self._default_db_path()
         for cfg in self.libraries:
@@ -281,7 +280,7 @@ class UISettings(BaseModel):
                 return self.model_copy(update={"db": clean, "default_library": cfg.id})
         existing_ids = {c.id for c in self.libraries}
         existing_names = {c.name for c in self.libraries}
-        base_name = _library_label(clean)
+        base_name = library_label(clean)
         name = base_name
         idx = 2
         while name in existing_names:
@@ -298,7 +297,7 @@ class UISettings(BaseModel):
         )
 
 
-def _library_label(db: str) -> str:
+def library_label(db: str) -> str:
     if not db or db == ":memory:":
         return "Default"
     stem = Path(db).stem.strip()
@@ -331,7 +330,7 @@ def config_path(path: str | Path | None = None) -> Path:
     return Path(env) if env else Path.cwd() / CONFIG_FILE
 
 
-def to_document(settings: UISettings) -> dict[str, Any]:
+def to_document(settings: Settings) -> dict[str, Any]:
     """The YAML layout: the library file, then the model and embedder each with its fields."""
     return {
         "library_dir": settings.library_dir,
@@ -370,16 +369,16 @@ def to_document(settings: UISettings) -> dict[str, Any]:
     }
 
 
-def _saved_settings(values: Any) -> UISettings:
+def _saved_settings(values: Any) -> Settings:
     """Migrate retired adapters only on disk, for both YAML and legacy flat JSON."""
     if isinstance(values, dict):
         adapter = values.get("adapter")
         if isinstance(adapter, str) and adapter.strip().lower() in RETIRED_ADAPTERS:
             values = {**values, "adapter": "direct"}
-    return UISettings.model_validate(values)
+    return Settings.model_validate(values)
 
 
-def from_document(doc: Any) -> UISettings:
+def from_document(doc: Any) -> Settings:
     """Settings from a YAML document. Fields left out keep their defaults; a document that
     does not fit the layout raises ``ValueError``."""
     if not isinstance(doc, dict):
@@ -419,7 +418,7 @@ def from_document(doc: Any) -> UISettings:
     return _saved_settings({k: v for k, v in pairs.items() if v is not None})
 
 
-def load_settings(path: str | Path | None = None) -> UISettings | None:
+def load_settings(path: str | Path | None = None) -> Settings | None:
     """The saved settings, or None when there are none or the file cannot be read. With no
     explicit path and no ``settings.yaml`` yet, a ``ui.json`` saved by an earlier version is
     read once; the next save writes ``settings.yaml``."""
@@ -435,7 +434,7 @@ def load_settings(path: str | Path | None = None) -> UISettings | None:
         return None  # an unreadable file must not stop the UI from starting
 
 
-def save_settings(settings: UISettings, path: str | Path | None = None) -> Path:
+def save_settings(settings: Settings, path: str | Path | None = None) -> Path:
     """Write the settings as YAML, without secrets, replacing the file in one step."""
     file = config_path(path)
     file.parent.mkdir(parents=True, exist_ok=True)
@@ -570,7 +569,7 @@ def temporary_keys(keys: dict[str, str]) -> Iterator[None]:
 
 # --- building -----------------------------------------------------------------------------
 
-Factory = Callable[[UISettings, bool], tuple[ExperienceLibrary, LLM]]
+Factory = Callable[[Settings, bool], tuple[ExperienceLibrary, LLM]]
 """Builds the library and model for settings; the flag allows re-embedding the index."""
 
 
@@ -583,7 +582,7 @@ def missing_key(providers: dict[str, str | None], provider: str, base_url: str =
     return None if key_status().get(name) else name
 
 
-def build_llm(settings: UISettings) -> LLM:
+def build_llm(settings: Settings) -> LLM:
     from agentexp.llm.specs import llm_from_spec
 
     missing = missing_key(LLM_KEYS, settings.llm_provider, settings.llm_base_url)
@@ -598,7 +597,7 @@ def build_llm(settings: UISettings) -> LLM:
     return llm
 
 
-def build_search(settings: UISettings) -> WebSearch:
+def build_search(settings: Settings) -> WebSearch:
     """The web search the settings name; required for session comparisons."""
     if settings.search_provider not in SEARCH_KEYS:
         raise SettingsError(f"search: unknown provider {settings.search_provider}", "search")
@@ -615,7 +614,7 @@ def build_search(settings: UISettings) -> WebSearch:
 
 
 def open_library_for_settings(
-    db: str, settings: UISettings, llm: LLM, *, reindex: bool = False
+    db: str, settings: Settings, llm: LLM, *, reindex: bool = False
 ) -> ExperienceLibrary:
     """Open or create one SQLite ``ExperienceLibrary`` using the embedder/adapter/policy
     settings of ``settings``."""
@@ -680,87 +679,7 @@ def open_library_for_settings(
         raise SettingsError(f"library: {exc}", "db") from exc
 
 
-def default_factory(settings: UISettings, reindex: bool = False) -> tuple[ExperienceLibrary, LLM]:
+def default_factory(settings: Settings, reindex: bool = False) -> tuple[ExperienceLibrary, LLM]:
     llm = build_llm(settings)
     library = open_library_for_settings(settings.db, settings, llm, reindex=reindex)
     return library, llm
-
-
-class Runtime:
-    """What the app is currently serving. Replaced as a whole when settings change."""
-
-    def __init__(
-        self,
-        library: ExperienceLibrary,
-        llm: LLM,
-        provider: str | None,
-        settings: UISettings,
-        search: WebSearch | None = None,
-        manager: LibraryManager | None = None,
-        opener: LibraryOpener | None = None,
-    ) -> None:
-        self.llm = llm
-        self.provider = provider
-        self.settings = settings
-        self.search = search
-        self.agent = AnswerAgent(llm)
-        if manager is None:
-            configs = list(settings.libraries)
-            if not configs:
-                configs = [
-                    LibraryConfig(
-                        id="default",
-                        name=_library_label(settings.db),
-                        path=settings.db or ":memory:",
-                    )
-                ]
-            default_id = (
-                settings.default_library
-                if any(c.id == settings.default_library for c in configs)
-                else configs[0].id
-            )
-            manager = LibraryManager(
-                configs,
-                default_id=default_id,
-                opened={default_id: library},
-                opener=opener,
-            )
-        self.manager = manager
-        if settings.library_dir.strip():
-            discovered = self.manager.discover_from_directory(settings.library_dir)
-            if discovered:
-                self.settings = self.settings.model_copy(
-                    update={"libraries": self.manager.list_configs()}
-                )
-        self._tools_cache: dict[int, ExperienceTools] = {}
-
-    @property
-    def library(self) -> ExperienceLibrary:
-        return self.manager.get_default()
-
-    @property
-    def tools(self) -> ExperienceTools:
-        return self.tools_for(None)
-
-    def get_library(self, library_id: str | None = None) -> ExperienceLibrary:
-        return self.manager.get(library_id)
-
-    def tools_for(self, library_id: str | None = None) -> ExperienceTools:
-        lib = self.get_library(library_id)
-        key = id(lib)
-        cached = self._tools_cache.get(key)
-        if cached is None:
-            cached = ExperienceTools(lib, auto_maintain=False)
-            self._tools_cache[key] = cached
-        return cached
-
-    def sync_settings_libraries(self) -> UISettings:
-        """Sync ``settings.libraries``, ``default_library``, and ``db`` from ``manager``."""
-        self.settings = self.settings.model_copy(
-            update={
-                "libraries": self.manager.list_configs(),
-                "default_library": self.manager.default_id,
-                "db": self.manager.default_config.path,
-            }
-        ).opened()
-        return self.settings
