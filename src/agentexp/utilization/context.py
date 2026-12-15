@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Sequence
+from copy import copy
 from typing import Any
 
 from pydantic import BaseModel, Field
@@ -54,6 +55,12 @@ def understand(task: str, llm: LLM | None) -> TaskPlan:
     ):
         return TaskPlan(reason="simple")
     try:
+        from agentexp.llm.openai_compat import OpenAICompatLLM
+
+        if isinstance(llm, OpenAICompatLLM) and hasattr(llm.client, "with_options"):
+            llm = copy(llm)
+            llm.client = llm.client.with_options(max_retries=0, timeout=8.0)
+            llm.max_tokens = min(512, llm.max_tokens)
         result = complete_json(
             llm,
             task,

@@ -217,7 +217,7 @@ class ExperienceLibrary:
         self.selector_options = selector_options or {}
         self.intent_first = intent_first
         if intent_first:
-            self.adapter = DirectUse()
+            self.adapter = DirectUse(intent_first=True)
             self.retriever_options = {
                 **self.retriever_options, "intent_first": True, "independent": True,
                 "pool_size": 60, "search_budget": 60,
@@ -1201,7 +1201,9 @@ class ExperienceLibrary:
             )
             units = []
             for u, point in snapshots.values():
-                profile = u.intent or (projections.profiles.get(u.id) if not u.goal else None)
+                profile = u.intent
+                if not profile and not u.goal:
+                    profile = projections.profiles.get(u.id) or self.store.get_intent(u.id)
                 # Never let an inherited label hide different member variables.
                 label = profile.text() if profile else (point.goal if point else u.goal)
                 units.append(u.model_copy(update={"goal": label}))
@@ -1807,6 +1809,7 @@ class ExperienceLibrary:
         if not self.intent_first:
             return
         if query.points:
+            query.plan = context.plan
             query.points = list(dict.fromkeys(query.points))[:4]
             return
         from agentexp.utilization.context import understand
@@ -1826,8 +1829,15 @@ class ExperienceLibrary:
         """Aggregate best member evidence without rewarding large nodes, or use name only."""
         if not text.strip() or limit <= 0:
             return []
-        if members if members is not None else self.retriever_options.get("intent_first"):
-            hits = self.search(text, limit=60)
+        if members is None:
+            members = self.intent_first
+        if members:
+            if not self.intent_first:
+                retriever = Retriever(self.store, self.embedder, independent=True,
+                                      pool_size=60, search_budget=60)
+                hits = retriever.retrieve(Query(task=text))
+            else:
+                hits = self.search(text, limit=60)
             return self.member_points(hits)[:limit]
         search = getattr(self.store, "search_decision_vectors", None)
         if not callable(search) or self.embedder is None:

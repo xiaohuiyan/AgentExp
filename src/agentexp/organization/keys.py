@@ -60,8 +60,13 @@ def index_key_texts(store: GraphStore, unit: ExperienceUnit) -> list[tuple[KeyKi
     ]
     if isinstance(unit.guidance, Precedent):
         cited.insert(0, (unit.guidance.trajectory_id, unit.guidance.step_span))
-    if unit.goal and unit.goal.strip():
-        texts.append(("goal", unit.goal.strip()))
+    label = unit.goal
+    if unit.intent and not store.decision_point_for(unit.id):
+        archived = getattr(store,"archived_decision",lambda _:None)(unit)
+        if archived:
+            label = archived.index_text()
+    if label:
+        texts.append(("goal",label.strip()))
     tasks: list[str] = []
     symptoms: list[str] = []
     for trajectory_id, span in cited:

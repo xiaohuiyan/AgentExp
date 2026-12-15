@@ -501,7 +501,7 @@ class Selector:
 
     def _delivered_text(self, unit: ExperienceUnit) -> str:
         if isinstance(unit.guidance, Precedent):
-            return _precedent_text(self.store, unit.guidance)
+            return _precedent_text(self.store, unit.guidance, unit_id=unit.id)
         return unit.guidance_text(decision_guide=self.deliver_decision_guide, details=True)
 
     def _explore_turn(self) -> bool:
@@ -651,10 +651,14 @@ def _size(group: Sequence[Selected]) -> int:
     return sum(len(s.text or s.unit.guidance_text()) for s in group)
 
 
-def _precedent_text(store: GraphStore, precedent: Precedent, max_steps: int = 6) -> str:
+def _precedent_text(
+    store: GraphStore, precedent: Precedent, max_steps: int = 6, *, unit_id: str = ""
+) -> str:
     """Summary plus key observed steps from the cited trajectory segment so a precedent carries
     concrete actions, errors, and observations rather than an action-name list alone."""
-    trajectory: Trajectory | None = store.get_trajectory(precedent.trajectory_id)
+    scoped = getattr(store, "get_trajectory_for", None)
+    trajectory: Trajectory | None = (scoped(unit_id,precedent.trajectory_id) if scoped
+                  else store.get_trajectory(precedent.trajectory_id))
     if trajectory is None or not trajectory.steps:
         return precedent.summary
     start, end = precedent.step_span if precedent.step_span else (0, len(trajectory.steps) - 1)

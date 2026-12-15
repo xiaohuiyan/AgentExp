@@ -726,7 +726,7 @@ class Retriever:
         pool[:len(shortlist)] = sorted(shortlist, key=lambda c: c.score, reverse=True)
 
     def _expand(self, pool: list[Candidate], inspected: int, budget: int) -> list[Candidate]:
-        if not self.expand_types or not pool:
+        if inspected >= budget or not self.expand_types or not pool:
             return pool
         seen = {c.unit.id for c in pool}
         frontier = list(pool)

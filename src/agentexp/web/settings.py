@@ -115,6 +115,7 @@ class UISettings(BaseModel):
     embedder_base_url: str = ""
     judge_support: bool = False
     """Admission asks the model whether the cited segments support each candidate."""
+    intent_first: bool = False
     judge_selection: bool = True
     """The model decides which retrieved experience fits a request, and restates it. On by
     default: it is the only check that reads a unit's prose conditions against the request and
@@ -165,7 +166,8 @@ class UISettings(BaseModel):
 
     @model_validator(mode="after")
     def _provider_defaults(self) -> UISettings:
-        if self.judge_selection and self.selection_max_units > self.selection_max_candidates:
+        if (not self.intent_first and self.judge_selection
+                and self.selection_max_units > self.selection_max_candidates):
             raise ValueError("selection_max_units cannot exceed selection_max_candidates")
         defaults = LLM_DEFAULTS.get(self.llm_provider, {})
         if "llm_model" not in self.model_fields_set:
@@ -251,6 +253,7 @@ class UISettings(BaseModel):
             llm_model=model if isinstance(model, str) else "",
             embedder_provider=embedder_name(library.embedder).split(":", 1)[0],
             judge_support=bool(getattr(policy, "judge_support", False)),
+            intent_first=library.intent_first,
             judge_selection=judge is not None,
             selection_max_candidates=options.get("max_candidates") or (units if judge else 20),
             selection_max_units=min(units, getattr(judge, "limit", units)),
@@ -342,6 +345,7 @@ def to_document(settings: UISettings) -> dict[str, Any]:
             "base_url": settings.embedder_base_url,
         },
         "judge_support": settings.judge_support,
+        "intent_first": settings.intent_first,
         "judge_selection": settings.judge_selection,
         "selection": {
             "max_candidates": settings.selection_max_candidates,
@@ -395,6 +399,7 @@ def from_document(doc: Any) -> UISettings:
         "embedder_model": embedder.get("model"),
         "embedder_base_url": embedder.get("base_url"),
         "judge_support": doc.get("judge_support"),
+        "intent_first": doc.get("intent_first"),
         "judge_selection": doc.get("judge_selection"),
         "selection_max_candidates": selection.get("max_candidates"),
         "selection_max_units": selection.get("max_units"),
@@ -653,6 +658,7 @@ def open_library_for_settings(
             adapter=adapter_from_name(
                 settings.adapter, llm, max_total_chars=settings.selection_max_chars
             ),
+            intent_first=settings.intent_first,
             retriever_options={"pool_size": pool_size, "search_budget": 2 * pool_size},
             selector_options={
                 "judge": Judge(llm, limit=units) if settings.judge_selection else None,
