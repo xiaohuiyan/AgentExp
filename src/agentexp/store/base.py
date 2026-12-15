@@ -28,7 +28,7 @@ from agentexp.model import (
     UsageEvent,
 )
 
-KeyKind = Literal["goal", "task", "condition", "symptom", "guidance", "tag"]
+KeyKind = Literal["intent", "goal", "task", "condition", "symptom", "guidance", "tag"]
 Direction = Literal["out", "in", "both"]
 
 

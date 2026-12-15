@@ -99,14 +99,15 @@ def plan_intents(
     max_concurrency: int,
 ) -> IntentReport:
     report = IntentReport(considered=len(units))
-    pending = [
-        u
-        for u in units
-        if overwrite
-        or not (profile := store.get_intent(u.id))
-        or profile.version < 2
-        or profile.source_hash != IntentProfile.fingerprint(u)
-    ]
+    pending = []
+    for u in units:
+        projection = store.get_intent(u.id)
+        if u.intent and not overwrite:
+            if projection != u.intent:
+                report.profiles[u.id] = u.intent
+        elif (overwrite or not projection or projection.version < 2
+              or projection.source_hash != IntentProfile.fingerprint(u)):
+            pending.append(u)
     if pending and llm is None:
         raise ValueError("missing independent intents require an LLM")
     if llm and pending:
@@ -125,6 +126,7 @@ def apply_intents(
     store: GraphStore,
     report: IntentReport,
     embedder: Embedder | None,
+    *, persist: bool = False,
 ) -> None:
     texts = list(dict.fromkeys(item.text() for item in report.profiles.values()))
     vectors = {}
@@ -143,5 +145,14 @@ def apply_intents(
         report.cost += usage.cost
     with store.transaction():
         for uid, profile in report.profiles.items():
+            if persist:
+                unit = store.get_unit(uid)
+                if not unit or unit.status != "admitted":
+                    raise ValueError("stale intent input")
+                if unit.intent != profile:
+                    if profile.source_hash != IntentProfile.fingerprint(unit):
+                        raise ValueError("stale intent input")
+                    store.update_unit(unit.model_copy(update={"intent":profile}),
+                                      operation="edit_intent")
             store.put_intent(uid, profile, vectors.get(profile.text()))
     report.indexed = len(report.profiles)

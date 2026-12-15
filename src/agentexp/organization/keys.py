@@ -52,6 +52,8 @@ def index_key_texts(store: GraphStore, unit: ExperienceUnit) -> list[tuple[KeyKi
     # exactly the requests the unit should not reach.
     texts: list[tuple[KeyKind, str]] = [("guidance", unit.guidance_text(decision_guide=False))]
     texts.append(("condition", condition_key_text(unit.conditions)))
+    if unit.intent:
+        texts.append(("intent", unit.intent.text()))
 
     cited: list[tuple[str, StepSpan | None]] = [
         (e.trajectory_id, e.step_span) for e in unit.evidence if e.role == "supports"

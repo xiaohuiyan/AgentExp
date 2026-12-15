@@ -8,6 +8,7 @@ import shlex
 from dataclasses import dataclass
 
 from agentexp.formation.base import (
+    episode_intent,
     CONDITION_KEY_HELP,
     DECISION_GUIDE_HELP,
     DEFAULT_LANGUAGE,
@@ -113,6 +114,7 @@ class CorrectiveFormer:
         zh = self.language == "zh"
         short_failed = clip(failed, 80)
         failure = ExperienceUnit(
+            intent=episode_intent(trajectory.task, zh, signature),
             goal=(
                 f"运行 `{short_failed}` 并排查执行失败"
                 if zh
@@ -204,6 +206,7 @@ class CorrectiveFormer:
         fix = ExperienceUnit(
             title=title,
             goal=goal,
+            intent=out.intent if derived else episode_intent(trajectory.task, zh, signature),
             guidance=Lesson(text=text, analysis=analysis, decision_guide=decision_guide),
             conditions=Conditions(when=when, items=conditions),
             evidence=[

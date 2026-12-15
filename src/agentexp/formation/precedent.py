@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from agentexp.formation.base import (
+    episode_intent,
     DEFAULT_LANGUAGE,
     FormationContext,
     FormationResult,
@@ -71,6 +72,7 @@ class PrecedentFormer:
             summary += f"反馈：{said}" if zh else f" Feedback: {said}"
         unit = ExperienceUnit(
             goal=fallback_goal(trajectory.task),
+            intent=episode_intent(trajectory.task, zh, signature if errors else ""),
             guidance=Precedent(trajectory_id=trajectory.id, step_span=span, summary=summary),
             conditions=Conditions(
                 when=when,

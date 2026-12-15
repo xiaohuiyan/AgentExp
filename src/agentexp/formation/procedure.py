@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable
 
 from agentexp.formation.base import (
+    episode_intent,
     CONDITION_KEY_HELP,
     DECISION_GUIDE_HELP,
     DEFAULT_LANGUAGE,
@@ -129,6 +130,7 @@ class ProcedureFormer:
             conditions.append(write_permission(True, self.language))
         return ExperienceUnit(
             goal=fallback_goal(trajectory.task),
+            intent=episode_intent(trajectory.task, zh),
             guidance=Procedure(
                 name=trajectory.task,
                 description="按顺序完成该任务的步骤。"
@@ -168,7 +170,7 @@ class ProcedureFormer:
         return (
             ExperienceUnit(
                 title=out.title,
-                goal=out.goal.strip(),
+                goal=out.goal.strip(), intent=out.intent,
                 guidance=Procedure(
                     name=out.name,
                     description=out.description,

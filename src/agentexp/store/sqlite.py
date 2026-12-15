@@ -1354,6 +1354,17 @@ class SQLiteGraphStore:
         with self.transaction():
             if unit_id.startswith("dp_") and self.get_decision_point(unit_id):
                 raise ValueError("reindex a decision point through its members")
+            # Intent travels in the same embedding batch, but has its own postings.
+            projection = next((k for k in keys if k.kind == "intent"), None)
+            if projection:
+                unit = self.get_unit(unit_id)
+                if not unit or not unit.intent or unit.intent.text() != projection.text:
+                    raise ValueError("stale intent key")
+                self.put_intent(unit_id, unit.intent, projection.vector)
+                keys = [k for k in keys if k.kind != "intent"]
+                goal = next((k for k in keys if k.kind == "goal"), None)
+                if goal and goal.text == unit.goal and not self.decision_point_for(unit_id):
+                    self.bind_decision_point(unit_id, goal)
             point = self.decision_point_for(unit_id)
             if point:
                 local = []

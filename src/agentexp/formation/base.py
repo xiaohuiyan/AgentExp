@@ -15,6 +15,7 @@ from agentexp.model import (
     Cost,
     ExperienceType,
     ExperienceUnit,
+    IntentProfile,
     Relation,
     StepSpan,
     Trajectory,
@@ -115,7 +116,13 @@ Omit instance-specific names and environment preconditions, and do NOT repeat "g
 inside "when" (keep "when" for trigger state and preconditions)."""
 
 
-GOAL_NORMALIZATION_HELP = """Normalize each "goal" to the question shared by alternative
+GOAL_NORMALIZATION_HELP = """Supply "intent" for each item as an object with subject,
+operation (a verb), decision_variable (one concrete dimension), version 2, qualifiers [].
+Write the user's independent question before any answer. Keep the task object, omit
+recommended actions, values and results. Put runtime restrictions in conditions only.
+For example KV cache / choose / quantization precision. Do not combine pruning,
+precision and allocation even when the paper reports them together.
+Normalize each "goal" to the question shared by alternative
 answers. Use a noun phrase: specific task object + decision or operation. Start with the
 standard task name. Name the variable being chosen, never its recommended value or the
 rule for choosing it. If no choice is involved, name the intended outcome or failure to
@@ -168,6 +175,7 @@ class ReasonedOut(BaseModel):
 
     title: str = ""
     goal: str = ""
+    intent: IntentProfile | None = None
     analysis: str = ""
     decision_guide: str = ""
 
@@ -245,6 +253,19 @@ def normalize_error(error: str) -> str:
 
 
 _CODE_FENCE = re.compile(r"```.*?```", re.DOTALL)
+
+
+def episode_intent(task: str, zh: bool, error: str = "") -> IntentProfile:
+    """Rule formers only know the task and observed symptom, never infer a fix."""
+    variable = ("错误恢复方式" if zh else "recovery strategy") if error else (
+        "执行步骤" if zh else "execution steps"
+    )
+    return IntentProfile(
+        subject=fallback_goal(task, 96) or ("任务" if zh else "task"),
+        operation="选择" if zh else "choose",
+        decision_variable=variable,
+        version=2,
+    )
 
 
 def fallback_goal(task: str, max_chars: int = 160) -> str:

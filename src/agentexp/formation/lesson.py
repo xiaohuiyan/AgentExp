@@ -93,7 +93,7 @@ def _lesson_unit(
 ) -> ExperienceUnit:
     return ExperienceUnit(
         title=out.title,
-        goal=out.goal.strip(),
+        goal=out.goal.strip(), intent=out.intent,
         guidance=Lesson(text=out.text, analysis=out.analysis, decision_guide=out.decision_guide),
         conditions=Conditions(when=out.when, items=[c.to_condition() for c in out.conditions]),
         evidence=evidence,

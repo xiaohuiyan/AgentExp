@@ -254,7 +254,7 @@ class ExperienceLibrary:
             indexed_points: set[str] = set()
             projections = IntentReport(considered=len(units))
             for unit in units:
-                if profile := getattr(self.store, "get_intent", lambda _: None)(unit.id):
+                if not unit.intent and (profile := getattr(self.store, "get_intent", lambda _: None)(unit.id)):
                     projections.profiles[unit.id] = profile
                 point = self.store.decision_point_for(unit.id)
                 if point and point.id in indexed_points:
@@ -1080,14 +1080,13 @@ class ExperienceLibrary:
             unit for uid in dict.fromkeys(unit_ids)
             if (unit := self.store.get_unit(uid)) and unit.status == "admitted"
         ]
-        units = [u for u in units if u.form in ("semantic", "procedural")]
         if limit is not None:
             units = units[:max(0, limit)]
         report = plan_intents(
             self.store, units, self.llm, overwrite=overwrite, max_concurrency=max_concurrency
         )
         if not dry_run:
-            apply_intents(self.store, report, self.embedder)
+            apply_intents(self.store, report, self.embedder, persist=True)
             self._spend("maintenance", report.cost)
         return report
 
@@ -1154,7 +1153,9 @@ class ExperienceLibrary:
                 for uid in dict.fromkeys(unit_ids)
                 if (unit := self.store.get_unit(uid)) is not None and unit.status == "admitted"
             ]
-        units = [u for u in units if u.form in ("semantic", "procedural") and u.goal.strip()]
+        independent = independent or (any(u.intent for u in units) and not migrate_aliases_only)
+        if not independent:
+            units = [u for u in units if u.form in ("semantic", "procedural") and u.goal.strip()]
         if migrate_aliases_only:
             units = [u for u in units if u.original_goal]
         if limit is not None:
@@ -1166,10 +1167,12 @@ class ExperienceLibrary:
             projections = plan_intents(
                 self.store, units, self.llm, overwrite=False, max_concurrency=max_concurrency
             )
-            units = [
-                u.model_copy(update={"goal": point.goal}) if point else u
-                for u, point in snapshots.values()
-            ]
+            units = []
+            for u, point in snapshots.values():
+                profile = u.intent or (projections.profiles.get(u.id) if not u.goal else None)
+                # Never let an inherited label hide different member variables.
+                label = profile.text() if profile else (point.goal if point else u.goal)
+                units.append(u.model_copy(update={"goal": label}))
         if migrate_aliases_only:
             report = GoalNormalization(
                 considered=len(units),

@@ -54,6 +54,7 @@ from agentexp.model import (
     EvidenceRef,
     ExperienceType,
     ExperienceUnit,
+    IntentProfile,
     Granularity,
     Lesson,
     Procedure,
@@ -146,6 +147,7 @@ class _LessonOut(BaseModel):
 
     title: str = ""
     goal: str = ""
+    intent: IntentProfile | None = None
     text: str
     analysis: str = ""
     decision_guide: str = ""
@@ -163,6 +165,7 @@ class _ProcedureOut(BaseModel):
 
     title: str = ""
     goal: str = ""
+    intent: IntentProfile | None = None
     name: str
     description: str = ""
     steps: list[str]
@@ -495,6 +498,7 @@ class DocumentFormer:
         return ExperienceUnit(
             title=item.title,
             goal=item.goal.strip(),
+            intent=item.intent,
             guidance=guidance,
             conditions=Conditions(
                 when=item.when,
