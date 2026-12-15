@@ -34,6 +34,21 @@ app = typer.Typer(
     cls=_DotenvGroup,
 )
 
+@app.command("upgrade-intents")
+def upgrade_intents(
+    copy: Path = typer.Argument(..., exists=True, dir_okay=False),
+    apply: bool = False,
+    expected_model: str | None = None,
+):
+    """Audit a SQLite copy. --apply promotes verified intents in resumable batches."""
+    from agentexp.store.upgrade import upgrade
+
+    result = upgrade(copy, apply=apply, model=expected_model)
+    typer.echo(json.dumps(result, ensure_ascii=False))
+    if result["failures"]:
+        raise typer.Exit(1)
+
+
 Db = Annotated[str, typer.Option("--db", envvar="AGENTEXP_DB", help="Library file.")]
 LlmSpec = Annotated[
     str | None,

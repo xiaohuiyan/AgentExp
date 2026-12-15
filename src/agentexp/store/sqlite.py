@@ -39,7 +39,7 @@ from agentexp.store.independent import MemberIndex
 from agentexp.store.vector_cache import Packed, packed_vectors
 from agentexp.text import content_words, segmenter_name
 
-SCHEMA_VERSION = "10"
+SCHEMA_VERSION = "11"
 
 def recorded_embedder(path: str | Path) -> str | None:
     """The embedder a library file was indexed with (its ``embedder`` meta), read without
@@ -429,6 +429,14 @@ class SQLiteGraphStore:
         self._cache_vectors = cache_vectors and self.path != ":memory:"
         self._lock = threading.RLock()
         self._conn = sqlite3.connect(self.path, isolation_level=None, check_same_thread=False)
+        # Reject future layouts before changing the journal, schema or metadata.
+        if self._conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='meta'"
+        ).fetchone():
+            version = self.get_meta("schema_version")
+            if version and (not version.isdigit() or int(version) > int(SCHEMA_VERSION)):
+                self._conn.close()
+                raise ValueError(f"unsupported schema version {version}")
         self._conn.execute("PRAGMA foreign_keys = ON")
         self._conn.execute("PRAGMA busy_timeout = 5000")
         if self.path != ":memory:":
@@ -448,7 +456,7 @@ class SQLiteGraphStore:
             (SCHEMA_VERSION,),
         )
         version = self.get_meta("schema_version")
-        if version != SCHEMA_VERSION:
+        if version not in ("10", SCHEMA_VERSION):
             self._migrate(version)
         self._fill_review_index()
         self._fill_trajectory_index()
@@ -688,13 +696,17 @@ class SQLiteGraphStore:
                 raise ValueError("a decision point already owns this ID")
             point = self.decision_point_for(unit.id)
             intent = self.get_intent(unit.id)
+            previous = self.get_unit(unit.id) if intent else None
             if intent and (
-                unit.status != "admitted" or intent.source_hash != IntentProfile.fingerprint(unit)
+                unit.status != "admitted"
+                or (unit.intent is not None and unit.intent != intent)
+                or (unit.intent is None and previous and previous.intent)
+                or (not unit.intent and intent.source_hash != IntentProfile.fingerprint(unit))
             ):
                 self._conn.execute("DELETE FROM experience_intents WHERE unit_id=?", (unit.id,))
                 self._member_cache = None
             goal_changed = bool(
-                point and point.goal != unit.goal
+                not unit.intent and point and point.goal != unit.goal
                 and (previous_unit := self.get_unit(unit.id))
                 and previous_unit.goal != unit.goal
             )
@@ -742,6 +754,8 @@ class SQLiteGraphStore:
                 "INSERT INTO history (unit_id, version, data) VALUES (?, ?, ?)",
                 (unit.id, unit.version, record.model_dump_json()),
             )
+            if unit.status == "admitted" and unit.intent and unit.intent != intent:
+                self.put_intent(unit.id, unit.intent, None)
         return unit
 
     def update_unit(
@@ -1103,7 +1117,9 @@ class SQLiteGraphStore:
             unit = self.get_unit(uid)
             if not unit or unit.status != "admitted":
                 raise ValueError("intent needs an admitted unit")
-            if profile.source_hash != IntentProfile.fingerprint(unit):
+            if (unit.intent and unit.intent != profile) or (
+                not unit.intent and profile.source_hash != IntentProfile.fingerprint(unit)
+            ):
                 raise ValueError("stale intent input")
             blob = None
             if vector is not None:

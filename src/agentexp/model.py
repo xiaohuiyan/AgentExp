@@ -470,6 +470,42 @@ def default_title(guidance: Precedent | Lesson | Procedure) -> str:
     return (cut[:space] if space > TITLE_CHARS // 2 else cut).rstrip(" ,:，、：") + "..."
 
 
+class IntentProfile(TaskProfile):
+    """The member-level question, independent of organizational labels."""
+
+    source_hash: str = ""
+    decision_variable: str = Field(min_length=1, max_length=100)
+    # Missing on existing rows. Keep their text identical to the indexed vector.
+    version: Literal[1, 2] = 1
+
+    @field_validator("subject", "operation", "decision_variable")
+    @classmethod
+    def clean_intent(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("blank intent component")
+        return " ".join(value.split())
+
+    def semantic_fields(self) -> dict[str, Any]:
+        return self.model_dump(exclude={"source_hash", "version"})
+
+    def text(self) -> str:
+        if self.version == 2 and re.search(r"[\u4e00-\u9fff]", self.operation):
+            verb = self.operation.removeprefix("如何")
+            variable = self.decision_variable.rstrip("？?")
+            return f"{self.subject}，如何{verb}{variable}？"
+        terms = [self.subject, self.operation, self.decision_variable, *self.qualifiers]
+        return " ".join(dict.fromkeys(terms))
+
+    @staticmethod
+    def inputs(unit: ExperienceUnit) -> tuple[str, str]:
+        return unit.title, " ".join(unit.conditions.facets().task)
+
+    @classmethod
+    def fingerprint(cls, unit: ExperienceUnit) -> str:
+        payload = json.dumps(["intent-v1", *cls.inputs(unit)], ensure_ascii=False)
+        return hashlib.sha256(payload.encode()).hexdigest()
+
+
 class ExperienceUnit(_Record):
     """E = <o, g, c, e, r>: target goal, guidance, applicability conditions, execution evidence,
     and reliability."""
@@ -479,8 +515,10 @@ class ExperienceUnit(_Record):
     """What the unit is about, in a few words, like a web page's title: for people scanning a
     library. Never blank (``default_title`` fills it). It labels the unit and is not guidance:
     it is not supplied to agents, indexed, or part of ``content_hash``."""
+    intent: IntentProfile | None = None
+    """Independent decision demand. None marks a pending/legacy member."""
     goal: str = ""
-    """Functional objective or decision intent this unit serves, matched to its ``granularity``
+    """Deprecated. Functional objective or decision intent this unit serves, matched to its ``granularity``
     (e.g. ``"程序变体差分测试用例生成"`` or ``"修复测试缺失第三方依赖"``), separated from runtime
     applicability constraints in ``conditions``."""
     original_goal: str | None = None
@@ -580,7 +618,9 @@ class ExperienceUnit(_Record):
             "guidance": guidance,
             "conditions": self.conditions.model_dump(mode="json", exclude={"task_profile"}),
         }
-        if self.goal:
+        if self.intent:
+            data["intent_v2"] = self.intent.semantic_fields()
+        elif self.goal:
             data["goal"] = self.goal
         payload = json.dumps(
             data,
@@ -616,31 +656,6 @@ class ExperienceUnit(_Record):
             if g.termination:
                 parts.append(f"Done when: {g.termination}")
         return "\n".join(parts)
-
-
-class IntentProfile(TaskProfile):
-    """A derived member-level question, independent of organizational labels."""
-
-    decision_variable: str = Field(min_length=1, max_length=100)
-    # Missing on existing rows. Keep their text identical to the indexed vector.
-    version: Literal[1, 2] = 1
-
-    def text(self) -> str:
-        if self.version == 2 and re.search(r"[\u4e00-\u9fff]", self.operation):
-            verb = self.operation.removeprefix("如何")
-            variable = self.decision_variable.rstrip("？?")
-            return f"{self.subject}，如何{verb}{variable}？"
-        terms = [self.subject, self.operation, self.decision_variable, *self.qualifiers]
-        return " ".join(dict.fromkeys(terms))
-
-    @staticmethod
-    def inputs(unit: ExperienceUnit) -> tuple[str, str]:
-        return unit.title, " ".join(unit.conditions.facets().task)
-
-    @classmethod
-    def fingerprint(cls, unit: ExperienceUnit) -> str:
-        payload = json.dumps(["intent-v1", *cls.inputs(unit)], ensure_ascii=False)
-        return hashlib.sha256(payload.encode()).hexdigest()
 
 
 class DecisionPoint(_Record):
