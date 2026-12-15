@@ -1266,6 +1266,19 @@ def test_the_applied_line_is_split_off_the_answer():
 
 def staged_model(prompt: str) -> str:
     system = getattr(_local, "system", None) or ""
+    if prompt.startswith("Plan experience retrieval"):
+        return json.dumps({
+            "decisions": [
+                {
+                    "decision": "which dependency is missing",
+                    "query": "missing third-party dependency ModuleNotFoundError",
+                },
+                {
+                    "decision": "how to install it",
+                    "query": "install declared dependencies pyproject.toml requirements",
+                },
+            ]
+        })
     if prompt.startswith("Before the task below is answered"):
         return json.dumps({"points": ["which dependency is missing", "how to install it"]})
     if prompt.startswith("Check a draft answer"):
@@ -1311,8 +1324,45 @@ def test_a_failed_analysis_searches_by_the_task_and_no_change_keeps_the_draft():
     agent = AnswerAgent(Model(reply))
     points, _ = agent.analyze(TASK)
     assert points == []
+    qplan, _ = agent.plan_queries(TASK)
+    assert qplan.decisions == [] and qplan.points == [] and qplan.queries == []
     answer = agent.answer_checked(TASK, "Experience from earlier tasks.\n[1] lesson")
     assert answer.output == GOOD and answer.applied == [1] and answer.revised is False
+
+
+def test_query_plan_bridges_terminology_for_retrieval(lib):
+    from agentexp.model import Conditions, ExperienceUnit, Lesson
+    from agentexp.organization import index_unit
+    from agentexp.utilization.context import Query
+    from agentexp.utilization.retrieval import Retriever
+
+    unit = ExperienceUnit(
+        title="用MARL优化LLM协作时的要素定义与损失设计",
+        goal="智能体强化学习协作要素与奖励损失设计",
+        guidance=Lesson(text="定义智能体联合状态与协同奖励以优化LLM协作策略。"),
+        conditions=Conditions(when="用智能体强化学习（MARL）优化LLM协作时"),
+        status="admitted",
+    )
+    lib.store.put_unit(unit)
+    index_unit(lib.store, None, unit)
+
+    retriever = Retriever(lib.store, None)
+    # Colloquial query ("agent的RL训练") shares no lexical tokens with "智能体强化学习 / MARL".
+    raw_hits = [c.unit.id for c in retriever.retrieve(Query(task="如何做agent的RL训练"))]
+    assert unit.id not in raw_hits
+
+    # Planned experience queries bridge "agent RL" -> "智能体 强化学习 MARL" while keeping clean decisions.
+    planned_hits = [
+        c.unit.id
+        for c in retriever.retrieve(
+            Query(
+                task="如何做agent的RL训练",
+                points=["智能体RL中如何设计协作范式？"],
+                queries=["智能体 强化学习 MARL 协作 奖励 损失设计"],
+            )
+        )
+    ]
+    assert unit.id in planned_hits
 
 
 def test_long_decision_points_are_cut_at_a_word_not_dropped():

@@ -1613,16 +1613,22 @@ class ExperienceLibrary:
         context: Context | None = None,
         *,
         points: Sequence[str] = (),
+        queries: Sequence[str] = (),
         on_stage: StageHook | None = None,
     ) -> Inspection:
         """``utilize`` at the start of a task, returning also what was retrieved and excluded.
         Unlike ``inspect`` followed by ``utilize``, it selects once, so what it reports is
         what was supplied, and a judge is asked once. ``points`` are the decisions the task
-        turns on (``Query.points``), each searched as a focus of its own; they share one
-        selection, one delivery budget, and one usage event. ``on_stage(stage, data)`` is
-        told each step as it starts and ends, as in ``inspect``."""
+        turns on (``Query.points``), each searched as a focus of its own (or via ``queries``
+        when planned retrieval queries are supplied); they share one selection, one delivery
+        budget, and one usage event. ``on_stage(stage, data)`` is told each step as it starts
+        and ends, as in ``inspect``."""
         context = context or Context()
-        query = Query(task=task, points=[p.strip() for p in points if p.strip()])
+        query = Query(
+            task=task,
+            points=[p.strip() for p in points if p.strip()],
+            queries=[q.strip() for q in queries if q.strip()],
+        )
         return self._consult(query, context, "manual", 0, None, None, on_stage=on_stage)
 
     def _consult(
@@ -1683,17 +1689,20 @@ class ExperienceLibrary:
         subgoal: str | None = None,
         next_action: str | None = None,
         points: Sequence[str] = (),
+        queries: Sequence[str] = (),
         on_stage: StageHook | None = None,
     ) -> Inspection:
         """What a consultation would retrieve, select, exclude (and why), and supply, for
         inspection and debugging. Records no usage and does not advance the exploration
         schedule, so it ranks with observed gain as a regular turn would. ``points`` are the
-        decisions the task turns on, as in ``consult_inspected``; ``on_stage(stage, data)``
-        is told each step as it starts and ends (see ``StageHook``)."""
+        decisions the task turns on (and ``queries`` their optional planned retrieval queries),
+        as in ``consult_inspected``; ``on_stage(stage, data)`` is told each step as it starts
+        and ends (see ``StageHook``)."""
         context = context or Context()
         note = on_stage or _quiet
         query = Query.from_history(task, history, subgoal=subgoal, next_action=next_action)
         query.points = [p.strip() for p in points if p.strip()]
+        query.queries = [q.strip() for q in queries if q.strip()]
         note("query", query)
         options = {**self.selector_options, "explore_every": 0}
         candidates, selection = self._select(query, context, options, note)

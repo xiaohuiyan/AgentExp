@@ -246,20 +246,22 @@ class Retriever:
         step_text = "\n".join(
             p for p in (query.subgoal or "", query.next_action or "", query.help or "") if p.strip()
         )
+        focus_queries = [q for q in query.queries if q.strip()] or [
+            p for p in query.points if p.strip()
+        ]
         # When both symptoms and a step subgoal/action are present on the same step, group them
-        # with ``best_of_group=True`` when ``query.points`` is empty so a step with both does
+        # with ``best_of_group=True`` when ``focus_queries`` is empty so a step with both does
         # not double-count against the task, while still routing each to its own KeyKind weights.
         both_step_facets = bool(symptom_text and step_text)
         if symptom_text:
             kw = SYMPTOM_KEY_WEIGHTS if self.field_routing else None
-            parts.append((symptom_text, 1.0, kw, bool(query.points) or both_step_facets))
+            parts.append((symptom_text, 1.0, kw, bool(focus_queries) or both_step_facets))
         if step_text:
             kw = FOCUS_KEY_WEIGHTS if self.field_routing else None
-            parts.append((step_text, 1.0, kw, bool(query.points) or both_step_facets))
-        for point in query.points:
-            if point.strip():
-                kw = TASK_KEY_WEIGHTS if self.field_routing else None
-                parts.append((point, 1.0, kw, True))
+            parts.append((step_text, 1.0, kw, bool(focus_queries) or both_step_facets))
+        for facet in focus_queries:
+            kw = TASK_KEY_WEIGHTS if self.field_routing else None
+            parts.append((facet, 1.0, kw, True))
         if query.task.strip() and task_weight > 0:
             kw = TASK_KEY_WEIGHTS if self.field_routing else None
             parts.append((query.task, task_weight, kw, False))

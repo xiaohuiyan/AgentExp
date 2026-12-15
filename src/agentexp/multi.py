@@ -472,6 +472,7 @@ class LibraryManager:
         context: Context | None = None,
         *,
         points: Sequence[str] = (),
+        queries: Sequence[str] = (),
         on_stage: StageHook | None = None,
     ) -> FederatedInspection:
         """Consult one or more libraries, returning unified selection/guidance and per-library
@@ -484,7 +485,9 @@ class LibraryManager:
             lid = selected_ids[0]
             cfg = configs[0]
             lib = self.get(lid)
-            insp = lib.consult_inspected(task, context=context, points=points, on_stage=on_stage)
+            insp = lib.consult_inspected(
+                task, context=context, points=points, queries=queries, on_stage=on_stage
+            )
             tagged = _tag_inspection(insp, lid, cfg.name)
             unit_libs = _unit_map(tagged, lid, cfg.name)
             usage_ids = {lid: tagged.guidance.usage_id} if tagged.guidance.usage_id else {}
@@ -495,7 +498,11 @@ class LibraryManager:
                 unit_libraries=unit_libs,
             )
 
-        query = Query(task=task, points=[p.strip() for p in points if p.strip()])
+        query = Query(
+            task=task,
+            points=[p.strip() for p in points if p.strip()],
+            queries=[q.strip() for q in queries if q.strip()],
+        )
         primary = self.get(selected_ids[0])
         libs = {lid: self.get(lid) for lid in selected_ids}
         note = on_stage or _quiet
@@ -561,10 +568,11 @@ class LibraryManager:
         context: Context | None = None,
         *,
         points: Sequence[str] = (),
+        queries: Sequence[str] = (),
         on_stage: StageHook | None = None,
     ) -> FederatedInspection:
-        """Federated retrieval + selection inspection without recording usage; ``points``
-        and ``on_stage`` as in ``ExperienceLibrary.inspect``."""
+        """Federated retrieval + selection inspection without recording usage; ``points``,
+        ``queries``, and ``on_stage`` as in ``ExperienceLibrary.inspect``."""
         selected_ids = self._resolve_ids(library_ids)
         context = context or Context()
         configs = [self._configs[lid] for lid in selected_ids]
@@ -574,7 +582,9 @@ class LibraryManager:
             lid = selected_ids[0]
             cfg = configs[0]
             lib = self.get(lid)
-            insp = lib.inspect(task, context=context, points=points, on_stage=on_stage)
+            insp = lib.inspect(
+                task, context=context, points=points, queries=queries, on_stage=on_stage
+            )
             tagged = _tag_inspection(insp, lid, cfg.name)
             return FederatedInspection(
                 inspection=tagged,
@@ -583,7 +593,11 @@ class LibraryManager:
                 unit_libraries=_unit_map(tagged, lid, cfg.name),
             )
 
-        query = Query(task=task, points=[p.strip() for p in points if p.strip()])
+        query = Query(
+            task=task,
+            points=[p.strip() for p in points if p.strip()],
+            queries=[q.strip() for q in queries if q.strip()],
+        )
         note("query", query)
         primary = self.get(selected_ids[0])
         libs = {lid: self.get(lid) for lid in selected_ids}

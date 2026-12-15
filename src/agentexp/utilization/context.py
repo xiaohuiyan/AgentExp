@@ -40,6 +40,29 @@ class TaskPlan(BaseModel):
     reason: str = "planned"
 
 
+class PlannedDecision(BaseModel):
+    """One experience-dependent decision identified from a task and the retrieval query
+    planned to find relevant experience for it."""
+
+    decision: str = Field(min_length=1, max_length=200)
+    query: str = Field(min_length=1, max_length=220)
+
+
+class ExperienceQueryPlan(BaseModel):
+    """Experience query plan: experience-dependent decision questions paired with
+    retrieval-oriented queries that bridge colloquial wording to domain terminology."""
+
+    decisions: list[PlannedDecision] = Field(default_factory=list, max_length=4)
+
+    @property
+    def points(self) -> list[str]:
+        return [d.decision for d in self.decisions if d.decision.strip()]
+
+    @property
+    def queries(self) -> list[str]:
+        return [d.query for d in self.decisions if d.query.strip()]
+
+
 def understand(task: str, llm: LLM | None) -> TaskPlan:
     """One task-only call. Empty plans are terminal too, including provider failure."""
     if llm is None:
@@ -121,6 +144,10 @@ class Query(BaseModel):
     """The decisions the task turns on, when they are known before acting (for example from
     a short analysis of a question): experience acts on a decision, not on the topic of the
     task, so each point is searched as a focus of its own."""
+    queries: list[str] = Field(default_factory=list)
+    """Optional retrieval-oriented query phrases planned for ``points`` (bridging the task's
+    wording to domain/bilingual terminology). When set, retrieval searches these as its focus
+    facets while ``points`` stays clean for selection and rendering."""
 
     @classmethod
     def from_history(

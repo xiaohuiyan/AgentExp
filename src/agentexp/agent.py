@@ -25,6 +25,7 @@ from agentexp.search import (
     search_query,
     web_search,
 )
+from agentexp.utilization.context import ExperienceQueryPlan, PlannedDecision
 
 SYSTEM = (
     "You are a capable assistant. Solve the user's task directly and concretely; when the task "
@@ -76,6 +77,26 @@ Task:
 {task}
 
 Return JSON {{"points": ["...", "..."]}}."""
+
+QUERY_PLAN_PROMPT = """Plan experience retrieval for the task below. Do not answer the task.
+
+Step 1: Identify {min_points} to {max_points} experience-dependent decision questions that the \
+task turns on—choices of architecture, algorithm, reward/data design, trade-offs, or failure \
+pitfalls where empirical lessons decide how good the answer is. Skip pure definitions or \
+boilerplate that do not depend on experience. If the task is broad or ambiguous, cover its \
+distinct decision axes rather than narrowing to one sub-case.
+
+Step 2: For each decision, write ONE concise functional search phrase ("query", <=30 Chinese \
+chars or <=8 English words, 3-5 core terms) matching how experience goals are phrased: bridge \
+colloquial wording with at most one standard domain term or acronym (e.g. "多智能体强化学习\
+(MARL)协作训练范式", "多智能体RL奖励设计与信用分配"). Never stuff long keyword lists, never \
+enumerate chains of specific algorithm names (like "MAPPO QMIX QPLEX COMA"), and never \
+prescribe a winning solution or invent paper names.
+
+Task:
+{task}
+
+Return JSON {{"decisions": [{{"decision": "...", "query": "..."}}]}}."""
 
 CRITIQUE_PROMPT = """Check a draft answer against experience from earlier tasks, then give the \
 final answer.
@@ -153,14 +174,15 @@ Answer B:
 {b}
 
 Judge each answer on its own merits first: does it accomplish the task? Then compare them on \
-correctness, completeness, concrete actionable detail, and accurate attribution when web \
-search results are cited (any [n] citation must match result [n], while named external \
-papers/studies, domain methods, or architectural insights beyond the search snippets are \
-valuable and must be judged on technical merit rather than penalized for not appearing in \
-the search results). Ignore \
-length and style unless they change how useful the answer is, and do not favour an answer \
-for its position. Write the analysis in the language of the task, as 2 to 5 short bullet \
-points naming the differences that decide the comparison.
+correctness, completeness, concrete actionable detail, and accurate use of any explicit [n] web \
+search citations (only check that an explicit [n] marker actually matches search result [n]). \
+Answers are NOT restricted to the search snippets and are NOT required to cite sources or name \
+papers for domain methods, formulas, engineering practices, trade-offs, or empirical caveats: \
+never penalize uncited or unnamed technical guidance as "unsupported" or "unattributed" merely \
+for going beyond the search results—judge it strictly on technical soundness and usefulness to \
+the task. Ignore length and style unless they change how useful the answer is, and do not favour \
+an answer for its position. Write the analysis in the language of the task, as 2 to 5 short \
+bullet points naming the differences that decide the comparison.
 
 Return JSON {{"analysis": "- ...\\n- ...", "a_success": true or false, "a_reason": "one \
 sentence", "b_success": true or false, "b_reason": "one sentence", "better": "A" or "B" or \
@@ -269,6 +291,39 @@ class AnswerAgent:
                 out = None
         points = [] if out is None else [_clip(p, max_chars) for p in out.points if p.strip()]
         return points[:max_points], metered.cost
+
+    def plan_queries(
+        self,
+        task: str,
+        *,
+        min_points: int = 2,
+        max_points: int = 4,
+        max_chars: int = 200,
+        max_query_chars: int = 80,
+    ) -> tuple[ExperienceQueryPlan, Cost]:
+        """Identify experience-dependent decision questions from ``task`` and plan a
+        terminology-aligned retrieval query for each (``ExperienceQueryPlan``). Malformed
+        output or provider failure yields an empty plan so retrieval falls back to ``task``."""
+        prompt = QUERY_PLAN_PROMPT.format(task=task, min_points=min_points, max_points=max_points)
+        with meter() as metered:
+            try:
+                out = complete_json(self.llm, prompt, ExperienceQueryPlan)
+            except Exception:
+                out = None
+        if out is None:
+            return ExperienceQueryPlan(), metered.cost
+        cleaned: list[PlannedDecision] = []
+        seen: set[str] = set()
+        for item in out.decisions:
+            decision = _clip(item.decision, max_chars)
+            query = _clip(item.query, max_query_chars)
+            key = decision.casefold()
+            if decision and query and key not in seen:
+                cleaned.append(PlannedDecision(decision=decision, query=query))
+                seen.add(key)
+            if len(cleaned) >= max_points:
+                break
+        return ExperienceQueryPlan(decisions=cleaned), metered.cost
 
     def answer_checked(
         self,

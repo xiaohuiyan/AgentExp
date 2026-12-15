@@ -163,10 +163,13 @@ class CompareIn(BaseModel):
     """The project the request is made in; its experience ranks first."""
     library_ids: list[str] | None = None
     """One or more experience library ids to consult; omitted uses the session's or default."""
+    plan: bool = True
+    """Identify experience-dependent decision questions and plan terminology-aligned experience
+    queries before retrieving (``AnswerAgent.plan_queries``)."""
     staged: bool = False
-    """Name the decisions the task turns on first and search experience by them, then check
-    the answer with experience against it and revise (``AnswerAgent.analyze`` and
-    ``answer_checked``). The answer with web search alone is unchanged."""
+    """Plan decision points and queries, then check the answer with experience against the
+    guidance and revise (``AnswerAgent.plan_queries`` and ``answer_checked``). The answer with
+    web search alone is unchanged."""
 
 
 class ProjectIn(BaseModel):
@@ -1072,17 +1075,20 @@ def create_app(
         intent_first = manager.get(selected_ids[0]).intent_first
         context = Context(project=project)
 
-        def analyze() -> tuple[list[str], Cost]:
+        def analyze() -> tuple[list[str], list[str], Cost]:
             steps.begin("plan")
             if intent_first:
                 with meter() as usage:
                     context.plan = understand(body.task, agent.llm)
                 found = [d.text() for d in context.plan.demands]
+                queries: list[str] = []
                 cost = usage.cost
             else:
-                found, cost = agent.analyze(body.task)
-            steps.end("plan", points=found)
-            return found, cost
+                qplan, cost = agent.plan_queries(body.task)
+                found = qplan.points
+                queries = qplan.queries
+            steps.end("plan", points=found, queries=queries)
+            return found, queries, cost
 
         def answer_left(sources: str | None) -> Answer:
             steps.begin("left")
@@ -1110,23 +1116,19 @@ def create_app(
                 steps.end("right", error=out.error, applied=out.applied)
             return out
 
-        points: list[str] = []
-        analysis_cost = Cost()
-        if intent_first or body.staged:
-            with ThreadPoolExecutor(max_workers=2) as pool:
-                lookup_fut = pool.submit(steps.task(search))
-                analyze_fut = pool.submit(steps.task(analyze))
-                lookup = lookup_fut.result()
-                points, analysis_cost = analyze_fut.result()
-        else:
-            lookup = search()
+        lookup = search()
         if lookup.error:
             raise HTTPException(502, f"web search failed: {lookup.error}")
+        points: list[str] = []
+        queries: list[str] = []
+        analysis_cost = Cost()
+        if intent_first or body.plan or body.staged:
+            points, queries, analysis_cost = analyze()
         rendered_sources = render_sources(lookup.results) or None
         with lock:
             current_session()
             fed = manager.consult_inspected(
-                selected_ids, body.task, context=context, points=points,
+                selected_ids, body.task, context=context, points=points, queries=queries,
                 on_stage=steps.on_stage,
             )
             inspection = fed.inspection
@@ -2150,9 +2152,13 @@ def create_app(
             agent = rt.agent
             manager = rt.manager
         planned = body.plan and not manager.get(selected_ids[0]).intent_first
-        points = agent.analyze(body.query)[0] if planned else []
+        qplan = agent.plan_queries(body.query)[0] if planned else None
         fed = manager.inspect_multi(
-            selected_ids, body.query, context=context, points=points
+            selected_ids,
+            body.query,
+            context=context,
+            points=qplan.points if qplan else (),
+            queries=qplan.queries if qplan else (),
         )
         return respond(search_view(fed, selected_ids, manager))
 
@@ -2172,13 +2178,15 @@ def create_app(
             try:
                 with watch_calls(steps.watcher):
                     points: list[str] = []
+                    queries: list[str] = []
                     if body.plan and not manager.get(selected_ids[0]).intent_first:
                         steps.begin("plan")
-                        points = agent.analyze(body.query)[0]
-                        steps.end("plan", points=points)
+                        qplan = agent.plan_queries(body.query)[0]
+                        points, queries = qplan.points, qplan.queries
+                        steps.end("plan", points=points, queries=queries)
                     fed = manager.inspect_multi(
                         selected_ids, body.query, context=context, points=points,
-                        on_stage=steps.on_stage,
+                        queries=queries, on_stage=steps.on_stage,
                     )
                     view = search_view(fed, selected_ids, manager)
                 steps.emit("result", data=view)
@@ -3038,11 +3046,13 @@ def _trace(
         "analysis": {
             "staged": staged,
             "points": list(query.points),
-            "cost": analysis_cost.model_dump() if staged else None,
+            "queries": list(query.queries),
+            "cost": analysis_cost.model_dump() if (staged or analysis_cost.llm_calls) else None,
         },
         "query": {
             "task": query.task,
             "points": list(query.points),
+            "queries": list(query.queries),
             "project": context.project,
             "libraries": consulted_libs,
             "text": query.text(),

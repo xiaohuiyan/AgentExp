@@ -693,7 +693,7 @@ async function runCompare() {
     }
     turn.data = result;
     if (!turn.data) throw new Error(t("retrieval.unfinished"));
-    box.open = false;
+    box.open = true;
     $("[data-learn-family]", turn.el).value = turn.data.suggested_family || "";
     const targetEl = $("[data-learn-target]", turn.el);
     if (targetEl) {
@@ -1000,7 +1000,9 @@ function renderTurn(turn) {
   $("[data-edit-task]", el).onclick = () => editTurnTask(turn);
   const d = turn.data;
   if (!turn.trace && turn.steps && turn.steps.length) {
-    $("[data-steps]", el).classList.remove("hidden");
+    const stepsBox = $("[data-steps]", el);
+    stepsBox.classList.remove("hidden");
+    stepsBox.open = true;
     turn.trace = SearchSteps.replay($("[data-steps-body]", el), turn.steps, { bare: true });
     stepsMeta(turn);
   }
@@ -1124,22 +1126,28 @@ function renderTrace(tr, g) {
     h("p", { class: "muted" }, t("trace.triggerHint"))));
 
   const a = tr.analysis || {};
-  if (a.staged || a.mode === "intent_first") {
+  const aPoints = a.points || [];
+  const aQueries = a.queries || [];
+  if (a.staged || a.mode === "intent_first" || aPoints.length || aQueries.length) {
     steps.push(step(++n, t("trace.analysis"),
-      a.points.length ? t("trace.pointsN", { n: a.points.length }) : t("trace.pointsNone"),
-      [a.points.length ? h("ol", { class: "plain-list" }, a.points.map((p) => h("li", {}, p)))
+      aPoints.length ? t("trace.pointsN", { n: aPoints.length }) : t("trace.pointsNone"),
+      [aPoints.length ? h("ol", { class: "plain-list" }, aPoints.map((p, idx) => h("li", {},
+        h("div", {}, p),
+        aQueries[idx] ? h("div", { class: "sub mono" }, `→ ${aQueries[idx]}`) : "")))
         : h("p", { class: "muted" }, t("trace.pointsNoneHint")),
        a.cost ? h("div", { class: "sub" }, `${tokens(a.cost)} ${t("meta.tokens")} · ${ms(a.cost)}`) : ""]));
   }
 
   const q = tr.query;
   const qLibs = Array.isArray(q.libraries) ? q.libraries : [];
+  const qQueries = Array.isArray(q.queries) ? q.queries : [];
   steps.push(step(++n, t("trace.query"),
     [qLibs.length ? qLibs.map((x) => x.name).join(" + ") : "", q.project ? t("trace.inProject") : t("trace.noProject")].filter(Boolean).join(" · "),
     h("dl", { class: "kv" },
       h("dt", {}, t("compare.task")), h("dd", {}, q.task),
       qLibs.length ? [h("dt", {}, t("trace.libraries")), h("dd", {}, qLibs.map((x) => [badge(x.name, "lib-badge"), " "]))] : "",
       q.points.length ? [h("dt", {}, t("compare.points")), h("dd", {}, q.points.join(" · "))] : "",
+      qQueries.length ? [h("dt", {}, t("compare.queries")), h("dd", {}, h("ol", { class: "plain-list mono" }, qQueries.map((x) => h("li", {}, x))))] : "",
       h("dt", {}, t("trace.scope")), h("dd", {}, q.project ? t("trace.scopeProject") : t("trace.scopeGeneral")))));
 
   const r = tr.retrieval;
@@ -3054,6 +3062,7 @@ async function runSearch() {
 // while it runs and replayed from the steps stored with the turn.
 class SearchSteps {
   constructor(box, { bare = false, onChange = null } = {}) {
+    this.bare = bare;
     this.list = h("ol", { class: "trace" });
     this.steps = {};
     this.calls = {};
@@ -3110,7 +3119,8 @@ class SearchSteps {
     const icon = h("span", { class: "dots" }, h("i"), h("i"), h("i"));
     const body = h("div", { class: "trace-body" });
     const step = { sum, time, icon, body, started: performance.now(), done: false };
-    this.list.append(h("li", { class: "trace-step" }, h("details", { open: true },
+    const defaultOpen = !this.bare || stage === "plan" || stage === "select";
+    this.list.append(h("li", { class: "trace-step" }, h("details", { open: defaultOpen },
       h("summary", {}, h("span", { class: "trace-n" }, ++this.n), h("span", { class: "trace-title" }, title),
         icon, sum, time),
       body)));
@@ -3125,7 +3135,7 @@ class SearchSteps {
     step.icon.remove();
     step.sum.textContent = summary || "";
     step.time.textContent = seconds == null ? "" : `${fmt(seconds, 1)} s`;
-    step.body.append(...content.filter(Boolean));
+    step.body.append(...content.flat(Infinity).filter(Boolean));
   }
 
   add(e) {
@@ -3133,10 +3143,10 @@ class SearchSteps {
     if (e.type !== "stage") return;
     if (e.stage === "query") {
       const q = e.query;
-      const rows = ["task", "points", "subgoal", "next_action", "symptoms", "observations", "help"]
+      const rows = ["task", "points", "queries", "subgoal", "next_action", "symptoms", "observations", "help"]
         .filter((k) => (Array.isArray(q[k]) ? q[k].length : q[k]))
         .flatMap((k) => [h("dt", {}, t(`retrieval.q.${k}`)),
-          h("dd", {}, Array.isArray(q[k]) ? h("ol", { class: "plain-list" }, q[k].map((x) => h("li", {}, x))) : q[k])]);
+          h("dd", {}, Array.isArray(q[k]) ? h("ol", { class: k === "queries" ? "plain-list mono" : "plain-list" }, q[k].map((x) => h("li", {}, x))) : q[k])]);
       const step = this.step("query");
       return this.finish(step, null, q.points.length ? t("retrieval.pointsN", { n: q.points.length }) : "",
         h("dl", { class: "kv" }, rows));
@@ -3144,9 +3154,12 @@ class SearchSteps {
     const step = this.step(e.stage, e.again);
     if (e.status !== "done") return;
     if (e.stage === "plan") {
+      const queries = e.queries || [];
       return this.finish(step, e.seconds,
         e.points.length ? t("retrieval.pointsN", { n: e.points.length }) : t("retrieval.pointsNone"),
-        e.points.length ? h("ol", { class: "plain-list" }, e.points.map((p) => h("li", {}, p))) : null);
+        e.points.length ? h("ol", { class: "plain-list" }, e.points.map((p, idx) => h("li", {},
+          h("div", {}, p),
+          queries[idx] ? h("div", { class: "sub mono" }, `→ ${queries[idx]}`) : ""))) : null);
     }
     if (e.stage === "retrieve") {
       const sources = Object.entries(e.sources || {}).map(([k, v]) => `${k} ${v}`).join(" · ");
@@ -3197,7 +3210,7 @@ class SearchSteps {
       this.calls[e.id] = call;
       const host = (this.steps[e.step] || this.steps[e.stage] || this.current || this.step(e.stage)).body;
       this.changed();
-      host.append(h("details", { class: "raw", open: true },
+      host.append(h("details", { class: "raw", open: !this.bare },
         h("summary", {}, `${t("retrieval.model")} #${e.id} · ${e.model || ""} `, time),
         h("details", { class: "raw" }, h("summary", {}, t("retrieval.prompt")),
           h("pre", {}, e.system ? `[system]\n${e.system}\n\n[user]\n${e.prompt}` : e.prompt)),
