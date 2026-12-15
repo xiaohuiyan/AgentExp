@@ -14,6 +14,7 @@ from pydantic import BaseModel, ConfigDict
 
 from agentexp.model import Condition, ExperienceUnit, Precedent, RelationType, Trajectory
 from agentexp.store.base import GraphStore
+from agentexp.utilization.applicability import Applicability, Fit, explicit_conflict
 from agentexp.utilization.context import Context, Query
 from agentexp.utilization.retrieval import SCOPE_WEIGHTS, Candidate, Scope, scope_of, scope_weight
 
@@ -169,6 +170,8 @@ class Selector:
         store: GraphStore,
         *,
         complementary: bool = False,
+        dynamic_selection: bool = False,
+        min_support: float = 0.675,
         checker: ApplicabilityChecker | None = None,
         max_units: int = 5,
         max_chars: int = 4000,
@@ -212,6 +215,8 @@ class Selector:
         newer unit regardless; 0 turns the term off."""
         self.store = store
         self.complementary = complementary
+        self.dynamic_selection = dynamic_selection
+        self.min_support = min_support
         self.checker = checker or ApplicabilityChecker()
         self.max_units = max_units
         self.max_candidates = max_candidates if judge is not None and max_candidates else max_units
@@ -244,6 +249,8 @@ class Selector:
         w_rel, w_reliability, w_utility = self.weights
         explored = self._explore_turn()
         recency = _recency(candidates)
+        policy = Applicability(query) if self.dynamic_selection and query is not None else None
+        fits: dict[str, Fit] = {}
         for c in candidates:
             if c.source == "match" and c.relevance < self.min_relevance:
                 excluded.append(
@@ -262,6 +269,22 @@ class Selector:
             if isinstance(item, str):
                 excluded.append((c.unit.id, item))
             else:
+                if policy:
+                    fit = policy.assess(c)
+                    if isinstance(fit, str):
+                        excluded.append((c.unit.id, fit))
+                        continue
+                    unknown = sum(
+                        ch.status == "unresolved" and ch.condition.essential
+                        and ch.condition.kind != "task"
+                        for ch in item.checks
+                    )
+                    support = fit.strength - 0.025 * min(unknown, 3) - 0.03 * len(item.unmet)
+                    if support < self.min_support:
+                        excluded.append((c.unit.id, f"insufficient support ({support:.3f})"))
+                        continue
+                    fits[c.unit.id] = Fit(support, fit.anchors, fit.point, fit.source)
+                    item.point = fit.point
                 viable.append(item)
         viable.sort(key=lambda s: (s.score, _day(s.unit)), reverse=True)
 
@@ -272,7 +295,20 @@ class Selector:
         judging = self.judge is not None
         remaining = viable.copy()
         while remaining:
-            if self.complementary and chosen:
+            if policy:
+                previous = [fits[s.unit.id] for s in chosen if s.unit.id in fits]
+                values = {s.unit.id: fits[s.unit.id].marginal(previous) for s in remaining}
+                eligible = [s for s in remaining if values[s.unit.id] >= self.min_support]
+                if not eligible:
+                    taken = {c.unit.id for c in chosen}
+                    excluded.extend(
+                        (s.unit.id, "insufficient additional support")
+                        for s in remaining if s.unit.id not in taken
+                    )
+                    break
+                item = max(eligible, key=lambda s: values[s.unit.id] + 0.20 * s.score)
+                remaining.remove(item)
+            elif self.complementary and chosen:
                 covered = {s.point for s in chosen}
                 sources = {s.unit.source for s in chosen if s.unit.source}
 
@@ -293,7 +329,7 @@ class Selector:
             if repeat:
                 excluded.append((item.unit.id, repeat))
                 continue
-            group, missing = self._with_required(item, by_id, chosen, context, excluded)
+            group, missing = self._with_required(item, by_id, chosen, context, excluded, policy)
             if missing:
                 excluded.append((item.unit.id, missing))
                 continue
@@ -331,7 +367,7 @@ class Selector:
 
         if not chosen:
             return Selection(
-                decision="none" if self.complementary else "renew_search",
+                decision="none" if self.complementary or policy else "renew_search",
                 retrieved=retrieved,
                 excluded=excluded,
                 conflicts=conflicts,
@@ -566,6 +602,7 @@ class Selector:
         chosen: Sequence[Selected],
         context: Context,
         excluded: list[tuple[str, str]],
+        policy: Applicability | None = None,
     ) -> tuple[list[Selected], str | None]:
         """The item followed by everything it requires that is not chosen yet, or why one of
         those cannot be supplied."""
@@ -586,6 +623,8 @@ class Selector:
                     unit = self.store.get_unit(rel.dst)
                     if unit is None or unit.status != "admitted":
                         return [], f"requires {rel.dst}, which is not available"
+                    if policy and (why := explicit_conflict(unit, policy.task)):
+                        return [], f"requires {rel.dst}, which is excluded ({why})"
                     assessed = self._assess(
                         Candidate(
                             unit=unit,

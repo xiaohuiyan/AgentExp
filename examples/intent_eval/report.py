@@ -13,10 +13,11 @@ def read(path):
     return json.loads(path.read_text("utf8"))
 
 
-def interval(rows, arm, base):
+def interval(rows, arm, base, *, tie_empty=False):
     groups = defaultdict(list)
     for r in rows:
-        groups[r["pair"]].append(r[arm]["score"] - r[base]["score"])
+        diff = r[arm]["score"] - r[base]["score"]
+        groups[r["pair"]].append(0.0 if tie_empty and not r[arm]["supplied"] else diff)
     sums = np.array([sum(v) for v in groups.values()])
     sizes = np.array([len(v) for v in groups.values()])
     rng = np.random.default_rng(20261215)
@@ -46,10 +47,32 @@ def stats(rows, arms):
             max_calls=max(c["llm_calls"] for c in costs),
             unmetered=sum(c["unmetered_calls"] for c in costs),
         )
-    for base in ("A", "B"):
-        summary["F-" + base] = interval(rows, "F", base)
+        if arms == "AFG":
+            summary[arm]["sizes"] = dict(Counter(x["supplied"] for x in part))
+            summary[arm]["mean_size"] = sum(x["supplied"] for x in part) / len(part)
+    target, controls = ("G", "AF") if arms == "AFG" else ("F", "AB")
+    for base in controls:
+        delta = interval(rows, target, base)
+        if target == "G":
+            diffs = [r[target]["score"] - r[base]["score"] for r in rows]
+            delta.update(
+                wins=sum(d > 0 for d in diffs),
+                ties=diffs.count(0),
+                losses=sum(d < 0 for d in diffs),
+                gained=sum(
+                    a and not b
+                    for r in rows
+                    for a, b in zip(r[target]["checks"], r[base]["checks"], strict=True)
+                ),
+                lost=sum(
+                    b and not a
+                    for r in rows
+                    for a, b in zip(r[target]["checks"], r[base]["checks"], strict=True)
+                ),
+            )
+        summary[target + "-" + base] = delta
         summary["new_errors_vs_" + base] = [
-            r["id"] for r in rows if r["F"]["serious_error"] and not r[base]["serious_error"]
+            r["id"] for r in rows if r[target]["serious_error"] and not r[base]["serious_error"]
         ]
     return summary
 
@@ -73,6 +96,8 @@ def answers(folder):
             cold=seen[c["library"]] <= 4,
         )
         marks = read(path / "grades.json")
+        shared = read(path / "plan.json") if arms == "AFG" else None
+        pool = None
         for arm in arms:
             data = read(path / (arm + ".json"))
             g = marks[arm]
@@ -81,6 +106,28 @@ def answers(folder):
             ):
                 raise ValueError("invalid grades")
             plan = data["query"].get("plan") or {}
+            if shared and (
+                bool(data["supplied"]) != bool(data["chars"])
+                or (arm == "A" and (data["query"] or data["supplied"] or data["candidates"]))
+            ):
+                raise ValueError("unexpected evidence packet")
+            if shared and arm != "A":
+                if pool is None:
+                    pool = data["candidates"]
+                if (
+                    data["candidates"] != pool
+                    or plan != shared["plan"]
+                    or data["query"]["task"] != c["task"]
+                ):
+                    raise ValueError("unpaired retrieval")
+                for field in (
+                    "input_tokens",
+                    "output_tokens",
+                    "llm_calls",
+                    "seconds",
+                    "unmetered_calls",
+                ):
+                    data["cost"][field] += shared["cost"][field]
             row[arm] = dict(
                 **g,
                 score=sum(g["checks"]) / len(g["checks"]),
@@ -89,7 +136,7 @@ def answers(folder):
                 supplied=len(data["supplied"]),
             )
         rows.append(row)
-    return dict(
+    result = dict(
         overall=stats(rows, arms),
         expected=len(cases),
         arms=arms,
@@ -102,6 +149,37 @@ def answers(folder):
         plans=dict(Counter(r["F"]["plan"] for r in rows)),
         empty_packets={a: sum(r[a]["supplied"] == 0 for r in rows) for a in arms if a != "A"},
     )
+    if arms == "AFG":
+        # Secondary sensitivity analysis only. Two independently sampled answers
+        # to the identical prompt have zero expected difference on abstentions.
+        if rows:
+            result["tie_empty_sensitivity"] = interval(rows, "G", "A", tie_empty=True)
+        result["by_supply"] = {
+            label: stats([r for r in rows if bool(r["G"]["supplied"]) == supplied], arms)
+            for label, supplied in (("empty", False), ("used", True))
+        }
+    return result
+
+
+def dynamic_report(root):
+    folder = root / "dynamic-run"
+    manifest = read(folder / "manifest.json")
+    if manifest["arms"] != "AFG" or len({c["id"] for c in manifest["cases"]}) != 120:
+        raise ValueError("expected 120 independent AFG comparisons")
+    frozen = root / "frozen.json"
+    if not frozen.exists():
+        frozen = Path(__file__).resolve().parents[2] / "testsets/intent_retrieval/frozen.json"
+    if read(frozen) != manifest["cases"]:
+        raise ValueError("changed holdout")
+    summary = answers(folder)
+    result = summary["overall"]
+    summary["complete"] = result["n"] == summary["expected"] == 120 and all(
+        summary["libraries"].get(lib, {}).get("n") == 40
+        for lib in ("acl2025", "acl2026", "emnlp2026")
+    )
+    summary["improved_vs_no_experience"] = summary["complete"] and result["G-A"]["lower"] > 0
+    (root / "dynamic-summary.json").write_text(json.dumps(summary, indent=2), encoding="utf8")
+    return summary
 
 
 def retrieval(root):
@@ -225,4 +303,9 @@ def report(root):
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("root", type=Path)
-    print(json.dumps(report(ap.parse_args().root)["gate"]))
+    ap.add_argument("--dynamic", action="store_true")
+    args = ap.parse_args()
+    if args.dynamic:
+        print(json.dumps(dynamic_report(args.root)["overall"]))
+    else:
+        print(json.dumps(report(args.root)["gate"]))

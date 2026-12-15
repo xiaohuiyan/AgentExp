@@ -33,6 +33,20 @@ python examples/intent_eval/report.py copies
 | D | C 加按任务复杂度触发的需求提取 |
 | E | D 加共享节点辅助与扩展 |
 | F | E 加互补证据选择 |
+| G | F 加适用性检查和动态选择，允许不提供经验 |
+
+### 动态选择的配对实验
+
+```sh
+python examples/intent_eval/answers.py copies settings.yaml --arms AFG
+python examples/intent_eval/report.py copies --dynamic
+```
+
+这一实验使用独立目录 `dynamic-run` 和文件 `dynamic-summary.json`。A、F、G 均重新作答。F 和 G 共享同题同一份需求提取输出，分别执行检索，核对候选 ID 及顺序一致后再盲评。计量时把共享的规划开销分别计入 F、G 的独立使用成本。A 不接收规划或经验。G 返回空包时仍独立作答，按全量样本计分。`by_supply` 把空包与实际提供经验的子集分开，便于检查随机波动。分组是新策略产生的结果，不代表随机分配。
+
+`tie_empty_sensitivity` 是额外的敏感性分析。若 G 和 A 均无经验，两者使用相同提示，将这部分题目的期望差设为零后重新计算全样本差值与区间。保留原始盲评得分作为主结果。
+
+重复同一命令会从已保存的计划、回答、评分继续。策略或模型变化时应使用新的实验目录。模型服务可能产生不同输出，请使用同轮配对结果。只有 120 道题全部评分、每库 40 题且 G 相对 A 的主题聚类配对 95% 区间下界大于零，报告才将 `improved_vs_no_experience` 设为真。
 
 开发集使用 `testsets/nlp_frontier/tasks.json` 中的 60 题、24 道对照题和 32 道字段题。字段题只有一个由焦点构造的粗粒度检查项。开发集输出放在 `dev-full`。可用 `--per-library 4` 小规模试跑。去掉这个参数后，重复同一命令会继续未完成部分。改变配置或实现后请使用独立输出目录。
 

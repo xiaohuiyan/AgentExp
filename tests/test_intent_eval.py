@@ -56,3 +56,43 @@ def test_partial_blind_scores_are_diagnostic_only(tmp_path):
     assert result["holdout-run"]["overall"]["F-B"]["lower"] == 1
     assert not result["gate"]["criteria"]["complete"]
     assert not result["gate"]["passed"]
+
+
+def test_dynamic_report_charges_shared_plan_and_verifies_pairing(tmp_path):
+    report = runpy.run_path(str(SCRIPTS / "report.py"))["dynamic_report"]
+    folder = tmp_path / "dynamic-run"
+    cases = json.loads((SCRIPTS.parents[1] / "testsets/intent_retrieval/frozen.json").read_bytes())
+    case = cases[0]
+    output = folder / case["id"]
+    output.mkdir(parents=True)
+    (folder / "manifest.json").write_text(json.dumps(dict(arms="AFG", cases=cases)))
+    cost = dict(seconds=1, input_tokens=1, output_tokens=1, llm_calls=1, unmetered_calls=0)
+    plan = dict(reason="planned")
+    (output / "plan.json").write_text(json.dumps(dict(plan=plan, cost=cost)))
+    grades = {}
+    for arm in "AFG":
+        data = dict(
+            cost=cost,
+            query=dict(task=case["task"], plan=plan) if arm != "A" else {},
+            supplied=["example"] if arm == "F" else [],
+            chars=10 if arm == "F" else 0,
+            candidates=["example"] if arm != "A" else [],
+        )
+        (output / f"{arm}.json").write_text(json.dumps(data))
+        grades[arm] = dict(
+            checks=[arm == "G"] * len(case["checkpoints"]),
+            violations=[False] * len(case["violations"]),
+            serious_error=False,
+        )
+    (output / "grades.json").write_text(json.dumps(grades))
+    result = report(tmp_path)
+    assert not result["complete"] and not result["improved_vs_no_experience"]
+    assert result["by_supply"]["empty"]["n"] == 1
+    assert result["tie_empty_sensitivity"]["mean"] == 0
+    assert result["overall"]["G-A"]["gained"] == len(case["checkpoints"])
+    assert result["overall"]["G"]["max_calls"] == 2
+    assert result["overall"]["A"]["max_calls"] == 1
+    data["candidates"] = ["different"]
+    (output / "G.json").write_text(json.dumps(data))
+    with pytest.raises(ValueError, match="unpaired retrieval"):
+        report(tmp_path)
