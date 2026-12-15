@@ -518,7 +518,7 @@ class ExperienceUnit(_Record):
     intent: IntentProfile | None = None
     """Independent decision demand. None marks a pending/legacy member."""
     goal: str = ""
-    """Deprecated. Functional objective or decision intent this unit serves, matched to its ``granularity``
+    """Deprecated. Legacy organizational hint matched to the granularity
     (e.g. ``"程序变体差分测试用例生成"`` or ``"修复测试缺失第三方依赖"``), separated from runtime
     applicability constraints in ``conditions``."""
     original_goal: str | None = None

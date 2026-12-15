@@ -3,11 +3,11 @@
 from __future__ import annotations
 
 from agentexp.formation.base import (
-    episode_intent,
     DEFAULT_LANGUAGE,
     FormationContext,
     FormationResult,
     clip,
+    episode_intent,
     fallback_goal,
     normalize_error,
     outcome_types,

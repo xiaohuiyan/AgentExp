@@ -36,7 +36,7 @@ app = typer.Typer(
 
 @app.command("upgrade-intents")
 def upgrade_intents(
-    copy: Path = typer.Argument(..., exists=True, dir_okay=False),
+    copy: Annotated[Path, typer.Argument(exists=True, dir_okay=False)],
     apply: bool = False,
     expected_model: str | None = None,
 ):

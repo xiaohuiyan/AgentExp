@@ -13,10 +13,12 @@ def snapshot(source: Path, dest: Path):
         dest.touch(exist_ok=False)
         with closing(sqlite3.connect(dest)) as dst:
             src.backup(dst, pages=2048)
-            data = dict(dst.execute(
-                "SELECT key,value FROM meta WHERE key IN "
-                "('schema_version','embedder','fts_segmenter')"
-            ))
+            data = dict(
+                dst.execute(
+                    "SELECT key,value FROM meta WHERE key IN "
+                    "('schema_version','embedder','fts_segmenter')"
+                )
+            )
             data["units"] = list(dst.execute("SELECT status,count(*) FROM units GROUP BY status"))
     with dest.open("rb") as stream:
         data["sha256"] = hashlib.file_digest(stream, "sha256").hexdigest()

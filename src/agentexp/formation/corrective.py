@@ -8,7 +8,6 @@ import shlex
 from dataclasses import dataclass
 
 from agentexp.formation.base import (
-    episode_intent,
     CONDITION_KEY_HELP,
     DECISION_GUIDE_HELP,
     DEFAULT_LANGUAGE,
@@ -17,6 +16,7 @@ from agentexp.formation.base import (
     FormationResult,
     ReasonedOut,
     clip,
+    episode_intent,
     existing_help,
     language_help,
     modifies_environment,

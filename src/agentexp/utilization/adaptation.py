@@ -196,8 +196,11 @@ def _item(selected: Selected, points: list[str] | None = None) -> GuidanceItem:
         condensed=selected.condensed,
         origin_title=_document_title(unit),
         domain=unit.domain,
-        goal=unit.goal,
-        basis=evidence_basis(unit),
+        goal=unit.intent.text() if unit.intent else unit.goal,
+        basis="; ".join(filter(None, [
+            evidence_basis(unit),
+            *(c.statement for c in unit.conditions.facets().evidence if unit.intent),
+        ])) or None,
         library_id=selected.library_id,
         library_name=selected.library_name,
         point=point,

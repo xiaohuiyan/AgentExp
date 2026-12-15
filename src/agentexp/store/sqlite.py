@@ -1138,6 +1138,18 @@ class SQLiteGraphStore:
             )
             self._member_cache = None
 
+    def has_pending_intents(self) -> bool:
+        with self._lock:
+            revision = self.revision()
+            if getattr(self, "_coverage_revision", None) != revision:
+                self._sparse = bool(self._conn.execute(
+                    "SELECT 1 FROM units u LEFT JOIN experience_intents i ON u.id=i.unit_id "
+                    "WHERE u.status='admitted' AND (i.unit_id IS NULL OR i.vector IS NULL) "
+                    "LIMIT 1"
+                ).fetchone())
+                self._coverage_revision = revision
+            return self._sparse
+
     def search_independent(
         self,
         text: str,

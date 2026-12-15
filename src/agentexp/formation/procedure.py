@@ -5,7 +5,6 @@ from __future__ import annotations
 from collections.abc import Callable
 
 from agentexp.formation.base import (
-    episode_intent,
     CONDITION_KEY_HELP,
     DECISION_GUIDE_HELP,
     DEFAULT_LANGUAGE,
@@ -14,6 +13,7 @@ from agentexp.formation.base import (
     FormationContext,
     FormationResult,
     ReasonedOut,
+    episode_intent,
     existing_help,
     fallback_goal,
     language_help,

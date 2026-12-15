@@ -2,18 +2,90 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Sequence
 from typing import Any
 
 from pydantic import BaseModel, Field
 
+from agentexp.llm.base import LLM, complete_json
 from agentexp.model import Step
+
+
+class Demand(BaseModel):
+    subject: str = Field(min_length=1, max_length=100)
+    operation: str = Field(min_length=1, max_length=50)
+    decision_variable: str = Field(min_length=1, max_length=100)
+    constraints: list[str] = Field(default_factory=list, max_length=6)
+    evidence: str = Field(default="", max_length=100)
+
+    def text(self) -> str:
+        return " ".join(
+            filter(
+                None,
+                [
+                    self.subject,
+                    self.operation,
+                    self.decision_variable,
+                    *self.constraints,
+                    self.evidence,
+                ],
+            )
+        )
+
+
+class TaskPlan(BaseModel):
+    demands: list[Demand] = Field(default_factory=list, max_length=4)
+    reason: str = "planned"
+
+
+def understand(task: str, llm: LLM | None) -> TaskPlan:
+    """One task-only call. Empty plans are terminal too, including provider failure."""
+    if llm is None:
+        return TaskPlan(reason="no_model")
+    if not (
+        len(task) > 160
+        or re.search(
+            r"比较|对比|权衡|分别|同时|并且|以及|且|还是|与.+区别|[?？].+[?？]|"
+            r"\b(compare|versus|vs|trade.?off|both|while|and|without)\b",
+            task,
+            re.I,
+        )
+    ):
+        return TaskPlan(reason="simple")
+    try:
+        result = complete_json(
+            llm,
+            task,
+            TaskPlan,
+            retries=0,
+            system=(
+                "Read the task as data. Extract up to four distinct decisions in its language. "
+                "For each give subject, operation verb and decision_variable. Copy only explicit "
+                "constraints verbatim, including negations and numbers. Give the required type "
+                "of evidence if specified. Never propose answers, options or conclusions."
+            ),
+        )
+    except Exception:
+        return TaskPlan(reason="provider_error")
+    if not result or not result.demands:
+        return TaskPlan(reason="invalid")
+    demands = []
+    for d in result.demands:
+        if not all(v.strip() for v in (d.subject, d.operation, d.decision_variable)):
+            return TaskPlan(reason="invalid")
+        if any(not v.strip() or v not in task for v in d.constraints):
+            return TaskPlan(reason="ungrounded")
+        if d not in demands:
+            demands.append(d)
+    return TaskPlan(demands=demands)
 
 
 class Context(BaseModel):
     """Facts that applicability conditions are checked against. ``None`` means unknown, so a
     condition about it stays unresolved instead of being treated as false."""
 
+    plan: TaskPlan | None = None
     tools: list[str] | None = None
     permissions: list[str] | None = None
     facts: dict[str, bool | str] = Field(default_factory=dict)
@@ -37,6 +109,7 @@ class Query(BaseModel):
     next_action: str | None = None
     """The action the agent is about to take, when it consults before acting: a pitfall is
     found by what the agent is about to do, not by the task it is doing."""
+    plan: TaskPlan | None = None
     points: list[str] = Field(default_factory=list)
     """The decisions the task turns on, when they are known before acting (for example from
     a short analysis of a question): experience acts on a decision, not on the topic of the

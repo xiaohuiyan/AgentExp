@@ -121,6 +121,7 @@ class Candidate:
     """Source experience library id when consulting across multiple libraries."""
     library_name: str | None = None
     """Display name of the source experience library, if known."""
+    demand: int | None = None
     condition_fit: float = 0.0
     """Direct task-context affinity, separate from the inherited decision point score."""
 
@@ -165,6 +166,7 @@ class Retriever:
         condition_weight: float = 0.35,
         decision_fusion: bool = False,
         independent: bool = False,
+        intent_first: bool = False,
         node_weight: float = 0.0,
         expand_nodes: bool = True,
         intent_lexical: bool = True,
@@ -203,7 +205,10 @@ class Retriever:
             raise ValueError("node_weight must be between zero and one")
         if independent and decision_fusion:
             raise ValueError("choose one member search strategy")
-        self.independent = independent
+        self.intent_first = intent_first
+        if intent_first and (reranker or rewriter or decision_fusion):
+            raise ValueError("intent-first search requires local ranking")
+        self.independent = independent or intent_first
         self.node_weight = node_weight
         self.expand_nodes = expand_nodes
         self.intent_lexical = intent_lexical
@@ -285,7 +290,9 @@ class Retriever:
         )
         fused_conditions: set[str] = set()
         independent_search = getattr(self.store, "search_independent", None)
-        use_intents = self.independent and all(part[2] is TASK_KEY_WEIGHTS for part in parts)
+        use_intents = self.independent and (
+            self.intent_first or all(part[2] is TASK_KEY_WEIGHTS for part in parts)
+        )
         if use_intents and not callable(independent_search):
             raise ValueError("independent intent search is unavailable on this store")
         guided = use_intents and self.guided_recall and self.embedder is not None
@@ -297,9 +304,11 @@ class Retriever:
         )
         if guided:
             limit = max(limit, min(self._guided_limit, budget))
+        best_point: dict[str, tuple[float,int]] = {}
         for (text, weight, kind_weights, take_best), vector in zip(parts, vectors, strict=True):
             similar = []
-            if use_intents:
+            member_route = use_intents and kind_weights is TASK_KEY_WEIGHTS
+            if member_route:
                 independent_hits = independent_search(
                     text, vector, limit=limit, node_weight=self.node_weight,
                     expand_nodes=self.expand_nodes, lexical=self.intent_lexical,
@@ -320,7 +329,7 @@ class Retriever:
             combined = bool(similar)
             if combined:
                 fused_conditions.update(uid for uid, _ in similar)
-            if vector is not None and not combined and not use_intents:
+            if vector is not None and not combined and not member_route:
                 paired = getattr(self.store, "search_vectors_with_raw", None)
                 if kind_weights is not None and callable(paired):
                     raw_hits, weighted_hits = paired(vector, limit=limit, kind_weights=kind_weights)
@@ -344,7 +353,8 @@ class Retriever:
                         similarity[unit_id] = max(similarity.get(unit_id, 0.0), min(1.0, raw_sim))
             this: dict[str, float] = {}
             lexical = []
-            if not use_intents and (not combined or len(similar) < limit):
+            if (not member_route or self.intent_first) and (not combined or len(similar) < limit
+                    or (self.intent_first and self.store.has_pending_intents())):
                 lexical = _search_lexical(self.store, text, limit=limit, kind_weights=kind_weights)
                 if combined:
                     # Sparse stores can contain units without vectors. Backfill those
@@ -360,6 +370,10 @@ class Retriever:
                     this[unit_id] = this.get(unit_id, 0.0) + (
                         weight * modality_weight / (RRF_K + rank + 1)
                     )
+            if self.intent_first and take_best and text in query.points:
+                for uid, value in this.items():
+                    if value > best_point.get(uid, (0,0))[0]:
+                        best_point[uid] = value, query.points.index(text)
             if take_best:
                 # Decision points (or multi-facet step focus): a unit counts by the focus facet
                 # it matches best rather than summing weak touches across facets.
@@ -375,6 +389,10 @@ class Retriever:
         weights = [p[1] for p in parts]
 
         def details(uid: str) -> tuple[float, float]:
+            if self.intent_first and similarity.get(uid,0) > 0:
+                # All three independent fields already entered the vector score.
+                # Avoid decoding unrelated vector blobs for each candidate.
+                return 0.0, similarity[uid]
             keys = self.store.keys(uid)
             fit = 0.0
             if self.condition_weight:
@@ -413,6 +431,8 @@ class Retriever:
             fit, relevance = (0.0, 0.0) if guided else details(unit_id)
             if unit_id not in fused_conditions:
                 score *= 1.0 + self.condition_weight * fit
+            if self.intent_first:
+                score *= 0.6 + 0.4 * relevance
             weighted = score * scope_weight(unit, self.project, self.scope_weights)
             pool.append(
                 Candidate(
@@ -422,6 +442,7 @@ class Retriever:
                     raw_score=score,
                     _retriever_score=weighted,
                     condition_fit=fit,
+                    demand=best_point.get(unit_id,(0,None))[1],
                 )
             )
         pool.sort(key=lambda c: c.score, reverse=True)

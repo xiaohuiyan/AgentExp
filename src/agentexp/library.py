@@ -64,10 +64,10 @@ from agentexp.model import (
     EpisodeEnd,
     Executor,
     ExperienceUnit,
-    IntentProfile,
     Feedback,
     Form,
     HistoryRecord,
+    IntentProfile,
     Lesson,
     Outcome,
     Procedure,
@@ -180,6 +180,7 @@ class ExperienceLibrary:
         adapter: Adapter | None = None,
         policy: MaintenancePolicy | None = None,
         runner: Runner | None = None,
+        intent_first: bool = False,
         retriever_options: dict[str, Any] | None = None,
         selector_options: dict[str, Any] | None = None,
         reindex: bool = False,
@@ -214,6 +215,18 @@ class ExperienceLibrary:
         self.adapter = adapter or DirectUse()
         self.retriever_options = retriever_options or {}
         self.selector_options = selector_options or {}
+        self.intent_first = intent_first
+        if intent_first:
+            self.adapter = DirectUse()
+            self.retriever_options = {
+                **self.retriever_options, "intent_first": True, "independent": True,
+                "pool_size": 60, "search_budget": 60,
+                "node_weight": self.retriever_options.get("node_weight", 0.15),
+            }
+            self.selector_options = {
+                **self.selector_options, "judge": None, "strict_budget": True,
+                "explore_every": 0, "complementary": True,
+            }
         self.sweep_every = max(1, sweep_every)
         self.maintainer = Maintainer(
             store,
@@ -255,7 +268,9 @@ class ExperienceLibrary:
             indexed_points: set[str] = set()
             projections = IntentReport(considered=len(units))
             for unit in units:
-                if not unit.intent and (profile := getattr(self.store, "get_intent", lambda _: None)(unit.id)):
+                if not unit.intent and (
+                    profile := getattr(self.store, "get_intent", lambda _: None)(unit.id)
+                ):
                     projections.profiles[unit.id] = profile
                 point = self.store.decision_point_for(unit.id)
                 if point and point.id in indexed_points:
@@ -315,6 +330,7 @@ class ExperienceLibrary:
             "adapter": self.adapter,
             "policy": self.policy,
             "runner": self.runner,
+            "intent_first": self.intent_first,
             "retriever_options": self.retriever_options,
             "selector_options": self.selector_options,
             "sweep_every": self.sweep_every,
@@ -1585,7 +1601,7 @@ class ExperienceLibrary:
         adapter: Adapter | None = None,
         on_stage: StageHook | None = None,
     ) -> Inspection:
-        active_adapter = adapter or self.adapter
+        active_adapter = self.adapter if self.intent_first else adapter or self.adapter
         note = on_stage or _quiet
         note("query", query)
         with meter() as metered:
@@ -1662,6 +1678,7 @@ class ExperienceLibrary:
         """Retrieve and select. When every candidate of the pool is excluded, search once
         more past it, so that something applicable ranked below can still be found."""
         note = note or _quiet
+        self.plan_query(query, context)
         retriever = self._retriever(context.project)
         note("retrieve", None)
         candidates = retriever.retrieve(query)
@@ -1669,7 +1686,7 @@ class ExperienceLibrary:
         note("select", None)
         selection = Selector(self.store, **options).select(candidates, context, query)
         note("selected", selection)
-        if selection.decision != "renew_search":
+        if self.intent_first or selection.decision != "renew_search":
             return candidates, selection
         retriever = self._retriever(context.project)
         retriever.exclude |= set(selection.retrieved)
@@ -1786,9 +1803,22 @@ class ExperienceLibrary:
             self.store.put_usage(event)
             return event
 
+    def plan_query(self, query: Query, context: Context) -> None:
+        if not self.intent_first:
+            return
+        if query.points:
+            query.points = list(dict.fromkeys(query.points))[:4]
+            return
+        from agentexp.utilization.context import understand
+
+        query.plan = context.plan or understand(query.task, self.llm)
+        query.points = [d.text() for d in query.plan.demands]
+
     def search(self, text: str, *, limit: int = 10) -> list[Candidate]:
         """Raw retrieval for inspection; records no usage."""
-        return self._retriever().retrieve(Query(task=text))[:limit]
+        query = Query(task=text)
+        self.plan_query(query, Context())
+        return self._retriever().retrieve(query)[:limit]
 
     def search_decision_points(
         self, text: str, *, limit: int = 10, members: bool | None = None
