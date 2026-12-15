@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import re
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from typing import Literal
 
@@ -269,15 +270,23 @@ class AnswerAgent:
         return points[:max_points], metered.cost
 
     def answer_checked(
-        self, task: str, guidance: str | None, sources: str | None = None
+        self,
+        task: str,
+        guidance: str | None,
+        sources: str | None = None,
+        *,
+        on_check: Callable[[Answer], None] | None = None,
     ) -> Answer:
         """Answer with the guidance (and web search sources, if given), then check the draft
         against the guidance and revise where the draft misses or contradicts an item that
         holds for the task. Checking a draft against a pitfall is easier than keeping every
-        pitfall in mind while writing it. A failed check keeps the draft."""
+        pitfall in mind while writing it. A failed check keeps the draft. ``on_check`` is
+        given the draft as the check starts (not called when there is no check)."""
         draft = self.answer(task, guidance, sources)
         if not guidance or draft.error or not draft.output.strip():
             return draft
+        if on_check is not None:
+            on_check(draft)
         started = time.perf_counter()
         prompt = CRITIQUE_PROMPT.format(
             task=task,

@@ -669,11 +669,27 @@ async function runCompare() {
   busyHint.textContent = t("compare.running");
   try {
     const library_ids = selectedLibraryIds("compare");
-    turn.data = await api("/api/compare", {
-      task, session_id: state.session.id, project: state.session.project,
-      library_ids,
-      staged: $("#cmp-staged").checked,
-    });
+    const box = $("[data-steps]", turn.el);
+    box.classList.remove("hidden");
+    box.open = true;
+    turn.trace = new SearchSteps($("[data-steps-body]", turn.el), { bare: true, onChange: () => stepsMeta(turn) });
+    let result = null;
+    try {
+      await streamApi("/api/compare/stream", {
+        task, session_id: state.session.id, project: state.session.project,
+        library_ids,
+        staged: $("#cmp-staged").checked,
+      }, (event) => {
+        if (event.type === "result") result = event.data;
+        else if (event.type === "error") throw Object.assign(new Error(event.message), { code: event.code });
+        else turn.trace.add(event);
+      });
+    } finally {
+      turn.trace.stop();
+    }
+    turn.data = result;
+    if (!turn.data) throw new Error(t("retrieval.unfinished"));
+    box.open = false;
     $("[data-learn-family]", turn.el).value = turn.data.suggested_family || "";
     const targetEl = $("[data-learn-target]", turn.el);
     if (targetEl) {
@@ -694,6 +710,12 @@ async function runCompare() {
   }
   renderTurn(turn);
   if ($("#cmp-contrast").checked && canContrast(turn)) runContrast(turn);
+}
+
+function stepsMeta(turn) {
+  const trace = turn.trace;
+  if (!trace) return;
+  $("[data-steps-meta]", turn.el).textContent = t("compare.stepsMeta", { n: trace.n, m: Object.keys(trace.calls).length });
 }
 
 function scrollToTurn(turn) {
@@ -844,7 +866,7 @@ async function openSession(id) {
     const turn = addTurn({
       task: stored.task,
       data: stored.data, judgements: stored.judgements || {}, learned: stored.learned || null,
-      comparison: stored.comparison || null,
+      comparison: stored.comparison || null, steps: stored.steps || null,
     });
     if (turn.data) {
       $("[data-learn-family]", turn.el).value = turn.data.suggested_family || "";
@@ -973,6 +995,11 @@ function renderTurn(turn) {
   $("[data-copy-task]", el).onclick = () => copyText(turn.task);
   $("[data-edit-task]", el).onclick = () => editTurnTask(turn);
   const d = turn.data;
+  if (!turn.trace && turn.steps && turn.steps.length) {
+    $("[data-steps]", el).classList.remove("hidden");
+    turn.trace = SearchSteps.replay($("[data-steps-body]", el), turn.steps, { bare: true });
+    stepsMeta(turn);
+  }
   $("[data-pending]", el).classList.toggle("hidden", Boolean(d || turn.error));
   if (turn.error) {
     $("[data-answers]", el).classList.add("hidden");
@@ -2377,7 +2404,7 @@ function renderDrawer() {
     h("div", { class: "drawer-badges" }, libBadge(libId, libName), tag("state", s.status), tag("form", s.form, "accent"), tag("origin", u.origin, "plain"), badge(`${label("misc", "check")}: ${s.check_level}`, "plain"),
       ...s.flags.map((f) => badge(f, "flag"))),
     h("div", { class: "drawer-actions" }, reviewBtn),
-    h("label", { class: "drawer-project" }, t("project.scope"),
+    h("label", { class: "drawer-project" }, tb("project.scope"),
       (() => {
         const select = h("select", { onchange: (e) => rescopeUnit(u.id, e.currentTarget, libId) },
           h("option", { value: "" }, t("project.general")),
@@ -2386,40 +2413,40 @@ function renderDrawer() {
         return select;
       })()),
     renderReview(s.review),
-    ...(u.goal ? [h("h4", {}, t("drawer.goal")), h("p", { class: "unit-goal" }, u.goal)] : []),
-    h("h4", {}, t("drawer.guidance")), renderText(d.text),
-    h("h4", {}, t("drawer.conditions")),
+    h("h4", {}, tb("drawer.conditions")),
     h("p", {}, u.conditions.when),
-    u.conditions.items.length ? table([t("col.condition"), t("drawer.key"), ""], u.conditions.items.map((c) => h("tr", {},
+    u.conditions.items.length ? table([tb("col.condition"), tb("drawer.key"), ""], u.conditions.items.map((c) => h("tr", {},
       h("td", {}, c.excludes ? `${t("xp.notWhen")} ` : "", c.statement), h("td", { class: "mono" }, c.key || "–"), h("td", {}, c.essential ? badge(t("drawer.essential"), "bad") : "")))) : "",
-    h("h4", {}, t("drawer.usage")),
+    ...(u.goal ? [h("h4", {}, tb("drawer.goal")), h("p", { class: "unit-goal" }, u.goal)] : []),
+    h("h4", {}, tb("drawer.guidance")), renderText(d.text),
+    h("h4", {}, tb("drawer.usage")),
     kv([
-      [t("col.reliability"), fmt(s.reliability)],
-      [t("drawer.utility"), `${fmt(d.utility.mean)} (${d.utility.observations} obs)`],
-      [t("drawer.gain"), d.gain.describe],
-      [t("drawer.usageCounts"),
+      [tb("col.reliability"), fmt(s.reliability)],
+      [tb("drawer.utility"), `${fmt(d.utility.mean)} (${d.utility.observations} obs)`],
+      [tb("drawer.gain"), d.gain.describe],
+      [tb("drawer.usageCounts"),
         `${d.usage.retrieved} / ${d.usage.selected} / ${d.usage.supplied} / ${d.usage.applied}`],
     ]),
-    h("h4", {}, t("drawer.meta")),
+    h("h4", {}, tb("drawer.meta")),
     kv([
-      [t("drawer.id"), u.id], [t("drawer.version"), u.version], [t("drawer.formedBy"), u.formed_by], [t("col.family"), u.task_family],
-      [t("drawer.domain"), u.domain],
-      [t("drawer.source"), u.source], [t("drawer.sourceTime"), u.source_time],
-      [t("drawer.producers"), (u.producers || []).join(", ")], [t("drawer.mechanism"), u.mechanism_id],
-      [t("drawer.lineage"), (u.lineage || []).length ? h("span", {}, u.lineage.map((id) => [unitLink(id), " "])) : ""],
+      [tb("drawer.id"), u.id], [tb("drawer.version"), u.version], [tb("drawer.formedBy"), u.formed_by], [tb("col.family"), u.task_family],
+      [tb("drawer.domain"), u.domain],
+      [tb("drawer.source"), u.source], [tb("drawer.sourceTime"), u.source_time],
+      [tb("drawer.producers"), (u.producers || []).join(", ")], [tb("drawer.mechanism"), u.mechanism_id],
+      [tb("drawer.lineage"), (u.lineage || []).length ? h("span", {}, u.lineage.map((id) => [unitLink(id), " "])) : ""],
     ]),
-    h("h4", {}, t("drawer.evidence")),
+    h("h4", {}, tb("drawer.evidence")),
     h("div", {}, d.evidence.length ? d.evidence.map((e) => renderEvidence(e)) : h("p", { class: "muted" }, t("common.none"))),
-    h("h4", {}, t("drawer.keys")),
+    h("h4", {}, tb("drawer.keys")),
     h("div", {}, d.keys.map((k) => h("div", { class: "item" }, badge(k.kind, "accent"), shortExpandable(k.text, 240)))),
-    h("h4", {}, t("drawer.relations")),
-    d.relations.length ? table([t("drawer.relType"), "", t("col.check")], d.relations.map((r) => {
+    h("h4", {}, tb("drawer.relations")),
+    d.relations.length ? table([tb("drawer.relType"), "", tb("col.check")], d.relations.map((r) => {
       const other = r.src === u.id ? r.dst : r.src;
       return h("tr", {}, h("td", {}, r.src === u.id ? `${r.type} →` : `← ${r.type}`),
         h("td", {}, other.startsWith("exp_") ? unitLink(other) : h("span", { class: "mono" }, other)), h("td", {}, r.check));
     })) : h("p", { class: "muted" }, t("common.none")),
-    h("h4", {}, t("drawer.history")),
-    table(["v", t("col.operation"), t("col.check"), t("col.reason"), t("drawer.mechanism")], d.history.map((x) => h("tr", {},
+    h("h4", {}, tb("drawer.history")),
+    table(["v", tb("col.operation"), tb("col.check"), tb("col.reason"), tb("drawer.mechanism")], d.history.map((x) => h("tr", {},
       h("td", { class: "num" }, x.version), h("td", {}, tag("op", x.operation)), h("td", {}, x.check_level),
       h("td", {}, x.reason), h("td", { class: "mono muted" }, (x.mechanism_id || "").replace("mech_", "").slice(0, 6))))),
   );
@@ -2991,21 +3018,45 @@ async function runSearch() {
 // The retrieval debugger's steps, built as the server reports them: each step shows its
 // elapsed time while it runs, the model calls made in it (prompt, reasoning, output) and,
 // once done, what it found. Elements are updated in place, so an opened fold stays open.
+// The session page shows a turn's steps the same way (``bare``: no card of its own), live
+// while it runs and replayed from the steps stored with the turn.
 class SearchSteps {
-  constructor(box) {
+  constructor(box, { bare = false, onChange = null } = {}) {
     this.list = h("ol", { class: "trace" });
     this.steps = {};
     this.calls = {};
     this.n = 0;
-    box.replaceChildren(h("div", { class: "card" }, h("h3", {}, t("retrieval.steps")), this.list));
+    this.onChange = onChange;
+    box.replaceChildren(bare ? this.list : h("div", { class: "card" }, h("h3", {}, t("retrieval.steps")), this.list));
     this.timer = setInterval(() => this.tick(), 200);
+  }
+
+  static replay(box, events, options) {
+    const trace = new SearchSteps(box, options);
+    for (const e of events) trace.add(e);
+    trace.stop();
+    return trace;
   }
 
   stop() {
     clearInterval(this.timer);
     for (const step of Object.values(this.steps)) {
-      if (step.started && !step.done) step.time.textContent = "";
+      if (step.started && !step.done) {
+        step.time.textContent = "";
+        step.icon.remove();
+        step.sum.textContent = t("retrieval.unfinished");
+      }
     }
+    for (const call of Object.values(this.calls)) {
+      if (!call.done) {
+        call.time.textContent = "";
+        call.output.textContent = t("retrieval.unfinished");
+      }
+    }
+  }
+
+  changed() {
+    if (this.onChange) this.onChange();
   }
 
   tick() {
@@ -3033,6 +3084,7 @@ class SearchSteps {
       body)));
     this.steps[key] = step;
     this.current = step;
+    this.changed();
     return step;
   }
 
@@ -3085,6 +3137,22 @@ class SearchSteps {
     if (e.stage === "adapt") {
       return this.finish(step, e.seconds, t("retrieval.adapter", { a: e.adapter, n: e.items }));
     }
+    if (e.stage === "search") {
+      const results = e.results || [];
+      return this.finish(step, e.seconds, e.error ? `${t("error.generic")}: ${e.error}` : t("retrieval.resultsN", { n: results.length }),
+        e.query ? h("div", { class: "sub muted" }, e.query) : null,
+        results.length ? h("ol", { class: "plain-list" }, results.map((r) => h("li", {},
+          safeUrl(r.url) ? h("a", { href: safeUrl(r.url), target: "_blank", rel: "noopener noreferrer" }, r.title || r.url) : (r.title || r.url)))) : null);
+    }
+    if (e.stage === "left" || e.stage === "right") {
+      const applied = Array.isArray(e.applied) ? t("compare.applied", { n: e.applied.length }) : "";
+      return this.finish(step, e.seconds, e.error ? `${t("error.generic")}: ${e.error}` : applied);
+    }
+    if (e.stage === "check") {
+      return this.finish(step, e.seconds,
+        e.revised === true ? t("retrieval.revised") : e.revised === false ? t("retrieval.unrevised") : "");
+    }
+    this.finish(step, e.seconds, "");
   }
 
   model(e) {
@@ -3095,7 +3163,8 @@ class SearchSteps {
       const reasoningBox = h("div", { class: "hidden" }, h("div", { class: "sub muted" }, t("retrieval.reasoning")), reasoning);
       const call = { reasoning, reasoningBox, output, time, started: performance.now(), done: false };
       this.calls[e.id] = call;
-      const host = (this.current || this.step(e.stage)).body;
+      const host = (this.steps[e.step] || this.steps[e.stage] || this.current || this.step(e.stage)).body;
+      this.changed();
       host.append(h("details", { class: "raw", open: true },
         h("summary", {}, `${t("retrieval.model")} #${e.id} · ${e.model || ""} `, time),
         h("details", { class: "raw" }, h("summary", {}, t("retrieval.prompt")),

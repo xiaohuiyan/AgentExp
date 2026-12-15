@@ -167,6 +167,15 @@ stored in the library, so they survive a reload and can be judged and learned fr
 1. **Compare** (the main page) is a conversation thread with a composer at the bottom.
    - Type a task and press Enter (Shift+Enter for a new line). Example tasks are offered on an
      empty thread.
+   - While a turn runs, a collapsible *Steps* panel shows each step as it happens
+     (`/api/compare/stream`, newline-delimited JSON): the web search and its results, the
+     decision points (staged), the query, retrieval, selection and adaptation, each side's
+     answer, and the check (staged), each with its elapsed time. Every model call is listed
+     under the step that made it, with its prompt, its reasoning when the provider returns it
+     apart from the answer (GLM, DeepSeek and Qwen `reasoning_content`, Claude thinking), and
+     its reply. Reasoning arrives whole as each call ends; calls are not streamed token by
+     token. The steps are kept with the session turn (`steps`), so a reloaded session shows
+     them again, folded.
    - Each turn runs one shared web search (`search` in `/api/compare`), shown in a collapsible
      *Web search* step with the query and numbered reference pages `[1]..[n]`, followed by a
      collapsible *Consulted the library* step with the funnel *retrieved → selected → supplied*
@@ -235,8 +244,10 @@ stored in the library, so they survive a reload and can be judged and learned fr
      can be sorted by it. Library-wide scores, reviewing, and low-quality units are on the **Quality assessment** page.
 3. **All units**: a filterable table of every unit, in any status (deferred, rejected, and
    retired included), for checking what maintenance did.
-   - The detail drawer shows guidance, evidence linked to trajectory steps, version history
-     with the mechanism id, relations, index keys, usage, and gain.
+   - The detail drawer shows applicability conditions first, then the goal and guidance,
+     usage and gain, evidence linked to trajectory steps, index keys, relations, and version
+     history with the mechanism id. In Chinese, each field label carries its English name in
+     parentheses, e.g. 适用条件 (Conditions).
 4. **Quality assessment**: the library's overall quality and its low-quality units, built on
    `ExperienceLibrary.assess` and `evaluation/issues.py`; filterable by project.
    - *Overall quality*: four tiles (the mean review score with review coverage, reviewed units
@@ -388,6 +399,7 @@ The page uses only these JSON endpoints. Interactive docs are at `/api/docs`.
 | GET | `/api/status` | provider, model, embedder, web search, mechanism id, counts, cost, and registered libraries (`library_id`) |
 | POST | `/api/seed` | load the example trajectories and admit what forms |
 | POST | `/api/compare` | run one shared web search and answer a task with web search only (`left`) vs. experience + web search (`right`), as a turn of a session (`session_id`, or a new one in `project`); `staged` searches by decision points and checks the right-hand answer |
+| POST | `/api/compare/stream` | `/api/compare` step by step as newline-delimited JSON: `stage` events (`search`, `plan`, `query`, `retrieve`, `select`, `adapt`, `left`, `right`, `check`) and `model` events under the step that made them, then `result` or `error` (with `status`); refusals come before streaming, as HTTP errors |
 | POST | `/api/judge` | record a manual or model verdict for `left` or `right` |
 | POST | `/api/contrast` | the model compares both answers blind and names the better one; fills unjudged verdicts |
 | POST | `/api/learn` | form (and optionally admit) candidates from a judged comparison |
@@ -414,6 +426,7 @@ The page uses only these JSON endpoints. Interactive docs are at `/api/docs`.
 | GET | `/api/assess/{job}` | progress (`stage`, `done` / `total`) and, when finished or cancelled, the review counts, the audit with rates and the units it names, and the findings |
 | POST | `/api/assess/{job}/cancel` | stop a running assessment; reviews already stored are kept |
 | POST | `/api/search` | retrieval and selection trace without recording usage |
+| POST | `/api/search/stream` | `/api/search` step by step as newline-delimited JSON: `stage` and `model` events (prompt, reasoning, reply), then `result` or `error` |
 | POST | `/api/eval` | start a batch with/without comparison on a fork; returns a job |
 | GET | `/api/eval/{job}` | progress (`done` / `total`) and, when finished, the report |
 | GET | `/api/settings` | current settings, whether each key variable is set, providers |

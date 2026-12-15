@@ -1537,16 +1537,22 @@ class ExperienceLibrary:
         ).guidance
 
     def consult_inspected(
-        self, task: str, context: Context | None = None, *, points: Sequence[str] = ()
+        self,
+        task: str,
+        context: Context | None = None,
+        *,
+        points: Sequence[str] = (),
+        on_stage: StageHook | None = None,
     ) -> Inspection:
         """``utilize`` at the start of a task, returning also what was retrieved and excluded.
         Unlike ``inspect`` followed by ``utilize``, it selects once, so what it reports is
         what was supplied, and a judge is asked once. ``points`` are the decisions the task
         turns on (``Query.points``), each searched as a focus of its own; they share one
-        selection, one delivery budget, and one usage event."""
+        selection, one delivery budget, and one usage event. ``on_stage(stage, data)`` is
+        told each step as it starts and ends, as in ``inspect``."""
         context = context or Context()
         query = Query(task=task, points=[p.strip() for p in points if p.strip()])
-        return self._consult(query, context, "manual", 0, None, None)
+        return self._consult(query, context, "manual", 0, None, None, on_stage=on_stage)
 
     def _consult(
         self,
@@ -1558,11 +1564,16 @@ class ExperienceLibrary:
         task_family: str | None,
         *,
         adapter: Adapter | None = None,
+        on_stage: StageHook | None = None,
     ) -> Inspection:
         active_adapter = adapter or self.adapter
+        note = on_stage or _quiet
+        note("query", query)
         with meter() as metered:
-            candidates, selection = self._select(query, context, self.selector_options)
+            candidates, selection = self._select(query, context, self.selector_options, note)
+            note("adapt", None)
             guidance = active_adapter.adapt(selection, query, context)
+            note("adapted", guidance)
         if episode_id is not None:
             guidance = self._mark_repeated(guidance, episode_id)
         # A revised unit keeps its id and an adapted one reads differently in every task, so

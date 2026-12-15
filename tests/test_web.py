@@ -13,7 +13,7 @@ pytest.importorskip("fastapi")
 from fastapi.testclient import TestClient  # noqa: E402
 
 from agentexp import ExperienceLibrary  # noqa: E402
-from agentexp.llm.base import ScriptedLLM  # noqa: E402
+from agentexp.llm.base import PerThreadUsage, ScriptedLLM  # noqa: E402
 from agentexp.model import Trajectory  # noqa: E402
 from agentexp.web import create_app  # noqa: E402
 from agentexp.web.agent import AnswerAgent, split_applied  # noqa: E402
@@ -146,6 +146,96 @@ def test_compare_traces_each_step_of_the_consultation(seeded, lib):
     # The trace is kept with the session turn, so a reload shows it again.
     turn = seeded.get(f"/api/sessions/{data['session_id']}").json()["turns"][-1]
     assert turn["data"]["right"]["trace"]["query"]["task"] == TASK
+
+
+class ThinkingModel(Model):
+    """Returns its reasoning apart from the answer, as GLM / DeepSeek / Claude do."""
+
+    last_reasoning = PerThreadUsage()
+
+    def complete(self, prompt, *, system=None, max_tokens=None):
+        out = super().complete(prompt, system=system, max_tokens=max_tokens)
+        self.last_reasoning = f"thinking about: {prompt[:20]}"
+        return out
+
+
+def stream_events(response):
+    assert response.status_code == 200
+    assert response.headers["content-type"].startswith("application/x-ndjson")
+    return [json.loads(line) for line in response.text.splitlines() if line.strip()]
+
+
+def test_model_event_ids_stay_unique_when_call_identity_is_reused():
+    from agentexp.llm.base import ModelCall
+    from agentexp.web.app import _Steps
+
+    steps = _Steps(stream=False)
+    call = ModelCall("task", None, "test")
+    for _ in range(3):
+        call.done = False
+        steps.watcher(call)
+        call.done = True
+        steps.watcher(call)
+    assert [event["id"] for event in steps.log] == [1, 1, 2, 2, 3, 3]
+
+
+def test_compare_streams_each_step_and_reasoning_then_the_result(lib, search):
+    client = TestClient(create_app(lib, ThinkingModel(model), provider="scripted", search=search))
+    assert client.post("/api/seed").json()["formed"] > 0
+    before = len(lib.store.list_usage())
+    response = client.post("/api/compare/stream", json={"task": TASK, "staged": True})
+    events = stream_events(response)
+    stages = [e for e in events if e["type"] == "stage"]
+    done = {e["step"] for e in stages if e["status"] == "done"}
+    assert {"search", "plan", "query", "retrieve", "select", "adapt", "left", "right",
+            "check"} <= done
+    # Every step that starts ends, after it starts.
+    for e in stages:
+        if e["status"] == "start":
+            assert any(d["step"] == e["step"] and d["status"] == "done" for d in stages)
+    search_done = next(e for e in stages if e["step"] == "search" and e["status"] == "done")
+    assert search_done["results"][0]["title"] == "PyYAML" and search_done["error"] is None
+    # Steps run side by side, yet each model call is told under the step that made it.
+    calls = [e for e in events if e["type"] == "model"]
+    starts = {e["id"]: e for e in calls if e["phase"] == "start"}
+    ends = {e["id"]: e for e in calls if e["phase"] == "end"}
+    assert starts and starts.keys() == ends.keys()
+    assert all(ends[i]["step"] == starts[i]["step"] for i in starts)
+    by_step = {e["step"]: e for e in starts.values()}
+    assert "Experience from earlier tasks" not in by_step["left"]["system"]
+    assert "Experience from earlier tasks" in by_step["right"]["system"]
+    assert "decisions" in by_step["plan"]["prompt"] and "check" in by_step
+    assert all(e["reasoning"].startswith("thinking about:") for e in ends.values())
+    result = events[-1]
+    assert result["type"] == "result"
+    data = result["data"]
+    assert data["left"]["output"] == BAD_WEB and data["right"]["staged"] is True
+    assert len(lib.store.list_usage()) == before + 1
+    # The steps are kept with the turn, so a reloaded session shows them again.
+    turn = client.get(f"/api/sessions/{data['session_id']}").json()["turns"][-1]
+    assert turn["steps"] == [e for e in events if e["type"] in ("stage", "model")]
+
+
+def test_compare_without_stream_keeps_the_steps_too(seeded):
+    data = seeded.post("/api/compare", json={"task": TASK}).json()
+    turn = seeded.get(f"/api/sessions/{data['session_id']}").json()["turns"][-1]
+    done = {e["step"] for e in turn["steps"] if e.get("status") == "done"}
+    assert {"search", "retrieve", "select", "adapt", "left", "right"} <= done
+
+
+def test_compare_stream_refuses_a_bad_request_before_streaming(seeded):
+    response = seeded.post("/api/compare/stream", json={"task": TASK, "library_ids": []})
+    assert response.status_code == 422
+
+
+def test_compare_stream_reports_a_failed_search_and_stores_nothing(lib):
+    client = TestClient(
+        create_app(lib, Model(model), provider="scripted", search=FakeSearch(error="down"))
+    )
+    events = stream_events(client.post("/api/compare/stream", json={"task": TASK}))
+    assert events[-1]["type"] == "error" and "down" in events[-1]["message"]
+    assert events[-1]["status"] == 502
+    assert client.get("/api/sessions").json() == []
 
 
 def test_disagreeing_verdicts_are_flagged_and_learning_can_skip_admission(seeded, lib):

@@ -535,6 +535,16 @@ const MESSAGES = {
     "retrieval.step.select": "选择",
     "retrieval.step.selectAgain": "再次选择",
     "retrieval.step.adapt": "生成最终提示",
+    "retrieval.step.search": "联网搜索",
+    "retrieval.step.left": "作答：仅联网搜索",
+    "retrieval.step.right": "作答：经验 + 联网搜索",
+    "retrieval.step.check": "对照经验自检并修订",
+    "retrieval.resultsN": "{n} 条结果",
+    "retrieval.revised": "已修订",
+    "retrieval.unrevised": "无需修订",
+    "retrieval.unfinished": "未完成",
+    "compare.steps": "处理过程",
+    "compare.stepsMeta": "{n} 步 · {m} 次模型调用",
     "retrieval.pointsN": "{n} 个要点",
     "retrieval.pointsNone": "没有得到要点，按整个查询检索",
     "retrieval.retrievedN": "{n} 条候选",
@@ -1317,6 +1327,16 @@ const MESSAGES = {
     "retrieval.step.select": "Select",
     "retrieval.step.selectAgain": "Select again",
     "retrieval.step.adapt": "Build the prompt",
+    "retrieval.step.search": "Web search",
+    "retrieval.step.left": "Answer: web search only",
+    "retrieval.step.right": "Answer: experience + web search",
+    "retrieval.step.check": "Check against experience and revise",
+    "retrieval.resultsN": "{n} results",
+    "retrieval.revised": "revised",
+    "retrieval.unrevised": "no revision needed",
+    "retrieval.unfinished": "unfinished",
+    "compare.steps": "Steps",
+    "compare.stepsMeta": "{n} steps · {m} model calls",
     "retrieval.pointsN": "{n} points",
     "retrieval.pointsNone": "No points; the whole query is searched",
     "retrieval.retrievedN": "{n} candidates",
@@ -1573,6 +1593,14 @@ function t(key, vars) {
   let text = (MESSAGES[LANG] && MESSAGES[LANG][key]) || MESSAGES.en[key] || key;
   for (const [k, v] of Object.entries(vars || {})) text = text.replaceAll(`{${k}}`, v);
   return text;
+}
+
+// A field label with its English name in parentheses: "适用条件 (Conditions)". In English, or
+// when both read the same, the plain label. A trailing parenthetical in the English is dropped.
+function tb(key) {
+  const label = t(key);
+  const en = (MESSAGES.en[key] || key).replace(/\s*\(.*\)$/, "");
+  return LANG === "en" || label === en ? label : `${label} (${en})`;
 }
 
 function applyI18n(root = document) {
