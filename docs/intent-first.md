@@ -75,4 +75,4 @@ agentexp upgrade-intents copies/acl2026.db --apply --expected-model aliyun:qwen3
 
 ## 评测
 
-[评测报告](intent-first-evaluation.md)记录本次结果。[复现步骤](../examples/intent_eval/README.md)列出了数据、消融组和验收规则。
+[首次评测](intent-first-evaluation.md)记录静态互补选择的结果。[动态选择对照](dynamic-selection-evaluation.md)比较无经验、原互补选择与动态选择。[复现步骤](../examples/intent_eval/README.md)列出了数据、消融组和验收规则。
