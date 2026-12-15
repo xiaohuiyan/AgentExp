@@ -6,10 +6,10 @@ import os
 import pytest
 import yaml
 
-from agentexp.web import settings as settings_module
-from agentexp.web.settings import (
+from agentexp import settings as settings_module
+from agentexp.settings import (
+    Settings,
     SettingsError,
-    UISettings,
     load_keys,
     load_settings,
     save_keys,
@@ -22,12 +22,12 @@ def test_only_persisted_settings_migrate_the_retired_adapter(tmp_path):
     path.write_text("adapter: ' Strategy_Synthesis '", encoding="utf-8")
     assert load_settings(path).adapter == "direct"
     with pytest.raises(ValueError, match="unknown adapter"):
-        UISettings(adapter="strategy_synthesis")
+        Settings(adapter="strategy_synthesis")
 
 
 def test_settings_round_trip_through_yaml_without_secrets(tmp_path):
     file = tmp_path / "settings.yaml"
-    saved = UISettings(
+    saved = Settings(
         db=str(tmp_path / "lib.db"),
         llm_provider="anthropic",
         llm_model="claude-x",
@@ -89,7 +89,7 @@ def test_selection_limits_reach_the_web_library(judge):
     from agentexp.llm.base import ScriptedLLM
     from agentexp.utilization import Selector
 
-    settings = UISettings(
+    settings = Settings(
         embedder_provider="bm25",
         judge_selection=judge,
         selection_max_candidates=45,
@@ -110,22 +110,22 @@ def test_selection_limits_reach_the_web_library(judge):
 def test_llm_max_concurrency_is_bounded():
     from pydantic import ValidationError
 
-    assert UISettings().llm_max_concurrency == 4
-    assert UISettings(llm_max_concurrency=1).llm_max_concurrency == 1
-    assert UISettings(llm_max_concurrency=32).llm_max_concurrency == 32
+    assert Settings().llm_max_concurrency == 4
+    assert Settings(llm_max_concurrency=1).llm_max_concurrency == 1
+    assert Settings(llm_max_concurrency=32).llm_max_concurrency == 32
     with pytest.raises(ValidationError):
-        UISettings(llm_max_concurrency=0)
+        Settings(llm_max_concurrency=0)
     with pytest.raises(ValidationError):
-        UISettings(llm_max_concurrency=33)
+        Settings(llm_max_concurrency=33)
 
 
 def test_model_and_base_url_default_per_provider():
-    assert UISettings().llm_model == "GLM-5.4"
-    assert UISettings().llm_base_url == "https://open.bigmodel.cn/api/coding/paas/v4"
-    deepseek = UISettings(llm_provider="deepseek", llm_model="m1")
+    assert Settings().llm_model == "GLM-5.4"
+    assert Settings().llm_base_url == "https://open.bigmodel.cn/api/coding/paas/v4"
+    deepseek = Settings(llm_provider="deepseek", llm_model="m1")
     assert deepseek.llm_base_url == "https://api.deepseek.com"
-    assert UISettings(llm_provider="openai").llm_spec == "openai"
-    assert UISettings(llm_model="", llm_base_url="").llm_spec == "glm"  # explicit empty kept
+    assert Settings(llm_provider="openai").llm_spec == "openai"
+    assert Settings(llm_model="", llm_base_url="").llm_spec == "glm"  # explicit empty kept
 
 
 def test_a_broken_settings_file_is_ignored(tmp_path):
@@ -142,7 +142,7 @@ def test_default_location_is_settings_yaml_in_the_working_directory(tmp_path, mo
     monkeypatch.delenv("AGENTEXP_SETTINGS", raising=False)
     monkeypatch.delenv("AGENTEXP_UI_CONFIG", raising=False)
     monkeypatch.setattr(settings_module, "LEGACY_CONFIG", tmp_path / "none" / "ui.json")
-    written = save_settings(UISettings(db="x.db"))
+    written = save_settings(Settings(db="x.db"))
     assert written == tmp_path / "settings.yaml"
     assert load_settings().db == "x.db"
 
@@ -150,7 +150,7 @@ def test_default_location_is_settings_yaml_in_the_working_directory(tmp_path, mo
 def test_environment_variable_picks_the_file(tmp_path, monkeypatch):
     file = tmp_path / "elsewhere.yaml"
     monkeypatch.setenv("AGENTEXP_SETTINGS", str(file))
-    save_settings(UISettings(db="y.db"))
+    save_settings(Settings(db="y.db"))
     assert file.exists() and load_settings().db == "y.db"
 
 
@@ -208,20 +208,20 @@ def test_loading_keys_reads_only_keys_and_the_environment_wins(tmp_path, monkeyp
 def test_the_ui_defaults_to_auto_and_follows_the_library(tmp_path, monkeypatch):
     from agentexp import ExperienceLibrary
     from agentexp.llm.base import embedder_name
-    from agentexp.web.settings import default_factory
+    from agentexp.settings import default_factory
 
     monkeypatch.setenv("ZHIPUAI_API_KEY", "k")  # the default model's key
     monkeypatch.setenv("DASHSCOPE_API_KEY", "k")
     lexical = str(tmp_path / "lexical.db")
     ExperienceLibrary.open(lexical).close()
-    assert UISettings().embedder_spec == "auto"
-    lib, _ = default_factory(UISettings(db=lexical))
+    assert Settings().embedder_spec == "auto"
+    lib, _ = default_factory(Settings(db=lexical))
     assert embedder_name(lib.embedder) == "bm25"
     lib.close()
-    lib, _ = default_factory(UISettings(db=str(tmp_path / "new.db")))
+    lib, _ = default_factory(Settings(db=str(tmp_path / "new.db")))
     assert embedder_name(lib.embedder).startswith("aliyun:")
     lib.close()
     monkeypatch.delenv("DASHSCOPE_API_KEY")  # the model's GLM key alone picks no embedder
-    lib, _ = default_factory(UISettings(db=str(tmp_path / "other.db")))
+    lib, _ = default_factory(Settings(db=str(tmp_path / "other.db")))
     assert embedder_name(lib.embedder) == "bm25"
     lib.close()

@@ -23,8 +23,8 @@ from agentexp.model import (  # noqa: E402
     Trajectory,
 )
 from agentexp.multi import LibraryConfig, LibraryManager  # noqa: E402
+from agentexp.settings import Settings, from_document, to_document  # noqa: E402
 from agentexp.web import create_app  # noqa: E402
-from agentexp.web.settings import UISettings, from_document, to_document  # noqa: E402
 
 
 class _FakeSearch:
@@ -65,7 +65,7 @@ def test_settings_yaml_multi_library_roundtrip_and_compat():
     # Multi-library document roundtrips cleanly.
     cfg_a = LibraryConfig(id="acl", name="ACL 2025", path="acl2025.db")
     cfg_b = LibraryConfig(id="emnlp", name="EMNLP 2026", path="emnlp2026.db")
-    settings = UISettings(db="acl2025.db", libraries=[cfg_a, cfg_b], default_library="acl")
+    settings = Settings(db="acl2025.db", libraries=[cfg_a, cfg_b], default_library="acl")
     doc = to_document(settings)
     restored = from_document(doc)
     assert [c.id for c in restored.libraries] == ["acl", "emnlp"]
@@ -347,7 +347,7 @@ def test_web_api_multi_library_compare_acquire_and_maintain(tmp_path: Path):
 
 def test_library_dir_default_autodiscovery_and_web_config(tmp_path: Path, monkeypatch):
     # Default library_dir is "library" and default db lives under it.
-    defaults = UISettings()
+    defaults = Settings()
     assert defaults.library_dir == "library"
     assert defaults.db == "library/agentexp.db"
 
@@ -364,9 +364,9 @@ def test_library_dir_default_autodiscovery_and_web_config(tmp_path: Path, monkey
     llm = ScriptedLLM(lambda _: "ok")
     lib_primary = ExperienceLibrary.open(db_one)
     cfg_file = tmp_path / "settings.yaml"
-    settings = UISettings(db=str(db_one), library_dir=str(lib_dir))
+    settings = Settings(db=str(db_one), library_dir=str(lib_dir))
 
-    def fake_factory(new_settings: UISettings, reindex: bool = False):
+    def fake_factory(new_settings: Settings, reindex: bool = False):
         return ExperienceLibrary.open(new_settings.db), llm
 
     monkeypatch.setenv("TAVILY_API_KEY", "test-key")

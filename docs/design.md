@@ -942,6 +942,13 @@ Committed regions retire originals with `consolidated_into:<id>`, link `speciali
   (`agentexp.integrations.claude_hooks`) bridge `UserPromptSubmit`, `PreToolUse`, `PostToolUse`,
   `PostToolUseFailure`, and `Stop` across short-lived subprocesses, auto-matching `cwd` to
   `Project.path` and spawning detached learning on session stop.
+- **Web UI** — `agentexp ui` (`agentexp.web`, extra `agentexp[ui]`) is a leaf layer over the
+  library: nothing outside `agentexp.web` imports it except the `ui` command, which does so
+  lazily, so the library and every other command work without FastAPI or uvicorn installed
+  (`tests/test_ui_boundary.py`). What the CLI and the UI share lives in the library:
+  `agentexp.settings` (`settings.yaml`, `.env` keys, building the model, search, and library a
+  setup names) and `agentexp.agent` (`AnswerAgent`, the single-turn answer agent and judges).
+  `agentexp.web` keeps only the app, its routes, the serving `Runtime`, and the static page.
 - **Out of scope** — parameter-level experience internalization (survey section 5.5).
 - **Planned (v0.2)** — OpenAI Agents SDK, LangGraph, and exporting procedures as Agent Skills.
 

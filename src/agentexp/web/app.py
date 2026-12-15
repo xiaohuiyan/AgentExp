@@ -30,6 +30,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field, ValidationError
 
+from agentexp.agent import Answer, AnswerAgent, Contrast, Lookup
 from agentexp.cost import meter
 from agentexp.evaluation.diagnostics import Finding, diagnose
 from agentexp.evaluation.downstream import EvalTask, compare_access
@@ -85,15 +86,7 @@ from agentexp.model import (
 )
 from agentexp.multi import FederatedInspection, LibraryConfig, LibraryManager, ScopedView
 from agentexp.search import SearchResult, WebSearch, render_sources
-from agentexp.store import UnitFacets
-from agentexp.utilization import ADAPTER_NAMES, Context, SituatedGuidance
-from agentexp.utilization.context import understand
-from agentexp.utilization.retrieval import scope_of
-from agentexp.utilization.selection import Selector
-from agentexp.web import seed
-from agentexp.web.agent import Answer, AnswerAgent, Contrast, Lookup
-from agentexp.web.maintenance import in_project, register_maintenance_routes
-from agentexp.web.settings import (
+from agentexp.settings import (
     EMBEDDER_KEYS,
     LLM_DEFAULTS,
     LLM_KEYS,
@@ -102,9 +95,8 @@ from agentexp.web.settings import (
     MAX_READ_UNITS,
     SEARCH_KEYS,
     Factory,
-    Runtime,
+    Settings,
     SettingsError,
-    UISettings,
     apply_keys,
     build_llm,
     build_search,
@@ -116,6 +108,14 @@ from agentexp.web.settings import (
     save_settings,
     temporary_keys,
 )
+from agentexp.store import UnitFacets
+from agentexp.utilization import ADAPTER_NAMES, Context, SituatedGuidance
+from agentexp.utilization.context import understand
+from agentexp.utilization.retrieval import scope_of
+from agentexp.utilization.selection import Selector
+from agentexp.web import seed
+from agentexp.web.maintenance import in_project, register_maintenance_routes
+from agentexp.web.runtime import Runtime
 
 STATIC = Path(__file__).parent / "static"
 # The page has no build step and no hashed file names: the browser revalidates every load.
@@ -382,7 +382,7 @@ class ReadingLimitsIn(BaseModel):
 
 
 class SettingsIn(BaseModel):
-    settings: UISettings
+    settings: Settings
     api_keys: dict[str, str] = Field(default_factory=dict)
     """Entered on the page; set in this process and saved to the ``.env`` file next to the
     settings (never to the settings file), and never returned."""
@@ -587,7 +587,7 @@ def create_app(
     llm: LLM,
     *,
     provider: str | None = None,
-    settings: UISettings | None = None,
+    settings: Settings | None = None,
     factory: Factory | None = None,
     config_file: Path | None = None,
     search: WebSearch | None = None,
@@ -610,7 +610,7 @@ def create_app(
         # Embedded / test mode: open an independent library with the same configuration.
         return ExperienceLibrary.open(db_path, **rt.library._settings())
 
-    initial_settings = settings or UISettings.describe(library, llm, provider).model_copy(
+    initial_settings = settings or Settings.describe(library, llm, provider).model_copy(
         update={"search_provider": search.name if search else "tavily"}
     )
     rt = Runtime(

@@ -252,7 +252,7 @@ def read(
 ) -> None:
     """Learn candidate experience by reading an article, paper, or directory of documents."""
     from agentexp.io.documents import DocumentError, fetch_url, read_file
-    from agentexp.web.settings import DEFAULT_LLM_CONCURRENCY, load_settings
+    from agentexp.settings import DEFAULT_LLM_CONCURRENCY, load_settings
 
     if not llm:
         raise typer.BadParameter("reading a document needs a model; pass --llm", param_hint="--llm")
@@ -403,7 +403,7 @@ def assess(
     from pydantic import ValidationError
 
     from agentexp.evaluation import COMPONENTS, QualityReference
-    from agentexp.web.settings import DEFAULT_LLM_CONCURRENCY, load_settings
+    from agentexp.settings import DEFAULT_LLM_CONCURRENCY, load_settings
 
     if (review != "none" or judge) and not llm:
         raise typer.BadParameter(
@@ -593,8 +593,8 @@ def search(
         guided_recall=guided_recall, cross_recall=cross_recall,
     )
     if rerank_weight:
+        from agentexp.settings import load_settings
         from agentexp.utilization.reranking import DecisionReranker
-        from agentexp.web.settings import load_settings
 
         if not independent:
             raise typer.BadParameter("--rerank-weight requires --independent")
@@ -828,7 +828,7 @@ def structure_conditions(
     apply: Annotated[bool, typer.Option("--apply/--dry-run")] = False,
 ) -> None:
     """Refresh applicability keys. By default no LLM is needed."""
-    from agentexp.web.settings import DEFAULT_LLM_CONCURRENCY, load_settings
+    from agentexp.settings import DEFAULT_LLM_CONCURRENCY, load_settings
 
     saved = load_settings()
     spec = llm or (saved.llm_spec if saved else None)
@@ -862,7 +862,7 @@ def prepare_intents(
     apply: Annotated[bool, typer.Option("--apply/--dry-run")] = False,
 ) -> None:
     """Extract member-level decision intents from titles and positive applicability."""
-    from agentexp.web.settings import load_settings
+    from agentexp.settings import load_settings
 
     saved = load_settings()
     spec = llm or (saved.llm_spec if saved else None)
@@ -907,7 +907,7 @@ def normalize_goals(
     ] = False,
 ) -> None:
     """Group goals into decision point nodes. Preview and apply both use the model."""
-    from agentexp.web.settings import DEFAULT_LLM_CONCURRENCY, load_settings
+    from agentexp.settings import DEFAULT_LLM_CONCURRENCY, load_settings
 
     saved = load_settings()
     spec = llm or (saved.llm_spec if saved else None)
@@ -957,7 +957,7 @@ def backfill_goal(
     ] = False,
 ) -> None:
     """Synthesize target goals for units stored before the goal dimension existed."""
-    from agentexp.web.settings import DEFAULT_LLM_CONCURRENCY, load_settings
+    from agentexp.settings import DEFAULT_LLM_CONCURRENCY, load_settings
 
     saved = load_settings()
     resolved_llm = llm or (saved.llm_spec if saved else None)
@@ -1227,30 +1227,31 @@ def ui(
     """Serve the web UI: compare answers with web search alone vs. experience + web search,
     and inspect formation, the library, quality, and retrieval. Options given here override
     the settings saved from the UI's settings page."""
-    try:
+    from agentexp.settings import (
+        Settings,
+        SettingsError,
+        build_search,
+        default_factory,
+        env_path,
+        load_keys,
+        load_settings,
+        save_settings,
+    )
+
+    try:  # the only import of agentexp.web outside it: the library never needs the UI
         import uvicorn
 
         from agentexp.web import create_app
-        from agentexp.web.settings import (
-            SettingsError,
-            UISettings,
-            build_search,
-            default_factory,
-            env_path,
-            load_keys,
-            load_settings,
-            save_settings,
-        )
     except ImportError as exc:
         raise typer.BadParameter('the web UI needs: pip install "agentexp[ui]"') from exc
     from agentexp.multi import _display_path, discover_library_files
 
     load_keys(env_path(config))  # keys saved from the settings page, or written by hand
     saved = load_settings(config)
-    base = saved or UISettings()  # default model: GLM-5.4 on the Zhipu Coding Plan
+    base = saved or Settings()  # default model: GLM-5.4 on the Zhipu Coding Plan
     if adapter is not None:
         try:
-            adapter = UISettings.validate_adapter(adapter)
+            adapter = Settings.validate_adapter(adapter)
         except ValueError as exc:
             raise typer.BadParameter(str(exc), param_hint="--adapter") from exc
     initial_db = db or base.db
@@ -1258,7 +1259,7 @@ def ui(
         discovered = discover_library_files(base.library_dir)
         if discovered and not Path(base.db).expanduser().exists():
             initial_db = _display_path(discovered[0])
-    settings = UISettings.from_specs(
+    settings = Settings.from_specs(
         initial_db,
         llm or base.llm_spec,
         embedder or base.embedder_spec,

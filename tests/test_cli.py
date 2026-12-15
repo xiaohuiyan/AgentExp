@@ -146,12 +146,12 @@ def test_ui_starts_from_saved_settings_and_options_override_them(tmp_path, monke
     import uvicorn
 
     from agentexp.llm.base import ScriptedLLM
-    from agentexp.web.settings import UISettings, load_settings, save_settings
+    from agentexp.settings import Settings, load_settings, save_settings
 
     config = tmp_path / "settings.yaml"
     saved_db = str(tmp_path / "saved.db")
     save_settings(
-        UISettings(
+        Settings(
             db=saved_db, llm_provider="deepseek", llm_model="m1", llm_base_url="",
             llm_max_concurrency=1, selection_max_candidates=25, selection_max_units=8,
             selection_max_chars=9800,
@@ -160,7 +160,7 @@ def test_ui_starts_from_saved_settings_and_options_override_them(tmp_path, monke
     served = []
     monkeypatch.setattr(uvicorn, "run", lambda app, **kw: served.append(app))
     monkeypatch.setattr(
-        "agentexp.web.settings.build_llm", lambda s: served.append(s) or ScriptedLLM(lambda p: "")
+        "agentexp.settings.build_llm", lambda s: served.append(s) or ScriptedLLM(lambda p: "")
     )
     result = runner.invoke(app, ["ui", "--config", str(config)])
     assert result.exit_code == 0, result.output
