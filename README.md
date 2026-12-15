@@ -143,8 +143,11 @@ or `st:<sentence-transformers model>`. Experience is written in Chinese by defau
 
 ## What an experience unit is
 
-Each unit is `E = <guidance, conditions, evidence, reliability>`:
+The v11 model represents a unit as `E = <intent, guidance, conditions, evidence, reliability>`.
 
+- **Intent** describes the subject, operation and decision variable. It can be pending
+  on legacy units. The shared decision point keeps its own label (`goal`).
+  [Intent-first search and upgrading a copy](docs/intent-first.md) are opt-in.
 - **Guidance**: what to do, avoid, or check. It takes the form of a *lesson*, a *procedure*
   (steps or code), or a *precedent* (a trajectory segment to consult).
 - **Conditions**: when it applies. They are checked against the request before the unit is
