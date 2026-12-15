@@ -17,6 +17,7 @@ from agentexp.llm.base import complete_json
 from agentexp.llm.specs import embedder_from_spec, llm_from_spec
 from agentexp.store.sqlite import SQLiteGraphStore
 from agentexp.utilization import Judge
+from agentexp.utilization.context import Context, TaskPlan, understand
 from agentexp.web.agent import AnswerAgent
 from agentexp.web.settings import load_settings
 
@@ -95,11 +96,21 @@ def run_case(folder, config, store, case, arms):
     encoder = embedder_from_spec(config.embedder_spec)
     agent = AnswerAgent(model)
     task = case["task"]
+    context = Context()
+    if arms == "AFG":
+        # Share only task understanding. Each answer has a fresh context and no access
+        # to the other outputs. Record planning separately for symmetric accounting.
+        plan_path = output / "plan.json"
+        if not plan_path.exists():
+            with meter() as planning:
+                plan = understand(task, model)
+            save(plan_path, dict(plan=plan.model_dump(), cost=planning.cost.model_dump()))
+        context.plan = TaskPlan.model_validate(read(plan_path)["plan"])
     for arm in order:
         path = output / (arm + ".json")
         if path.exists():
             continue
-        enhanced = arm in "CDEF"
+        enhanced = arm in "CDEFG"
         slots = config.selection_max_units
         judge = Judge(model, limit=slots) if arm == "B" and config.judge_selection else None
         opts = {
@@ -108,6 +119,7 @@ def run_case(folder, config, store, case, arms):
             "strict_budget": True,
             "judge": judge,
             "max_candidates": config.selection_max_candidates,
+            "dynamic_selection": arm == "G",
         }
         params = {
             "pool_size": max(20, config.selection_max_candidates),
@@ -127,7 +139,9 @@ def run_case(folder, config, store, case, arms):
         if arm in "CDE":
             lib.selector_options["complementary"] = False
         with meter() as usage:
-            inspection = lib.inspect(task) if arm != "A" else None
+            inspection = (
+                lib.inspect(task, context=context.model_copy(deep=True)) if arm != "A" else None
+            )
             packet = inspection.guidance.render() if inspection else ""
             response = agent.answer(task + "\n请用不超过300个汉字作答。", packet or None)
         if response.error or not response.output:
@@ -142,8 +156,16 @@ def run_case(folder, config, store, case, arms):
                 query=inspection.query.model_dump() if inspection else {},
                 supplied=inspection.guidance.unit_ids() if inspection else [],
                 chars=len(packet),
+                applied=response.applied,
+                candidates=[c.unit.id for c in inspection.candidates] if inspection else [],
+                excluded=inspection.selection.excluded if inspection else [],
             ),
         )
+    if (
+        arms == "AFG"
+        and read(output / "F.json")["candidates"] != read(output / "G.json")["candidates"]
+    ):
+        raise ValueError("candidate drift")
     rng.shuffle(order)
     prompt = json.dumps(
         dict(
@@ -186,6 +208,8 @@ def main(args):
     if len(ids) != len(cases) or any(Path(i).name != i or i in ("", "..") for i in ids):
         raise ValueError("invalid or duplicate case IDs")
     folder = args.copies / ("dev-full" if args.research else "holdout-run")
+    if args.arms == "AFG":
+        folder = args.copies / ("dynamic-dev" if args.research else "dynamic-run")
     folder.mkdir(exist_ok=True)
     manifest = dict(
         arms=args.arms,
@@ -228,5 +252,5 @@ if __name__ == "__main__":
     ap.add_argument("settings", type=Path)
     ap.add_argument("--research", type=Path, nargs="?", const=FIXTURES)
     ap.add_argument("--per-library", type=int)
-    ap.add_argument("--arms", choices=["ABF", "ABCDEF"], default="ABCDEF")
+    ap.add_argument("--arms", choices=["ABF", "ABCDEF", "AFG"], default="ABCDEF")
     main(ap.parse_args())

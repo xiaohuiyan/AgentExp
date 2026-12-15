@@ -235,6 +235,7 @@ class ExperienceLibrary:
                 "strict_budget": True,
                 "explore_every": 0,
                 "complementary": True,
+                "dynamic_selection": self.selector_options.get("dynamic_selection", True),
             }
         self.sweep_every = max(1, sweep_every)
         self.maintainer = Maintainer(

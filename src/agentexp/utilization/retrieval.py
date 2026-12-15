@@ -124,6 +124,8 @@ class Candidate:
     demand: int | None = None
     condition_fit: float = 0.0
     """Direct task-context affinity, separate from the inherited decision point score."""
+    semantic: float | None = None
+    task_similarity: float | None = None
 
 
 class Retriever:
@@ -282,6 +284,7 @@ class Retriever:
         fused: dict[str, float] = {}
         best_focus: dict[str, float] = {}
         similarity: dict[str, float] = {}
+        task_similarity: dict[str, float] = {}
         # Use the member index for task/decision queries. Keep symptom and step
         # routing intact, along with the lexical fallback on unsupported stores.
         decision_search = getattr(self.store, "search_decision_vectors", None)
@@ -320,6 +323,8 @@ class Retriever:
                     if vector is None or score >= self.min_similarity:
                         similar.append((uid, score))
                         similarity[uid] = max(similarity.get(uid, 0.0), min(1.0, direct))
+                        if self.intent_first and vector is not None and not take_best:
+                            task_similarity[uid] = min(1.0, direct)
             if vector is not None and use_decisions:
                 for unit_id, score in decision_search(
                     vector, limit=limit, condition_weight=self.condition_weight
@@ -444,6 +449,10 @@ class Retriever:
                     raw_score=score,
                     _retriever_score=weighted,
                     condition_fit=fit,
+                    semantic=(
+                        similarity.get(unit_id) if self.intent_first and self.embedder else None
+                    ),
+                    task_similarity=task_similarity.get(unit_id),
                     demand=best_point.get(unit_id, (0, None))[1],
                 )
             )
