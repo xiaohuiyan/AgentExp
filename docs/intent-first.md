@@ -66,4 +66,4 @@ agentexp upgrade-intents copies/acl2026.db --apply --expected-model aliyun:qwen3
 
 ## 评测
 
-[复现步骤](../examples/intent_eval/README.md)列出了数据、消融组和验收规则。
+[评测报告](intent-first-evaluation.md)记录本次结果。[复现步骤](../examples/intent_eval/README.md)列出了数据、消融组和验收规则。
