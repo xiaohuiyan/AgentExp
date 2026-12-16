@@ -21,6 +21,7 @@ Operation = Literal[
     "flag",
     "drop_evidence",
     "consolidate_region",
+    "abstract",
 ]
 
 @dataclass
@@ -94,6 +95,14 @@ class MaintenancePolicy:
     replacement must pass the region checks (see ``agentexp.maintenance.regions``)."""
     region_max_tasks: int = 20
     """Recorded requests a region replacement is checked against for coverage."""
+    abstract_levels: bool = False
+    """Abstract level by level in a sweep, with a model configured: groups of related level n
+    units without a parent yield level n+1 units (see ``agentexp.maintenance.abstraction``).
+    ``Maintainer.abstract`` runs it on request whatever this says."""
+    abstract_min_units: int = 3
+    """Related units of one level, without a parent, worth abstracting together in a sweep."""
+    abstract_max_level: int = 3
+    """The highest level a sweep abstracts to."""
     protect_coverage: bool = True
     """Before retiring a unit for lack of observed gain, keep it (flagged for review) when an
     admitted unit requires it, or when it is the only admitted unit keyed to one of its error

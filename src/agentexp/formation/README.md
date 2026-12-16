@@ -4,7 +4,8 @@
 Spec: [design.md §4](../../../docs/design.md#4-formation).
 
 Formation only proposes. Every unit it returns has `status="candidate"`; admission, and every
-later status change, belongs to maintenance (invariant 1).
+later status change, belongs to maintenance (invariant 1). Formed units are level 1; more
+abstract levels come only from maintenance abstraction (design.md §8).
 
 ## Entry point
 

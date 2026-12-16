@@ -302,6 +302,8 @@ ExperienceUnit
   goal     (o)     functional objective or decision point served, matched to granularity
   types ⊆ {success, failure, comparative, corrective}
   granularity = task | subtask | step
+  level ≥ 1        abstraction level: 1 for experience formed, read, or imported; n+1 for a unit
+                   abstracted from level n units (section 8); not part of content_hash()
   application? = interpretation | generation | decision | procedure_reuse | evaluation
   guidance  (g): Precedent(trajectory_id, step_span?, summary)
                | Lesson(text, analysis, decision_guide)
@@ -704,7 +706,7 @@ The default condition weight is 0.35. See [condition indexing and reranking](../
 |---|---|---|
 | Layered | `derived_from` (unit → trajectory), `implemented_by` (lesson → procedure) | trace provenance or jump from a principle to its executable workflow |
 | Record graph | `fixed_by` (failure → correction), `contradicts`, `similar_to` | reach corrective experience that does not share surface wording with the failure |
-| Content tree / nesting | `part_of`, `specializes`, `variant_of` | navigate hierarchical routines and conditional branches |
+| Content tree / nesting | `part_of`, `specializes`, `variant_of` | navigate hierarchical routines and conditional branches; `specializes` also joins a level n unit to the level n+1 unit abstracted from it |
 | Skill and transition graph | `requires`, `alternative_to`, `conflicts_with`, `followed_by` | dependency closure, mutually exclusive choice pruning, conflict flagging |
 | Maintenance lineage | `merged_into`, `supersedes` | audit trail across consolidations; in-place edits live in version `history` |
 
@@ -854,7 +856,7 @@ tails. After execution, `record_outcome()` logs applied units and episode outcom
 | Operation | Trigger | Effect |
 |---|---|---|
 | **Admission** | newly formed or imported candidates | accept (`admitted`), defer (`deferred`), reject (`rejected`), or absorb a duplicate of an admitted unit (its evidence moves to that unit; it is set `rejected` with a `merged_into` edge) |
-| **Consolidation** | redundant or fragmented admitted units | merge near-duplicates with the same conditions (`merged_into`; units whose conditions differ are kept apart); nominate or jointly distill connected regions |
+| **Consolidation** | redundant or fragmented admitted units | merge near-duplicates with the same conditions (`merged_into`; units whose conditions differ are kept apart); nominate or jointly distill connected regions; abstract related units into the next level |
 | **Refinement** | contradicting execution evidence | narrow `conditions` or revise `guidance` as a new version |
 | **Retirement** | low reliability, negative/zero net gain, or invalidated evidence | downweight in ranking, soft-retire (`retired`, restorable via `restore()`), or explicitly `purge()` |
 
@@ -907,6 +909,34 @@ subgraphs (`review:region:<id>`). `consolidate_region()` (or a sweep with
 
 Committed regions retire originals with `consolidated_into:<id>`, link `specializes` and
 `supersedes` edges, and can be reverted atomically via `rollback_region(id)`.
+
+### Level abstraction
+
+Experience has an abstraction `level`. Units formed from trajectories, read from documents, or
+imported are level 1 (a pack keeps the levels it records). A level n+1 unit is distilled from
+two or more level n units and states the pattern they share; level n+1 is only ever abstracted
+from level n. Unlike a region replacement, abstraction rewrites nothing: the members stay
+admitted and each `specializes` the new unit (`check = declared`), so the library holds a
+hierarchy whose every level can be retrieved. Level does not change ranking.
+
+`abstract(level, unit_ids?)` (CLI `agentexp abstract --level n`), or a sweep with
+`abstract_levels=True` and a model (levels 1 up to `abstract_max_level`), takes connected groups
+(`similar_to`, `variant_of`, `alternative_to`, `part_of`, across task families) of at least
+`abstract_min_units` admitted level n units without an active level n+1 parent. The model
+proposes abstractions of subsets; one is kept only when:
+
+1. it has at least two members, all from the group, each with a stated instantiation;
+2. it passes the candidate checks, citing the members' supporting evidence as `derived=True`
+   (with an `analysis` of why the pattern holds);
+3. its guidance is no longer than its members' together and is not a near-duplicate of any one
+   member (directive or full guidance).
+
+The kept unit (`formed_by = abstraction`, `level = n+1`, project and task family kept only when
+all members share them) enters as a candidate with an `abstract` history record and goes
+through admission. Duplicate absorption, pairwise merging, and regions consider units of one
+level only, so an abstraction is never absorbed into its members; a duplicate of an admitted
+level n+1 unit is absorbed into it instead, and the members specialize that unit. Retiring an
+abstraction leaves its members untouched and free to be abstracted again.
 
 ### Source corrections, scheduling, and three-tier retirement
 

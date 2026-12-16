@@ -43,7 +43,10 @@ lifecycle packages, mapping the survey's closed loop:
   `Episode` (in library.py) wraps an agent loop, `frozen` or `closed_loop`.
   `Context.project` scopes a request: the project's units rank first, then general units (no
   project), then other projects' (`scope_weights`; scope ranks, never excludes).
-- `maintenance/` — admission, consolidation, refinement, retirement, all versioned.
+- `maintenance/` — admission, consolidation, refinement, retirement, all versioned; also
+  level abstraction (`abstraction.py`): formed units are `level=1`, and a level n+1 unit is
+  distilled from related level n units, which stay and `specializes` it. Duplicates, merges,
+  and regions stay within one level.
 - `store/` — `GraphStore` protocol; `SQLiteGraphStore` is the default (JSON payloads, FTS5,
   numpy cosine search, nested transactions via savepoints). `":memory:"` in tests.
 - `model.py` — all pydantic v2 records: `Trajectory`, `ExperienceUnit` (`E = <goal, guidance,

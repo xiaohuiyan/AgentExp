@@ -528,6 +528,11 @@ class ExperienceUnit(_Record):
     reliability: Reliability = Field(default_factory=Reliability)
     types: list[ExperienceType] = Field(default_factory=list)
     granularity: Granularity = "task"
+    level: int = Field(default=1, ge=1)
+    """Abstraction level. Experience formed from trajectories, read from documents or
+    imported is level 1; a level n+1 unit is abstracted from several level n units, which stay
+    in the library and ``specializes`` it (``agentexp.maintenance.abstraction``). Organization,
+    not content: not part of ``content_hash``."""
     application: ApplicationFunction | None = None
     reminder: str | None = None
     """One line restated where the agent makes its next decision, for as long as the unit is
