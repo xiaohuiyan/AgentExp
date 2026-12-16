@@ -1548,6 +1548,20 @@ class ExperienceLibrary:
         self._spend("maintenance", plan.cost)
         return plan
 
+    def abstract(
+        self,
+        level: int = 1,
+        unit_ids: Sequence[str] | None = None,
+        *,
+        dry_run: bool = False,
+    ) -> MaintenancePlan:
+        """Distill related admitted level ``level`` units into level ``level + 1`` units,
+        which go through admission while the members stay; ``plan.notes`` says what was not
+        kept."""
+        plan = self.maintainer.abstract(level, unit_ids, dry_run=dry_run)
+        self._spend("maintenance", plan.cost)
+        return plan
+
     def rollback_region(self, region_id: str, reason: str = "region rolled back") -> None:
         with meter() as metered:  # the restored units are indexed again
             self.maintainer.rollback_region(region_id, reason)
@@ -1950,9 +1964,14 @@ class ExperienceLibrary:
         return self.store.decision_members(point_id)
 
     def units(
-        self, *, status: Status | list[Status] | None = None, form: Form | None = None
+        self,
+        *,
+        status: Status | list[Status] | None = None,
+        form: Form | None = None,
+        level: int | None = None,
     ) -> list[ExperienceUnit]:
-        return self.store.list_units(status=status, form=form)
+        units = self.store.list_units(status=status, form=form)
+        return units if level is None else [u for u in units if u.level == level]
 
     def stats(self) -> dict[str, Any]:
         by_status, by_form = self.store.unit_counts()

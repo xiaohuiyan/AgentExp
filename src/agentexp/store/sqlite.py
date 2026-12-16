@@ -880,6 +880,7 @@ class SQLiteGraphStore:
         task_family: str | None = None,
         projects: Sequence[str | None] | None = None,
         text: str | None = None,
+        level: int | None = None,
         limit: int | None = None,
         offset: int = 0,
     ) -> tuple[list[ExperienceUnit], int]:
@@ -893,11 +894,15 @@ class SQLiteGraphStore:
         if text:
             clauses.append("instr(i.search, ?) > 0")
             params.append(text.lower())
+        if level is not None:
+            # Read from the payload: units stored before levels have none and are level 1.
+            clauses.append("COALESCE(json_extract(u.data, '$.level'), 1) = ?")
+            params.append(level)
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         with self._lock:
             self._sync_unit_index()
             total = self._conn.execute(
-                f"SELECT COUNT(*) FROM unit_index i {where}", params
+                f"SELECT COUNT(*) FROM unit_index i JOIN units u ON u.id = i.id {where}", params
             ).fetchone()[0]
             rows = self._conn.execute(
                 f"""SELECT u.data FROM unit_index i JOIN units u ON u.id = i.id {where}

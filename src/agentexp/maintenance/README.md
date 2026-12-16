@@ -29,7 +29,7 @@ candidates and runs consolidation and retirement over the whole repository.
 Other entry points: `retire`, `rollback(unit_id, version)`, `restore` (a retired unit comes
 back as a candidate and is re-admitted under current checks), `purge` (hard-deletes a retired
 or rejected unit, leaving a tombstone), `invalidate`, `relabel`, `consolidate_region`,
-`rollback_region`.
+`rollback_region`, `abstract(level, unit_ids=None)`.
 
 ## Check levels (`checks.py`)
 
@@ -54,7 +54,8 @@ A check passes when the lower bound of the gain (`confidence_z` standard errors)
   `judge_support`, `paired_tasks`, `collection_tasks`.
 - **refinement**: `review_failures`, `protect_authored`.
 - **consolidation**: `consolidate`, `nominate_regions`, `consolidate_regions`,
-  `region_min_units`, `region_refinements`, `region_max_tasks`.
+  `region_min_units`, `region_refinements`, `region_max_tasks`, `abstract_levels`,
+  `abstract_min_units`, `abstract_max_level`.
 - **organization**: `judge_relations` (model-judged `requires` / `required_by` / `conflicts_with` /
   `alternative_to` / `specializes` / `variant_of` over hybrid lexical+vector neighbours for newly admitted units; deterministic `variant_of` links run on admission via `link_variants`).
 - **retirement**: `retire_below` (reliability), `min_applied`, `min_baseline`,
@@ -74,7 +75,18 @@ containing human-authored units, document/authored provenance is preserved witho
 reading passages as execution observations, and retiring or merging any unit removes its active
 index keys and flags external dependents. A replacement rolls back as a whole.
 
+## Levels (`abstraction.py`)
+
+Every unit has a `level`: formed, read, and imported experience is level 1, and a level n+1
+unit is abstracted from several level n units (design.md §8). `abstract(level)` (or a sweep
+with `abstract_levels` and a model) takes related admitted level n units without an active
+parent, asks the model for the patterns they share, and keeps a proposal only when it has two or
+more members with stated instantiations, passes the candidate checks (members' evidence cited
+as derived), is no longer than its members together, and copies no member. The new unit goes
+through admission; its members are not rewritten and `specializes` it. Duplicates are sought,
+merges made, and regions formed only within one level, so a parent never absorbs its children.
+
 ## Tests
 
 `tests/test_maintenance.py`, `tests/test_regions.py`, `tests/test_retirement_tiers.py`,
-`tests/test_repair.py`.
+`tests/test_repair.py`, `tests/test_abstraction.py`.

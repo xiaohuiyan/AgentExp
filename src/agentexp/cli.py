@@ -512,6 +512,36 @@ def maintain(
 
 
 @app.command()
+def abstract(
+    db: Db = "agentexp.db",
+    level: Annotated[
+        int, typer.Option(min=1, help="Abstract units of this level into level + 1.")
+    ] = 1,
+    unit: Annotated[
+        list[str] | None,
+        typer.Option("--unit", help="Abstract exactly these units (repeat); default: every "
+                     "related group without a parent."),
+    ] = None,
+    dry_run: Annotated[bool, typer.Option("--dry-run", help="Show the plan only.")] = False,
+    llm: LlmSpec = None,
+    embedder: EmbedderSpec = AUTO,
+) -> None:
+    """Distill related experience of one level into more abstract experience one level up."""
+    if not llm:
+        raise typer.BadParameter("abstraction needs --llm", param_hint="--llm")
+    with _open(db, llm, embedder, register_mechanism=not dry_run) as lib:
+        plan = lib.abstract(level, unit or None, dry_run=dry_run)
+    for d in plan.decisions:
+        target = f" -> {d.target_id}" if d.target_id else ""
+        typer.echo(f"{d.operation:<8} {d.unit_id}{target}  [{d.check_level}]  {d.reason}")
+    for note in plan.notes:
+        typer.echo(f"note: {note}")
+    typer.echo(json.dumps(plan.summary()) if plan.decisions else "nothing abstracted")
+    if dry_run:
+        typer.echo("dry run: nothing changed")
+
+
+@app.command()
 def search(
     query: str,
     intent_first: bool = False,
@@ -661,6 +691,7 @@ def show(unit_id: str, db: Db = "agentexp.db") -> None:
 def list_units(
     db: Db = "agentexp.db",
     status: Annotated[str | None, typer.Option(help="candidate, admitted, retired, ...")] = None,
+    level: Annotated[int | None, typer.Option(min=1, help="Only units of this level.")] = None,
 ) -> None:
     """List units."""
     from agentexp.evaluation import current_reviews
@@ -668,12 +699,12 @@ def list_units(
     with ExperienceLibrary.open(
         db, embedder=_stored_embedder(db), register_mechanism=False
     ) as lib:
-        units = lib.units(status=_status(status) if status else None)
+        units = lib.units(status=_status(status) if status else None, level=level)
         reviews = current_reviews(lib.store, units)
     for u in units:
         score = f"{reviews[u.id].score:.1f}" if u.id in reviews else "  - "
         typer.echo(
-            f"{u.id}  {u.status:<9}  {u.form:<10}  {score}  {u.title}"
+            f"{u.id}  {u.status:<9}  {u.form:<10}  L{u.level}  {score}  {u.title}"
         )
 
 

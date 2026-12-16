@@ -1829,6 +1829,7 @@ def create_app(
         family: str | None = None,
         q: str | None = None,
         project: str | None = None,
+        level: int | None = Query(default=None, ge=1),
         library_id: str | None = None,
         limit: int = Query(default=200, ge=1, le=1000),
         offset: int = Query(default=0, ge=0),
@@ -1842,6 +1843,7 @@ def create_app(
                 task_family=family or None,
                 projects=_project_scope(project),
                 text=q or None,
+                level=level,
                 limit=limit,
                 offset=offset,
             )
@@ -2784,6 +2786,7 @@ def _summary(u: ExperienceUnit, review: Review | None = None) -> dict[str, Any]:
         "id": u.id,
         "title": u.title,
         "form": u.form,
+        "level": u.level,
         "status": u.status,
         "origin": u.origin,
         "text": u.guidance_text(),

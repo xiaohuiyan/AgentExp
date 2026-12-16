@@ -19,7 +19,7 @@ from agentexp.cost import meter
 from agentexp.formation.base import DEFAULT_LANGUAGE, ConditionOut, language_help
 from agentexp.io.documents import is_reading
 from agentexp.llm.base import LLM, Embedder, complete_json, embed
-from agentexp.maintenance import regions
+from agentexp.maintenance import abstraction, regions
 from agentexp.maintenance.checks import (
     Comparison,
     Runner,
@@ -182,6 +182,7 @@ class Maintainer:
             ("refinement", self.policy.review_failures, self._review_failures),
             ("consolidation", sweep and self.policy.consolidate, self._consolidation),
             ("consolidation", sweep and review_regions, self._regions),
+            ("consolidation", sweep and self.policy.abstract_levels, self._abstraction),
             ("retirement", sweep, self._retirement),
         )
         for stage, enabled, review in stages:
@@ -526,6 +527,8 @@ class Maintainer:
                 continue
             if other.form != unit.form or not _same_conditions(unit, other):
                 continue
+            if other.level != unit.level:  # an abstraction is not a duplicate of its members
+                continue
             if vector is not None:
                 other_vector = self._guidance_vector(other_id)
                 sim = float(vector @ other_vector) if other_vector is not None else 0.0
@@ -784,6 +787,8 @@ class Maintainer:
                     continue
                 if {unit.id, other.id} & touched or not _same_conditions(unit, other):
                     continue
+                if unit.level != other.level:
+                    continue
                 # A merge keeps only the survivor's text, so the guidance must still be a
                 # near-duplicate now, not merely when the edge was drawn.
                 if not self._near_duplicates(unit.id, other.id):
@@ -836,6 +841,51 @@ class Maintainer:
                 if not dry_run:
                     plan = self.apply(plan)
         return plan.model_copy(update={"cost": metered.cost})
+
+    def _abstraction(self, plan: MaintenancePlan) -> None:
+        if self.llm is None:
+            return
+        abstraction.sweep(self, plan, _touched(plan))
+
+    def abstract(
+        self,
+        level: int = 1,
+        unit_ids: Sequence[str] | None = None,
+        *,
+        dry_run: bool = False,
+    ) -> MaintenancePlan:
+        """Abstract admitted level ``level`` units into level ``level + 1`` units, which go
+        through admission; the members stay and specialize them. With ``unit_ids``, only those
+        units (all of that level) form the group; otherwise every related group of at least
+        ``abstract_min_units`` units without a parent is tried. Needs a model; ``notes`` say
+        what was not kept and why."""
+        with meter() as metered:
+            plan = MaintenancePlan()
+            if unit_ids is None:
+                groups = abstraction.find_groups(self, level)
+                if not groups:
+                    plan.notes.append(f"no group of related level {level} units to abstract")
+            else:
+                groups = [list(dict.fromkeys(unit_ids))]
+            for ids in groups:
+                units = [self._unit(i) for i in ids]
+                wrong = [u.id for u in units if u.status != "admitted" or u.level != level]
+                if wrong:
+                    plan.notes.append(
+                        f"not admitted level {level} units: {', '.join(wrong)}"
+                    )
+                    continue
+                decisions, notes = abstraction.propose(self, units)
+                for d in decisions:
+                    d.stage = d.stage or "consolidation"
+                plan.decisions.extend(decisions)
+                plan.notes.extend(notes)
+            if plan.decisions and not dry_run:
+                plan = self.apply(plan)
+        return plan.model_copy(update={"cost": metered.cost})
+
+    def _apply_abstract(self, d: MaintenanceDecision) -> None:
+        abstraction.apply(self, d)
 
     def rollback_region(self, region_id: str, reason: str = "region rolled back") -> None:
         regions.rollback(self, region_id, reason)

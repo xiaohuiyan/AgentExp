@@ -179,10 +179,11 @@ def find_regions(
                     component.add(other)
                     frontier.append(other)
         seen |= component
-        by_family: dict[str | None, list[str]] = {}
+        # Units of different levels are a hierarchy, not fragments of one guidance.
+        by_family: dict[tuple[str | None, int], list[str]] = {}
         for uid in component:
-            by_family.setdefault(units[uid].task_family, []).append(uid)
-        for family, ids in by_family.items():
+            by_family.setdefault((units[uid].task_family, units[uid].level), []).append(uid)
+        for (family, _), ids in by_family.items():
             if len(ids) < 2:
                 continue
             refined = [i for i in ids if _refinements(m, i) >= p.region_refinements]
@@ -237,6 +238,8 @@ def propose(m: Maintainer, region: Region) -> tuple[RegionProposal | None, str]:
         return None, "region is no longer all admitted"
     if m.policy.protect_authored and any(u.origin == "human_authored" for u in originals):
         return None, "region contains protected human-authored units"
+    if len({u.level for u in originals}) > 1:
+        return None, "region mixes abstraction levels"
     from agentexp.formation.base import CONDITION_KEY_HELP, TITLE_HELP, language_help
 
     prompt = _PROMPT.format(
@@ -469,6 +472,7 @@ def _build(
                 ),
                 evidence=evidence,
                 formed_by="region_consolidation",
+                level=originals[0].level,
                 task_family=region.task_family,
                 # One project's units stay in it; units of several projects yield general ones.
                 project=_common_project(sources),
