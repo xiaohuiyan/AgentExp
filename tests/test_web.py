@@ -1148,6 +1148,19 @@ def test_supplied_guidance_says_whose_experience_it_is(seeded, lib):
     assert {i["scope"] for i in data["right"]["guidance"]["items"]} == {"general"}
 
 
+def test_units_show_and_filter_by_level(seeded, lib):
+    units = seeded.get("/api/units?status=admitted").json()["units"]
+    assert units and {u["level"] for u in units} == {1}
+    raised = lib.get(units[0]["id"]).model_copy(update={"level": 2})
+    lib.store.put_unit(raised)
+    assert [u["id"] for u in seeded.get("/api/units?level=2").json()["units"]] == [raised.id]
+    ones = seeded.get("/api/units?level=1").json()
+    assert raised.id not in {u["id"] for u in ones["units"]}
+    assert ones["total"] == len(seeded.get("/api/units").json()["units"]) - 1
+    assert seeded.get(f"/api/units/{raised.id}").json()["unit"]["level"] == 2
+    assert seeded.get("/api/units?level=0").status_code == 422
+
+
 def test_units_are_filtered_and_rescoped_by_project(seeded, lib):
     project = seeded.post("/api/projects", json={"name": "inventory"}).json()
     unit_id = seeded.get("/api/units?status=admitted").json()["units"][0]["id"]

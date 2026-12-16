@@ -139,11 +139,13 @@ class GraphStore(Protocol):
         task_family: str | None = None,
         projects: Sequence[str | None] | None = None,
         text: str | None = None,
+        level: int | None = None,
         limit: int | None = None,
         offset: int = 0,
     ) -> tuple[list[ExperienceUnit], int]:
         """One page of the matching units, most recently updated first, and how many match.
-        ``text`` matches a substring of the title or guidance text, case ignored."""
+        ``text`` matches a substring of the title or guidance text, case ignored; ``level``
+        keeps units of one abstraction level."""
         ...
 
     # trajectories

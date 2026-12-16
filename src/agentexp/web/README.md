@@ -243,7 +243,9 @@ stored in the library, so they survive a reload and can be judged and learned fr
    - The review score (1-5) on each card with its feedback and per-criterion scores; cards
      can be sorted by it. Library-wide scores, reviewing, and low-quality units are on the **Quality assessment** page.
 3. **All units**: a filterable table of every unit, in any status (deferred, rejected, and
-   retired included), for checking what maintenance did.
+   retired included), for checking what maintenance did. Each unit carries its abstraction
+   level (`L1` formed, `L2`+ abstracted; also in the drawer and on formed units), and the
+   table filters by level.
    - The detail drawer shows applicability conditions first, then the goal and guidance,
      usage and gain, evidence linked to trajectory steps, index keys, relations, and version
      history with the mechanism id. In Chinese, each field label carries its English name in
@@ -418,7 +420,7 @@ The page uses only these JSON endpoints. Interactive docs are at `/api/docs`.
 | GET | `/api/trajectories/{id}` | one stored trajectory |
 | GET | `/api/progress/{progress_id}` | stage and `done` / `total` of a running `/api/learn`, `/api/documents`, `/api/skills/learn`, or `/api/trajectories/form` request that sent this `progress_id` |
 | POST | `/api/maintain` | maintenance plan (`dry_run`) or apply it (`sweep` for the whole library) |
-| GET | `/api/units` | one page of units, newest first, filtered in the store (`status`, `form`, `family`, `project`: an id or `general`, `q`; `limit` 1-1000, default 200, `offset`): `{units, total, offset, limit}`; the *All units* table loads more on demand |
+| GET | `/api/units` | one page of units, newest first, filtered in the store (`status`, `form`, `level`, `family`, `project`: an id or `general`, `q`; `limit` 1-1000, default 200, `offset`): `{units, total, offset, limit}`; the *All units* table loads more on demand |
 | GET | `/api/units/{id}` | unit detail: history, relations, keys, usage, evidence |
 | GET | `/api/experience` | aggregate overview (`project`) from the store's unit facets (no unit or trajectory parsed); cached until the store's `revision()` changes |
 | GET | `/api/quality` | over every candidate, deferred, and admitted unit (`project`: an id or `general`): stored review scores, the criteria, long and case-bound findings, `health` (units, reviewed, healthy, unchecked, with issues by severity and kind), and `issues` (each unit with issues, its review, and each problem) |

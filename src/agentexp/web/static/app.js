@@ -232,6 +232,9 @@ const label = (kind, value) => {
   return (MESSAGES[LANG] && MESSAGES[LANG][key]) || MESSAGES.en[key] || value;
 };
 const tag = (kind, value, cls) => badge(label(kind, value), cls || value);
+// A unit's abstraction level: 1 for formed experience, n+1 when abstracted from level n.
+const levelBadge = (level) => h("span", { class: "badge level", title: t("level.hint", { n: level || 1 }) },
+  t("level.badge", { n: level || 1 }));
 const fmt = (n, d = 2) => (n === null || n === undefined ? "–" : Number(n).toFixed(d));
 const pct = (n) => (n === null || n === undefined ? "–" : `${Math.round(n * 100)}%`);
 const tokens = (cost) => (cost ? (cost.input_tokens || 0) + (cost.output_tokens || 0) : 0);
@@ -1456,7 +1459,7 @@ function renderFormation(data) {
   }
   parts.push(h("h4", {}, t("compare.formed")));
   parts.push(data.formed.length ? data.formed.map((u) => h("div", { class: "item" },
-    h("div", {}, tag("state", u.status), tag("form", u.form, "accent"), unitLink(u.id, libId)),
+    h("div", {}, tag("state", u.status), tag("form", u.form, "accent"), levelBadge(u.level), unitLink(u.id, libId)),
     h("div", { class: "unit-title" }, u.title),
     goalLine(u),
     h("div", { class: "text" }, u.text),
@@ -1509,6 +1512,7 @@ function openLibraryFiltered({ status = "", project = "", family = "", library_i
   else if ($("#xp-library")?.value && $("#lib-library")) $("#lib-library").value = $("#xp-library").value;
   $("#lib-status").value = status;
   $("#lib-form").value = "";
+  $("#lib-level").value = "";
   $("#lib-project").value = project;
   $("#lib-family").value = family;
   $("#lib-q").value = "";
@@ -2231,7 +2235,7 @@ async function loadLibrary(more = false) {
   const libSel = $("#lib-library");
   const libId = libSel?.value || "";
   const params = new URLSearchParams();
-  for (const [key, id] of [["library_id", "lib-library"], ["status", "lib-status"], ["form", "lib-form"], ["project", "lib-project"], ["family", "lib-family"], ["q", "lib-q"]]) {
+  for (const [key, id] of [["library_id", "lib-library"], ["status", "lib-status"], ["form", "lib-form"], ["level", "lib-level"], ["project", "lib-project"], ["family", "lib-family"], ["q", "lib-q"]]) {
     const el = $(`#${id}`);
     const value = el ? el.value.trim() : "";
     if (value) params.set(key, value);
@@ -2285,7 +2289,7 @@ function renderLibrary() {
       onclick: () => openUnit(u.id, u.library_id || $("#lib-library")?.value || null),
       onkeydown: (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); openUnit(u.id, u.library_id || $("#lib-library")?.value || null); } },
     },
-      h("td", {}, tag("state", u.status)), h("td", {}, label("form", u.form)),
+      h("td", {}, tag("state", u.status)), h("td", {}, label("form", u.form), " ", levelBadge(u.level)),
       h("td", { class: "text", title: u.text }, h("div", { class: "unit-title" }, u.title),
         goalLine(u, 120),
         h("div", { class: "sub muted" }, short(u.text)), u.flags.length ? h("div", { class: "sub muted" }, u.flags.join(" · ")) : ""),
@@ -2436,7 +2440,7 @@ function renderDrawer() {
   const reviewBtn = h("button", { class: "small", type: "button", onclick: (e) => reviewSingleUnit(u.id, e.currentTarget, libId) }, t("xp.reviewOne"));
   $("#drawer-body").replaceChildren(
     h("h3", { class: "unit-title" }, s.title),
-    h("div", { class: "drawer-badges" }, libBadge(libId, libName), tag("state", s.status), tag("form", s.form, "accent"), tag("origin", u.origin, "plain"), badge(`${label("misc", "check")}: ${s.check_level}`, "plain"),
+    h("div", { class: "drawer-badges" }, libBadge(libId, libName), tag("state", s.status), tag("form", s.form, "accent"), levelBadge(u.level), tag("origin", u.origin, "plain"), badge(`${label("misc", "check")}: ${s.check_level}`, "plain"),
       ...s.flags.map((f) => badge(f, "flag"))),
     h("div", { class: "drawer-actions" }, reviewBtn),
     h("label", { class: "drawer-project" }, tb("project.scope"),
@@ -2469,7 +2473,7 @@ function renderDrawer() {
     ]),
     h("h4", {}, tb("drawer.meta")),
     kv([
-      [tb("drawer.id"), u.id], [tb("drawer.version"), u.version], [tb("drawer.formedBy"), u.formed_by], [tb("col.family"), u.task_family],
+      [tb("drawer.id"), u.id], [tb("drawer.level"), u.level || 1], [tb("drawer.version"), u.version], [tb("drawer.formedBy"), u.formed_by], [tb("col.family"), u.task_family],
       [tb("drawer.domain"), u.domain],
       [tb("drawer.source"), u.source], [tb("drawer.sourceTime"), u.source_time],
       [tb("drawer.producers"), (u.producers || []).join(", ")], [tb("drawer.mechanism"), u.mechanism_id],
@@ -2669,7 +2673,7 @@ function renderFormedUnit(u, i, libId = null) {
   const evidence = u.evidence || [];
   return h("div", { class: "learned" },
     h("div", { class: "learned-head" }, h("span", { class: "learned-no" }, `${i + 1}.`),
-      tag("state", u.status), tag("form", u.form, "accent"), unitLink(u.id, libId),
+      tag("state", u.status), tag("form", u.form, "accent"), levelBadge(u.level), unitLink(u.id, libId),
       u.review ? badge(`${t("reading.reviewScore")} ${fmt(u.review.score, 1)}`, reviewLevel(u.review.score)) : ""),
     h("div", { class: "unit-title" }, u.title),
     goalLine(u),
@@ -3771,7 +3775,7 @@ function init() {
   contrast.checked = localStorage.getItem(CONTRAST_KEY) !== "off";
   contrast.addEventListener("change", () => localStorage.setItem(CONTRAST_KEY, contrast.checked ? "on" : "off"));
   const debouncedLibrary = debounce(() => loadLibrary(), 300);
-  for (const id of ["lib-library", "lib-status", "lib-form", "lib-project"]) $(`#${id}`).addEventListener("change", () => { loadLibrary(); if (id === "lib-library") refreshStatus(); });
+  for (const id of ["lib-library", "lib-status", "lib-form", "lib-level", "lib-project"]) $(`#${id}`).addEventListener("change", () => { loadLibrary(); if (id === "lib-library") refreshStatus(); });
   for (const id of ["lib-family", "lib-q"]) {
     $(`#${id}`).addEventListener("input", debouncedLibrary);
     $(`#${id}`).addEventListener("keydown", (e) => e.key === "Enter" && loadLibrary());
