@@ -5,13 +5,13 @@ build-backend = "hatchling.build"
 [project]
 name = "agentexp"
 version = "0.1.0.dev0"
-description = "An experience library for LLM agents: form, organize, utilize, and maintain experience grounded in task trajectories."
+description = "An open-source Agent Experience Engine: form, verify, utilize, and maintain reusable agent experience from trajectories, docs, and skills."
 readme = "README.md"
 license = "Apache-2.0"
 license-files = ["LICENSE"]
 requires-python = ">=3.11"
 authors = [{ name = "Xiaohui Yan" }]
-keywords = ["llm", "agents", "agent-memory", "experience", "skills", "mcp"]
+keywords = ["llm", "agents", "agent-experience", "experience-engine", "claude-code", "coding-agents", "agent-memory", "skills", "mcp"]
 classifiers = [
     "Development Status :: 3 - Alpha",
     "Intended Audience :: Developers",

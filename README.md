@@ -2,145 +2,179 @@
 
 **English** | [简体中文](README.zh-CN.md)
 
-**A workbench for experience-driven LLM agents: ask, compare, learn, and maintain what your
-agent has learned, all in one local web app.**
+**An open-source Agent Experience Engine — so Claude Code, coding agents, and your own LLM agents stop repeating the same mistakes.**
 
-An agent that solved a problem once often repeats the same detour the next time. AgentExp
-keeps what was learned as **experience** and gives it back when it applies. Its web UI puts
-the whole loop on one screen. You ask a question and see how the answer changes with
-experience. You judge the two answers, let the library learn from them, and then review,
-clean up, and debug the experience it holds.
+> **Memory remembers *what happened*. Skills encode *static procedures*. AgentExp learns *what worked*** — grounded in real trajectories, checked against applicability conditions, versioned, and auditable in a single SQLite file.
 
-![AgentExp web UI: one task answered without and with experience, side by side](docs/images/web-ui.png)
+An agent that solves a bug or navigates a tricky repo once often repeats the exact same detour in the next session. **AgentExp** captures what actually worked (and what failed) as structured **experience**, verifies whether it applies to the current task, supplies it at the right moment, and continuously deduplicates, refines, merges, or retires it as your codebase and workflows evolve.
 
-AgentExp is the reference implementation of the survey
-[*From Trajectories to Experience: A Survey of Experience-Driven LLM Agents*](https://www.preprints.org/manuscript/202610.0937)
-([paper list](https://github.com/xiaohuiyan/awesome-experience-driven-agents)). The pages
-follow the survey's lifecycle: **acquire** (formation), **use** (utilization), **maintain**,
-and **evaluate**.
+![AgentExp Web Workbench: one task answered without and with experience, side by side](docs/images/web-ui.png)
 
-> Status: pre-release (`0.1.0.dev0`).
+> Status: pre-release (`0.1.0.dev0`). Built on the lifecycle from [*From Trajectories to Experience: A Survey of Experience-Driven LLM Agents*](https://www.preprints.org/manuscript/202610.0937) ([paper list](https://github.com/xiaohuiyan/awesome-experience-driven-agents)).
 
-## Quick start
+---
+
+## Why an Experience Engine?
+
+| | Agent Memory / RAG | Agent Skills (`SKILL.md`) | **AgentExp (Experience Engine)** |
+|---|---|---|---|
+| **What it stores** | Raw facts, chat history, embeddings | Hand-written static procedures | Actionable lessons, procedures & precedents grounded in evidence |
+| **When it triggers** | Top-k similarity | Manual or prompt-level match | Intent + applicability condition checks before injection |
+| **How it evolves** | Grows unbounded, drifts over time | Manually edited by humans | Versioned maintenance: admit, dedupe, resolve conflicts, refine, merge, retire, rollback |
+| **Proof it helps** | Hard to tell if a memory helped | No utility tracking | Tracks real usage & downstream outcome utility separately from reliability |
+| **Portability** | Locked to a store/schema | Markdown folders | Single SQLite file + shareable `.jsonl` **Experience Packs** |
+
+---
+
+## Quick Start
+
+Pick the workflow that matches how you use agents:
+
+### 1. Claude Code & Coding Agents (Zero-Friction Hooks or MCP)
 
 ```bash
-pip install "agentexp[ui]"          # or, from a clone: uv sync --extra all
-
-export ZHIPUAI_API_KEY=...           # the model (GLM-5.4 by default; other providers below)
-export TAVILY_API_KEY=...            # web search, used by the comparison page
-agentexp ui --db demo.db             # → http://127.0.0.1:8765
+pip install "agentexp[mcp]"
 ```
 
-On an empty library, click **Load examples** in the banner to add the survey's running example
-(a test run failing on a missing dependency). Then ask anything on the **Sessions** page. The
-next time, `agentexp ui` on its own reopens the library and model you used last. You can enter
-API keys on the **Settings** page instead of exporting them.
+**Option A — Lifecycle Hooks (recommended, zero prompting needed):**  
+Wire AgentExp directly into Claude Code's `UserPromptSubmit`, `PreToolUse`, `PostToolUse`, `PostToolUseFailure`, and `Stop` hooks. It automatically consults experience at task start, before destructive `Bash` commands, and after tool errors; captures ground-truth `pytest` / `cargo test` / `npm test` verdicts; learns in a detached background process on `Stop`; and scopes experience per repository (`cwd`).
 
-The interface comes in Chinese and English (switch it at the bottom of the sidebar), follows
-the system's light or dark theme, and needs no build step or CDN.
-
-## The loop
-
-```
-   ask ──▶ compare ──▶ judge ──▶ learn ──▶ candidates ──▶ admit ──▶ supplied next time
-                                              ▲                        │
-     materials · trajectories · skills ───────┘        review · refine · merge · retire
+```bash
+agentexp hooks-config --db ~/.agentexp/exp.db --llm anthropic
 ```
 
-1. **Ask and compare.** Each question gets two answers built from the same web search: one
-   with **web search only** and one with **experience + web search**.
-2. **Judge and learn.** Mark the answers 👍/👎, or let the model judge them. **Learn** turns
-   both runs into candidate experience.
-3. **Acquire more.** Read a paper, distill stored trajectories, or import Agent Skills.
-4. **Maintain.** Admit candidates, find low-quality units, and deduplicate, resolve conflicts,
-   refine, merge, retire, or distill. Every change is versioned and can be rolled back.
-5. **Debug and evaluate.** See why a unit was or wasn't retrieved, and measure with vs.
-   without experience on a batch of tasks.
+Merge the printed `"hooks"` block into `~/.claude/settings.json` (or `.claude/settings.json` in a repo).
 
-## Pages
+**Option B — MCP Server (Claude Code, Claude Desktop, or any MCP client):**
 
-The sidebar lists your projects and sessions at the top, then the pages, grouped as below.
+```bash
+claude mcp add agentexp -- agentexp mcp --db ~/.agentexp/exp.db
+```
 
-### Sessions (the main page)
+Exposes `exp_consult`, `exp_feedback`, `exp_record_trajectory`, `exp_propose`, and `exp_show` over stdio. See [`examples/03_mcp_claude_code.md`](examples/03_mcp_claude_code.md) for full setup, LLM options, and project scoping.
 
-This page is a chat-style thread. For each question:
+---
 
-- **One shared web search.** Both answers cite the same numbered sources `[1]..[n]`.
-- **Consulted the library.** A collapsible step shows the whole consultation: why the library
-  was consulted, the query, every retrieved candidate and its score, which units were selected
-  or excluded and why (including each applicability condition checked), how they were adapted,
-  and the exact text placed in the prompt.
-- **Side by side.** The two answers appear with their time and tokens. The experience answer
-  says which supplied items it actually applied.
-- **Compare** (toggle): the model compares the two answers blind and outlines the better one.
-- **Staged** (toggle): the model first names the decisions the task turns on. It searches
-  experience for each, then checks its answer against the guidance.
-- **Judge and Learn.** Judge each side, then **Learn**. New units are admitted only when a
-  person has judged a side. With verdicts from the model alone, they wait as candidates.
+### 2. Custom Agents (Python SDK)
 
-**Projects** group sessions and experience, the way a desktop chat client does. A session in
-a project ranks that project's experience first, then general experience, then other
-projects'.
+```bash
+pip install agentexp
+```
 
-### Experience
+Works offline with zero API keys (heuristics + BM25), or with any LLM/embedder for semantic formation and retrieval:
 
-| Page | What it shows |
+```python
+from agentexp import Context, ExperienceLibrary, Feedback, Step, Trajectory
+
+with ExperienceLibrary.open("exp.db") as engine:
+    # 1. Form candidate experience from a completed trajectory
+    engine.form(trajectory)
+
+    # 2. Maintain: admit, dedupe, resolve conflicts, retire stale units (versioned)
+    engine.maintain()
+
+    # 3. Utilize: check applicability conditions before supplying guidance
+    guidance = engine.utilize(
+        task="Make the failing tests of the inventory service pass",
+        history=[Step(action="run: pytest", observation="ModuleNotFoundError: No module named 'yaml'")],
+        context=Context(permissions=["read_env"], executor="claude-sonnet"),
+    )
+
+    # 4. Close the loop: record outcome & which units were actually followed
+    engine.record_outcome(guidance.usage_id, outcome="success", applied=guidance.unit_ids()[:1])
+```
+
+Run the complete offline example: `uv run python examples/01_quickstart.py` (see also [`examples/06_react_harness_closed_loop.py`](examples/06_react_harness_closed_loop.py)).
+
+---
+
+### 3. Visual Workbench (Inspect, Compare, Maintain & Debug)
+
+Want to see what your agent learned, debug why an experience did or didn't fire, compare answers with vs. without experience side by side, or distill experience from docs and `SKILL.md`?
+
+```bash
+pip install "agentexp[ui]"          # or from source: uv sync --extra all
+
+export ANTHROPIC_API_KEY=...        # or OPENAI_API_KEY / DEEPSEEK_API_KEY / ZHIPUAI_API_KEY
+agentexp ui --db demo.db            # → http://127.0.0.1:8765
+```
+
+Click **Load examples** on an empty database to try the built-in test-repair example immediately. API keys and models can also be configured on the **Settings** page (saved locally to `settings.yaml` and `.env`, never sent to the browser). Supports English and Chinese, light/dark themes, with no frontend build step or CDN.
+
+---
+
+## The Experience Loop
+
+```
+   task / trajectory ──▶ form ──▶ candidates ──▶ admit ──▶ utilize (checked) ──▶ outcome
+                                      ▲                                             │
+     docs · papers · SKILL.md ────────┘           dedupe · conflict · refine · merge · retire
+```
+
+1. **Acquire** — Distill actionable experience from agent trajectories (Hooks, MCP, SDK), technical docs/papers (`.txt`, `.md`, `.pdf`, `.html`, arXiv URLs — with quote-grounded verification), or existing Agent Skills (`SKILL.md` folders, zips, GitHub URLs).
+2. **Utilize** — Retrieve via BM25 or embeddings, expand via typed graph relations (`fixed_by`, `requires`, `contradicts`, `supersedes`), check applicability conditions against the current context, and inject only what fits.
+3. **Maintain** — Deduplicate, detect conflicts, refine from failed uses or human feedback, merge, distill clusters into general rules, and retire unreliable units with coverage protection. **Every maintenance action is previewed, versioned, and reversible.**
+4. **Evaluate & Share** — Debug retrieval without mutating state, run paired A/B batch evaluations on a copy of the database, and share experience across teams or repos via **Experience Packs**:
+
+```bash
+agentexp export team-pack.jsonl --db ~/.agentexp/exp.db
+agentexp import-pack team-pack.jsonl --db ~/.agentexp/exp.db
+```
+
+[`docs/packs/agentExp-paper.jsonl`](docs/packs/agentExp-paper.jsonl) is an example pack containing 231 experience units distilled from reading the survey paper.
+
+---
+
+## What an Experience Unit Is
+
+AgentExp models each unit (v11) as `E = <intent, guidance, conditions, evidence, reliability>`:
+
+- **Intent**: the subject, operation, and decision variable ([intent-first search](docs/intent-first.md) is opt-in).
+- **Guidance**: what to do, avoid, or check — as a *lesson*, a *procedure* (steps or code), or a *precedent* (trajectory segment).
+- **Conditions**: when it applies, checked against the current request/context before injection.
+- **Evidence**: exact trajectory steps or document passages it was derived from.
+- **Reliability & Utility**: evidential strength (`reliability`) and real-world payoff (`utility`) are tracked separately.
+
+All units, trajectories, reviews, version history, and typed relations live in **a single SQLite file**.
+
+---
+
+## Web Workbench Pages
+
+| Group | Pages |
 |---|---|
-| **Experience overview** | What the library has learned, as cards grouped by task family. Each card shows its guidance (a lesson, a procedure, or a precedent), applicability conditions, source evidence, reliability, usage and gain, and review score. |
-| **All units** | Every unit in any status (candidate, admitted, deferred, rejected, retired), with filters and batch admission. The detail drawer shows the unit's evidence linked to trajectory steps, version history, relations, index keys, and usage. |
-| **Quality assessment** | The library's overall quality: review score and coverage, healthy units, units with issues by severity, and per-criterion scores. Below that, a list of **low-quality units and their problems**: low review scores, weak criteria with the reviewer's comment, failed uses, low reliability, maintenance flags, and case-bound or over-long guidance. Each unit can be opened, reviewed again, retired, or sent to **Refine** with its problems filled in as feedback. The survey's §7.2 audit against declared references is folded under *Advanced*. |
+| **Sessions** | Side-by-side comparison (baseline vs. experience-assisted) with full retrieval trace, condition checks, blind comparison, staged decision search, and human/model judging & learning. Grouped by **Projects**. |
+| **Experience** | **Experience overview** (cards grouped by task family), **All units** (filter, batch admit, evidence/version/relation drawer), **Quality assessment** (health score, weak criteria, one-click refine/retire). |
+| **Acquisition** | **Learn from materials** (paste/upload/URL/arXiv with quote verification), **Distill from trajectories**, **Distill from skills** (`SKILL.md` import or distillation). |
+| **Maintenance** | **Deduplication**, **Conflict detection**, **Refinement**, **Merge**, **Retirement**, **Distillation** — all previewed, versioned, and rollback-safe. |
+| **Debugging** | **Retrieval** (dry-run score & selection trace), **Batch evaluation** (paired with/without experience benchmark on a DB copy with success rate, transitions, and cost). |
 
-### Experience acquisition
+### Safety guarantees
 
-| Page | Learn from |
-|---|---|
-| **Learn from materials** | An article or paper: paste it, upload `.txt` / `.md` / `.pdf` / `.html`, or give a URL (arXiv works). The model keeps only actionable guidance. Each unit quotes the passages it came from, and a unit whose quote is not in them is rejected. |
-| **Distill from trajectories** | Episodes stored in the library (from sessions, MCP recording, or the API), filtered by outcome, project, or text. |
-| **Distill from skills** | Agent Skills (`SKILL.md` folders) from a server path, an upload, a zip, or a GitHub URL. A skill can also be imported whole as a procedure. |
+- Comparing, browsing, retrieval debugging, and quality assessment **never mutate** a unit.
+- Learning happens only when triggered; new units enter as **candidates** until admitted.
+- Maintenance is **versioned and reversible**; retirement is soft.
+- Batch evaluation runs on a **copy** of the database; every LLM/search call is metered.
+- The UI has no authentication and binds to `127.0.0.1` by default — keep it local.
 
-New experience always enters as a **candidate**, with a progress bar while the model reads.
+---
 
-### Experience maintenance
+## Models, Embeddings & CLI
 
-| Page | What it does |
-|---|---|
-| **Deduplication** | Finds near-duplicate pairs. A candidate is absorbed into the admitted unit it duplicates, and two admitted units are merged. |
-| **Conflict detection** | Finds contradicting units and units whose conditions overlap. Optionally, the model judges each pair. |
-| **Refinement** | Rewrites a unit with the model's help, from your feedback or from failed uses. |
-| **Merge** | Combines two or more units, by keeping one and absorbing the others' evidence or by having the model write one unified unit. |
-| **Retirement** | Retires unreliable units, with coverage protection. Retired units can be restored or purged. |
-| **Distillation** | Turns a cluster of related units into fewer, more general rules, and checks that every original condition is still covered. |
-
-Every operation shows a preview first, writes version history, and can be rolled back.
-
-### Experience debugging
-
-| Page | What it does |
-|---|---|
-| **Retrieval** | Shows, for any query, every candidate with its score and source (a direct match or a typed relation), what selection did with it, and the final text the agent would receive. It records nothing. |
-| **Batch evaluation** | Runs a set of tasks with and without experience on a copy of the library. It reports success rates, the paired difference with its standard error, the solved and failed transitions between the two conditions, and cost. |
-
-### Settings
-
-Settings cover the library file (open recent ones or create a new one), the model (with
-*Test connection*), the embedder, and web search. *Save and apply* switches the running app. Settings are saved to `settings.yaml`, and API keys to `.env` beside it, never to the
-browser.
-
-## Models and keys
-
-| Provider | `--llm` | Key |
+| Provider | `--llm` | Environment Variable |
 |---|---|---|
-| Zhipu GLM Coding Plan (default, GLM-5.4) | `glm[:model]` | `ZHIPUAI_API_KEY` |
-| DeepSeek | `deepseek[:model]` | `DEEPSEEK_API_KEY` |
 | Anthropic | `anthropic[:model]` | `ANTHROPIC_API_KEY` |
-| Any OpenAI-compatible endpoint (vLLM, Ollama, gateways) | `openai:<model>@<base_url>` | `OPENAI_API_KEY` |
-| Tavily web search | (Settings page) | `TAVILY_API_KEY` |
+| OpenAI / vLLM / Ollama / compatible gateways | `openai:<model>@<base_url>` | `OPENAI_API_KEY` |
+| DeepSeek | `deepseek[:model]` | `DEEPSEEK_API_KEY` |
+| Zhipu GLM Coding Plan (default in UI: GLM-5.4) | `glm[:model]` | `ZHIPUAI_API_KEY` |
+| Tavily web search *(optional, for UI Sessions compare)* | (Settings page) | `TAVILY_API_KEY` |
 
-### Optional Bailian decision model for web UI experience selection
+By default, retrieval uses offline **BM25** (with Chinese word segmentation). For semantic retrieval, configure `--embedder` (`openai:<model>`, `zhipu`, `st:<sentence-transformers model>`, or set `DASHSCOPE_API_KEY` for Qwen embeddings).
 
-Set the following in the `.env` beside `settings.yaml`, supply the matching
-`DASHSCOPE_API_KEY`, and restart `agentexp ui`. Use the region of your
-[Bailian workspace](https://help.aliyun.com/zh/model-studio/obtain-the-app-id-and-workspace-id).
+<details>
+<summary>Optional: Bailian System One decision model for Web UI selection</summary>
+
+Set the following in `.env` beside `settings.yaml` with your `DASHSCOPE_API_KEY` and restart `agentexp ui` (see [Bailian workspace](https://help.aliyun.com/zh/model-studio/obtain-the-app-id-and-workspace-id) and [System One API](https://help.aliyun.com/zh/model-studio/decision-model-api)):
 
 ```dotenv
 AGENTEXP_DECISION_MODEL=decision-model
@@ -149,74 +183,21 @@ DASHSCOPE_REGION=cn-beijing
 AGENTEXP_DECISION_MIN_CONFIDENCE=0.5
 ```
 
-With judged selection enabled, [System One](https://help.aliyun.com/zh/model-studio/decision-model-api)
-matches each candidate to a planned point or skips it. Without a plan it chooses whether to use
-each candidate. The confidence threshold ranges from 0 to 1 and defaults to 0.5. Each call
-handles up to 16 candidates. The status panel shows the separate model. Planning, web search,
-answering and answer grading keep their existing providers. A missing workspace ID logs a warning
-and keeps the original judge. Once configured, API failures supply no unchecked experience.
-Clear `AGENTEXP_DECISION_MODEL` and
-restart to restore the original judge. Intent-first selection bypasses this judge.
+With judged selection enabled, System One filters up to 16 candidates per call (default confidence threshold `0.5`). Clear `AGENTEXP_DECISION_MODEL` and restart to restore the default judge. Intent-first selection bypasses this judge.
 
-By default, retrieval uses BM25 keyword matching, offline, with Chinese text segmented into
-words. Set `DASHSCOPE_API_KEY` and a new library uses Aliyun's Qwen embeddings instead, which
-also match differently worded requests. `--embedder` picks another: `zhipu`, `openai:<model>`,
-or `st:<sentence-transformers model>`. Experience is written in Chinese by default.
+</details>
 
-## What an experience unit is
+**CLI commands** (`agentexp --help`):
 
-The v11 model represents a unit as `E = <intent, guidance, conditions, evidence, reliability>`.
+```bash
+agentexp hooks-config | mcp | ui | ingest | read | maintain | assess | search | list | show | export | import-pack | stats
+```
 
-- **Intent** describes the subject, operation and decision variable. It can be pending
-  on legacy units. The shared decision point keeps its own label (`goal`).
-  [Intent-first search and upgrading a copy](docs/intent-first.md) are opt-in.
-- **Guidance**: what to do, avoid, or check. It takes the form of a *lesson*, a *procedure*
-  (steps or code), or a *precedent* (a trajectory segment to consult).
-- **Conditions**: when it applies. They are checked against the request before the unit is
-  supplied.
-- **Evidence**: the trajectory steps or document passages it came from.
-- **Reliability**: how strong that support is. Whether a unit pays off in use (**utility**)
-  is tracked separately, from the answers it was applied to.
+**Core package only:** `pip install agentexp` installs the engine and CLI with zero web UI dependencies (`import agentexp` never loads `agentexp.web`).
 
-Units and trajectories live in one typed graph (relations such as `fixed_by`, `requires`,
-`contradicts`, `supersedes`), stored in a single SQLite file.
+For architecture, data model, and invariants, see [docs/design.md](docs/design.md) and [`src/agentexp/web/README.md`](src/agentexp/web/README.md).
 
-## What the UI will and won't change
-
-- **Comparing, browsing, retrieval debugging, and quality assessment never change a unit.**
-  Reviews are stored as separate records.
-- **Learning happens only when you ask**: *Learn*, *Read and learn*, *Form experience*, or
-  *Load examples*. New units are candidates until admitted.
-- **Maintenance is versioned.** Every change writes history and can be rolled back, and
-  retirement is soft.
-- **Batch evaluation and the reference audit run on a copy** of the library.
-- **Every model call and web search is metered**, so its cost shows up in the library's cost
-  report.
-
-The UI has no authentication. It binds to `127.0.0.1` by default; keep it there.
-
-## Beyond the web UI
-
-The same library is available without the browser:
-
-- **Python**: `ExperienceLibrary.open("exp.db")`, then `form()`, `maintain()`, `utilize()`,
-  `record_outcome()`, and `assess()`. See [`examples/01_quickstart.py`](examples/01_quickstart.py)
-  (offline) and the package READMEs under [`src/agentexp/`](src/agentexp/).
-- **CLI**: `agentexp ingest | read | maintain | assess | search | list | show | export | import-pack | stats`
-  (`agentexp --help`).
-- **MCP**: `agentexp mcp --db exp.db` lets Claude Code or any MCP client consult the library,
-  record trajectories, and report outcomes
-  ([`examples/03_mcp_claude_code.md`](examples/03_mcp_claude_code.md)).
-- **Packs**: `agentexp export pack.jsonl` / `agentexp import-pack pack.jsonl` share experience.
-  [`docs/packs/agentExp-paper.jsonl`](docs/packs/agentExp-paper.jsonl) holds 231 units learned
-  from reading the survey.
-
-**Library only.** `pip install agentexp` installs the library and CLI without the web UI's
-dependencies; `import agentexp` never loads `agentexp.web`, which only `agentexp ui` imports.
-
-The design, data model, and invariants are in [docs/design.md](docs/design.md). The web UI's
-full reference (options, endpoints, `settings.yaml`) is in
-[`src/agentexp/web/README.md`](src/agentexp/web/README.md).
+---
 
 ## Development
 
@@ -227,9 +208,9 @@ uv run ruff check
 uv run agentexp ui
 ```
 
-## Citation
+## Research & Citation
 
-If you use AgentExp, please cite the survey:
+AgentExp is the reference engine behind our survey [*From Trajectories to Experience: A Survey of Experience-Driven LLM Agents*](https://www.preprints.org/manuscript/202610.0937) ([curated paper list](https://github.com/xiaohuiyan/awesome-experience-driven-agents)). If you use AgentExp in research, please cite:
 
 ```bibtex
 @misc{yan2026trajectories,
