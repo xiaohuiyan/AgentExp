@@ -72,8 +72,8 @@ def test_yaml_fields_left_out_keep_their_defaults(tmp_path):
     assert loaded.library_dir == "library"
     assert loaded.db == "library/agentexp.db" and loaded.embedder_provider == "auto"
     assert loaded.adapter == "direct"
-    assert loaded.selection_max_candidates == 20
-    assert loaded.selection_max_units == 6
+    assert loaded.selection_max_candidates == 10
+    assert loaded.selection_max_units == 4
     assert loaded.selection_max_chars == 8000
     assert loaded.search_provider == "tavily" and loaded.search_max_results == 5
     assert (loaded.reading_max_units, loaded.reading_max_windows) == (12, 20)
@@ -101,10 +101,28 @@ def test_selection_limits_reach_the_web_library(judge):
     assert selector.max_units == 7 and selector.max_chars == 1234 and selector.strict_budget
     if judge:
         assert selector.max_candidates == 45 and selector.judge.limit == 7
+        assert not selector.judge.adapt
         assert lib._retriever().pool_size >= 45 and lib._retriever().search_budget >= 45
     else:
         assert selector.max_candidates == 7 and selector.judge is None
     lib.store.close()
+
+
+def test_implicit_candidate_pool_respects_existing_delivery_limit():
+    assert Settings(selection_max_units=12).selection_max_candidates == 12
+    with pytest.raises(ValueError, match="selection_max_units"):
+        Settings(selection_max_units=12, selection_max_candidates=10)
+
+
+def test_non_direct_adapter_retains_judge_rewrites():
+    from agentexp.llm.base import ScriptedLLM
+
+    settings = Settings(embedder_provider="bm25", adapter="guidance_specialization")
+    lib = settings_module.open_library_for_settings(":memory:", settings, ScriptedLLM([]))
+    try:
+        assert lib.selector_options["judge"].adapt
+    finally:
+        lib.close()
 
 
 def test_llm_max_concurrency_is_bounded():

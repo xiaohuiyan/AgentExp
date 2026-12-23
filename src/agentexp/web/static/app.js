@@ -293,6 +293,7 @@ async function refreshStatus() {
     $("#status").replaceChildren(h("dl", { class: "status" },
       state.libraries.length > 1 ? row(t("status.libraries"), `${libName} (${state.libraries.length})`) : "",
       row(t("status.model"), [s.llm.provider, s.llm.model].filter((x, i, a) => x && a.indexOf(x) === i).join(" · ")),
+      s.decision_model ? row(t("status.decisionModel"), s.decision_model) : "",
       row(t("status.embedder"), s.embedder),
       row(t("status.search"), s.search || t("status.searchMissing")),
       row(t("status.mechanism"), s.mechanism.replace("mech_", "").slice(0, 8), s.mechanism),

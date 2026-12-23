@@ -518,6 +518,51 @@ def test_judge_accepts_bracketed_refs(store, repair_trajectory):
     assert [s.unit.id for s in _judged(store, llm).items] == [check.id]
 
 
+def test_selection_only_locks_points_and_delivers_original_guidance(store):
+    unit = lesson("Fix ModuleNotFoundError. " + "detail " * 40, "missing import")
+    unit.goal = "Resolve missing dependencies"
+    unit.source = "doc:one study"
+    unit.guidance.analysis = "The module is absent."
+    unit.guidance.decision_guide = "Check requirements.txt first."
+    unit.conditions.items.append(Condition(kind="task", statement="frozen image", excludes=True))
+    unit = admit(store, unit)
+    query = Query(task="Fix ModuleNotFoundError", points=["Which dependency?", "How to check?"])
+    pool = Retriever(store, EMBEDDER).retrieve(query)
+    llm = ScriptedLLM([_reply({"ref": "[E1]", "point": 2, "guidance": "invented"})])
+    selector = Selector(store, judge=Judge(llm, adapt=False, separate_points=True))
+    selection = selector.select(pool, Context(), query)
+    [call] = llm.calls
+    assert "1. Which dependency?" in call.prompt and "2. How to check?" in call.prompt
+    assert "paper Goal: Resolve missing dependencies" in call.prompt
+    assert "not when frozen image (unverified)" in call.prompt
+    assert "Fix ModuleNotFoundError" in call.prompt
+    assert unit.guidance.text not in call.prompt and "requirements.txt" not in call.prompt
+    assert '"guidance":' not in call.prompt and '"reminder":' not in call.prompt
+    assert '"points":' not in call.prompt
+    [item] = DirectUse().adapt(selection, query, Context()).items
+    assert item.point == query.points[1]
+    assert item.text == unit.guidance_text() and not item.adapted
+
+
+@pytest.mark.parametrize("point", [None, 0, 2])
+def test_selection_only_requires_a_valid_planned_point(store, point):
+    admit(store, lesson("Fix ModuleNotFoundError", "missing import"))
+    query = Query(task="Fix ModuleNotFoundError", points=["What failed?"])
+    pool = Retriever(store, EMBEDDER).retrieve(query)
+    llm = ScriptedLLM([_reply({"ref": "E1", "point": point})])
+    selection = Selector(store, judge=Judge(llm, adapt=False)).select(pool, Context(), query)
+    assert not selection.items
+    assert (pool[0].unit.id, "named no decision point") in selection.excluded
+
+
+def test_selection_only_without_a_plan_can_list_points(store):
+    admit(store, lesson("Fix ModuleNotFoundError", "missing import"))
+    llm = ScriptedLLM(['{"points":["What failed?"],"selected":[{"ref":"E1","point":1}]}'])
+    selection = _judged(store, llm, adapt=False)
+    assert selection.points == ["What failed?"] and selection.items[0].point == 0
+    assert '"points":' in llm.calls[0].prompt
+
+
 def test_judge_keeps_what_fits_and_restates_it_for_the_request(store, repair_trajectory):
     check = admit(store, env_check_lesson(repair_trajectory.id))
     other = admit(store, lesson("Retry flaky ModuleNotFoundError imports.", "network mounts"))

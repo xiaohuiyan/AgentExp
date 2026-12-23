@@ -109,6 +109,25 @@ agentexp ui --db demo.db             # → http://127.0.0.1:8765
 | 任意 OpenAI 兼容接口（vLLM、Ollama、网关） | `openai:<model>@<base_url>` | `OPENAI_API_KEY` |
 | Tavily 联网搜索 | （设置页） | `TAVILY_API_KEY` |
 
+### 为 Web 端经验筛选配置百炼决策模型
+
+在 `settings.yaml` 旁的 `.env` 中设置以下变量，重启 `agentexp ui`。复用已有的
+`DASHSCOPE_API_KEY`，业务空间 ID 和地域须与密钥匹配。详见[业务空间 ID 获取方式](https://help.aliyun.com/zh/model-studio/obtain-the-app-id-and-workspace-id)。
+
+```dotenv
+AGENTEXP_DECISION_MODEL=decision-model
+DASHSCOPE_WORKSPACE_ID=替换为实际业务空间ID
+DASHSCOPE_REGION=cn-beijing
+AGENTEXP_DECISION_MIN_CONFIDENCE=0.5
+```
+
+开启“由模型判断经验是否适用”后，会话页和经验检索页通过
+[百炼 System One](https://help.aliyun.com/zh/model-studio/decision-model-api) 对候选经验分类。
+每条经验匹配一个决策点或跳过。没有规划时只判断是否采用。置信度阈值允许 0 到 1，
+默认 0.5，每批最多 16 条。状态栏显示实际使用的独立筛选模型。规划、网页搜索、回答和答案评审保持原配置。
+未填业务空间 ID 时会记录警告并暂用原 Judge。已启用百炼后，接口调用失败时不交付未筛选的经验。
+清空 `AGENTEXP_DECISION_MODEL` 后重启即可恢复原有 Judge。意图优先模式不调用 Judge。
+
 检索默认使用 BM25 关键词匹配，离线可用，中文会先分词。设置 `DASHSCOPE_API_KEY` 后，新建的经验库改用阿里云 Qwen 向量模型，表述不同的请求也能匹配到。`--embedder` 可以指定其他选项：`zhipu`、`openai:<model>` 或 `st:<sentence-transformers 模型>`。经验默认用中文书写。
 
 ## 什么是一条经验

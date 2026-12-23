@@ -19,3 +19,4 @@ library/*.db*
 .env.*.tmp
 settings.yaml
 papers/**/fulltext.parquet
+_last_check.out

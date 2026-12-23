@@ -128,6 +128,61 @@ def test_compare_answers_with_web_only_vs_experience_and_web(seeded, lib, search
     assert data["suggested_family"] == "python-test-repair"
 
 
+def test_web_only_routes_experience_selection_to_decision_model(monkeypatch, search):
+    import io
+
+    from agentexp.model import Conditions, ExperienceUnit, Lesson
+    from agentexp.organization import index_unit
+    from agentexp.settings import Settings, open_library_for_settings
+
+    monkeypatch.setenv("AGENTEXP_DECISION_MODEL", "decision-model")
+    monkeypatch.setenv("DASHSCOPE_WORKSPACE_ID", "test-ws")
+    monkeypatch.setenv("DASHSCOPE_API_KEY", "private-key")
+    monkeypatch.setenv("AGENTEXP_DECISION_MIN_CONFIDENCE", "0.5")
+    requests = []
+
+    def decide(req, timeout):
+        body = json.loads(req.data)
+        requests.append(body)
+        answers = {
+            ref: {"type": "choice", "choice": "P1" if ref == "E1" else "skip", "confidence": 0.9}
+            for ref in body["questions"]
+        }
+        return io.BytesIO(json.dumps({"answers": answers, "usage": {"input_tokens": 88}}).encode())
+
+    def main(prompt):
+        if "decisions" in prompt:
+            return json.dumps({"decisions": [{"decision": "How to install?", "query": "yaml"}]})
+        return model(prompt)
+
+    monkeypatch.setattr("urllib.request.urlopen", decide)
+    settings = Settings(db=":memory:", library_dir="", embedder_provider="bm25")
+    llm = Model(main, name="answer-model")
+    lib = open_library_for_settings(":memory:", settings, llm)
+    try:
+        client = TestClient(create_app(lib, llm, settings=settings, search=search))
+        unit = ExperienceUnit(
+            goal="Fix ModuleNotFoundError for yaml", guidance=Lesson(text=GOOD),
+            conditions=Conditions(when="pytest fails to import yaml"), status="admitted",
+        )
+        lib.store.put_unit(unit)
+        index_unit(lib.store, None, unit)
+        assert client.get("/api/status").json()["decision_model"] == "aliyun:decision-model"
+        result = client.post("/api/compare/stream", json={"task": TASK})
+        events = stream_events(result)
+        models = {
+            e["step"]: e["model"] for e in events
+            if e["type"] == "model" and e["phase"] == "start"
+        }
+        assert models["select"] == "aliyun:decision-model"
+        assert all(models[k] == "answer-model" for k in ("plan", "left", "right"))
+        assert len(requests) == 1 and search.queries == [(TASK, 5)]
+        assert events[-1]["data"]["right"]["guidance"]["items"]
+        assert "private-key" not in result.text
+    finally:
+        lib.close()
+
+
 def test_compare_traces_each_step_of_the_consultation(seeded, lib):
     data = seeded.post("/api/compare", json={"task": TASK}).json()
     right = data["right"]

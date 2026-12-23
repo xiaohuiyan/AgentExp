@@ -20,6 +20,7 @@ def _no_embedding_keys(monkeypatch):
         for key in keys:
             monkeypatch.delenv(key, raising=False)
     monkeypatch.setenv("AGENTEXP_NO_DOTENV", "1")
+    monkeypatch.delenv("AGENTEXP_DECISION_MODEL", raising=False)
 
 
 @pytest.fixture

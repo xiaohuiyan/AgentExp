@@ -12,6 +12,7 @@ sent back to the browser."""
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
 import tempfile
@@ -31,11 +32,17 @@ from agentexp.llm.glm import DEFAULT_GLM_MODEL, GLM_CODING_BASE_URL
 from agentexp.llm.specs import AUTO
 from agentexp.multi import LibraryConfig, new_library_id
 from agentexp.search import SearchError, WebSearch, search_from_spec
-from agentexp.utilization import ADAPTER_NAMES, adapter_from_name
+from agentexp.utilization import ADAPTER_NAMES, Judge, adapter_from_name
 
 CONFIG_ENV = "AGENTEXP_SETTINGS"
 CONFIG_FILE = "settings.yaml"  # in the working directory, unless a path is given
 ENV_FILE = ".env"  # beside the settings file; holds the API keys
+DECISION_ENV = {
+    "AGENTEXP_DECISION_MODEL",
+    "AGENTEXP_DECISION_MIN_CONFIDENCE",
+    "DASHSCOPE_WORKSPACE_ID",
+    "DASHSCOPE_REGION",
+}
 LEGACY_CONFIG = Path.home() / ".agentexp" / "ui.json"  # read once if no settings.yaml exists
 DEFAULT_LIBRARY_DIR = "library"
 DEFAULT_DB = f"{DEFAULT_LIBRARY_DIR}/agentexp.db"
@@ -71,6 +78,7 @@ MAX_SEARCH_RESULTS = 10
 MAX_READ_UNITS = 100
 MAX_READ_CALLS = 200
 DEFAULT_LLM_CONCURRENCY = 4
+DEFAULT_SELECTION_CANDIDATES = 10
 MAX_LLM_CONCURRENCY = 32
 # Provider -> the model and base URL the Settings page fills in for it. Left empty, a field
 # still means the provider's own default.
@@ -116,12 +124,12 @@ class Settings(BaseModel):
     """Admission asks the model whether the cited segments support each candidate."""
     intent_first: bool = False
     judge_selection: bool = True
-    """The model decides which retrieved experience fits a request, and restates it. On by
+    """The model decides which retrieved experience fits a request. On by
     default: it is the only check that reads a unit's prose conditions against the request and
     may supply nothing, and similarity alone keeps supplying units on the right topic in the
     wrong setting (experiments/nlp_frontier)."""
-    selection_max_candidates: int = Field(default=20, ge=1, le=100)
-    selection_max_units: int = Field(default=6, ge=1, le=100)
+    selection_max_candidates: int = Field(default=DEFAULT_SELECTION_CANDIDATES, ge=1, le=100)
+    selection_max_units: int = Field(default=4, ge=1, le=100)
     selection_max_chars: int = Field(default=8000, ge=1, le=100000)
     adapter: str = "direct"
     """How selected experience is adapted for the current decision (``direct`` by default:
@@ -165,6 +173,12 @@ class Settings(BaseModel):
 
     @model_validator(mode="after")
     def _provider_defaults(self) -> Settings:
+        # Older settings may specify only the delivery limit, with a larger implicit pool.
+        if (
+            "selection_max_candidates" not in self.model_fields_set
+            and self.selection_max_units > self.selection_max_candidates
+        ):
+            self.selection_max_candidates = self.selection_max_units
         if (
             not self.intent_first
             and self.judge_selection
@@ -257,7 +271,9 @@ class Settings(BaseModel):
             judge_support=bool(getattr(policy, "judge_support", False)),
             intent_first=library.intent_first,
             judge_selection=judge is not None,
-            selection_max_candidates=options.get("max_candidates") or (units if judge else 20),
+            selection_max_candidates=options.get("max_candidates") or (
+                units if judge else DEFAULT_SELECTION_CANDIDATES
+            ),
             selection_max_units=min(units, getattr(judge, "limit", units)),
             selection_max_chars=options.get("max_chars", 4000),
             adapter=(
@@ -500,10 +516,13 @@ def _quoted(value: str) -> str:
 
 
 def load_keys(path: str | Path) -> list[str]:
-    """Set the API keys the ``.env`` file at ``path`` holds and the environment lacks; a
-    variable already set wins. Only API key variables are read. Returns the names set. A
-    missing or unreadable file sets nothing."""
+    """Read API keys and the optional decision model beside the UI settings.
+
+    Existing environment variables win. The model spec is read-only from the UI and
+    is deliberately excluded from the API key editing allowlist.
+    """
     names = set(key_status())
+    names.update(DECISION_ENV)
     names.update(other for others in _ALTERNATIVE_KEYS.values() for other in others)
     return load_env(path, names=names)
 
@@ -597,6 +616,43 @@ def build_llm(settings: Settings) -> LLM:
     return llm
 
 
+def _selection_judge(settings: Settings, llm: LLM) -> Judge | None:
+    """Route only experience selection to System One when explicitly configured."""
+    from agentexp.llm.aliyun import BailianDecisionModel
+    from agentexp.utilization.decision import DecisionJudge
+
+    if not settings.judge_selection or settings.intent_first:
+        return None
+    limit = settings.selection_max_units
+    spec = os.getenv("AGENTEXP_DECISION_MODEL", "").strip()
+    if spec and spec != BailianDecisionModel.model:
+        raise SettingsError("Expected AGENTEXP_DECISION_MODEL=decision-model", "decision_model")
+    workspace = os.getenv("DASHSCOPE_WORKSPACE_ID", "").strip()
+    if not spec or not workspace:
+        if spec:
+            logging.getLogger(__name__).warning(
+                "DASHSCOPE_WORKSPACE_ID is missing. Using the answer model for experience "
+                "selection until the Bailian workspace is configured."
+            )
+        return Judge(llm, limit=limit, adapt=settings.adapter != "direct")
+    raw = os.getenv("AGENTEXP_DECISION_MIN_CONFIDENCE", "").strip() or "0.5"
+    try:
+        threshold = float(raw)
+    except ValueError as exc:
+        raise SettingsError(
+            "Invalid AGENTEXP_DECISION_MIN_CONFIDENCE", "decision_model"
+        ) from exc
+    try:
+        model = BailianDecisionModel(
+            workspace=workspace,
+            region=os.getenv("DASHSCOPE_REGION", "").strip() or "cn-beijing",
+            api_key=os.getenv("DASHSCOPE_API_KEY") or os.getenv("ALIYUN_API_KEY") or "",
+        )
+        return DecisionJudge(model, limit=limit, min_confidence=threshold)
+    except ValueError as exc:
+        raise SettingsError(str(exc), "decision_model") from exc
+
+
 def build_search(settings: Settings) -> WebSearch:
     """The web search the settings name; required for session comparisons."""
     if settings.search_provider not in SEARCH_KEYS:
@@ -621,7 +677,6 @@ def open_library_for_settings(
     from agentexp.llm.specs import embedder_from_spec, resolve_embedder_spec
     from agentexp.maintenance import MaintenancePolicy
     from agentexp.store.sqlite import SQLiteGraphStore, recorded_embedder
-    from agentexp.utilization import Judge
 
     db = db.strip()
     if not db:
@@ -643,12 +698,13 @@ def open_library_for_settings(
         embedder = embedder_from_spec(spec)
     except Exception as exc:
         raise SettingsError(f"embedder: {exc}", "embedder") from exc
+    units = settings.selection_max_units
+    judge = _selection_judge(settings, llm)
     store = None
     try:
         store = SQLiteGraphStore(
             str(Path(db).expanduser()) if db != ":memory:" else db, cache_vectors=True
         )
-        units = settings.selection_max_units
         candidates = settings.selection_max_candidates if settings.judge_selection else units
         # Let a single library fill larger candidate pools without narrowing normal retrieval.
         pool_size = max(20, candidates)
@@ -663,7 +719,7 @@ def open_library_for_settings(
             intent_first=settings.intent_first,
             retriever_options={"pool_size": pool_size, "search_budget": 2 * pool_size},
             selector_options={
-                "judge": Judge(llm, limit=units) if settings.judge_selection else None,
+                "judge": judge,
                 "max_candidates": candidates,
                 "max_units": units,
                 "max_chars": settings.selection_max_chars,

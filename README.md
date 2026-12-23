@@ -136,6 +136,28 @@ browser.
 | Any OpenAI-compatible endpoint (vLLM, Ollama, gateways) | `openai:<model>@<base_url>` | `OPENAI_API_KEY` |
 | Tavily web search | (Settings page) | `TAVILY_API_KEY` |
 
+### Optional Bailian decision model for web UI experience selection
+
+Set the following in the `.env` beside `settings.yaml`, supply the matching
+`DASHSCOPE_API_KEY`, and restart `agentexp ui`. Use the region of your
+[Bailian workspace](https://help.aliyun.com/zh/model-studio/obtain-the-app-id-and-workspace-id).
+
+```dotenv
+AGENTEXP_DECISION_MODEL=decision-model
+DASHSCOPE_WORKSPACE_ID=your-workspace-id
+DASHSCOPE_REGION=cn-beijing
+AGENTEXP_DECISION_MIN_CONFIDENCE=0.5
+```
+
+With judged selection enabled, [System One](https://help.aliyun.com/zh/model-studio/decision-model-api)
+matches each candidate to a planned point or skips it. Without a plan it chooses whether to use
+each candidate. The confidence threshold ranges from 0 to 1 and defaults to 0.5. Each call
+handles up to 16 candidates. The status panel shows the separate model. Planning, web search,
+answering and answer grading keep their existing providers. A missing workspace ID logs a warning
+and keeps the original judge. Once configured, API failures supply no unchecked experience.
+Clear `AGENTEXP_DECISION_MODEL` and
+restart to restore the original judge. Intent-first selection bypasses this judge.
+
 By default, retrieval uses BM25 keyword matching, offline, with Chinese text segmented into
 words. Set `DASHSCOPE_API_KEY` and a new library uses Aliyun's Qwen embeddings instead, which
 also match differently worded requests. `--embedder` picks another: `zhipu`, `openai:<model>`,

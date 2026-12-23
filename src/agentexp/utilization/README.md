@@ -75,13 +75,25 @@ lib = ExperienceLibrary.open(
 
 ## Judge
 
+The web UI enables judged selection by default. With the default `direct` adapter it uses
+`Judge(llm, adapt=False)`. The selector offers up to 10 candidates after filtering and
+deduplication, and delivers at most 4 units including prerequisites. Explicit settings for
+`selection.max_candidates` and `selection.max_units` override these defaults. The retrieval
+pool can be larger than the judge's shortlist.
+
+In this mode the judge sees a short excerpt of the directive, its goal, evidence type,
+applicability and all condition checks. Supplied decision points are locked. The judge
+returns candidate references and point numbers and can decline all candidates. Without
+a plan it can also list decision points. Only the judge sees the excerpt. Delivery uses
+the stored text with the normal decision guide and character budgets described above.
+
+For calls that ask the judge to rewrite guidance, the Python API default
 `Judge(llm, limit=..., max_chars=800)` reads the pooled candidates (with full decision
 guide preserved until after the judge chooses) against the request, checks each candidate's
 target `goal` and conditions, keeps those whose goal aligns and conditions hold (possibly none),
 keeps the set free of contradictions, and restates each one.
 Each candidate shows its basis (`evidence_basis`); one paper's findings are kept only when the
-request is in that paper's setting, and restating never moves a unit to another goal or subject. The
-web UI turns the judge on by default (`judge_selection`).
+request is in that paper's setting, and restating never moves a unit to another goal or subject.
 A rewrite may only remove, bind to entities the request names, and reorder; an over-long
 rewrite is discarded, not truncated. A failed or malformed call supplies nothing. Kept units
 then meet the delivery budget each together with what it `requires`: both enter or neither.

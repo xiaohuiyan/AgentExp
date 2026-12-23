@@ -946,6 +946,7 @@ def create_app(
     def status(library_id: str | None = None) -> JSONResponse:
         with lock:
             _, lib, cfg = library_of(library_id)
+            selection_model = getattr(lib.selector_options.get("judge"), "llm", None)
             return respond(
                 {
                     "llm": {
@@ -953,6 +954,11 @@ def create_app(
                         "model": rt.agent.model,
                     },
                     "intent_first": lib.intent_first,
+                    "decision_model": (
+                        selection_model.name
+                        if selection_model is not None and selection_model is not rt.llm
+                        else None
+                    ),
                     "embedder": embedder_name(lib.embedder),
                     "search": rt.search.name if rt.search else None,
                     "mechanism": lib.mechanism.id,
