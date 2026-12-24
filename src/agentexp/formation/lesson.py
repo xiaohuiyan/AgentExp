@@ -188,8 +188,11 @@ class ContrastiveLessonFormer:
         system = (
             "Compare two task attempts that ended differently. Extract reusable lessons ONLY if "
             "a concrete, directly observed difference in strategy, diagnosis, or verification "
-            "between A and B explains the outcome difference. If A and B are different tasks or "
-            "bugs whose outcomes are explained by task difficulty, environment, or unrelated code "
+            "between A and B explains the outcome difference. Before writing a lesson, verify "
+            "that the contrasted action or observation actually differs between the cited steps "
+            "of A and B (and cite BOTH A and B); never claim A did X and B omitted X unless both "
+            "are directly visible in their cited spans. If A and B are different tasks or bugs "
+            "whose outcomes are explained by task difficulty, environment, or unrelated code "
             "rather than a shared transferable decision directly visible in their steps, return "
             'an empty list rather than fabricating a contrast. Cite evidence as '
             '{"trajectory": "A" or "B", "span": [start, end]}, keeping each span strictly within '
@@ -252,11 +255,13 @@ class GeneralizingLessonFormer:
         )
         system = (
             "Abstract reusable cross-trajectory lessons supported by MULTIPLE trajectories from "
-            "related tasks. Only propose a lesson if at least two trajectories directly show the "
-            "shared pattern and existing experience does not already cover it; do not restate "
-            "single-trajectory findings. Cite evidence as "
-            '{"trajectory": "T1", "span": [start, end]} for every supporting trajectory, keeping '
-            "each span strictly within that trajectory's stated valid step indices.\n\n"
+            "related tasks. Only propose a lesson if at least two distinct trajectories directly "
+            "exhibit the shared pattern inside their cited spans and existing experience does not "
+            "already cover it; do not restate single-trajectory findings or lump unrelated bug "
+            "types or failure causes into one over-broad lesson. Cite evidence as "
+            '{"trajectory": "T1", "span": [start, end]} for every supporting trajectory (at least '
+            "2 distinct trajectories), keeping each span strictly within that trajectory's stated "
+            "valid step indices.\n\n"
             + _rules(self.max_lessons, self.language)
         )
         prompt = existing_help(context.existing) + body
@@ -282,11 +287,13 @@ def _multi(
     max_lessons: int,
     *,
     system: str | None = None,
+    min_trajectories: int = 2,
 ) -> FormationResult:
     out = complete_json(llm, prompt, _MultiLessonsOut, system=system)
     if out is None:
         return FormationResult(errors=[f"{formed_by}: no valid lessons returned"])
     units = []
+    rejected = []
     for lesson in out.lessons[:max_lessons]:
         evidence = [
             EvidenceRef(trajectory_id=labels[label].id, step_span=c.span, derived=True)
@@ -294,8 +301,17 @@ def _multi(
             # Labels are written by the model: "a" or " T1" still name a trajectory.
             if (label := c.trajectory.strip().upper()) in labels
         ]
-        units.append(_lesson_unit(lesson, evidence, types, trajectory, formed_by))
-    return FormationResult(units=units)
+        unit = _lesson_unit(lesson, evidence, types, trajectory, formed_by)
+        distinct = {e.trajectory_id for e in evidence}
+        if len(distinct) < min_trajectories:
+            msg = (
+                f"{formed_by} lesson must cite at least "
+                f"{min_trajectories} distinct trajectories"
+            )
+            rejected.append((unit, msg))
+            continue
+        units.append(unit)
+    return FormationResult(units=units, rejected=rejected)
 
 
 def _opposite(trajectory: Trajectory, history: Sequence[Trajectory]) -> Trajectory | None:

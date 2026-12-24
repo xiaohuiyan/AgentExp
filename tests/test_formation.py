@@ -616,3 +616,61 @@ def test_trajectory_render_preserves_error_traceback_tail():
     rendered = traj.render(max_chars=240)
     assert "INFO starting test runner" in rendered
     assert "AssertionError: ttl 0.0 failed" in rendered
+
+
+def test_contrastive_former_rejects_single_trajectory_citation(
+    repair_trajectory: Trajectory, failed_attempt: Trajectory
+):
+    reply = json.dumps(
+        {
+            "lessons": [
+                {
+                    "goal": "Resolve import errors",
+                    "text": "Check requirements before editing code.",
+                    "analysis": "Missing dependency.",
+                    "when": "pytest fails on import",
+                    "evidence": [{"trajectory": "A", "span": [0, 2]}],
+                }
+            ]
+        }
+    )
+    ctx = FormationContext(history=[failed_attempt])
+    res = ContrastiveLessonFormer(llm=ScriptedLLM([reply])).form(repair_trajectory, ctx)
+    assert res.units == []
+    assert len(res.rejected) == 1
+    assert "at least 2 distinct trajectories" in res.rejected[0][1]
+
+
+def test_generalizing_former_rejects_single_trajectory_citation(
+    repair_trajectory: Trajectory, failed_attempt: Trajectory
+):
+    from agentexp.formation import GeneralizingLessonFormer
+
+    reply = json.dumps(
+        {
+            "lessons": [
+                {
+                    "goal": "Resolve import errors",
+                    "text": "Check requirements before editing code.",
+                    "analysis": "Missing dependency.",
+                    "when": "pytest fails on import",
+                    "evidence": [{"trajectory": "T1", "span": [0, 2]}],
+                }
+            ]
+        }
+    )
+    former = GeneralizingLessonFormer(llm=ScriptedLLM([reply]), min_group=2)
+    res = former.form(repair_trajectory, FormationContext(history=[failed_attempt]))
+    assert res.units == []
+    assert len(res.rejected) == 1
+    assert "at least 2 distinct trajectories" in res.rejected[0][1]
+
+
+def test_m2_grounding_rules_stay_isolated_from_document_former(repair_trajectory: Trajectory):
+    from agentexp.formation.base import TRAJECTORY_GROUNDING_HELP
+
+    assert '"excludes": true' in TRAJECTORY_GROUNDING_HELP
+    assert "Strict cited-span grounding" in TRAJECTORY_GROUNDING_HELP
+    llm = ScriptedLLM(['{"lessons": []}'])
+    ReflectiveLessonFormer(llm).form(repair_trajectory, FormationContext())
+    assert "Strict cited-span grounding" in (llm.calls[0].system or "")

@@ -183,14 +183,17 @@ class CorrectiveFormer:
             system = (
                 "An agent hit an error and later resolved it. Generalize the repair into one "
                 "reusable lesson for comparable situations, scoped as narrowly as this single "
-                "case supports. Never hardcode temporary reproduction script names (such as "
-                "reproduce_error.py) or instance-specific paths into the guidance or 'when' "
-                "condition — describe the underlying error symptom and root cause in general "
-                "terms. If existing experience already covers this repair, return "
-                '{"text": "", "when": ""}.\n\n'
+                "case supports. Include the concrete observable verification signal from the "
+                "confirmation step, and add at least one \"excludes\": true condition when the "
+                "same error class could stem from an unrelated root cause. Never hardcode "
+                "temporary reproduction script names (such as reproduce_error.py) or "
+                "instance-specific paths into the guidance or 'when' condition — describe the "
+                "underlying error symptom and root cause in general terms, and never invent "
+                "unseen failure modes or unexecuted checks. If existing experience already "
+                'covers this repair, return {"text": "", "when": ""}.\n\n'
                 f"{TRAJECTORY_GROUNDING_HELP}\n\n"
-                f"{DECISION_GUIDE_HELP} Here the analysis explains why the error occurred "
-                "and why the change resolved it.\n\n"
+                f"{DECISION_GUIDE_HELP} Here the analysis (REQUIRED, non-empty) explains why "
+                "the error occurred and why the change resolved it.\n\n"
                 f"{CONDITION_KEY_HELP}"
             )
             lang = language_help(self.language)

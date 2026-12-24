@@ -56,15 +56,18 @@ Keep only the steps actually executed in the trajectory that the outcome depende
 invent extra steps, branches, or verification strategies that did not occur in the trajectory.
 Replace task-specific values with named parameters written as {{param}} and describe each
 parameter in general terms (never append source-case values like "(in this trajectory: foo)").
-State preconditions, when to stop, and the conditions under which the procedure applies.
+State preconditions, the concrete observable verification/stop signal in "termination", a
+REQUIRED non-empty "analysis" explaining why this workflow works and what fails without it,
+and the conditions (including "excludes": true boundaries where the workflow does not apply).
 evidence_span is the [start, end] step range (0-based, inclusive) within the trajectory's valid
-step indices that the procedure is drawn from. If the trajectory contains no reusable multi-step
-workflow (or existing experience already covers it), return {{"name": "", "steps": []}}.
+step indices covering from the first workflow step through its verification step. If the
+trajectory contains no reusable multi-step workflow (or existing experience already covers it),
+return {{"name": "", "steps": []}}.
 
 {grounding_help}
 
-{decision_guide_help} For a procedure, the analysis says what the workflow is for and
-what goes wrong without it.
+{decision_guide_help} For a procedure, the analysis (REQUIRED, non-empty) says what the workflow
+is for and what goes wrong without it.
 
 {key_help}"""
 

@@ -87,7 +87,7 @@ def language_help(language: str) -> str:
     )
 
 
-TRAJECTORY_GROUNDING_HELP = """Grounding, transferability, and abstention rules:
+TRAJECTORY_GROUNDING_HELP = """Grounding, transferability, applicability, and abstention rules:
 - Each item will be retrieved and shown to a future agent IN ISOLATION, without seeing the source
   trajectory. State the task, mechanism, and decision in plain self-contained terms; never use
   dangling references ("this file", "the above error", "this repo", "step 2", "该文件", "上述报错",
@@ -99,8 +99,25 @@ TRAJECTORY_GROUNDING_HELP = """Grounding, transferability, and abstention rules:
 - Extract transferable decision/workflow EXPERIENCE, never instance-specific facts or gold answers:
   do not encode a specific trivia answer, entity name, book title, or benchmark exact-match
   grading quirk into guidance or conditions; abstract the reusable strategy instead.
-- Ground every claim strictly in the cited evidence_spans: never invent unseen test failures,
-  unexecuted steps, or unsupported causal links; mark inferred causes as tentative.
+- Strict cited-span grounding (no causal hallucination): every factual observation, symptom,
+  action, and causal claim in "text", "analysis", and "decision_guide" MUST be directly visible
+  inside the cited evidence_spans steps themselves — not only in un-cited steps or an opaque
+  final verdict/gold answer in Feedback. Choose evidence_spans that cover the actual steps showing
+  the symptom, action, AND verification. If a failure only shows an opaque final verdict (e.g.
+  "test suite failed" or "incorrect") without step-level diagnostics proving why, NEVER assert
+  that a specific edit or omission caused the failure; either omit the causal claim or explicitly
+  label it as an unverified hypothesis. Never copy facts that only appear in Feedback/gold answers
+  as if the agent had observed them in the steps.
+- Actionable verification signal: state the concrete observable check or completion signal
+  actually used in the cited steps to confirm the action succeeded (e.g. rerunning the test suite
+  with 0 failures, opening the matched line range and confirming the required field is stated),
+  without inventing unexecuted steps or unverified thresholds.
+- Pre-checkable applicability & explicit exclusions ("not when"): write "when" using conditions
+  an agent can verify BEFORE acting (never an unobservable future grader preference). Whenever the
+  directive has a clear boundary where it as a whole does not apply (e.g. non-paginated response,
+  write request already carrying an idempotency key, single authoritative page already covering
+  all required fields, spec explicitly requesting relaxed matching), add at least one concrete
+  condition with "excludes": true in "conditions".
 - Abstain over fabrication: if the trajectory is trivial (e.g. a routine directory listing), an
   aimless failure with no diagnosed root cause, or already covered by existing experience, return
   empty rather than inventing generic or speculative advice.
