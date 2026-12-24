@@ -66,19 +66,38 @@ def form(
     context = context or FormationContext()
     formers = default_formers() if formers is None else formers
     raw = FormationResult()
+    known = {t.id: t for t in context.history}
+    known[trajectory.id] = trajectory
+    # Share valid non-precedent candidates formed earlier in this pass with subsequent formers
+    # so serial formers extract delta knowledge rather than duplicating the same guidance.
+    # ProcedureFormer only sees prior procedures + retained experience so it can still extract a
+    # workflow implementing a corrective lesson (preserving observed `implemented_by` links).
+    prior_semantic_or_proc: list[ExperienceUnit] = []
+    prior_procedures: list[ExperienceUnit] = []
     for done, former in enumerate(formers):
         if progress is not None:
             progress(done, len(formers))
+        extra = prior_procedures if isinstance(former, ProcedureFormer) else prior_semantic_or_proc
+        step_ctx = (
+            FormationContext(history=context.history, existing=[*extra, *context.existing])
+            if extra
+            else context
+        )
         try:
-            raw.extend(former.form(trajectory, context))
+            part = former.form(trajectory, step_ctx)
+            raw.extend(part)
+            known.update({t.id: t for t in part.trajectories})
+            for unit in part.units:
+                if unit.form == "trajectory" or check_candidate(unit, known):
+                    continue
+                prior_semantic_or_proc.append(unit)
+                if unit.form == "procedural":
+                    prior_procedures.append(unit)
         except LLMError as exc:
             raw.errors.append(f"{former.name}: {exc}")
     if progress is not None:
         progress(len(formers), len(formers))
 
-    known = {t.id: t for t in context.history}
-    known.update({t.id: t for t in raw.trajectories})
-    known[trajectory.id] = trajectory
     result = FormationResult(
         trajectories=raw.trajectories, rejected=raw.rejected, errors=raw.errors
     )

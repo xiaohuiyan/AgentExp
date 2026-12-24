@@ -68,8 +68,8 @@ def test_corrective_former_with_a_model_asks_for_analysis_and_decision_guide(
     [fix] = [u for u in result.units if u.form == "semantic"]
     assert fix.guidance.analysis.startswith("The package is declared")
     assert fix.guidance.decision_guide.startswith("Check requirements.txt")
-    prompt = llm.calls[0].prompt
-    assert '"analysis"' in prompt and '"decision_guide"' in prompt
+    system = llm.calls[0].system or ""
+    assert '"analysis"' in system and '"decision_guide"' in system
 
 
 def test_corrective_former_gives_no_lesson_when_the_model_answers_malformed(
@@ -135,9 +135,10 @@ def test_procedure_former_uses_llm_to_parameterize(repair_trajectory: Trajectory
     assert unit.conditions.items[0].key == "permission:write_env"
     assert unit.evidence[0].step_span == (0, 4)
     assert unit.evidence[0].derived  # parameterized content is derived, not observed
-    assert '"decision_guide"' in llm.calls[0].prompt
-    assert "For procedures only" in llm.calls[0].prompt
-    assert 'Normalize each "goal"' in llm.calls[0].prompt
+    system = llm.calls[0].system or ""
+    assert '"decision_guide"' in system
+    assert "For procedures only" in system
+    assert 'Normalize each "goal"' in system
     assert unit.guidance.analysis.startswith("A declared dependency")
     assert unit.guidance.decision_guide.startswith("Confirm the module")
 
@@ -230,7 +231,8 @@ def test_reflective_former_maps_llm_lessons(repair_trajectory: Trajectory):
         "Why: An import failure usually means a declared package is not installed.",
         "How to decide: Editing code cannot fix a missing package; check the environment first.",
     ]
-    assert '"analysis"' in llm.calls[0].prompt and '"decision_guide"' in llm.calls[0].prompt
+    system = llm.calls[0].system or ""
+    assert '"analysis"' in system and '"decision_guide"' in system
     assert unit.evidence == [
         EvidenceRef(trajectory_id=repair_trajectory.id, step_span=(0, 2), derived=True)
     ]
@@ -265,7 +267,7 @@ def test_contrastive_former_compares_with_an_opposite_outcome(
     assert unit.types == ["comparative"]
     # Comparing runs can show the alternatives, so decision_guide is asked for and kept.
     assert unit.guidance.decision_guide.startswith("The failed run edited code")
-    assert '"decision_guide"' in llm.calls[0].prompt
+    assert '"decision_guide"' in (llm.calls[0].system or "")
     assert {e.trajectory_id for e in unit.evidence} == {repair_trajectory.id, failed_attempt.id}
     assert ContrastiveLessonFormer(llm=llm).form(repair_trajectory, FormationContext()).units == []
 
@@ -509,7 +511,7 @@ def test_experience_is_formed_in_chinese_unless_set_otherwise(repair_trajectory)
     for language, asked, wording in cases:
         llm = ScriptedLLM(['{"lessons": []}'])
         ReflectiveLessonFormer(llm, language=language).form(repair_trajectory, FormationContext())
-        assert asked in llm.calls[0].prompt
+        assert asked in (llm.calls[0].system or "")
         [unit] = PrecedentFormer(language).form(repair_trajectory, FormationContext()).units
         assert wording in unit.guidance.summary
 
@@ -518,3 +520,99 @@ def test_corrective_lessons_keep_the_title_the_model_gives(repair_trajectory):
     llm = ScriptedLLM(['{"title": "补装缺失依赖", "text": "安装声明的依赖。", "when": "导入失败"}'])
     units = CorrectiveFormer(llm).form(repair_trajectory, FormationContext()).units
     assert "补装缺失依赖" in [u.title for u in units]
+
+
+def test_procedure_former_skips_single_action_trajectory_even_with_llm():
+    trivial = Trajectory(
+        task="List workspace files",
+        steps=[Step(action="run: ls", observation="README.md\nsrc/")],
+        outcome="success",
+    )
+    llm = ScriptedLLM(['{"name": "list_files", "steps": ["run ls"], "when": "ls", "evidence_span": [0, 0]}'])
+    result = ProcedureFormer(llm=llm).form(trivial, FormationContext())
+    assert result.units == [] and llm.calls == []
+
+
+def test_corrective_former_matches_narrowed_test_rerun():
+    traj = Trajectory(
+        task="Fix billing-client unit tests",
+        steps=[
+            Step(
+                action="run: pytest",
+                observation="ModuleNotFoundError: No module named 'httpx'",
+                error="ModuleNotFoundError: No module named 'httpx'",
+            ),
+            Step(action='run: pip install -e ".[dev]"', observation="Successfully installed httpx"),
+            Step(action="run: pytest tests/test_client.py -q", observation="9 passed"),
+        ],
+        outcome="success",
+    )
+    result = CorrectiveFormer(language="en").form(traj, FormationContext())
+    assert len(result.units) == 2 and [r.type for r in result.relations] == ["fixed_by"]
+    fix = next(u for u in result.units if "corrective" in u.types)
+    assert 'pip install -e ".[dev]"' in fix.guidance_text()
+
+
+def test_episode_intent_clips_cleanly_without_broken_placeholder():
+    from agentexp.formation.base import episode_intent
+
+    intent = episode_intent(
+        "Make the failing test suite of inventory-service pass",
+        zh=True,
+        error="ModuleNotFoundError: No module named '<value>'",
+    )
+    assert "'<v" not in intent.subject
+    assert not intent.subject.endswith("<")
+
+
+def test_form_shares_earlier_candidates_with_subsequent_semantic_formers(
+    repair_trajectory: Trajectory,
+):
+    corr_reply = json.dumps(
+        {
+            "title": "补装缺失依赖",
+            "goal": "测试缺失第三方依赖修复",
+            "text": "运行 pytest 报 ModuleNotFoundError 时安装声明的依赖。",
+            "analysis": "环境缺少 requirements.txt 中已声明的依赖。",
+            "when": "pytest 收集阶段缺少第三方包",
+        }
+    )
+    proc_reply = json.dumps(
+        {
+            "title": "恢复声明依赖流程",
+            "goal": "测试缺失第三方依赖修复",
+            "name": "restore_declared_deps",
+            "description": "核对并安装依赖后重跑测试。",
+            "steps": ["核对依赖清单", "安装声明依赖", "重跑测试"],
+            "analysis": "环境缺少已声明依赖。",
+            "when": "测试导入报 ModuleNotFoundError",
+            "evidence_span": [0, 4],
+        }
+    )
+    refl_reply = json.dumps({"lessons": []})
+    llm = ScriptedLLM([corr_reply, proc_reply, refl_reply])
+    formers = [
+        CorrectiveFormer(llm),
+        ProcedureFormer(llm),
+        ReflectiveLessonFormer(llm),
+    ]
+    result = form(repair_trajectory, formers)
+    # ProcedureFormer did not see the corrective lesson (so implemented_by still works),
+    # while ReflectiveLessonFormer saw both the corrective lesson and procedure as existing.
+    assert "安装声明的依赖" not in llm.calls[1].prompt
+    assert "安装声明的依赖" in llm.calls[2].prompt
+    assert "restore declared deps" in llm.calls[2].prompt
+    assert any(r.type == "implemented_by" for r in result.relations)
+
+
+def test_trajectory_render_preserves_error_traceback_tail():
+    head = "INFO starting test runner\n" + ("setup line\n" * 40)
+    tail = "Traceback (most recent call last):\n  File 'a.py', line 9\nAssertionError: ttl 0.0 failed"
+    traj = Trajectory(
+        task="Fix ttl",
+        steps=[Step(action="run: pytest", observation=head + tail, error="AssertionError: ttl 0.0 failed")],
+        outcome="failure",
+    )
+    rendered = traj.render(max_chars=240)
+    assert "INFO starting test runner" in rendered
+    assert "AssertionError: ttl 0.0 failed" in rendered

@@ -11,6 +11,7 @@ from agentexp.formation.base import (
     CONDITION_KEY_HELP,
     DECISION_GUIDE_HELP,
     DEFAULT_LANGUAGE,
+    TRAJECTORY_GROUNDING_HELP,
     ConditionOut,
     FormationContext,
     FormationResult,
@@ -21,6 +22,7 @@ from agentexp.formation.base import (
     language_help,
     modifies_environment,
     normalize_error,
+    render_numbered_trajectory,
     write_permission,
 )
 from agentexp.llm.base import LLM, complete_json
@@ -178,21 +180,32 @@ class CorrectiveFormer:
         )
         confirm = steps[repair.confirm_step].action
         if self.llm is not None:
-            prompt = (
+            system = (
                 "An agent hit an error and later resolved it. Generalize the repair into one "
-                "lesson for comparable situations, scoped as narrowly as this single case "
-                "supports. If existing experience already covers this repair, return "
+                "reusable lesson for comparable situations, scoped as narrowly as this single "
+                "case supports. Never hardcode temporary reproduction script names (such as "
+                "reproduce_error.py) or instance-specific paths into the guidance or 'when' "
+                "condition — describe the underlying error symptom and root cause in general "
+                "terms. If existing experience already covers this repair, return "
                 '{"text": "", "when": ""}.\n\n'
-                f"{trajectory.render((repair.error_step, repair.confirm_step))}\n\n"
+                f"{TRAJECTORY_GROUNDING_HELP}\n\n"
+                f"{DECISION_GUIDE_HELP} Here the analysis explains why the error occurred "
+                "and why the change resolved it.\n\n"
+                f"{CONDITION_KEY_HELP}"
+            )
+            lang = language_help(self.language)
+            if lang:
+                system = f"{system}\n\n{lang}"
+            prompt = (
+                existing_help(context.existing)
+                + "<repair_segment>\n"
+                + render_numbered_trajectory(trajectory, (repair.error_step, repair.confirm_step))
+                + "\n</repair_segment>\n\n"
                 f"Error (step {repair.error_step}): {repair.error}\n"
                 f"Change that resolved it (step {repair.fix_step}): {fixing}\n"
-                f"Confirmation (step {repair.confirm_step}): {confirm}\n\n"
-                + existing_help(context.existing)
-                + f"{DECISION_GUIDE_HELP} Here the analysis explains why the error occurred "
-                "and why the change resolved it.\n\n"
-                f"{CONDITION_KEY_HELP}\n\n{language_help(self.language)}"
+                f"Confirmation (step {repair.confirm_step}): {confirm}"
             )
-            out = complete_json(self.llm, prompt, _CorrectionOut)
+            out = complete_json(self.llm, prompt, _CorrectionOut, system=system)
             # Malformed output yields nothing rather than the rule-based lesson: an LLM-backed
             # former does not fall back to a heuristic guess (design.md section 4), and the
             # failure precedent goes with its lesson, as when existing experience covers it.
@@ -262,11 +275,49 @@ def _command_signature(action: str) -> tuple[str, ...] | None:
     return (tool, *core) if tool else tuple(core)
 
 
+_TEST_RUNNERS: tuple[tuple[str, ...], ...] = (
+    ("pytest",),
+    ("py.test",),
+    ("python", "pytest"),
+    ("python3", "pytest"),
+    ("uv", "run", "pytest"),
+    ("cargo", "test"),
+    ("go", "test"),
+    ("npm", "test"),
+    ("pnpm", "test"),
+    ("yarn", "test"),
+    ("vitest",),
+    ("jest",),
+    ("unittest",),
+)
+
+
+def _strip_tool_prefix(sig: tuple[str, ...]) -> tuple[str, ...]:
+    """Drop an optional outer tool wrapper name (e.g. ``('bash', 'pytest', ...)``)."""
+    if len(sig) >= 2 and sig[0].lower() in ("bash", "shell", "command", "run"):
+        return sig[1:]
+    return sig
+
+
+def _is_narrowed_test_rerun(first: tuple[str, ...], later: tuple[str, ...]) -> bool:
+    """Match a full test run followed by a targeted rerun of the same test runner
+    (e.g. ``pytest`` -> ``pytest tests/test_client.py -q``)."""
+    a, b = _strip_tool_prefix(first), _strip_tool_prefix(later)
+    if not a or not b or len(a) >= len(b):
+        return False
+    return any(
+        a[: len(runner)] == runner and b[: len(a)] == a
+        for runner in _TEST_RUNNERS
+    )
+
+
 def _same_action(first: str, later: str) -> bool:
     if first.strip() == later.strip() and first.strip():
         return True
     sig_a, sig_b = _command_signature(first), _command_signature(later)
-    return sig_a is not None and sig_a == sig_b
+    if sig_a is None or sig_b is None:
+        return False
+    return sig_a == sig_b or _is_narrowed_test_rerun(sig_a, sig_b)
 
 
 def _find_repairs(trajectory: Trajectory) -> list[_Repair]:

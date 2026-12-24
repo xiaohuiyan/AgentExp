@@ -205,7 +205,17 @@ class Trajectory(_Record):
             if step.thought:
                 lines.append(f"[{i}] thought: {clip(step.thought, max_chars)}")
             lines.append(f"[{i}] action: {clip(step.action, max_chars)}")
-            lines.append(f"[{i}] observation: {clip(step.observation, max_chars)}")
+            if step.error and len(step.observation) > max_chars and max_chars >= 80:
+                # Preserve both head and tail on error steps so tracebacks and failure summaries
+                # at the end of long tool outputs are not lost.
+                half = (max_chars - 7) // 2
+                obs = (
+                    f"{step.observation[:half].rstrip()} ... "
+                    f"{step.observation[-half:].lstrip()}"
+                )
+            else:
+                obs = clip(step.observation, max_chars)
+            lines.append(f"[{i}] observation: {obs}")
             if step.error:
                 lines.append(f"[{i}] error: {clip(step.error, max_chars)}")
             lines.extend(

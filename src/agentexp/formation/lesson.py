@@ -11,6 +11,7 @@ from agentexp.formation.base import (
     CONDITION_KEY_HELP,
     DECISION_GUIDE_HELP,
     DEFAULT_LANGUAGE,
+    TRAJECTORY_GROUNDING_HELP,
     ConditionOut,
     FormationContext,
     FormationResult,
@@ -19,6 +20,7 @@ from agentexp.formation.base import (
     existing_help,
     language_help,
     outcome_types,
+    render_numbered_trajectory,
 )
 from agentexp.llm.base import LLM, complete_json
 from agentexp.model import (
@@ -38,7 +40,9 @@ _RULES = """Each lesson must:
   check, in one or two sentences readable without these trajectories;
 - state when it applies, scoped no wider than the evidence supports (one success does not show
   that every similar failure has the same cause);
-- cite the supporting step spans [start, end] (0-based, inclusive).
+- cite ONLY valid supporting step spans [start, end] (0-based, inclusive) within each
+  trajectory's stated valid step index range.
+{grounding_help}
 {decision_guide_help}
 {key_help}
 Return at most {n} lessons, one per distinct problem. If nothing reusable can be learned, return
@@ -48,9 +52,13 @@ an empty list."""
 def _rules(n: int, language: str) -> str:
     """The lesson rules, requiring analysis and optional grounded decision_guide."""
     rules = _RULES.format(
-        key_help=CONDITION_KEY_HELP, decision_guide_help=DECISION_GUIDE_HELP, n=n
+        grounding_help=TRAJECTORY_GROUNDING_HELP,
+        key_help=CONDITION_KEY_HELP,
+        decision_guide_help=DECISION_GUIDE_HELP,
+        n=n,
     )
-    return f"{rules}\n\n{language_help(language)}"
+    lang = language_help(language)
+    return f"{rules}\n\n{lang}" if lang else rules
 
 
 class _LessonOut(ReasonedOut):
@@ -121,13 +129,17 @@ class ReflectiveLessonFormer:
         self.max_lessons = max_lessons
 
     def form(self, trajectory: Trajectory, context: FormationContext) -> FormationResult:
-        prompt = (
-            "Form reusable experience for an LLM agent from this task trajectory.\n\n"
-            f"{trajectory.render()}\n\n"
-            + existing_help(context.existing)
+        system = (
+            "Form reusable experience for an LLM agent from a single task trajectory.\n\n"
             + _rules(self.max_lessons, self.language)
         )
-        out = complete_json(self.llm, prompt, _LessonsOut)
+        prompt = (
+            existing_help(context.existing)
+            + "<trajectory>\n"
+            + render_numbered_trajectory(trajectory)
+            + "\n</trajectory>"
+        )
+        out = complete_json(self.llm, prompt, _LessonsOut, system=system)
         if out is None:
             return FormationResult(errors=[f"{self.name}: no valid lessons returned"])
         units = [
@@ -164,18 +176,43 @@ class ContrastiveLessonFormer:
         if other is None:
             return FormationResult()
         labels = {"A": trajectory, "B": other}
+        same_attempt = (
+            trajectory.attempt_group is not None
+            and trajectory.attempt_group == other.attempt_group
+        )
+        pairing_note = (
+            "Attempts A and B are retries of the same task (same attempt_group)."
+            if same_attempt
+            else "Attempts A and B share only a broad task_family and may be different tasks."
+        )
+        system = (
+            "Compare two task attempts that ended differently. Extract reusable lessons ONLY if "
+            "a concrete, directly observed difference in strategy, diagnosis, or verification "
+            "between A and B explains the outcome difference. If A and B are different tasks or "
+            "bugs whose outcomes are explained by task difficulty, environment, or unrelated code "
+            "rather than a shared transferable decision directly visible in their steps, return "
+            'an empty list rather than fabricating a contrast. Cite evidence as '
+            '{"trajectory": "A" or "B", "span": [start, end]}, keeping each span strictly within '
+            "that trajectory's stated valid step indices.\n\n"
+            + _rules(self.max_lessons, self.language)
+        )
         prompt = (
-            "Two attempts at comparable tasks ended differently. Find what distinguished them "
-            'and state it as lessons. Cite evidence as {"trajectory": "A" or "B", '
-            '"span": [start, end]}.\n\n'
-            f"Attempt A ({trajectory.outcome}):\n{trajectory.render()}\n\n"
-            f"Attempt B ({other.outcome}):\n{other.render()}\n\n"
-            + existing_help(context.existing)
-            + "Make sure the difference you name is not explained by a different environment or "
-            "task difficulty.\n" + _rules(self.max_lessons, self.language)
+            existing_help(context.existing)
+            + f"{pairing_note}\n\n"
+            f"<attempt_A outcome=\"{trajectory.outcome}\">\n"
+            f"{render_numbered_trajectory(trajectory)}\n</attempt_A>\n\n"
+            f"<attempt_B outcome=\"{other.outcome}\">\n"
+            f"{render_numbered_trajectory(other)}\n</attempt_B>"
         )
         return _multi(
-            self.llm, prompt, labels, trajectory, self.name, ["comparative"], self.max_lessons
+            self.llm,
+            prompt,
+            labels,
+            trajectory,
+            self.name,
+            ["comparative"],
+            self.max_lessons,
+            system=system,
         )
 
 
@@ -209,16 +246,30 @@ class GeneralizingLessonFormer:
         if len(group) < self.min_group:
             return FormationResult()
         labels = {f"T{i + 1}": t for i, t in enumerate(group)}
-        body = "\n\n".join(f"{label} ({t.outcome}):\n{t.render()}" for label, t in labels.items())
-        prompt = (
-            "These trajectories come from related tasks. State lessons that several of them "
-            'support. Cite evidence as {"trajectory": "T1", "span": [start, end]}, citing '
-            "every trajectory that supports a lesson.\n\n"
-            f"{body}\n\n"
-            + existing_help(context.existing)
+        body = "\n\n".join(
+            f"<{label} outcome=\"{t.outcome}\">\n{render_numbered_trajectory(t)}\n</{label}>"
+            for label, t in labels.items()
+        )
+        system = (
+            "Abstract reusable cross-trajectory lessons supported by MULTIPLE trajectories from "
+            "related tasks. Only propose a lesson if at least two trajectories directly show the "
+            "shared pattern and existing experience does not already cover it; do not restate "
+            "single-trajectory findings. Cite evidence as "
+            '{"trajectory": "T1", "span": [start, end]} for every supporting trajectory, keeping '
+            "each span strictly within that trajectory's stated valid step indices.\n\n"
             + _rules(self.max_lessons, self.language)
         )
-        return _multi(self.llm, prompt, labels, trajectory, self.name, [], self.max_lessons)
+        prompt = existing_help(context.existing) + body
+        return _multi(
+            self.llm,
+            prompt,
+            labels,
+            trajectory,
+            self.name,
+            [],
+            self.max_lessons,
+            system=system,
+        )
 
 
 def _multi(
@@ -229,8 +280,10 @@ def _multi(
     formed_by: str,
     types: list[ExperienceType],
     max_lessons: int,
+    *,
+    system: str | None = None,
 ) -> FormationResult:
-    out = complete_json(llm, prompt, _MultiLessonsOut)
+    out = complete_json(llm, prompt, _MultiLessonsOut, system=system)
     if out is None:
         return FormationResult(errors=[f"{formed_by}: no valid lessons returned"])
     units = []
