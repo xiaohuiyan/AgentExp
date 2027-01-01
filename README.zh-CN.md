@@ -40,10 +40,14 @@ pip install "agentexp[mcp]"
 直接接入 Claude Code 的 `UserPromptSubmit`、`PreToolUse`、`PostToolUse`、`PostToolUseFailure` 和 `Stop` 钩子。任务开始、执行危险 Bash 命令前、工具报错后**自动查经验**；自动捕获 `pytest` / `cargo test` / `npm test` 真实测试结果；会话结束时在**后台自动学习**；按仓库目录（`cwd`）自动隔离项目经验。
 
 ```bash
+# Claude Code (~/.claude/settings.json)
 agentexp hooks-config --db ~/.agentexp/exp.db --llm anthropic
+
+# Antigravity (~/.gemini/config/hooks.json)
+agentexp agy-hooks-config --db ~/.agentexp/exp.db --llm openai:gpt-4o-mini
 ```
 
-将输出的 `"hooks"` 合并到 `~/.claude/settings.json`（或仓库内的 `.claude/settings.json`）即可。
+将输出的 `"hooks"` 合并到 `~/.claude/settings.json`（Claude Code），或将 `"agentexp"` 合并到 `~/.gemini/config/hooks.json`（Antigravity）即可。
 
 **方式 B — MCP Server（支持 Claude Code、Claude Desktop 及任意 MCP 客户端）：**
 

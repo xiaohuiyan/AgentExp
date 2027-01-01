@@ -376,6 +376,7 @@ Session(id, project?, title, turns: [...], created_at, updated_at)
 - **Python 门面与多步执行器框架** —— `ExperienceLibrary`、`ExperienceHarness`（`HarnessSession`）与 `ReActAgent`（`agentexp.integrations.harness`）封装了多步工具调用循环，内置自动触发门控、KV 缓存友好的末尾提醒注入、客观验证器钩子以及在未显式上报采纳集时的行为归因推断（`infer_applied_units`）。
 - **MCP 服务器** —— `agentexp mcp --db exp.db` 向任意 MCP 客户端暴露 `exp_consult`、`exp_record_trajectory`、`exp_feedback`、`exp_propose`、`exp_show` 以及（配置模型时）`exp_revise`，支持 `--background` 异步后台形成与维护，以及 `--judge` 和 `--min-relevance` 严格筛选。
 - **Claude Code 生命周期钩子** —— `agentexp hook` 与 `agentexp hooks-config`（`agentexp.integrations.claude_hooks`）跨短生命周期子进程衔接 `UserPromptSubmit`、`PreToolUse`、`PostToolUse`、`PostToolUseFailure` 与 `Stop` 事件，自动按 `cwd` 匹配项目、采集真实工具执行步骤与测试运行器结果，并在会话结束时派生后台独立进程完成经验学习。
+- **Antigravity 生命周期钩子** —— `agentexp agy-hook` 与 `agentexp agy-hooks-config`（`agentexp.integrations.antigravity_hooks`）适配 Antigravity 的 camelCase `hooks.json` 协议（`PreInvocation`、`PreToolUse`、`PostToolUse`、`Stop`），通过 `injectSteps` 注入经验，并在 `Stop` 时从 `transcriptPath`（`transcript.jsonl`）解析真实工具轨迹、派生后台进程完成经验学习。
 - **明确不在范围内** —— 将经验内化微调进模型权重参数（综述第 5.5 节）。
 - **后续规划（v0.2）** —— OpenAI Agents SDK、LangGraph 深度集成，以及将操作流程导出为标准 Agent Skills。
 

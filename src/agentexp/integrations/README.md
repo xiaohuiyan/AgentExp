@@ -38,6 +38,20 @@ to Claude Code's lifecycle events (`UserPromptSubmit`, `PreToolUse`, `PostToolUs
   `npm test`, `ruff check`, ...), and spawns detached background learning on `Stop` with
   `--background`.
 
+## Antigravity lifecycle hooks (`antigravity_hooks.py`)
+
+`AntigravityHookHandler` and CLI commands `agentexp agy-hook` / `agentexp agy-hooks-config`
+bridge Antigravity's `hooks.json` protocol (`PreInvocation`, `PreToolUse`, `PostToolUse`, `Stop`)
+with strict camelCase protojson payloads:
+
+- consults on turn start (`PreInvocation` with `invocationNum == 0`) and injects guidance via
+  `injectSteps.systemMessage`;
+- warns ahead of irreversible `run_command` calls (`PreToolUse`) and flags command errors/loops
+  (`PostToolUse`) for recovery consultation on the next `PreInvocation`;
+- parses ground-truth tool steps and test-runner verdicts from `transcriptPath` (`transcript.jsonl`)
+  on `Stop` (skipping canceled turns, non-idle pauses, and pure Q&A turns without tool execution)
+  and spawns detached background learning with `--background`.
+
 ## Python agent harness & ReAct loop (`harness.py`, `attribution.py`)
 
 `ExperienceHarness` (`HarnessSession`) wraps any Python tool map around an `ExperienceLibrary`

@@ -1141,9 +1141,9 @@ def hook(
     from agentexp.integrations.claude_hooks import ClaudeHookHandler
 
     raw = (
-        input_file.read_text(encoding="utf-8")
+        input_file.read_text(encoding="utf-8-sig")
         if input_file is not None
-        else sys.stdin.read()
+        else sys.stdin.read().lstrip("\ufeff")
     )
     if not raw.strip():
         typer.echo("{}")
@@ -1192,6 +1192,93 @@ def hooks_config(
 
     _echo_json(
         claude_hooks_settings(
+            str(Path(db).expanduser()),
+            llm=llm,
+            embedder=embedder,
+            project=project,
+            background=not no_background,
+        )
+    )
+
+
+@app.command("agy-hook")
+def agy_hook(
+    db: Db = "agentexp.db",
+    llm: LlmSpec = None,
+    embedder: EmbedderSpec = AUTO,
+    project: ProjectRef = None,
+    background: Annotated[
+        bool,
+        typer.Option(
+            "--background",
+            help="On Stop, run formation and maintenance in a detached background process.",
+        ),
+    ] = False,
+    no_auto_maintain: Annotated[
+        bool, typer.Option("--no-auto-maintain", help="Leave candidates for `agentexp maintain`.")
+    ] = False,
+    input_file: Annotated[
+        Path | None,
+        typer.Option("--input-file", hidden=True, help="Read hook event JSON from a file."),
+    ] = None,
+) -> None:
+    """Handle one Antigravity lifecycle hook event (camelCase JSON on stdin/stdout)."""
+    from agentexp.integrations.antigravity_hooks import AntigravityHookHandler
+
+    raw = (
+        input_file.read_text(encoding="utf-8-sig")
+        if input_file is not None
+        else sys.stdin.read().lstrip("\ufeff")
+    )
+    if not raw.strip():
+        typer.echo("{}")
+        return
+    try:
+        payload = json.loads(raw)
+    except ValueError as exc:
+        raise typer.BadParameter(f"invalid hook JSON: {exc}") from exc
+    if not isinstance(payload, dict):
+        raise typer.BadParameter("hook payload must be a JSON object")
+
+    event_name = str(payload.get("hookEventName") or payload.get("event") or "")
+    mutates_lifecycle = event_name == "Stop" and not background
+    db_resolved = str(Path(db).expanduser().resolve()) if db != ":memory:" else db
+    if db_resolved != ":memory:":
+        Path(db_resolved).parent.mkdir(parents=True, exist_ok=True)
+    with _open(
+        db_resolved,
+        llm if mutates_lifecycle else None,
+        embedder,
+        register_mechanism=mutates_lifecycle,
+    ) as lib:
+        handler = AntigravityHookHandler(
+            lib,
+            project=project,
+            auto_maintain=not no_auto_maintain,
+            spawn_background=background,
+            db_path=db_resolved,
+            llm_spec=llm,
+            embedder_spec=embedder,
+        )
+        out = handler.handle(payload)
+    typer.echo(json.dumps(out, ensure_ascii=False))
+
+
+@app.command("agy-hooks-config")
+def agy_hooks_config(
+    db: Db = "agentexp.db",
+    llm: LlmSpec = None,
+    embedder: EmbedderSpec = AUTO,
+    project: ProjectRef = None,
+    no_background: Annotated[
+        bool, typer.Option("--no-background", help="Run Stop hook learning inline.")
+    ] = False,
+) -> None:
+    """Print Antigravity ``hooks.json`` configuration for this library."""
+    from agentexp.integrations.antigravity_hooks import antigravity_hooks_settings
+
+    _echo_json(
+        antigravity_hooks_settings(
             str(Path(db).expanduser()),
             llm=llm,
             embedder=embedder,
