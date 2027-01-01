@@ -40,10 +40,14 @@ pip install "agentexp[mcp]"
 Wire AgentExp directly into Claude Code's `UserPromptSubmit`, `PreToolUse`, `PostToolUse`, `PostToolUseFailure`, and `Stop` hooks. It automatically consults experience at task start, before destructive `Bash` commands, and after tool errors; captures ground-truth `pytest` / `cargo test` / `npm test` verdicts; learns in a detached background process on `Stop`; and scopes experience per repository (`cwd`).
 
 ```bash
+# Claude Code (~/.claude/settings.json)
 agentexp hooks-config --db ~/.agentexp/exp.db --llm anthropic
+
+# Antigravity (~/.gemini/config/hooks.json)
+agentexp agy-hooks-config --db ~/.agentexp/exp.db --llm openai:gpt-4o-mini
 ```
 
-Merge the printed `"hooks"` block into `~/.claude/settings.json` (or `.claude/settings.json` in a repo).
+Merge the printed `"hooks"` block into `~/.claude/settings.json` (for Claude Code) or `"agentexp"` into `~/.gemini/config/hooks.json` (for Antigravity).
 
 **Option B — MCP Server (Claude Code, Claude Desktop, or any MCP client):**
 

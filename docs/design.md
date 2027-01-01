@@ -988,6 +988,11 @@ abstraction leaves its members untouched and free to be abstracted again.
   (`agentexp.integrations.claude_hooks`) bridge `UserPromptSubmit`, `PreToolUse`, `PostToolUse`,
   `PostToolUseFailure`, and `Stop` across short-lived subprocesses, auto-matching `cwd` to
   `Project.path` and spawning detached learning on session stop.
+- **Antigravity lifecycle hooks** — `agentexp agy-hook` and `agentexp agy-hooks-config`
+  (`agentexp.integrations.antigravity_hooks`) bridge Antigravity's camelCase `hooks.json` events
+  (`PreInvocation`, `PreToolUse`, `PostToolUse`, `Stop`), injecting guidance via `injectSteps` and
+  parsing ground-truth turns from `transcriptPath` (`transcript.jsonl`) for detached background
+  learning on `Stop`.
 - **Web UI** — `agentexp ui` (`agentexp.web`, extra `agentexp[ui]`) is a leaf layer over the
   library: nothing outside `agentexp.web` imports it except the `ui` command, which does so
   lazily, so the library and every other command work without FastAPI or uvicorn installed
