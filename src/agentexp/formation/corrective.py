@@ -6,7 +6,6 @@ import json
 import re
 import shlex
 from dataclasses import dataclass
-from itertools import takewhile
 
 from agentexp.formation.base import (
     CONDITION_KEY_HELP,
@@ -189,11 +188,8 @@ class CorrectiveFormer:
                 "case supports. Include the concrete observable verification signal from the "
                 "confirmation step. Add an \"excludes\": true condition only when the cited steps "
                 "show a situation in which the repair should not be followed; that the same "
-                "error could have another cause is not such evidence. Never hardcode "
-                "temporary reproduction script names (such as reproduce_error.py) or "
-                "instance-specific paths into the guidance or 'when' condition — describe the "
-                "underlying error symptom and root cause in general terms, and never invent "
-                "unseen failure modes or unexecuted checks. If existing experience already "
+                "error could have another cause is not such evidence. Describe the underlying "
+                "error symptom and root cause in general terms. If existing experience already "
                 'covers this repair, return {"text": "", "when": ""}.\n\n'
                 f"{TRAJECTORY_GROUNDING_HELP}\n\n"
                 f"{DECISION_GUIDE_HELP} Here the analysis (REQUIRED, non-empty) explains why "
@@ -250,9 +246,8 @@ _TOOL_CALL = re.compile(r"^\s*([A-Za-z_]\w*)\((.*)\)\s*$", re.DOTALL)
 _RUN_PREFIX = re.compile(r"^\s*run\s*:\s*", re.IGNORECASE)
 
 
-def _command_signature(action: str) -> tuple[str, ...] | None:
-    """Normalized command tokens (without CLI option flags) for shell/test actions so a rerun
-    like ``pytest -q`` matches an earlier failed ``pytest``."""
+def _extract_command(action: str) -> tuple[str, str] | None:
+    """Return ``(tool, raw_command)`` from a shell/tool action, or ``None`` if not a command."""
     raw = action.strip()
     if not raw:
         return None
@@ -272,6 +267,16 @@ def _command_signature(action: str) -> tuple[str, ...] | None:
         raw = cmd.strip()
     else:
         raw = _RUN_PREFIX.sub("", raw)
+    return tool, raw
+
+
+def _command_signature(action: str) -> tuple[str, ...] | None:
+    """Normalized command tokens (without CLI option flags) for shell/test actions so a rerun
+    like ``pytest -q`` matches an earlier failed ``pytest``."""
+    extracted = _extract_command(action)
+    if extracted is None:
+        return None
+    tool, raw = extracted
     try:
         tokens = shlex.split(raw)
     except ValueError:
@@ -300,6 +305,26 @@ _TEST_RUNNERS: tuple[tuple[str, ...], ...] = (
     ("unittest",),
 )
 
+_TEST_VALUE_FLAGS = frozenset(
+    {
+        "-c",
+        "-n",
+        "-o",
+        "-p",
+        "-W",
+        "--maxfail",
+        "--tb",
+        "--rootdir",
+        "--confcutdir",
+        "--basetemp",
+        "--junitxml",
+        "--durations",
+        "--timeout",
+        "--log-level",
+        "--log-cli-level",
+    }
+)
+
 
 def _strip_tool_prefix(sig: tuple[str, ...]) -> tuple[str, ...]:
     """Drop an optional outer tool wrapper name (e.g. ``('bash', 'pytest', ...)``)."""
@@ -310,43 +335,105 @@ def _strip_tool_prefix(sig: tuple[str, ...]) -> tuple[str, ...]:
 
 _SELECTIVE_FLAG = re.compile(
     r"(?<![\w-])(?:--co(?:llect-only)?|--fixtures|--setup-plan|--help|-h|--version|--no-run"
-    r"|--list\w*|-list|--deselect|--ignore|-k|-t)(?![\w-])|\bpytest\b.*\s-m(?![\w-])",
+    r"|--list\w*|-list|--deselect|--ignore(?:-\w+)?|--skip|--exclude"
+    r"|--testNamePattern|--testPathIgnorePatterns|-t)(?![\w-])"
+    r"|(?<![\w-])-k"
+    r"|\bpytest\b.*\s-m"
+    r"|\bgo\s+test\b.*\s-run(?![\w-])",
     re.DOTALL,
 )
 """Flags with which a test command runs no tests, or only some of the tests its targets hold."""
 
-_SHELL_OPERATORS = {"|", "||", "&&", "&", ";", ">", ">>", "2>&1", "2>"}
+_SHELL_OPERATORS = frozenset({"|", "||", "&&", "&", ";", ">", ">>", ">&", "<", "<>"})
+_SHELL_PIPE_OR_REDIR = frozenset({"|", ">", ">>", ">&", "<", "<>"})
+
+
+def _shell_tokens(raw: str) -> list[str]:
+    """Tokenize ``raw`` while splitting unquoted shell operators (``;``, ``|``, ``>``, ``&&``)."""
+    try:
+        lexer = shlex.shlex(raw, posix=True, punctuation_chars=";|>&<")
+        lexer.whitespace_split = True
+        return list(lexer)
+    except ValueError:
+        return raw.split()
+
+
+def _test_core_tokens(
+    action: str, *, stop_on: frozenset[str], reject_or: bool = False
+) -> tuple[str, ...] | None:
+    """Core positional tokens of the leading test command, dropping flags, values of known
+    value-taking test flags, and trailing shell redirections/pipelines."""
+    extracted = _extract_command(action)
+    if extracted is None:
+        return None
+    tool, raw = extracted
+    tokens = _shell_tokens(raw)
+    if reject_or and "||" in tokens:
+        return None
+    leading: list[str] = []
+    for tok in tokens:
+        if tok in stop_on:
+            # Drop the file-descriptor prefix in redirections such as `2>&1` or `2>/dev/null`.
+            if leading and tok[0] in "><" and len(leading[-1]) == 1 and leading[-1].isdigit():
+                leading.pop()
+            break
+        leading.append(tok)
+    core: list[str] = []
+    skip_next = False
+    for tok in leading:
+        if skip_next:
+            skip_next = False
+            continue
+        if tok.startswith("-"):
+            if tok in _TEST_VALUE_FLAGS:
+                skip_next = True
+            continue
+        core.append(tok)
+    if not core:
+        return None
+    return _strip_tool_prefix((tool, *core) if tool else tuple(core))
+
 
 _FAILED_TEST = re.compile(
     r"\b(?:FAIL(?:ED)?|ERROR(?: collecting)?)\s+(\S+\.(?:py|[cm]?[jt]sx?)(?:::\S+)?)(?=\s|:|$)"
-    r"|^(?:FAIL|ERROR): \S+ \((?:unittest\.loader\._FailedTest\.)?([\w.]+)\)",
+    r"|^(?:FAIL|ERROR): \S+ \((?:unittest\.loader\._FailedTest\.)?([\w.]+)\)"
+    r"|^(\S+\.py)\s+[.sxfX]*[FE](?=[.sxfXFE\s]|$)",
     re.MULTILINE,
 )
 """A failing test as pytest, jest, and vitest report it (path), or unittest (dotted name)."""
 
+_TEST_FILE_EXT = re.compile(r"\.(?:py|[cm]?[jt]sx?)(?:::\S+)?$")
+_PASSING_LINE = re.compile(r"^(?:PASS\s|ok\s|\S+\.py\s+[.sx]+\s*(?:\[.*?\])?\s*$)")
+
 
 def _failed_tests(output: str) -> set[str]:
-    return {path or dotted for path, dotted in _FAILED_TEST.findall(output)}
+    return {p or u or prog for p, u, prog in _FAILED_TEST.findall(output)}
 
 
 def _covers(target: str, test: str) -> bool:
     """Whether running ``target`` (a directory, file, module, or test id) runs ``test``."""
     test = test.removeprefix("./")
-    inside = tuple(f"{target}{separator}" for separator in ("/", "::", "[", "."))
-    return test == target or test.startswith(inside)
+    if test == target:
+        return True
+    # Dotted module names (unittest) nest with "."; file/directory targets must not match
+    # sibling files such as `tests/client.py` from directory target `tests/client/`.
+    if "/" not in target and "/" not in test and not _TEST_FILE_EXT.search(test):
+        return test.startswith(f"{target}.")
+    return test.startswith((f"{target}/", f"{target}::", f"{target}["))
 
 
 def _narrowed_targets(first: str, later: str) -> list[str]:
     """What ``later`` restricts the test run ``first`` to (``pytest`` -> ``pytest
     tests/test_client.py -q`` gives ``tests/test_client.py``); empty if it is no such rerun."""
-    sig_a, sig_b = _command_signature(first), _command_signature(later)
-    if sig_a is None or sig_b is None or _SELECTIVE_FLAG.search(later):
+    if _SELECTIVE_FLAG.search(later):
         return []
-    a, b = _strip_tool_prefix(sig_a), _strip_tool_prefix(sig_b)
+    a = _test_core_tokens(first, stop_on=_SHELL_PIPE_OR_REDIR)
+    b = _test_core_tokens(later, stop_on=_SHELL_OPERATORS, reject_or=True)
+    if a is None or b is None:
+        return []
     if b[: len(a)] != a or not any(a[: len(runner)] == runner for runner in _TEST_RUNNERS):
         return []
-    targets = takewhile(lambda t: t not in _SHELL_OPERATORS, b[len(a) :])
-    return [t for target in targets if (t := target.removeprefix("./").rstrip("/."))]
+    return [t for target in b[len(a) :] if (t := target.removeprefix("./").rstrip("/."))]
 
 
 def _confirms_narrowed(failed: Step, rerun: Step) -> bool:
@@ -359,7 +446,11 @@ def _confirms_narrowed(failed: Step, rerun: Step) -> bool:
     output = f"{failed.error or ''}\n{failed.observation}"
     if tests := _failed_tests(output):
         return all(any(_covers(target, test) for target in targets) for test in tests)
-    return all(re.search(rf"(?<![\w-]){re.escape(t)}(?![\w-])", output) for t in targets)
+    # Exclude explicit passing-test lines so a passing file named in stdout cannot confirm a fix.
+    diagnostic = "\n".join(
+        line for line in output.splitlines() if not _PASSING_LINE.match(line.strip())
+    )
+    return all(re.search(rf"(?<![\w-]){re.escape(t)}(?![\w-])", diagnostic) for t in targets)
 
 
 def _same_action(first: str, later: str) -> bool:

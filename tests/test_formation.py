@@ -601,7 +601,7 @@ def test_form_shares_earlier_candidates_with_subsequent_semantic_formers(
     ]
     result = form(repair_trajectory, formers)
     # ProcedureFormer did not see the corrective lesson (so implemented_by still works),
-    # while ReflectiveLessonFormer saw both the corrective lesson and procedure as existing.
+    # while ReflectiveLessonFormer saw both the corrective lesson and procedure as proposed.
     assert "安装声明的依赖" not in llm.calls[1].prompt
     assert "安装声明的依赖" in llm.calls[2].prompt
     assert "restore declared deps" in llm.calls[2].prompt
@@ -821,3 +821,104 @@ def test_a_replay_with_the_source_id_does_not_replace_the_source(repair_trajecto
     replay = repair_trajectory.model_copy(update={"steps": repair_trajectory.steps[:1]})
     result = form(repair_trajectory, [ProcedureFormer(verifier=lambda unit: replay)])
     assert len(result.units) == 1 and not result.rejected
+
+
+def test_existing_help_reserves_budget_for_retained_experience():
+    from agentexp.formation.base import existing_help
+
+    existing = [_titled_lesson(f"Retained rule {i}.", f"case {i}") for i in range(12)]
+    proposed = [_titled_lesson(f"Proposed rule {i}.", f"run {i}") for i in range(18)]
+    rendered = existing_help(FormationContext(existing=existing, proposed=proposed))
+    assert "[R1]" in rendered and "[R8]" in rendered and "[R9]" not in rendered
+    assert "[P1]" in rendered and "[P8]" in rendered and "[P9]" not in rendered
+
+
+def test_render_numbered_trajectory_reports_sliced_span_bounds(repair_trajectory: Trajectory):
+    from agentexp.formation.base import render_numbered_trajectory
+
+    rendered = render_numbered_trajectory(repair_trajectory, (1, 3))
+    assert rendered.splitlines()[0] == "Valid step indices: 1..3 (0-based, inclusive)"
+
+
+def test_contrastive_former_uses_id_attribute_and_accepts_attempt_prefixed_labels(
+    repair_trajectory: Trajectory, failed_attempt: Trajectory
+):
+    reply = json.dumps(
+        {
+            "lessons": [
+                {
+                    "goal": "Resolve import errors",
+                    "text": "Check requirements before editing code.",
+                    "analysis": "Missing dependency.",
+                    "when": "pytest fails on import",
+                    "evidence": [
+                        {"trajectory": "attempt_A", "span": [0, 2]},
+                        {"trajectory": "attempt B", "span": [0, 1]},
+                    ],
+                }
+            ]
+        }
+    )
+    llm = ScriptedLLM([reply])
+    res = ContrastiveLessonFormer(llm=llm).form(
+        repair_trajectory, FormationContext(history=[failed_attempt])
+    )
+    assert '<attempt id="A"' in llm.calls[0].prompt and '<attempt id="B"' in llm.calls[0].prompt
+    assert len(res.units) == 1
+    assert {e.trajectory_id for e in res.units[0].evidence} == {
+        repair_trajectory.id,
+        failed_attempt.id,
+    }
+
+
+@pytest.mark.parametrize(
+    ("output", "rerun"),
+    [
+        # Directory target tests/client/ must not match sibling file tests/client.py.
+        ("FAILED tests/client.py::test_x - E", "pytest tests/client/"),
+        # Attached short flags, ignore-glob, and || true exit masking.
+        ("FAILED tests/test_a.py::test_x - E", "pytest tests/test_a.py -kother"),
+        ("FAILED tests/test_a.py::test_x - E", "pytest tests/test_a.py -mfast"),
+        ("FAILED tests/test_a.py::test_x - E", "pytest tests/ --ignore-glob=tests/test_a.py"),
+        ("FAILED tests/test_a.py::test_x - E", "pytest tests/test_a.py || true"),
+        # Passing file printed in progress output must not confirm the failing file.
+        ("tests/test_a.py ....\ntests/test_b.py F", "pytest tests/test_a.py"),
+    ],
+)
+def test_narrowed_rerun_rejects_sibling_prefix_masked_or_passing_file(output: str, rerun: str):
+    assert not _fixes(
+        _run("pytest", output, "AssertionError: total"),
+        Step(action="edit: billing.py", observation="ok"),
+        _run(rerun, "3 passed"),
+    )
+
+
+@pytest.mark.parametrize(
+    "rerun",
+    [
+        "pytest tests/test_client.py; echo ok",
+        "pytest tests/test_client.py|tail -5",
+        "pytest tests/test_client.py 2>/dev/null",
+        "pytest --maxfail 1 tests/test_client.py",
+    ],
+)
+def test_narrowed_rerun_handles_shell_tails_and_value_flags(rerun: str):
+    [fix] = _fixes(
+        _run("pytest", f"ERROR collecting tests/test_client.py\n{HTTPX}", HTTPX),
+        _run(INSTALL),
+        _run(rerun, "9 passed"),
+    )
+    assert fix.evidence[0].step_span == (0, 2)
+
+
+def test_narrowed_rerun_rejects_runner_specific_filters():
+    assert not _fixes(
+        _run("go test", "FAIL pkg/client", "test failed"),
+        Step(action="edit: client.go", observation="ok"),
+        _run("go test -run TestOther pkg/client", "ok"),
+    )
+    assert not _fixes(
+        _run("cargo test", "test client::basic ... FAILED", "test failed"),
+        Step(action="edit: src/client.rs", observation="ok"),
+        _run("cargo test --skip basic client", "test result: ok"),
+    )

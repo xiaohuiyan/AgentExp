@@ -102,9 +102,9 @@ TRAJECTORY_GROUNDING_HELP = """Grounding, transferability, applicability, and ab
   do not encode a specific trivia answer, entity name, book title, or benchmark exact-match
   grading quirk into guidance or conditions; abstract the reusable strategy instead.
 - Strict cited-span grounding (no causal hallucination): every factual observation, symptom,
-  action, and causal claim in "text", "analysis", and "decision_guide" MUST be directly visible
-  inside the cited evidence_spans steps themselves — not only in un-cited steps or an opaque
-  final verdict/gold answer in Feedback. Choose evidence_spans that cover the actual steps showing
+  action, and causal claim in the directive/steps, "analysis", and "decision_guide" MUST be
+  directly visible inside the cited steps themselves — not only in un-cited steps or an opaque
+  final verdict/gold answer in Feedback. When citing step spans, cover the actual steps showing
   the symptom, action, AND verification. If a failure only shows an opaque final verdict (e.g.
   "test suite failed" or "incorrect") without step-level diagnostics proving why, NEVER assert
   that a specific edit or omission caused the failure; either omit the causal claim or explicitly
@@ -246,6 +246,7 @@ class ConditionOut(BaseModel):
 
 
 _MAX_LISTED = 16
+_MIN_EXISTING = 8
 
 
 def _listed(units: Sequence[ExperienceUnit], label: str) -> list[str]:
@@ -266,8 +267,9 @@ def existing_help(context: FormationContext, *, corroborate: bool = False) -> st
     so LLM formers extract only delta knowledge. With ``corroborate``, a former that cites
     several trajectories may restate a proposed candidate: it is not admitted yet, and may rest
     on one episode, so the better-supported version must not be lost to it."""
-    proposed = context.proposed[:_MAX_LISTED]
-    existing = context.existing[: _MAX_LISTED - len(proposed)]
+    existing_cap = max(_MIN_EXISTING, _MAX_LISTED - len(context.proposed))
+    existing = context.existing[:existing_cap]
+    proposed = context.proposed[: _MAX_LISTED - len(existing)]
     blocks = []
     if existing:
         blocks.append(
@@ -306,7 +308,15 @@ def render_numbered_trajectory(
 ) -> str:
     """Render a trajectory with its valid 0-based step index bounds stated explicitly."""
     last = len(trajectory.steps) - 1
-    bounds = f"Valid step indices: 0..{last} (0-based, inclusive)" if last >= 0 else "No steps"
+    if last < 0:
+        bounds = "No steps"
+    elif span is None:
+        bounds = f"Valid step indices: 0..{last} (0-based, inclusive)"
+    else:
+        lo, hi = max(span[0], 0), min(span[1], last)
+        bounds = (
+            f"Valid step indices: {lo}..{hi} (0-based, inclusive)" if lo <= hi else "No steps"
+        )
     return f"{bounds}\n{trajectory.render(span, max_chars=max_chars)}"
 
 

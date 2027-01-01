@@ -202,10 +202,10 @@ class ContrastiveLessonFormer:
         prompt = (
             existing_help(context, corroborate=True)
             + f"{pairing_note}\n\n"
-            f"<attempt_A outcome=\"{trajectory.outcome}\">\n"
-            f"{render_numbered_trajectory(trajectory)}\n</attempt_A>\n\n"
-            f"<attempt_B outcome=\"{other.outcome}\">\n"
-            f"{render_numbered_trajectory(other)}\n</attempt_B>"
+            f'<attempt id="A" outcome="{trajectory.outcome}">\n'
+            f"{render_numbered_trajectory(trajectory)}\n</attempt>\n\n"
+            f'<attempt id="B" outcome="{other.outcome}">\n'
+            f"{render_numbered_trajectory(other)}\n</attempt>"
         )
         return _multi(
             self.llm,
@@ -277,6 +277,17 @@ class GeneralizingLessonFormer:
         )
 
 
+def _resolve_label(raw: str, labels: dict[str, Trajectory]) -> str | None:
+    """Resolve a model-written trajectory label (e.g. ``"a"``, ``" T1"``, ``"attempt_A"``)."""
+    key = raw.strip().upper()
+    if key in labels:
+        return key
+    for prefix in ("ATTEMPT_", "ATTEMPT "):
+        if key.startswith(prefix) and (short := key[len(prefix) :].strip()) in labels:
+            return short
+    return None
+
+
 def _multi(
     llm: LLM,
     prompt: str,
@@ -298,8 +309,7 @@ def _multi(
         evidence = [
             EvidenceRef(trajectory_id=labels[label].id, step_span=c.span, derived=True)
             for c in lesson.evidence
-            # Labels are written by the model: "a" or " T1" still name a trajectory.
-            if (label := c.trajectory.strip().upper()) in labels
+            if (label := _resolve_label(c.trajectory, labels)) is not None
         ]
         unit = _lesson_unit(lesson, evidence, types, trajectory, formed_by)
         distinct = {e.trajectory_id for e in evidence}
