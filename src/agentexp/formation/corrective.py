@@ -6,6 +6,7 @@ import json
 import re
 import shlex
 from dataclasses import dataclass
+from itertools import takewhile
 
 from agentexp.formation.base import (
     CONDITION_KEY_HELP,
@@ -34,6 +35,7 @@ from agentexp.model import (
     Precedent,
     Relation,
     Reliability,
+    Step,
     Trajectory,
 )
 
@@ -54,7 +56,8 @@ class _Repair:
 
 class CorrectiveFormer:
     """Finds an action that failed, a later rerun of the same action that succeeded, and the
-    step just before the rerun as the change that resolved the error. Proposes a failure
+    last change before the rerun as what resolved the error. A test run that is never repeated
+    in full may be confirmed by rerunning the part that failed. Proposes a failure
     precedent and a corrective lesson joined by an observed ``fixed_by`` relation.
 
     With an LLM, the lesson text and conditions are generalized from the same grounded spans.
@@ -184,8 +187,9 @@ class CorrectiveFormer:
                 "An agent hit an error and later resolved it. Generalize the repair into one "
                 "reusable lesson for comparable situations, scoped as narrowly as this single "
                 "case supports. Include the concrete observable verification signal from the "
-                "confirmation step, and add at least one \"excludes\": true condition when the "
-                "same error class could stem from an unrelated root cause. Never hardcode "
+                "confirmation step. Add an \"excludes\": true condition only when the cited steps "
+                "show a situation in which the repair should not be followed; that the same "
+                "error could have another cause is not such evidence. Never hardcode "
                 "temporary reproduction script names (such as reproduce_error.py) or "
                 "instance-specific paths into the guidance or 'when' condition — describe the "
                 "underlying error symptom and root cause in general terms, and never invent "
@@ -200,7 +204,7 @@ class CorrectiveFormer:
             if lang:
                 system = f"{system}\n\n{lang}"
             prompt = (
-                existing_help(context.existing)
+                existing_help(context)
                 + "<repair_segment>\n"
                 + render_numbered_trajectory(trajectory, (repair.error_step, repair.confirm_step))
                 + "\n</repair_segment>\n\n"
@@ -291,6 +295,8 @@ _TEST_RUNNERS: tuple[tuple[str, ...], ...] = (
     ("yarn", "test"),
     ("vitest",),
     ("jest",),
+    ("python", "unittest"),
+    ("python3", "unittest"),
     ("unittest",),
 )
 
@@ -302,35 +308,77 @@ def _strip_tool_prefix(sig: tuple[str, ...]) -> tuple[str, ...]:
     return sig
 
 
-def _is_narrowed_test_rerun(first: tuple[str, ...], later: tuple[str, ...]) -> bool:
-    """Match a full test run followed by a targeted rerun of the same test runner
-    (e.g. ``pytest`` -> ``pytest tests/test_client.py -q``)."""
-    a, b = _strip_tool_prefix(first), _strip_tool_prefix(later)
-    if not a or not b or len(a) >= len(b):
+_SELECTIVE_FLAG = re.compile(
+    r"(?<![\w-])(?:--co(?:llect-only)?|--fixtures|--setup-plan|--help|-h|--version|--no-run"
+    r"|--list\w*|-list|--deselect|--ignore|-k|-t)(?![\w-])|\bpytest\b.*\s-m(?![\w-])",
+    re.DOTALL,
+)
+"""Flags with which a test command runs no tests, or only some of the tests its targets hold."""
+
+_SHELL_OPERATORS = {"|", "||", "&&", "&", ";", ">", ">>", "2>&1", "2>"}
+
+_FAILED_TEST = re.compile(
+    r"\b(?:FAIL(?:ED)?|ERROR(?: collecting)?)\s+(\S+\.(?:py|[cm]?[jt]sx?)(?:::\S+)?)(?=\s|:|$)"
+    r"|^(?:FAIL|ERROR): \S+ \((?:unittest\.loader\._FailedTest\.)?([\w.]+)\)",
+    re.MULTILINE,
+)
+"""A failing test as pytest, jest, and vitest report it (path), or unittest (dotted name)."""
+
+
+def _failed_tests(output: str) -> set[str]:
+    return {path or dotted for path, dotted in _FAILED_TEST.findall(output)}
+
+
+def _covers(target: str, test: str) -> bool:
+    """Whether running ``target`` (a directory, file, module, or test id) runs ``test``."""
+    test = test.removeprefix("./")
+    inside = tuple(f"{target}{separator}" for separator in ("/", "::", "[", "."))
+    return test == target or test.startswith(inside)
+
+
+def _narrowed_targets(first: str, later: str) -> list[str]:
+    """What ``later`` restricts the test run ``first`` to (``pytest`` -> ``pytest
+    tests/test_client.py -q`` gives ``tests/test_client.py``); empty if it is no such rerun."""
+    sig_a, sig_b = _command_signature(first), _command_signature(later)
+    if sig_a is None or sig_b is None or _SELECTIVE_FLAG.search(later):
+        return []
+    a, b = _strip_tool_prefix(sig_a), _strip_tool_prefix(sig_b)
+    if b[: len(a)] != a or not any(a[: len(runner)] == runner for runner in _TEST_RUNNERS):
+        return []
+    targets = takewhile(lambda t: t not in _SHELL_OPERATORS, b[len(a) :])
+    return [t for target in targets if (t := target.removeprefix("./").rstrip("/."))]
+
+
+def _confirms_narrowed(failed: Step, rerun: Step) -> bool:
+    """Whether a passing ``rerun`` of part of the ``failed`` test run covers what failed there:
+    every failing test the output reports or, if it reports none in a known format, targets
+    that the output all names. Passing other tests says nothing about the failure."""
+    targets = _narrowed_targets(failed.action, rerun.action)
+    if not targets or rerun.error or _failed_tests(rerun.observation):
         return False
-    return any(
-        a[: len(runner)] == runner and b[: len(a)] == a
-        for runner in _TEST_RUNNERS
-    )
+    output = f"{failed.error or ''}\n{failed.observation}"
+    if tests := _failed_tests(output):
+        return all(any(_covers(target, test) for target in targets) for test in tests)
+    return all(re.search(rf"(?<![\w-]){re.escape(t)}(?![\w-])", output) for t in targets)
 
 
 def _same_action(first: str, later: str) -> bool:
     if first.strip() == later.strip() and first.strip():
         return True
     sig_a, sig_b = _command_signature(first), _command_signature(later)
-    if sig_a is None or sig_b is None:
-        return False
-    return sig_a == sig_b or _is_narrowed_test_rerun(sig_a, sig_b)
+    return sig_a is not None and sig_a == sig_b
 
 
 def _find_repairs(trajectory: Trajectory) -> list[_Repair]:
     steps = trajectory.steps
     repairs = []
     for i, error in trajectory.errors():
-        rerun = next(
-            (j for j in range(i + 1, len(steps)) if _same_action(steps[i].action, steps[j].action)),
-            None,
-        )
+        later = range(i + 1, len(steps))
+        rerun = next((j for j in later if _same_action(steps[i].action, steps[j].action)), None)
+        narrowed = rerun is None
+        if narrowed:
+            # Only when the full run is never repeated does a run of the failing part stand in.
+            rerun = next((j for j in later if _confirms_narrowed(steps[i], steps[j])), None)
         # A rerun that still fails is not a confirmed fix; an immediate rerun has no fix step.
         if rerun is None or steps[rerun].error or rerun == i + 1:
             continue
@@ -338,6 +386,9 @@ def _find_repairs(trajectory: Trajectory) -> list[_Repair]:
         modifying = [
             k for k in between if not steps[k].error and modifies_environment(steps[k].action)
         ]
+        # Part of a suite can pass alone with nothing repaired, so a change must come before it.
+        if narrowed and not modifying:
+            continue
         clean = [k for k in between if not steps[k].error]
         fix_step = modifying[-1] if modifying else (clean[-1] if clean else rerun - 1)
         repairs.append(_Repair(error_step=i, fix_step=fix_step, confirm_step=rerun, error=error))

@@ -26,10 +26,12 @@ from agentexp.text import clip
 @dataclass
 class FormationContext:
     """What a former may consult besides the new trajectory: earlier trajectories (H_<k) and
-    experience already retained (R_k)."""
+    experience already retained (R_k). ``proposed`` holds candidates that earlier formers of the
+    same ``form()`` run produced: not admitted, so kept apart from ``existing``."""
 
     history: Sequence[Trajectory] = ()
     existing: Sequence[ExperienceUnit] = ()
+    proposed: Sequence[ExperienceUnit] = ()
 
 
 @dataclass
@@ -113,11 +115,11 @@ TRAJECTORY_GROUNDING_HELP = """Grounding, transferability, applicability, and ab
   with 0 failures, opening the matched line range and confirming the required field is stated),
   without inventing unexecuted steps or unverified thresholds.
 - Pre-checkable applicability & explicit exclusions ("not when"): write "when" using conditions
-  an agent can verify BEFORE acting (never an unobservable future grader preference). Whenever the
-  directive has a clear boundary where it as a whole does not apply (e.g. non-paginated response,
-  write request already carrying an idempotency key, single authoritative page already covering
-  all required fields, spec explicitly requesting relaxed matching), add at least one concrete
-  condition with "excludes": true in "conditions".
+  an agent can verify BEFORE acting (never an unobservable future grader preference). When the
+  cited steps show a boundary where the directive as a whole does not apply (e.g. non-paginated
+  response, write request already carrying an idempotency key, single authoritative page already
+  covering all required fields, spec explicitly requesting relaxed matching), add it as a concrete
+  condition with "excludes": true in "conditions". Never add an exclusion the steps do not show.
 - Abstain over fabrication: if the trajectory is trivial (e.g. a routine directory listing), an
   aimless failure with no diagnosed root cause, or already covered by existing experience, return
   empty rather than inventing generic or speculative advice.
@@ -243,25 +245,60 @@ class ConditionOut(BaseModel):
         return Condition(**self.model_dump())
 
 
-def existing_help(existing: Sequence[ExperienceUnit]) -> str:
-    """Render retained experience ``R_k`` (plus earlier candidates from this run) so LLM formers
-    extract only delta knowledge rather than restating lessons or workflows already covered."""
-    if not existing:
-        return ""
-    lines = ["Existing experience already retained or proposed for this episode:"]
-    for i, unit in enumerate(existing[:16], 1):
+_MAX_LISTED = 16
+
+
+def _listed(units: Sequence[ExperienceUnit], label: str) -> list[str]:
+    lines = []
+    for i, unit in enumerate(units, 1):
         first = unit.guidance_text(decision_guide=False).splitlines()[0]
         goal = unit.intent.text() if unit.intent else unit.goal
         goal_part = f" [goal: {goal}]" if goal else ""
         lines.append(
-            f"- [R{i}] ({unit.form}){goal_part} when {unit.conditions.when}: {clip(first, 200)}"
+            f"- [{label}{i}] ({unit.form}){goal_part} when {unit.conditions.when}: "
+            f"{clip(first, 200)}"
         )
-    lines.append(
-        "Do not restate or paraphrase experience already listed above. Only propose an item if "
-        "this trajectory reveals a genuinely new problem, workflow, or an applicability caveat "
-        "the existing items miss; if everything reusable is already covered, return empty."
-    )
-    return "\n".join(lines) + "\n\n"
+    return lines
+
+
+def existing_help(context: FormationContext, *, corroborate: bool = False) -> str:
+    """Render retained experience ``R_k`` and, separately, the candidates this run has proposed,
+    so LLM formers extract only delta knowledge. With ``corroborate``, a former that cites
+    several trajectories may restate a proposed candidate: it is not admitted yet, and may rest
+    on one episode, so the better-supported version must not be lost to it."""
+    proposed = context.proposed[:_MAX_LISTED]
+    existing = context.existing[: _MAX_LISTED - len(proposed)]
+    blocks = []
+    if existing:
+        blocks.append(
+            "\n".join(
+                [
+                    "Existing experience already retained:",
+                    *_listed(existing, "R"),
+                    "Do not restate or paraphrase the existing experience above. Only propose an "
+                    "item if the source reveals a genuinely new problem, workflow, or an "
+                    "applicability caveat the existing items miss; if everything reusable is "
+                    "already covered, return empty.",
+                ]
+            )
+        )
+    if proposed:
+        rule = (
+            "These are not existing experience. Propose one of them again only if you cite "
+            "evidence for it from at least two trajectories, scoped to what they all show."
+            if corroborate
+            else "Do not restate or paraphrase these candidates either."
+        )
+        blocks.append(
+            "\n".join(
+                [
+                    "Candidates proposed earlier in this run, not yet admitted:",
+                    *_listed(proposed, "P"),
+                    rule,
+                ]
+            )
+        )
+    return "".join(f"{block}\n\n" for block in blocks)
 
 
 def render_numbered_trajectory(

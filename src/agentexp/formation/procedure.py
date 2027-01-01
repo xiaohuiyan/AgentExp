@@ -58,7 +58,7 @@ Replace task-specific values with named parameters written as {{param}} and desc
 parameter in general terms (never append source-case values like "(in this trajectory: foo)").
 State preconditions, the concrete observable verification/stop signal in "termination", a
 REQUIRED non-empty "analysis" explaining why this workflow works and what fails without it,
-and the conditions (including "excludes": true boundaries where the workflow does not apply).
+and the conditions (with "excludes": true for a boundary the trajectory itself shows).
 evidence_span is the [start, end] step range (0-based, inclusive) within the trajectory's valid
 step indices covering from the first workflow step through its verification step. If the
 trajectory contains no reusable multi-step workflow (or existing experience already covers it),
@@ -175,7 +175,7 @@ class ProcedureFormer:
         if lang:
             system = f"{system}\n\n{lang}"
         prompt = (
-            existing_help(context.existing)
+            existing_help(context)
             + "<trajectory>\n"
             + render_numbered_trajectory(trajectory)
             + "\n</trajectory>"

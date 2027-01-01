@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
+from dataclasses import replace
 
 from agentexp.formation.base import (
     DEFAULT_LANGUAGE,
@@ -68,25 +69,22 @@ def form(
     raw = FormationResult()
     known = {t.id: t for t in context.history}
     known[trajectory.id] = trajectory
-    # Share valid non-precedent candidates formed earlier in this pass with subsequent formers
-    # so serial formers extract delta knowledge rather than duplicating the same guidance.
-    # ProcedureFormer only sees prior procedures + retained experience so it can still extract a
-    # workflow implementing a corrective lesson (preserving observed `implemented_by` links).
+    # Show valid non-precedent candidates formed earlier in this pass to subsequent formers, as
+    # ``proposed`` rather than ``existing`` since none is admitted, so they do not duplicate them.
+    # ProcedureFormer only sees prior procedures, so it can still extract a workflow implementing
+    # a corrective lesson (preserving observed `implemented_by` links).
     prior_semantic_or_proc: list[ExperienceUnit] = []
     prior_procedures: list[ExperienceUnit] = []
     for done, former in enumerate(formers):
         if progress is not None:
             progress(done, len(formers))
         extra = prior_procedures if isinstance(former, ProcedureFormer) else prior_semantic_or_proc
-        step_ctx = (
-            FormationContext(history=context.history, existing=[*extra, *context.existing])
-            if extra
-            else context
-        )
+        step_ctx = replace(context, proposed=[*context.proposed, *extra])
         try:
             part = former.form(trajectory, step_ctx)
             raw.extend(part)
             known.update({t.id: t for t in part.trajectories})
+            known[trajectory.id] = trajectory  # a replay may reuse the source's id
             for unit in part.units:
                 if unit.form == "trajectory" or check_candidate(unit, known):
                     continue

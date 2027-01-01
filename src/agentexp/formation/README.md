@@ -40,6 +40,17 @@ result.rejected     # (unit, problem) pairs that did not
 lesson formers when an LLM is given (`ProcedureFormer` with an LLM never falls back to raw
 heuristic step copying). `ExperienceLibrary.form()` populates `FormationContext.existing` with
 relevant retained units so LLM formers propose delta knowledge rather than duplicates.
+Formers run in order, and `form()` shows each the valid lessons and procedures proposed before it
+in `FormationContext.proposed`, apart from `existing` because none is admitted yet.
+`ProcedureFormer` sees only earlier procedures, so it can still form the workflow that implements
+a corrective lesson. `ContrastiveLessonFormer` and `GeneralizingLessonFormer` may propose a listed
+candidate again with evidence from several trajectories; each of their lessons must cite at least
+two. `ProcedureFormer` skips a trajectory with fewer than two distinct actions.
+
+`CorrectiveFormer` takes the next rerun of the failed command (flags ignored) as confirmation. If
+the command is never rerun, a passing rerun of part of a test suite counts, provided it covers
+the tests reported as failing and a change to the environment came before it.
+
 Experience is written in Chinese by default (`DEFAULT_LANGUAGE`).
 
 ## Relations
@@ -53,7 +64,8 @@ linked. Relations are kept only between candidates that passed.
 ## Checks
 
 `checks.check_candidate` rejects a candidate whose evidence refs do not point to existing step
-spans (invariant 4) or that states no target `goal` or applicability conditions (invariant 5).
+spans (invariant 4), that states no target `goal` or applicability conditions (invariant 5), or
+that is a lesson with no directive text.
 Correctness and benefit are left to maintenance. `DocumentFormer` also drops a unit whose
 verbatim quote is not
 in the passages it cites, and, for a document (not a skill), one that states no evidence scope;

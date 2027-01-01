@@ -134,7 +134,7 @@ class ReflectiveLessonFormer:
             + _rules(self.max_lessons, self.language)
         )
         prompt = (
-            existing_help(context.existing)
+            existing_help(context)
             + "<trajectory>\n"
             + render_numbered_trajectory(trajectory)
             + "\n</trajectory>"
@@ -200,7 +200,7 @@ class ContrastiveLessonFormer:
             + _rules(self.max_lessons, self.language)
         )
         prompt = (
-            existing_help(context.existing)
+            existing_help(context, corroborate=True)
             + f"{pairing_note}\n\n"
             f"<attempt_A outcome=\"{trajectory.outcome}\">\n"
             f"{render_numbered_trajectory(trajectory)}\n</attempt_A>\n\n"
@@ -257,14 +257,14 @@ class GeneralizingLessonFormer:
             "Abstract reusable cross-trajectory lessons supported by MULTIPLE trajectories from "
             "related tasks. Only propose a lesson if at least two distinct trajectories directly "
             "exhibit the shared pattern inside their cited spans and existing experience does not "
-            "already cover it; do not restate single-trajectory findings or lump unrelated bug "
-            "types or failure causes into one over-broad lesson. Cite evidence as "
+            "already cover it; do not report a finding only one trajectory shows, or lump "
+            "unrelated bug types or failure causes into one over-broad lesson. Cite evidence as "
             '{"trajectory": "T1", "span": [start, end]} for every supporting trajectory (at least '
             "2 distinct trajectories), keeping each span strictly within that trajectory's stated "
             "valid step indices.\n\n"
             + _rules(self.max_lessons, self.language)
         )
-        prompt = existing_help(context.existing) + body
+        prompt = existing_help(context, corroborate=True) + body
         return _multi(
             self.llm,
             prompt,
