@@ -393,7 +393,23 @@ and metered `cost`).
   `ReflectiveLessonFormer`, `ContrastiveLessonFormer`, and `GeneralizingLessonFormer`. A former
   given a model does not fall back to its rule-based output when the model's answer is
   malformed.
-- **Implementation linking and checks.** `agentexp.formation.checks` enforces invariants 5 and 6.
+- **Candidates of the same run.** Formers run in order. `form()` passes the valid lessons and
+  procedures proposed so far in `FormationContext.proposed`, listed in prompts apart from
+  `existing` because they are not admitted. Single-trajectory formers do not restate them;
+  `ContrastiveLessonFormer` and `GeneralizingLessonFormer` may, with evidence from several
+  trajectories, so a candidate resting on one episode never displaces a better-supported one.
+  `ProcedureFormer` sees only earlier procedures, so a workflow that implements a corrective
+  lesson is still formed and linked.
+- **Evidence minimums.** Contrastive and generalizing lessons must cite at least two distinct
+  trajectories. A procedure needs at least two distinct actions. A model states an
+  `excludes=True` condition only for a boundary the cited steps show.
+- **Confirming a repair.** The next rerun of the failed command (option flags ignored) must
+  succeed. Only if the command is never rerun may a passing rerun of part of a test suite confirm
+  the repair: it must cover every test reported as failing (or, when the output reports none in a
+  known format, name only targets the output mentions), and a step that modifies the environment
+  must precede it.
+- **Implementation linking and checks.** `agentexp.formation.checks` enforces invariants 5 and 6
+  and rejects a lesson with no directive text.
   `form()` then runs `link_implementations`, adding an `observed` `implemented_by` edge from a
   lesson to a procedure formed on the same episode whenever every step span cited by the lesson
   falls inside the procedure's spans.

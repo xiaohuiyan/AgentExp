@@ -1,5 +1,7 @@
 import json
 
+import pytest
+
 from agentexp.formation import (
     ContrastiveLessonFormer,
     CorrectiveFormer,
@@ -68,8 +70,8 @@ def test_corrective_former_with_a_model_asks_for_analysis_and_decision_guide(
     [fix] = [u for u in result.units if u.form == "semantic"]
     assert fix.guidance.analysis.startswith("The package is declared")
     assert fix.guidance.decision_guide.startswith("Check requirements.txt")
-    prompt = llm.calls[0].prompt
-    assert '"analysis"' in prompt and '"decision_guide"' in prompt
+    system = llm.calls[0].system or ""
+    assert '"analysis"' in system and '"decision_guide"' in system
 
 
 def test_corrective_former_gives_no_lesson_when_the_model_answers_malformed(
@@ -135,9 +137,10 @@ def test_procedure_former_uses_llm_to_parameterize(repair_trajectory: Trajectory
     assert unit.conditions.items[0].key == "permission:write_env"
     assert unit.evidence[0].step_span == (0, 4)
     assert unit.evidence[0].derived  # parameterized content is derived, not observed
-    assert '"decision_guide"' in llm.calls[0].prompt
-    assert "For procedures only" in llm.calls[0].prompt
-    assert 'Normalize each "goal"' in llm.calls[0].prompt
+    system = llm.calls[0].system or ""
+    assert '"decision_guide"' in system
+    assert "For procedures only" in system
+    assert 'Normalize each "goal"' in system
     assert unit.guidance.analysis.startswith("A declared dependency")
     assert unit.guidance.decision_guide.startswith("Confirm the module")
 
@@ -230,7 +233,8 @@ def test_reflective_former_maps_llm_lessons(repair_trajectory: Trajectory):
         "Why: An import failure usually means a declared package is not installed.",
         "How to decide: Editing code cannot fix a missing package; check the environment first.",
     ]
-    assert '"analysis"' in llm.calls[0].prompt and '"decision_guide"' in llm.calls[0].prompt
+    system = llm.calls[0].system or ""
+    assert '"analysis"' in system and '"decision_guide"' in system
     assert unit.evidence == [
         EvidenceRef(trajectory_id=repair_trajectory.id, step_span=(0, 2), derived=True)
     ]
@@ -265,7 +269,7 @@ def test_contrastive_former_compares_with_an_opposite_outcome(
     assert unit.types == ["comparative"]
     # Comparing runs can show the alternatives, so decision_guide is asked for and kept.
     assert unit.guidance.decision_guide.startswith("The failed run edited code")
-    assert '"decision_guide"' in llm.calls[0].prompt
+    assert '"decision_guide"' in (llm.calls[0].system or "")
     assert {e.trajectory_id for e in unit.evidence} == {repair_trajectory.id, failed_attempt.id}
     assert ContrastiveLessonFormer(llm=llm).form(repair_trajectory, FormationContext()).units == []
 
@@ -509,7 +513,7 @@ def test_experience_is_formed_in_chinese_unless_set_otherwise(repair_trajectory)
     for language, asked, wording in cases:
         llm = ScriptedLLM(['{"lessons": []}'])
         ReflectiveLessonFormer(llm, language=language).form(repair_trajectory, FormationContext())
-        assert asked in llm.calls[0].prompt
+        assert asked in (llm.calls[0].system or "")
         [unit] = PrecedentFormer(language).form(repair_trajectory, FormationContext()).units
         assert wording in unit.guidance.summary
 
@@ -518,3 +522,403 @@ def test_corrective_lessons_keep_the_title_the_model_gives(repair_trajectory):
     llm = ScriptedLLM(['{"title": "补装缺失依赖", "text": "安装声明的依赖。", "when": "导入失败"}'])
     units = CorrectiveFormer(llm).form(repair_trajectory, FormationContext()).units
     assert "补装缺失依赖" in [u.title for u in units]
+
+
+def test_procedure_former_skips_single_action_trajectory_even_with_llm():
+    trivial = Trajectory(
+        task="List workspace files",
+        steps=[Step(action="run: ls", observation="README.md\nsrc/")],
+        outcome="success",
+    )
+    llm = ScriptedLLM(['{"name": "list_files", "steps": ["run ls"], "when": "ls", "evidence_span": [0, 0]}'])
+    result = ProcedureFormer(llm=llm).form(trivial, FormationContext())
+    assert result.units == [] and llm.calls == []
+
+
+def test_corrective_former_matches_narrowed_test_rerun():
+    traj = Trajectory(
+        task="Fix billing-client unit tests",
+        steps=[
+            Step(
+                action="run: pytest",
+                observation="ERROR collecting tests/test_client.py\n"
+                "ModuleNotFoundError: No module named 'httpx'",
+                error="ModuleNotFoundError: No module named 'httpx'",
+            ),
+            Step(action='run: pip install -e ".[dev]"', observation="Successfully installed httpx"),
+            Step(action="run: pytest tests/test_client.py -q", observation="9 passed"),
+        ],
+        outcome="success",
+    )
+    result = CorrectiveFormer(language="en").form(traj, FormationContext())
+    assert len(result.units) == 2 and [r.type for r in result.relations] == ["fixed_by"]
+    fix = next(u for u in result.units if "corrective" in u.types)
+    assert 'pip install -e ".[dev]"' in fix.guidance_text()
+
+
+def test_episode_intent_clips_cleanly_without_broken_placeholder():
+    from agentexp.formation.base import episode_intent
+
+    intent = episode_intent(
+        "Make the failing test suite of inventory-service pass",
+        zh=True,
+        error="ModuleNotFoundError: No module named '<value>'",
+    )
+    assert "'<v" not in intent.subject
+    assert not intent.subject.endswith("<")
+
+
+def test_form_shares_earlier_candidates_with_subsequent_semantic_formers(
+    repair_trajectory: Trajectory,
+):
+    corr_reply = json.dumps(
+        {
+            "title": "补装缺失依赖",
+            "goal": "测试缺失第三方依赖修复",
+            "text": "运行 pytest 报 ModuleNotFoundError 时安装声明的依赖。",
+            "analysis": "环境缺少 requirements.txt 中已声明的依赖。",
+            "when": "pytest 收集阶段缺少第三方包",
+        }
+    )
+    proc_reply = json.dumps(
+        {
+            "title": "恢复声明依赖流程",
+            "goal": "测试缺失第三方依赖修复",
+            "name": "restore_declared_deps",
+            "description": "核对并安装依赖后重跑测试。",
+            "steps": ["核对依赖清单", "安装声明依赖", "重跑测试"],
+            "analysis": "环境缺少已声明依赖。",
+            "when": "测试导入报 ModuleNotFoundError",
+            "evidence_span": [0, 4],
+        }
+    )
+    refl_reply = json.dumps({"lessons": []})
+    llm = ScriptedLLM([corr_reply, proc_reply, refl_reply])
+    formers = [
+        CorrectiveFormer(llm),
+        ProcedureFormer(llm),
+        ReflectiveLessonFormer(llm),
+    ]
+    result = form(repair_trajectory, formers)
+    # ProcedureFormer did not see the corrective lesson (so implemented_by still works),
+    # while ReflectiveLessonFormer saw both the corrective lesson and procedure as proposed.
+    assert "安装声明的依赖" not in llm.calls[1].prompt
+    assert "安装声明的依赖" in llm.calls[2].prompt
+    assert "restore declared deps" in llm.calls[2].prompt
+    assert any(r.type == "implemented_by" for r in result.relations)
+
+
+def test_trajectory_render_preserves_error_traceback_tail():
+    head = "INFO starting test runner\n" + ("setup line\n" * 40)
+    tail = "Traceback (most recent call last):\n  File 'a.py', line 9\nAssertionError: ttl 0.0 failed"
+    traj = Trajectory(
+        task="Fix ttl",
+        steps=[Step(action="run: pytest", observation=head + tail, error="AssertionError: ttl 0.0 failed")],
+        outcome="failure",
+    )
+    rendered = traj.render(max_chars=240)
+    assert "INFO starting test runner" in rendered
+    assert "AssertionError: ttl 0.0 failed" in rendered
+
+
+def test_contrastive_former_rejects_single_trajectory_citation(
+    repair_trajectory: Trajectory, failed_attempt: Trajectory
+):
+    reply = json.dumps(
+        {
+            "lessons": [
+                {
+                    "goal": "Resolve import errors",
+                    "text": "Check requirements before editing code.",
+                    "analysis": "Missing dependency.",
+                    "when": "pytest fails on import",
+                    "evidence": [{"trajectory": "A", "span": [0, 2]}],
+                }
+            ]
+        }
+    )
+    ctx = FormationContext(history=[failed_attempt])
+    res = ContrastiveLessonFormer(llm=ScriptedLLM([reply])).form(repair_trajectory, ctx)
+    assert res.units == []
+    assert len(res.rejected) == 1
+    assert "at least 2 distinct trajectories" in res.rejected[0][1]
+
+
+def test_generalizing_former_rejects_single_trajectory_citation(
+    repair_trajectory: Trajectory, failed_attempt: Trajectory
+):
+    from agentexp.formation import GeneralizingLessonFormer
+
+    reply = json.dumps(
+        {
+            "lessons": [
+                {
+                    "goal": "Resolve import errors",
+                    "text": "Check requirements before editing code.",
+                    "analysis": "Missing dependency.",
+                    "when": "pytest fails on import",
+                    "evidence": [{"trajectory": "T1", "span": [0, 2]}],
+                }
+            ]
+        }
+    )
+    former = GeneralizingLessonFormer(llm=ScriptedLLM([reply]), min_group=2)
+    res = former.form(repair_trajectory, FormationContext(history=[failed_attempt]))
+    assert res.units == []
+    assert len(res.rejected) == 1
+    assert "at least 2 distinct trajectories" in res.rejected[0][1]
+
+
+def test_m2_grounding_rules_stay_isolated_from_document_former(repair_trajectory: Trajectory):
+    from agentexp.formation import DocumentFormer
+    from agentexp.formation.base import TRAJECTORY_GROUNDING_HELP
+    from agentexp.io.documents import read_text, to_trajectory
+
+    assert '"excludes": true' in TRAJECTORY_GROUNDING_HELP
+    llm = ScriptedLLM(['{"lessons": []}'])
+    ReflectiveLessonFormer(llm).form(repair_trajectory, FormationContext())
+    assert TRAJECTORY_GROUNDING_HELP in (llm.calls[0].system or "")
+    reader = ScriptedLLM(lambda prompt: '{"lessons": [], "procedures": []}')
+    document = to_trajectory(read_text("# Guide\n\nInstall declared dependencies first."))
+    DocumentFormer(reader).form(document, FormationContext())
+    assert reader.calls
+    for call in reader.calls:
+        assert "Strict cited-span grounding" not in f"{call.system or ''}{call.prompt}"
+
+
+def _run(action: str, observation: str = "ok", error: str | None = None) -> Step:
+    return Step(action=f"run: {action}", observation=observation, error=error)
+
+
+def _fixes(*steps: Step) -> list[ExperienceUnit]:
+    trajectory = Trajectory(task="Fix the tests", steps=list(steps), outcome="success")
+    units = CorrectiveFormer(language="en").form(trajectory, FormationContext()).units
+    return [u for u in units if u.types == ["corrective"]]
+
+
+HTTPX = "ModuleNotFoundError: No module named 'httpx'"
+INSTALL = "pip install -e ."
+
+
+def test_a_narrowed_diagnosis_does_not_hide_the_repair_a_full_rerun_confirms():
+    [fix] = _fixes(
+        _run("pytest", f"ERROR collecting tests/test_client.py\n{HTTPX}", HTTPX),
+        _run("pytest tests/test_client.py", HTTPX, HTTPX),
+        _run(INSTALL),
+        _run("pytest", "9 passed"),
+    )
+    assert fix.evidence[0].step_span == (0, 3)
+    assert INSTALL in fix.guidance_text()
+
+
+def test_a_later_narrowed_rerun_confirms_when_an_earlier_one_still_failed():
+    [fix] = _fixes(
+        _run("pytest", f"ERROR collecting tests/test_client.py\n{HTTPX}", HTTPX),
+        _run("pytest tests/test_client.py -x", HTTPX, HTTPX),
+        _run(INSTALL),
+        _run("pytest ./tests/test_client.py -q 2>&1 | tail -5", "9 passed"),
+    )
+    assert fix.evidence[0].step_span[1] == 3
+
+
+@pytest.mark.parametrize(
+    ("output", "rerun"),
+    [
+        ("FAILED tests/test_billing.py::test_total - E", "pytest tests/test_utils.py"),
+        ("FAILED tests/test_billing.py::test_total - E", "pytest --collect-only tests/"),
+        ("FAILED tests/test_billing.py::test_total - E", "pytest tests/test_billing.py -k tax"),
+        ("FAILED tests/test_billing.py::test_total - E", "pytest tests/test_billing.py::test_tax"),
+        # One of two failing files passes: the other may still fail.
+        ("FAILED tests/test_a.py::test_x - E\nFAILED tests/test_b.py::test_y - E",
+         "pytest tests/test_a.py"),
+        ("AssertionError: total", "pytest tests/test_utils.py"),
+    ],
+)
+def test_a_narrowed_rerun_that_skips_the_failure_confirms_nothing(output: str, rerun: str):
+    assert not _fixes(
+        _run("pytest", output, "AssertionError: total"),
+        Step(action="edit: billing.py", observation="ok"),
+        _run(rerun, "3 passed"),
+    )
+
+
+@pytest.mark.parametrize("target", ["tests/", "tests/test_a.py", "tests/test_a.py::test_x"])
+def test_a_narrowed_rerun_that_covers_the_failure_confirms_it(target: str):
+    steps = [
+        _run("pytest", "FAILED tests/test_a.py::test_x - E", "AssertionError: total"),
+        Step(action="edit: a.py", observation="ok"),
+        _run(f"pytest {target}", "1 passed"),
+    ]
+    assert len(_fixes(*steps)) == 1
+    steps[1] = _run("cat a.py")  # passing alone after only reading shows no repair
+    assert not _fixes(*steps)
+
+
+def test_narrowed_unittest_reruns_are_recognized():
+    output = f"ERROR: tests.test_client (unittest.loader._FailedTest.tests.test_client)\n{HTTPX}"
+    failed = _run("python -m unittest", output, HTTPX)
+    assert _fixes(failed, _run(INSTALL), _run("python -m unittest tests.test_client", "OK"))
+    assert not _fixes(failed, _run(INSTALL), _run("python -m unittest tests.test_utils", "OK"))
+
+
+def test_generalizing_former_may_restate_an_unadmitted_candidate(
+    repair_trajectory: Trajectory, failed_attempt: Trajectory
+):
+    from agentexp.formation import GeneralizingLessonFormer
+
+    lesson = {
+        "goal": "Resolve import errors",
+        "text": "Check declared dependencies first.",
+        "analysis": "A declared package is missing.",
+        "when": "pytest fails on import",
+    }
+    llm = ScriptedLLM(
+        [
+            json.dumps({"lessons": [{**lesson, "evidence_spans": [[0, 1]]}]}),
+            json.dumps({"lessons": []}),
+            json.dumps(
+                {
+                    "lessons": [
+                        {
+                            **lesson,
+                            "evidence": [
+                                {"trajectory": "T1", "span": [0, 1]},
+                                {"trajectory": "T2", "span": [0, 1]},
+                            ],
+                        }
+                    ]
+                }
+            ),
+        ]
+    )
+    retained = _titled_lesson("Pin versions.", "a build drifts")
+    formers = [
+        ReflectiveLessonFormer(llm),
+        ReflectiveLessonFormer(llm),
+        GeneralizingLessonFormer(llm, min_group=2),
+    ]
+    context = FormationContext(history=[failed_attempt], existing=[retained])
+    result = form(repair_trajectory, formers, context)
+    assert [len({e.trajectory_id for e in u.evidence}) for u in result.units] == [1, 2]
+    _, reflective, generalizing = (c.prompt for c in llm.calls)
+    for prompt in (reflective, generalizing):
+        kept, proposed = prompt.split("Candidates proposed earlier in this run")
+        assert "Pin versions." in kept and "Check declared dependencies" not in kept
+        assert "Check declared dependencies" in proposed
+    assert "Do not restate or paraphrase these candidates" in reflective
+    assert "Propose one of them again only if" in generalizing
+
+
+def test_blank_lessons_are_rejected(repair_trajectory: Trajectory):
+    blank = {"goal": "g", "text": " ", "analysis": "a", "when": "w", "evidence_spans": [[0, 1]]}
+    llm = ScriptedLLM([json.dumps({"lessons": [blank]})])
+    result = form(repair_trajectory, [ReflectiveLessonFormer(llm)])
+    assert result.units == []
+    assert "missing directive text" in result.rejected[0][1]
+
+
+def test_a_replay_with_the_source_id_does_not_replace_the_source(repair_trajectory: Trajectory):
+    replay = repair_trajectory.model_copy(update={"steps": repair_trajectory.steps[:1]})
+    result = form(repair_trajectory, [ProcedureFormer(verifier=lambda unit: replay)])
+    assert len(result.units) == 1 and not result.rejected
+
+
+def test_existing_help_reserves_budget_for_retained_experience():
+    from agentexp.formation.base import existing_help
+
+    existing = [_titled_lesson(f"Retained rule {i}.", f"case {i}") for i in range(12)]
+    proposed = [_titled_lesson(f"Proposed rule {i}.", f"run {i}") for i in range(18)]
+    rendered = existing_help(FormationContext(existing=existing, proposed=proposed))
+    assert "[R1]" in rendered and "[R8]" in rendered and "[R9]" not in rendered
+    assert "[P1]" in rendered and "[P8]" in rendered and "[P9]" not in rendered
+
+
+def test_render_numbered_trajectory_reports_sliced_span_bounds(repair_trajectory: Trajectory):
+    from agentexp.formation.base import render_numbered_trajectory
+
+    rendered = render_numbered_trajectory(repair_trajectory, (1, 3))
+    assert rendered.splitlines()[0] == "Valid step indices: 1..3 (0-based, inclusive)"
+
+
+def test_contrastive_former_uses_id_attribute_and_accepts_attempt_prefixed_labels(
+    repair_trajectory: Trajectory, failed_attempt: Trajectory
+):
+    reply = json.dumps(
+        {
+            "lessons": [
+                {
+                    "goal": "Resolve import errors",
+                    "text": "Check requirements before editing code.",
+                    "analysis": "Missing dependency.",
+                    "when": "pytest fails on import",
+                    "evidence": [
+                        {"trajectory": "attempt_A", "span": [0, 2]},
+                        {"trajectory": "attempt B", "span": [0, 1]},
+                    ],
+                }
+            ]
+        }
+    )
+    llm = ScriptedLLM([reply])
+    res = ContrastiveLessonFormer(llm=llm).form(
+        repair_trajectory, FormationContext(history=[failed_attempt])
+    )
+    assert '<attempt id="A"' in llm.calls[0].prompt and '<attempt id="B"' in llm.calls[0].prompt
+    assert len(res.units) == 1
+    assert {e.trajectory_id for e in res.units[0].evidence} == {
+        repair_trajectory.id,
+        failed_attempt.id,
+    }
+
+
+@pytest.mark.parametrize(
+    ("output", "rerun"),
+    [
+        # Directory target tests/client/ must not match sibling file tests/client.py.
+        ("FAILED tests/client.py::test_x - E", "pytest tests/client/"),
+        # Attached short flags, ignore-glob, and || true exit masking.
+        ("FAILED tests/test_a.py::test_x - E", "pytest tests/test_a.py -kother"),
+        ("FAILED tests/test_a.py::test_x - E", "pytest tests/test_a.py -mfast"),
+        ("FAILED tests/test_a.py::test_x - E", "pytest tests/ --ignore-glob=tests/test_a.py"),
+        ("FAILED tests/test_a.py::test_x - E", "pytest tests/test_a.py || true"),
+        # Passing file printed in progress output must not confirm the failing file.
+        ("tests/test_a.py ....\ntests/test_b.py F", "pytest tests/test_a.py"),
+    ],
+)
+def test_narrowed_rerun_rejects_sibling_prefix_masked_or_passing_file(output: str, rerun: str):
+    assert not _fixes(
+        _run("pytest", output, "AssertionError: total"),
+        Step(action="edit: billing.py", observation="ok"),
+        _run(rerun, "3 passed"),
+    )
+
+
+@pytest.mark.parametrize(
+    "rerun",
+    [
+        "pytest tests/test_client.py; echo ok",
+        "pytest tests/test_client.py|tail -5",
+        "pytest tests/test_client.py 2>/dev/null",
+        "pytest --maxfail 1 tests/test_client.py",
+    ],
+)
+def test_narrowed_rerun_handles_shell_tails_and_value_flags(rerun: str):
+    [fix] = _fixes(
+        _run("pytest", f"ERROR collecting tests/test_client.py\n{HTTPX}", HTTPX),
+        _run(INSTALL),
+        _run(rerun, "9 passed"),
+    )
+    assert fix.evidence[0].step_span == (0, 2)
+
+
+def test_narrowed_rerun_rejects_runner_specific_filters():
+    assert not _fixes(
+        _run("go test", "FAIL pkg/client", "test failed"),
+        Step(action="edit: client.go", observation="ok"),
+        _run("go test -run TestOther pkg/client", "ok"),
+    )
+    assert not _fixes(
+        _run("cargo test", "test client::basic ... FAILED", "test failed"),
+        Step(action="edit: src/client.rs", observation="ok"),
+        _run("cargo test --skip basic client", "test result: ok"),
+    )

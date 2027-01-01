@@ -1,5 +1,6 @@
 """Formation checks: a candidate must cite trajectory segments that exist, state its target
-goal and when it applies, and (for LLM-derived lessons and procedures) include analysis (why).
+goal and when it applies, say what to do (a lesson), and (for LLM-derived lessons and procedures)
+include analysis (why).
 Correctness and benefit are left to maintenance."""
 
 from __future__ import annotations
@@ -23,6 +24,8 @@ def check_candidate(
         problems.append("missing target goal")
     if not unit.conditions.when.strip():
         problems.append("missing applicability conditions")
+    if isinstance(unit.guidance, Lesson) and not unit.guidance.text.strip():
+        problems.append("missing directive text")
     # Authored skills are grounded in their authors' practice, which is rarely recorded.
     if not unit.evidence and unit.origin == "agent_formed":
         problems.append("no execution evidence: cite the trajectory segments behind it")

@@ -9,6 +9,7 @@ from agentexp.formation.base import (
     DECISION_GUIDE_HELP,
     DEFAULT_LANGUAGE,
     PROCEDURE_GOAL_HELP,
+    TRAJECTORY_GROUNDING_HELP,
     ConditionOut,
     FormationContext,
     FormationResult,
@@ -18,6 +19,7 @@ from agentexp.formation.base import (
     fallback_goal,
     language_help,
     modifies_environment,
+    render_numbered_trajectory,
     write_permission,
 )
 from agentexp.llm.base import LLM, complete_json
@@ -48,19 +50,24 @@ class _ProcedureOut(ReasonedOut):
     evidence_span: StepSpan | None = None
 
 
-_PROMPT = """Turn this successful trajectory into a reusable procedure for comparable tasks.
+_SYSTEM = """Turn a successful multi-step trajectory into a reusable procedure for comparable tasks.
 
-{trajectory}
+Keep only the steps actually executed in the trajectory that the outcome depended on — NEVER
+invent extra steps, branches, or verification strategies that did not occur in the trajectory.
+Replace task-specific values with named parameters written as {{param}} and describe each
+parameter in general terms (never append source-case values like "(in this trajectory: foo)").
+State preconditions, the concrete observable verification/stop signal in "termination", a
+REQUIRED non-empty "analysis" explaining why this workflow works and what fails without it,
+and the conditions (with "excludes": true for a boundary the trajectory itself shows).
+evidence_span is the [start, end] step range (0-based, inclusive) within the trajectory's valid
+step indices covering from the first workflow step through its verification step. If the
+trajectory contains no reusable multi-step workflow (or existing experience already covers it),
+return {{"name": "", "steps": []}}.
 
-Keep only the steps that the outcome depended on. Replace task-specific values with named
-parameters written as {{param}} and describe each parameter. State preconditions, when to stop,
-and the conditions under which the procedure applies. evidence_span is the [start, end] step
-range (0-based, inclusive) that the procedure is drawn from. If the trajectory contains no
-reusable multi-step workflow (or existing experience already covers it), return {{"name": "",
-"steps": []}}.
+{grounding_help}
 
-{existing}{decision_guide_help} For a procedure, the analysis says what the workflow is for and
-what goes wrong without it.
+{decision_guide_help} For a procedure, the analysis (REQUIRED, non-empty) says what the workflow
+is for and what goes wrong without it.
 
 {key_help}"""
 
@@ -85,6 +92,10 @@ class ProcedureFormer:
 
     def form(self, trajectory: Trajectory, context: FormationContext) -> FormationResult:
         if trajectory.outcome != "success" or not trajectory.steps:
+            return FormationResult()
+        # One distinct action is not a multi-step workflow (e.g. a single `ls` or `answer`).
+        distinct_actions = {s.action.strip() for s in trajectory.steps if s.action.strip()}
+        if len(distinct_actions) < 2:
             return FormationResult()
         if self.llm is not None:
             unit, error = self._from_llm(trajectory, context)
@@ -155,14 +166,21 @@ class ProcedureFormer:
     ) -> tuple[ExperienceUnit | None, str | None]:
         if self.llm is None:
             return None, None
-        prompt = _PROMPT.format(
-            trajectory=trajectory.render(),
-            existing=existing_help(context.existing),
+        system = _SYSTEM.format(
+            grounding_help=TRAJECTORY_GROUNDING_HELP,
             key_help=CONDITION_KEY_HELP,
             decision_guide_help=f"{DECISION_GUIDE_HELP}\n{PROCEDURE_GOAL_HELP}",
         )
-        prompt += f"\n\n{language_help(self.language)}"
-        out = complete_json(self.llm, prompt, _ProcedureOut)
+        lang = language_help(self.language)
+        if lang:
+            system = f"{system}\n\n{lang}"
+        prompt = (
+            existing_help(context)
+            + "<trajectory>\n"
+            + render_numbered_trajectory(trajectory)
+            + "\n</trajectory>"
+        )
+        out = complete_json(self.llm, prompt, _ProcedureOut, system=system)
         if out is None:
             return None, f"{self.name}: no valid procedure returned"
         if not out.steps or not out.name.strip() or out.evidence_span is None:

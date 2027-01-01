@@ -223,7 +223,10 @@ Session(id, project?, title, turns: [...], created_at, updated_at)
 | `CorrectiveFormer` | `semantic` | `corrective` | 将报错步骤与真正改变状态的修复步骤关联，并提议 `fixed_by` 边 |
 
 - **增量提取与结构化校验**：基于 LLM 的形成器强制要求结构化输出并严格校验，格式非法时宁可返回空结果也绝不退回粗糙的启发式拼接。`ExperienceLibrary.form()` 会将当前库中相关的已准入经验传入 `FormationContext.existing`（$R_k$），引导模型只提取**增量知识（delta knowledge）**而非重复已有规则，并将对比历史严格限制在兼容项目作用域内的同 `attempt_group` 或 `task_family`。离线模式（`llm=None`）下 `default_formers(llm)` 默认启用 `PrecedentFormer`；配置 LLM 时默认启用语义与流程形成器。
-- **实现关联与准入前校验**：`agentexp.formation.checks` 强制执行不变量 5 和 6。随后 `form()` 调用 `link_implementations`：若同一轮轨迹生成的某条 `Lesson` 引用的所有步骤区间均落在同轮生成的某条 `Procedure` 区间内，则自动建立一条 `check="observed"` 的 `implemented_by` 关系边。
+- **同轮候选隔离传递**：各形成器按顺序执行，`form()` 将前面已产出且通过校验的教训与流程放入 `FormationContext.proposed` 传给后续形成器，并在提示词中与已准入的 `existing` 分开列示。单轨迹形成器不得重复转述这些候选；`ContrastiveLessonFormer` 与 `GeneralizingLessonFormer` 可在引用多条轨迹证据的前提下重新提炼，避免单轨迹候选挤掉证据更充分的版本。`ProcedureFormer` 仅查看同轮已生成的流程，从而仍可针对纠错教训抽取对应操作流程并建立 `implemented_by` 关联。
+- **证据下限与排除边界**：对比型与泛化型教训必须至少引用两条不同轨迹；流程需要至少两个不同的动作；仅当所引步骤明确展示了不适用边界时，才允许声明 `excludes=True` 条件。
+- **修复确认机制**：默认以失败命令的下一次重跑（忽略选项参数）是否成功作为修复确认。仅当该命令从未再次运行时，才允许以通过的局部测试重跑作为确认：它必须覆盖输出中报告的全部失败测试（若输出不含已知格式的失败列表，则所有目标都须在非通过诊断输出中被提及），且此前必须经过修改环境的步骤。
+- **实现关联与准入前校验**：`agentexp.formation.checks` 强制执行不变量 5 和 6，并拒绝不含指令正文的教训。随后 `form()` 调用 `link_implementations`：若同一轮轨迹生成的某条 `Lesson` 引用的所有步骤区间均落在同轮生成的某条 `Procedure` 区间内，则自动建立一条 `check="observed"` 的 `implemented_by` 关系边。
 
 ### 单元结构、自回归锚定与语言策略
 
